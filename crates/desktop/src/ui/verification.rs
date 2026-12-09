@@ -132,6 +132,25 @@ impl Driver {
         self.enter("Tag=Value pairs separated by semicolons", text);
     }
 
+    fn wait_for_stopped(&mut self) {
+        let since = Instant::now();
+        loop {
+            self.frame(Vec::new(), Modifiers::NONE);
+            if self
+                .workspace
+                .selected
+                .is_some_and(|id| !self.workspace.sessions.is_running(id))
+            {
+                return;
+            }
+            assert!(
+                since.elapsed() < Duration::from_secs(4),
+                "The session did not stop."
+            );
+            thread::sleep(Duration::from_millis(16));
+        }
+    }
+
     fn wait_for_workspace(&mut self) {
         let since = Instant::now();
         loop {
@@ -164,7 +183,11 @@ impl Driver {
 
     fn replace_text(&mut self, text: &str) {
         self.key(Key::A, Modifiers::COMMAND);
-        self.frame(vec![Event::Text(text.into())], Modifiers::NONE);
+        if text.is_empty() {
+            self.key(Key::Backspace, Modifiers::NONE);
+        } else {
+            self.frame(vec![Event::Text(text.into())], Modifiers::NONE);
+        }
     }
 }
 
@@ -273,7 +296,7 @@ fn unconfirmed_reset_blocks_connect_until_the_operator_keeps_the_numbers() {
     let (mut ui, peer) = connected_workspace(&dir.path().join("reset.db"));
     let profile = peer.profile.clone();
     drop(peer);
-    ui.wait_for(accesskit::Role::Button, "Connect");
+    ui.wait_for_stopped();
     ui.click("Reset sequences");
     ui.click("Reset to 1");
     ui.wait_for_workspace();
@@ -282,7 +305,7 @@ fn unconfirmed_reset_blocks_connect_until_the_operator_keeps_the_numbers() {
     let mut peer = Wire::new(accept(&listener), &profile);
     peer.receive(b"A", 1);
     drop(peer);
-    ui.wait_for(accesskit::Role::Button, "Connect");
+    ui.wait_for_stopped();
 
     ui.key(Key::F5, Modifiers::NONE);
     ui.wait_for(accesskit::Role::Label, "not confirmed");
@@ -1058,5 +1081,87 @@ fn assert_automated_chain(trader: &mut Driver) {
         for &(tag, value) in expected {
             assert_eq!(fields.get(tag), Some(value.as_bytes()), "tag {tag}");
         }
+    }
+}
+
+#[test]
+fn new_order_customer_uses_parties_in_fix44_and_fix43_and_client_id_in_fix42() {
+    for version in [Version::Fix42, Version::Fix43, Version::Fix44] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ui, mut peer) =
+            connected_workspace_version(&dir.path().join("customer.db"), version);
+
+        // Send a new order with Customer set.
+        ui.key(Key::N, Modifiers::CTRL);
+        ui.enter("Symbol", "AAPL");
+        ui.enter("Quantity", "25");
+        ui.enter("Limit price", "180.50");
+        ui.enter("Customer", "CUST-42");
+        ui.click("Send");
+        let raw = peer.receive(b"D", 2);
+        ui.wait_for_workspace();
+
+        let mut decoder = Decoder::new(256);
+        let fields = decoder.decode(&raw).unwrap().fields();
+        if version == Version::Fix42 {
+            assert_eq!(fields.get(109), Some(&b"CUST-42"[..]));
+            assert_eq!(fields.get(453), None);
+        } else {
+            assert_eq!(fields.get(109), None);
+            assert_eq!(fields.get(453), Some(&b"1"[..]));
+            assert_eq!(fields.get(448), Some(&b"CUST-42"[..]));
+            assert_eq!(fields.get(447), Some(&b"D"[..]));
+            assert_eq!(fields.get(452), Some(&b"3"[..]));
+        }
+
+        // Verify per-symbol recall populates Customer, and Replace carries it without duplicating.
+        let id = ui.workspace.selected.unwrap();
+        let recalled = ui
+            .workspace
+            .store
+            .last_values(id, Some("AAPL"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(recalled.customer, "CUST-42");
+
+        ui.click(version.dictionary().message("D").unwrap().name);
+        ui.key(Key::R, Modifiers::CTRL);
+        ui.enter("Limit price", "181.00");
+        ui.click("Send");
+        let replace_raw = peer.receive(b"G", 3);
+        ui.wait_for_workspace();
+
+        let replace_fields = decoder.decode(&replace_raw).unwrap().fields();
+        if version == Version::Fix42 {
+            assert_eq!(replace_fields.get(109), Some(&b"CUST-42"[..]));
+        } else {
+            assert_eq!(replace_fields.get(453), Some(&b"1"[..]));
+            assert_eq!(replace_fields.get(448), Some(&b"CUST-42"[..]));
+            assert_eq!(replace_fields.get(447), Some(&b"D"[..]));
+            assert_eq!(replace_fields.get(452), Some(&b"3"[..]));
+        }
+
+        // Replace must not wipe the remembered customer for AAPL.
+        let after_replace = ui
+            .workspace
+            .store
+            .last_values(id, Some("AAPL"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_replace.customer, "CUST-42");
+
+        // Sending a new order with blank customer omits both 109 and 453.
+        ui.key(Key::N, Modifiers::CTRL);
+        ui.enter("Symbol", "MSFT");
+        ui.enter("Quantity", "10");
+        ui.enter("Limit price", "400.00");
+        ui.enter("Customer", "");
+        ui.click("Send");
+        let blank_raw = peer.receive(b"D", 4);
+        ui.wait_for_workspace();
+
+        let blank_fields = decoder.decode(&blank_raw).unwrap().fields();
+        assert_eq!(blank_fields.get(109), None);
+        assert_eq!(blank_fields.get(453), None);
     }
 }

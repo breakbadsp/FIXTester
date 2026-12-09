@@ -101,6 +101,7 @@ fn order_flow_over_tcp_in_every_version_and_role() {
                 side: "1".into(),
                 quantity: "25".into(),
                 price: "12.50".into(),
+                customer: String::new(),
             };
             sessions
                 .send(
