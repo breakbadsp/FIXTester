@@ -1,14 +1,21 @@
 mod additional;
 pub mod execution;
 pub mod grouped;
+pub mod inspect;
+pub mod templates;
 
 pub use additional::ADDITIONAL_TAGS_ERROR_PREFIX;
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fix_codec::{Fields, Message, UtcMillis, tag, write_utc_timestamp};
-use fix_dict::{Version, schema::Dictionary, value::matches_type};
+use fix_dict::{
+    Version,
+    schema::{Dictionary, FieldType},
+    value::matches_type,
+};
 use fix_session::Role;
 
 use crate::{Result, invalid};
@@ -148,9 +155,14 @@ pub enum OrderKind {
 pub struct OrderValues {
     pub symbol: String,
     pub side: String,
+    pub order_type: String,
     pub quantity: String,
     pub price: String,
+    pub stop_price: String,
+    pub time_in_force: String,
+    pub expire_date: String,
     pub customer: String,
+    pub optional: BTreeMap<u32, String>,
 }
 
 impl Default for OrderValues {
@@ -158,9 +170,14 @@ impl Default for OrderValues {
         Self {
             symbol: String::new(),
             side: "1".into(),
+            order_type: "2".into(),
             quantity: String::new(),
             price: String::new(),
+            stop_price: String::new(),
+            time_in_force: String::new(),
+            expire_date: String::new(),
             customer: String::new(),
+            optional: BTreeMap::new(),
         }
     }
 }
@@ -185,11 +202,6 @@ impl Order {
 
     pub fn from_sent(kind: OrderKind, version: Version, message: Message<'_>) -> Result<Self> {
         let fields = message.fields();
-        if kind == OrderKind::Replace && fields.get(40) != Some(b"2") {
-            return Err(invalid(
-                "The compact Replace form requires a sent Limit order.",
-            ));
-        }
         let value = |tag| {
             fields
                 .get(tag)
@@ -197,15 +209,24 @@ impl Order {
                 .unwrap_or_default()
                 .to_owned()
         };
+        let order_type = match value(40).as_str() {
+            "1" | "2" | "3" | "4" => value(40),
+            _ => "2".into(),
+        };
         let customer = extract_customer(version, message);
         let mut order = Self::new(
             kind,
             OrderValues {
                 symbol: value(55),
                 side: value(54),
+                order_type,
                 quantity: value(38),
                 price: value(44),
+                stop_price: value(99),
+                time_in_force: value(59),
+                expire_date: value(432),
                 customer,
+                optional: BTreeMap::new(),
             },
             value(11),
         );
@@ -218,26 +239,93 @@ impl Order {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if !wire_text(&self.values.symbol, 64) || !matches!(self.values.side.as_str(), "1" | "2") {
+        let values = &self.values;
+        if !wire_text(&values.symbol, 64) || !matches!(values.side.as_str(), "1" | "2") {
             return Err(invalid("Enter a symbol and select Buy or Sell."));
         }
         if self.kind != OrderKind::New && !wire_text(&self.original, 128) {
             return Err(invalid("Enter the original ClOrdID."));
         }
-        if !positive_decimal(&self.values.quantity) {
+        if !positive_decimal(&values.quantity) {
             return Err(invalid("Enter a positive decimal order quantity."));
         }
-        if self.kind != OrderKind::Cancel && !positive_decimal(&self.values.price) {
-            return Err(invalid("Enter a positive decimal limit price."));
+        if self.kind != OrderKind::Cancel {
+            validate_order_pricing(values)?;
         }
-        if !self.values.customer.is_empty()
-            && (self.values.customer.trim().is_empty() || !wire_text(&self.values.customer, 64))
+        if !values.customer.is_empty()
+            && (values.customer.trim().is_empty() || !wire_text(&values.customer, 64))
         {
             return Err(invalid(
                 "Enter a customer ID in printable ASCII (up to 64 characters).",
             ));
         }
+        for (&tag, val) in &values.optional {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && !wire_text(trimmed, TEXT_MAX) {
+                return Err(invalid(format!(
+                    "Enter printable ASCII for optional tag {tag}."
+                )));
+            }
+        }
         Ok(())
+    }
+
+    pub fn wire_preview(&self, version: Version, additional: &str) -> String {
+        let mut parts = vec![
+            format!("8={}", version.begin_string()),
+            format!("35={}", self.kind.msg_type()),
+            "11=<auto>".into(),
+        ];
+        if self.kind != OrderKind::New && !self.original.is_empty() {
+            parts.push(format!("41={}", self.original));
+        }
+        let values = &self.values;
+        if !values.symbol.is_empty() {
+            parts.push(format!("55={}", values.symbol));
+        }
+        parts.push(format!("54={}", values.side));
+        if self.kind != OrderKind::Cancel {
+            parts.push(format!("40={}", effective_order_type(values)));
+            if matches!(effective_order_type(values), "2" | "4") && !values.price.is_empty() {
+                parts.push(format!("44={}", values.price));
+            }
+            if matches!(effective_order_type(values), "3" | "4") && !values.stop_price.is_empty() {
+                parts.push(format!("99={}", values.stop_price));
+            }
+            if !values.time_in_force.is_empty() {
+                parts.push(format!("59={}", values.time_in_force));
+                if values.time_in_force == "6" && !values.expire_date.is_empty() {
+                    parts.push(format!("432={}", values.expire_date));
+                }
+            }
+        }
+        if !values.quantity.is_empty() {
+            parts.push(format!("38={}", values.quantity));
+        }
+        for (tag, val) in &values.optional {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                parts.push(format!("{tag}={trimmed}"));
+            }
+        }
+        let extra = additional.trim();
+        if !extra.is_empty() {
+            for pair in extra.strip_suffix(';').unwrap_or(extra).split(';') {
+                let pair = pair.trim();
+                if !pair.is_empty() {
+                    parts.push(pair.to_owned());
+                }
+            }
+        }
+        if self.kind == OrderKind::New && !values.customer.trim().is_empty() {
+            let customer = values.customer.trim();
+            if version == Version::Fix42 {
+                parts.push(format!("109={customer}"));
+            } else {
+                parts.push(format!("453=1|448={customer}|447=D|452=3"));
+            }
+        }
+        parts.join(" | ")
     }
 
     pub(crate) fn application(
@@ -254,10 +342,7 @@ impl Order {
             fields.push((41, self.original.clone()));
         }
         if self.kind != OrderKind::Cancel {
-            if version != Version::Fix44 && !self.carried.iter().any(|(tag, _)| *tag == 21) {
-                fields.push((21, "1".into()));
-            }
-            fields.extend([(40, "2".into()), (44, values.price.clone())]);
+            append_order_pricing(version, values, &self.carried, &mut fields);
         }
         fields.extend([
             (55, values.symbol.clone()),
@@ -265,18 +350,8 @@ impl Order {
             (60, time),
             (38, values.quantity.clone()),
         ]);
-        if self.kind == OrderKind::New && !values.customer.is_empty() {
-            let customer = values.customer.trim().to_owned();
-            if version == Version::Fix42 {
-                fields.push((109, customer));
-            } else {
-                fields.extend([
-                    (453, "1".into()),
-                    (448, customer),
-                    (447, "D".into()),
-                    (452, "3".into()),
-                ]);
-            }
+        if self.kind == OrderKind::New {
+            append_optional_and_customer(version, values, &mut fields);
         }
         fields.extend_from_slice(&self.carried);
         Application::new(version, self.kind.msg_type(), fields)
@@ -336,7 +411,10 @@ fn selected_fields(
             continue;
         }
         if target.body.contains(number)
-            && !matches!(number, 11 | 38 | 40 | 41 | 44 | 54 | 55 | 60)
+            && !matches!(
+                number,
+                11 | 38 | 40 | 41 | 44 | 54 | 55 | 59 | 60 | 99 | 432
+            )
             && !selected.iter().any(|(tag, _)| *tag == number)
             && let Some(field) = retained(dict, number, raw)
         {
@@ -365,7 +443,91 @@ fn retained(dict: &Dictionary, number: u32, raw: &[u8]) -> Option<(u32, String)>
     .then(|| (number, value.to_owned()))
 }
 
-fn extract_customer(version: Version, message: Message<'_>) -> String {
+fn effective_order_type(values: &OrderValues) -> &str {
+    match values.order_type.as_str() {
+        "1" | "2" | "3" | "4" => values.order_type.as_str(),
+        _ => "2",
+    }
+}
+
+fn validate_order_pricing(values: &OrderValues) -> Result<()> {
+    let ord_type = effective_order_type(values);
+    if matches!(ord_type, "2" | "4") && !positive_decimal(&values.price) {
+        return Err(invalid("Enter a positive decimal limit price."));
+    }
+    if matches!(ord_type, "3" | "4") && !positive_decimal(&values.stop_price) {
+        return Err(invalid("Enter a positive decimal stop price."));
+    }
+    if !values.time_in_force.is_empty()
+        && !matches!(values.time_in_force.as_str(), "0" | "1" | "3" | "4" | "6")
+    {
+        return Err(invalid("Select a supported TimeInForce value."));
+    }
+    if values.time_in_force == "6"
+        && !matches_type(FieldType::LocalMktDate, values.expire_date.as_bytes())
+    {
+        return Err(invalid("Enter GTD ExpireDate (432) as YYYYMMDD."));
+    }
+    Ok(())
+}
+
+fn append_order_pricing(
+    version: Version,
+    values: &OrderValues,
+    carried: &[(u32, String)],
+    fields: &mut Vec<(u32, String)>,
+) {
+    let has_handl = carried.iter().any(|(tag, _)| *tag == 21)
+        || values
+            .optional
+            .get(&21)
+            .is_some_and(|v| !v.trim().is_empty());
+    if version != Version::Fix44 && !has_handl {
+        fields.push((21, "1".into()));
+    }
+    let ord_type = effective_order_type(values);
+    fields.push((40, ord_type.into()));
+    if matches!(ord_type, "2" | "4") {
+        fields.push((44, values.price.clone()));
+    }
+    if matches!(ord_type, "3" | "4") {
+        fields.push((99, values.stop_price.clone()));
+    }
+    if !values.time_in_force.is_empty() {
+        fields.push((59, values.time_in_force.clone()));
+        if values.time_in_force == "6" && !values.expire_date.is_empty() {
+            fields.push((432, values.expire_date.clone()));
+        }
+    }
+}
+
+fn append_optional_and_customer(
+    version: Version,
+    values: &OrderValues,
+    fields: &mut Vec<(u32, String)>,
+) {
+    for (&tag, val) in &values.optional {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() && !fields.iter().any(|(existing, _)| *existing == tag) {
+            fields.push((tag, trimmed.to_owned()));
+        }
+    }
+    if !values.customer.is_empty() {
+        let customer = values.customer.trim().to_owned();
+        if version == Version::Fix42 {
+            fields.push((109, customer));
+        } else {
+            fields.extend([
+                (453, "1".into()),
+                (448, customer),
+                (447, "D".into()),
+                (452, "3".into()),
+            ]);
+        }
+    }
+}
+
+pub(crate) fn extract_customer(version: Version, message: Message<'_>) -> String {
     let fields = message.fields();
     if version == Version::Fix42 {
         return fields

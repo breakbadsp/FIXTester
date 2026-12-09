@@ -638,4 +638,104 @@ fn v1_database_migrates_order_values_customer_column() {
     let recalled = store.last_values(1, Some("AAPL")).unwrap().unwrap();
     assert_eq!(recalled.symbol, "AAPL");
     assert_eq!(recalled.customer, "");
+    assert_eq!(recalled.order_type, "2");
+}
+
+#[test]
+fn order_templates_persist_and_round_trip_json() {
+    use crate::model::templates::{OrderTemplate, export_templates_json, import_templates_json};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("templates.db");
+    let store = Store::open(&path).unwrap();
+
+    let mut values = OrderValues {
+        symbol: "ESZ6".into(),
+        side: "2".into(),
+        order_type: "4".into(),
+        quantity: "50".into(),
+        price: "5900.25".into(),
+        stop_price: "5899.50".into(),
+        time_in_force: "3".into(),
+        customer: "DESK-A".into(),
+        ..OrderValues::default()
+    };
+    values.optional.insert(1, "ACC-01".into());
+    values.optional.insert(110, "10".into());
+
+    let tpl = OrderTemplate {
+        id: None,
+        name: "ESZ6 Stop-Limit IOC".into(),
+        values: values.clone(),
+        additional: "18=6".into(),
+    };
+    let tpl_id = store.save_order_template(&tpl).unwrap();
+    let listed = store.order_templates().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].values, values);
+    assert_eq!(listed[0].additional, "18=6");
+
+    let json = export_templates_json(&listed);
+    let parsed = import_templates_json(&json).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].name, tpl.name);
+    assert_eq!(parsed[0].values, values);
+    assert_eq!(parsed[0].additional, "18=6");
+
+    store.delete_order_template(tpl_id).unwrap();
+    assert_eq!(store.order_templates().unwrap().len(), 0);
+}
+
+#[test]
+fn layouts_and_automation_presets_persist_across_reopen() {
+    use crate::model::execution::automation::{Response, Rule, Settings};
+    use crate::model::templates::{InspectorDock, WorkspaceLayout};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workstation.db");
+    let mut store = Store::open(&path).unwrap();
+    let profile_id = store.save_profile(None, &profile(1)).unwrap();
+
+    let layout = WorkspaceLayout {
+        name: "QA Split".into(),
+        inspector_dock: InspectorDock::Bottom,
+        hide_heartbeats: true,
+        visible_optional_tags: vec![1, 110, 167],
+        ..WorkspaceLayout::default()
+    };
+    store.save_workspace_layout(&layout).unwrap();
+    store.save_active_layout(&layout).unwrap();
+
+    let settings = Settings {
+        enabled: true,
+        rules: [
+            Rule {
+                response: Response::PartialFill,
+                quantity: "10".into(),
+                price: "180.25".into(),
+                text: String::new(),
+            },
+            Rule::default(),
+            Rule::default(),
+        ],
+    };
+    store
+        .save_profile_automation(profile_id, &settings)
+        .unwrap();
+    store
+        .save_automation_preset("Partial 10", &settings)
+        .unwrap();
+
+    drop(store);
+    let reopened = Store::open(&path).unwrap();
+    let active = reopened.load_active_layout().unwrap();
+    assert_eq!(active.inspector_dock, InspectorDock::Bottom);
+    assert!(active.hide_heartbeats);
+    assert_eq!(active.visible_optional_tags, vec![1, 110, 167]);
+    assert_eq!(reopened.workspace_layouts().unwrap().len(), 1);
+    assert_eq!(
+        reopened.load_profile_automation().unwrap().get(&profile_id),
+        Some(&settings)
+    );
+    assert_eq!(reopened.automation_presets().unwrap().len(), 1);
 }

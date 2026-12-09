@@ -48,11 +48,14 @@ a FIXSim process, a database server, or an Internet connection.
 
 ## Automate acceptor responses
 
-Select an acceptor profile and open **Automation off**. Choose a rule for
-**New**, **Replace**, and **Cancel**. Select **Enable automation**, close
-the dialog, then select **Listen**. Each row starts in **Manual**.
-Select **Stop** to disable automation or change its rules. Settings
-apply to that profile and stay in memory until you exit FIXTester.
+Select an acceptor profile and open **Automation off** (or use the inline
+**Presets** bar in the workspace). Choose a rule for **New**, **Replace**,
+and **Cancel**, or load a built-in / saved preset. Select **Enable
+automation**, close the dialog, then select **Listen**. Saved rules and
+presets persist in SQLite across restarts; for safety, **Stop** and app
+startup always start disarmed (**Automation off**) until re-enabled.
+Acceptor sessions also display an **Incoming Orders Queue** with one-click
+**Ack**, **Part…**, **Fill**, and **Rej** actions alongside the timeline.
 
 | Rule | New | Replace | Cancel |
 |---|---|---|---|
@@ -99,23 +102,46 @@ this occurs.
 | Ctrl+F | Focus timeline search. |
 | Escape | Close the current dialog. |
 
-Enter a symbol, Buy or Sell, a positive quantity, a positive limit
-price, and an optional customer ID. Select **Send**. When a customer ID
-is entered, FIX 4.2 sends `109` (`ClientID`), and FIX 4.3/4.4 send the
-`Parties` group (`453=1`, `448=<Customer>`, `447=D`, `452=3`). New
-recalls the most recent values. Change the symbol and leave its field to
-recall that symbol's values, if available.
+The workspace uses a **3-column dockable layout** focused on one active
+session at a time: **Sessions & Templates** on the left, **Live Order
+Blotter / Incoming Queue + severity-coded Timeline** in the center, and a
+**Docked Inspector** on the right (drag its `⋮⋮` handle or click **Dock
+Bottom** / **Dock Right** to reposition, and save custom arrangements via
+**Save layout**). Order, Tag Editor, Execution, and Automation dialogs
+open as **non-blocking draggable floating windows** so the live timeline
+and inspector stay visible underneath.
 
-Select a received Execution Report to see its status, quantity, price,
-and reject details. Select a sent New or Replace to open **Use for
-replace** or **Use for cancel**. The form copies that message's ClOrdID
-and order fields. Replace carries valid standard instructions that the
-replacement supports. Expand **Carried FIX fields** to inspect them.
-For a price change, edit the limit price and send.
-Select the sent replacement before opening Cancel to use its ClOrdID.
-OrigClOrdID is read-only when the form comes from a sent order.
-Select **Enter original details manually** to clear the copied fields and
-start a blank draft. Enter OrigClOrdID and the order fields. FIXTester generates each new ClOrdID.
+In **New order (`35=D`)**, select **Buy** or **Sell**, **Order type**
+(`Limit`, `Market`, `Stop`, `Stop-Lim`), **Time in force** (`Auto`, `DAY`,
+`IOC`, `GTC`, `FOK`, `GTD`), symbol, quantity, price(s), and an optional
+customer ID. When a customer ID is entered, FIX 4.2 sends `109`
+(`ClientID`), and FIX 4.3/4.4 send the `Parties` group (`453=1`,
+`448=<Customer>`, `447=D`, `452=3`). Use **Customize fields** to show or
+hide frequent optional FIX tags (`Account 1`, `MinQty 110`,
+`SecurityType 167`, `Maturity 200`, `Currency 15`, `ExDestination 100`,
+`HandlInst 21`, `Text 58`) and **Additional FIX tags** (`Tag=Value;`) for
+infrequent overrides. A live FIX wire preview updates as you edit. Use
+**Keep open** for rapid multi-order QA runs, and **Save template** (or the
+**Templates** sidebar tab with JSON Export/Import) to reuse common test
+orders. New recalls the most recent values per symbol automatically.
+
+In the **Timeline**, use **Hide HB** (hides `Heartbeat 0` while keeping
+`Logon`, `Logout`, `Reject`, and `ResendRequest` visible), **Errors**, or
+blotter **Chain** isolation to spot issues quickly. In the **Docked
+Inspector**, switch between **Fields** (with an automatic reject diagnosis
+banner, `Jump to Seq`, and collapsible repeating-group trees), **Diff**
+(tag-by-tag diff against the referenced request or original order), and
+**Raw** (`Pipe |` vs `SOH \x01` toggle with one-click copy).
+
+Select a sent New or Replace to open **Use for replace** or **Use for
+cancel**. The form copies that message's ClOrdID and order fields. Replace
+carries valid standard instructions that the replacement supports. Expand
+**Carried FIX fields** to inspect them. For a price change, edit the limit
+price and send. Select the sent replacement before opening Cancel to use
+its ClOrdID. OrigClOrdID is read-only when the form comes from a sent
+order. Select **Enter original details manually** to clear the copied
+fields and start a blank draft. Enter OrigClOrdID and the order fields.
+FIXTester generates each new ClOrdID.
 
 Select **Multileg order** on a FIX 4.3 or 4.4 session to send `35=AB`.
 Enter the strategy symbol, quantity, and net limit price. Add 2 to 16
