@@ -132,6 +132,25 @@ impl Driver {
         self.enter("Tag=Value pairs separated by semicolons", text);
     }
 
+    fn wait_for_stopped(&mut self) {
+        let since = Instant::now();
+        loop {
+            self.frame(Vec::new(), Modifiers::NONE);
+            if self
+                .workspace
+                .selected
+                .is_some_and(|id| !self.workspace.sessions.is_running(id))
+            {
+                return;
+            }
+            assert!(
+                since.elapsed() < Duration::from_secs(4),
+                "The session did not stop."
+            );
+            thread::sleep(Duration::from_millis(16));
+        }
+    }
+
     fn wait_for_workspace(&mut self) {
         let since = Instant::now();
         loop {
@@ -277,7 +296,7 @@ fn unconfirmed_reset_blocks_connect_until_the_operator_keeps_the_numbers() {
     let (mut ui, peer) = connected_workspace(&dir.path().join("reset.db"));
     let profile = peer.profile.clone();
     drop(peer);
-    ui.wait_for(accesskit::Role::Button, "Connect");
+    ui.wait_for_stopped();
     ui.click("Reset sequences");
     ui.click("Reset to 1");
     ui.wait_for_workspace();
@@ -286,7 +305,7 @@ fn unconfirmed_reset_blocks_connect_until_the_operator_keeps_the_numbers() {
     let mut peer = Wire::new(accept(&listener), &profile);
     peer.receive(b"A", 1);
     drop(peer);
-    ui.wait_for(accesskit::Role::Button, "Connect");
+    ui.wait_for_stopped();
 
     ui.key(Key::F5, Modifiers::NONE);
     ui.wait_for(accesskit::Role::Label, "not confirmed");
