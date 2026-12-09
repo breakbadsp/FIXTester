@@ -17,6 +17,11 @@ pub const PAGE_ROWS: u32 = 200;
 const PROFILES_MAX: i64 = 128;
 const SCHEMA: &str = include_str!("schema.sql");
 const QUOTA_SCHEMA: &str = include_str!("store/history-quota.sql");
+const SCHEMA_VERSION: u32 = 2;
+const CUSTOMER_SCHEMA: &str = "
+ALTER TABLE order_values ADD COLUMN customer TEXT NOT NULL DEFAULT '';
+PRAGMA user_version=2;
+";
 const TRIM_ROWS: usize = 256;
 const MIGRATION_TRIM_ROWS: usize = 8;
 const MIB: usize = 1024 * 1024;
@@ -225,26 +230,33 @@ impl Store {
     }
 
     fn migrate(&self) -> Result<()> {
-        while schema_version(&self.connection)? != 1 {
+        while schema_version(&self.connection)? != SCHEMA_VERSION {
             let tx = self.write_transaction()?;
             match schema_version(&tx)? {
-                0 => {}
-                1 => return Ok(()),
-                _ => return Err(invalid("This FIXTester database uses a newer schema.")),
-            }
-            let result = tx
-                .execute_batch(SCHEMA)
-                .and_then(|()| tx.execute_batch(QUOTA_SCHEMA));
-            match result {
-                Ok(()) => return Ok(tx.commit()?),
-                Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) => {
-                    // SQLITE_FULL can roll back the transaction itself.
-                    drop(tx);
-                    if !self.reclaim_legacy_pages()? {
-                        return Err(error.into());
+                0 => {
+                    let result = tx
+                        .execute_batch(SCHEMA)
+                        .and_then(|()| tx.execute_batch(QUOTA_SCHEMA));
+                    match result {
+                        Ok(()) => tx.commit()?,
+                        Err(error)
+                            if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) =>
+                        {
+                            // SQLITE_FULL can roll back the transaction itself.
+                            drop(tx);
+                            if !self.reclaim_legacy_pages()? {
+                                return Err(error.into());
+                            }
+                        }
+                        Err(error) => return Err(error.into()),
                     }
                 }
-                Err(error) => return Err(error.into()),
+                1 => {
+                    tx.execute_batch(CUSTOMER_SCHEMA)?;
+                    tx.commit()?;
+                }
+                SCHEMA_VERSION => return Ok(()),
+                _ => return Err(invalid("This FIXTester database uses a newer schema.")),
             }
         }
         Ok(())
@@ -433,7 +445,7 @@ impl Store {
         Ok(self
             .connection
             .query_row(
-                "SELECT symbol,side,quantity,price FROM order_values WHERE profile=?1
+                "SELECT symbol,side,quantity,price,customer FROM order_values WHERE profile=?1
              AND (?2 IS NULL OR symbol=?2) ORDER BY recent DESC LIMIT 1",
                 params![id, symbol],
                 |row| {
@@ -442,6 +454,7 @@ impl Store {
                         side: row.get(1)?,
                         quantity: row.get(2)?,
                         price: row.get(3)?,
+                        customer: row.get(4)?,
                     })
                 },
             )
@@ -788,11 +801,12 @@ fn read_profile(row: &Row<'_>) -> rusqlite::Result<SavedProfile> {
 }
 
 fn remember(tx: &Transaction<'_>, id: i64, recent: i64, values: &OrderValues) -> Result<()> {
+    let customer = values.customer.trim();
     tx.execute(
-        "INSERT INTO order_values(profile,symbol,side,quantity,price,recent) VALUES(?1,?2,?3,?4,?5,?6)
+        "INSERT INTO order_values(profile,symbol,side,quantity,price,customer,recent) VALUES(?1,?2,?3,?4,?5,?6,?7)
          ON CONFLICT(profile,symbol) DO UPDATE SET side=excluded.side, quantity=excluded.quantity,
-         price=excluded.price, recent=excluded.recent",
-        params![id,values.symbol,values.side,values.quantity,values.price,recent],
+         price=excluded.price, customer=excluded.customer, recent=excluded.recent",
+        params![id,values.symbol,values.side,values.quantity,values.price,customer,recent],
     )?;
     tx.execute(
         "DELETE FROM order_values WHERE profile=?1 AND symbol IN (

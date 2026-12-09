@@ -505,7 +505,7 @@ fn full_legacy_database_reclaims_history_pages_before_quota_setup() {
 
     for _ in 0..2 {
         let store = Store::open_with_limits(&path, limits).unwrap();
-        assert_eq!(schema_version(&store.connection).unwrap(), 1);
+        assert_eq!(schema_version(&store.connection).unwrap(), SCHEMA_VERSION);
         let retained = store.history(1, &Filter::default(), None).unwrap();
         assert_eq!(retained.len(), total - MIGRATION_TRIM_ROWS);
         assert_eq!(
@@ -607,4 +607,35 @@ fn dropping_one_batch_keeps_the_reused_id_pinned() {
     assert_eq!(store.pinned_ids(), "[7]");
     drop(active);
     assert_eq!(store.pinned_ids(), "[]");
+}
+
+#[test]
+fn v1_database_migrates_order_values_customer_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v1.db");
+    let v1 = Connection::open(&path).unwrap();
+    v1.execute_batch("PRAGMA page_size=4096; PRAGMA journal_mode=WAL;")
+        .unwrap();
+    v1.execute_batch(SCHEMA).unwrap();
+    v1.execute_batch(QUOTA_SCHEMA).unwrap();
+    assert_eq!(schema_version(&v1).unwrap(), 1);
+    v1.execute(
+        "INSERT INTO profile(id,name,version,sender,target,role,address,heartbeat)
+         VALUES(1,'V1','FIX.4.4','BUY','SELL',0,'127.0.0.1:9876',30)",
+        [],
+    )
+    .unwrap();
+    v1.execute(
+        "INSERT INTO order_values(profile,symbol,side,quantity,price,recent)
+         VALUES(1,'AAPL','1','10','150.00',1)",
+        [],
+    )
+    .unwrap();
+    drop(v1);
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(schema_version(&store.connection).unwrap(), SCHEMA_VERSION);
+    let recalled = store.last_values(1, Some("AAPL")).unwrap().unwrap();
+    assert_eq!(recalled.symbol, "AAPL");
+    assert_eq!(recalled.customer, "");
 }

@@ -150,6 +150,7 @@ pub struct OrderValues {
     pub side: String,
     pub quantity: String,
     pub price: String,
+    pub customer: String,
 }
 
 impl Default for OrderValues {
@@ -159,6 +160,7 @@ impl Default for OrderValues {
             side: "1".into(),
             quantity: String::new(),
             price: String::new(),
+            customer: String::new(),
         }
     }
 }
@@ -195,6 +197,7 @@ impl Order {
                 .unwrap_or_default()
                 .to_owned()
         };
+        let customer = extract_customer(version, message);
         let mut order = Self::new(
             kind,
             OrderValues {
@@ -202,6 +205,7 @@ impl Order {
                 side: value(54),
                 quantity: value(38),
                 price: value(44),
+                customer,
             },
             value(11),
         );
@@ -225,6 +229,13 @@ impl Order {
         }
         if self.kind != OrderKind::Cancel && !positive_decimal(&self.values.price) {
             return Err(invalid("Enter a positive decimal limit price."));
+        }
+        if !self.values.customer.is_empty()
+            && (self.values.customer.trim().is_empty() || !wire_text(&self.values.customer, 64))
+        {
+            return Err(invalid(
+                "Enter a customer ID in printable ASCII (up to 64 characters).",
+            ));
         }
         Ok(())
     }
@@ -254,6 +265,19 @@ impl Order {
             (60, time),
             (38, values.quantity.clone()),
         ]);
+        if self.kind == OrderKind::New && !values.customer.is_empty() {
+            let customer = values.customer.trim().to_owned();
+            if version == Version::Fix42 {
+                fields.push((109, customer));
+            } else {
+                fields.extend([
+                    (453, "1".into()),
+                    (448, customer),
+                    (447, "D".into()),
+                    (452, "3".into()),
+                ]);
+            }
+        }
         fields.extend_from_slice(&self.carried);
         Application::new(version, self.kind.msg_type(), fields)
     }
@@ -339,6 +363,46 @@ fn retained(dict: &Dictionary, number: u32, raw: &[u8]) -> Option<(u32, String)>
         && matches_type(field.ty, raw)
         && field.accepts_value(value))
     .then(|| (number, value.to_owned()))
+}
+
+fn extract_customer(version: Version, message: Message<'_>) -> String {
+    let fields = message.fields();
+    if version == Version::Fix42 {
+        return fields
+            .get(109)
+            .and_then(|raw| std::str::from_utf8(raw).ok())
+            .unwrap_or_default()
+            .to_owned();
+    }
+    let Some(kind) = std::str::from_utf8(message.msg_type()).ok() else {
+        return String::new();
+    };
+    let Some(def) = version
+        .dictionary()
+        .message(kind)
+        .and_then(|msg| msg.body.group(453))
+    else {
+        return String::new();
+    };
+    let Ok(Some(group)) = fields.group(def) else {
+        return String::new();
+    };
+    group
+        .entries()
+        .find_map(|entry| {
+            let mut party_id = None;
+            let mut role = None;
+            for (tag, raw) in entry.iter() {
+                match tag {
+                    448 => party_id = std::str::from_utf8(raw).ok(),
+                    452 => role = Some(raw),
+                    _ => {}
+                }
+            }
+            (role == Some(b"3")).then_some(party_id).flatten()
+        })
+        .unwrap_or_default()
+        .to_owned()
 }
 
 fn positive_decimal(text: &str) -> bool {

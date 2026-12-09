@@ -74,6 +74,7 @@ impl From<&SavedProfile> for ProfileDraft {
 
 pub(super) struct OrderDraft {
     id: i64,
+    version: Version,
     order: Order,
     additional: String,
     recalled_symbol: String,
@@ -92,7 +93,11 @@ pub(super) struct TagDraft {
 
 impl Workspace {
     pub(super) fn open_order(&mut self, kind: OrderKind, from_row: bool) {
-        let Some(id) = self.selected else { return };
+        let Some(saved) = self.selected() else {
+            return;
+        };
+        let id = saved.id;
+        let version = saved.profile.version;
         self.notice.clear();
         let mut order = Order::new(kind, OrderValues::default(), String::new());
         let mut selected_reference = false;
@@ -114,6 +119,7 @@ impl Workspace {
         }
         self.dialog = Some(Dialog::Order(OrderDraft {
             id,
+            version,
             recalled_symbol: order.values.symbol.clone(),
             selected_reference,
             order,
@@ -329,6 +335,9 @@ impl Workspace {
                     {
                         price.request_focus();
                     }
+                }
+                if kind == OrderKind::New {
+                    customer_field(ui, draft.version, &mut values.customer);
                 }
             });
         draft.focus = false;
@@ -566,6 +575,30 @@ fn profile_fields(ui: &mut egui::Ui, draft: &mut ProfileDraft) {
             );
             field(ui, "Heartbeat (s)", &mut draft.heartbeat, 4);
         });
+}
+
+fn customer_field(ui: &mut egui::Ui, version: Version, value: &mut String) {
+    let (hint, hover) = if version == Version::Fix42 {
+        (
+            "Optional · ClientID (109)",
+            "Optional. Sent as tag 109 (ClientID) in FIX 4.2.",
+        )
+    } else {
+        (
+            "Optional · PartyID (448)",
+            "Optional. Sent in Parties group: 453=1, 448=<Customer>, 447=D (Proprietary), 452=3 (ClientID).",
+        )
+    };
+    let label = ui.label("Customer");
+    ui.add(
+        egui::TextEdit::singleline(value)
+            .desired_width(210.0)
+            .char_limit(64)
+            .hint_text(hint),
+    )
+    .labelled_by(label.id)
+    .on_hover_text(hover);
+    ui.end_row();
 }
 
 fn field(ui: &mut egui::Ui, label: &str, value: &mut String, limit: usize) -> egui::Response {

@@ -99,9 +99,12 @@ this occurs.
 | Ctrl+F | Focus timeline search. |
 | Escape | Close the current dialog. |
 
-Enter a symbol, Buy or Sell, a positive quantity, and a positive limit
-price. Select **Send**. New recalls the most recent values. Change the
-symbol and leave its field to recall that symbol's values, if available.
+Enter a symbol, Buy or Sell, a positive quantity, a positive limit
+price, and an optional customer ID. Select **Send**. When a customer ID
+is entered, FIX 4.2 sends `109` (`ClientID`), and FIX 4.3/4.4 send the
+`Parties` group (`453=1`, `448=<Customer>`, `447=D`, `452=3`). New
+recalls the most recent values. Change the symbol and leave its field to
+recall that symbol's values, if available.
 
 Select a received Execution Report to see its status, quantity, price,
 and reject details. Select a sent New or Replace to open **Use for
