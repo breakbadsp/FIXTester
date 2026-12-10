@@ -1,3 +1,5 @@
+mod templates;
+
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -9,6 +11,7 @@ use fix_dict::Version;
 use fix_session::{Role, SequenceNumbers};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, ffi, params};
 
+use crate::model::templates::{decode_optional_tags, encode_optional_tags};
 use crate::model::{FIELDS_MAX, OrderValues, Profile, now};
 use crate::{Result, invalid};
 
@@ -17,10 +20,24 @@ pub const PAGE_ROWS: u32 = 200;
 const PROFILES_MAX: i64 = 128;
 const SCHEMA: &str = include_str!("schema.sql");
 const QUOTA_SCHEMA: &str = include_str!("store/history-quota.sql");
-const SCHEMA_VERSION: u32 = 2;
+const SCHEMA_VERSION: u32 = 3;
 const CUSTOMER_SCHEMA: &str = "
 ALTER TABLE order_values ADD COLUMN customer TEXT NOT NULL DEFAULT '';
 PRAGMA user_version=2;
+";
+const WORKSTATION_SCHEMA: &str = "
+ALTER TABLE order_values ADD COLUMN order_type TEXT NOT NULL DEFAULT '2';
+ALTER TABLE order_values ADD COLUMN stop_price TEXT NOT NULL DEFAULT '';
+ALTER TABLE order_values ADD COLUMN time_in_force TEXT NOT NULL DEFAULT '';
+ALTER TABLE order_values ADD COLUMN expire_date TEXT NOT NULL DEFAULT '';
+ALTER TABLE order_values ADD COLUMN optional_tags TEXT NOT NULL DEFAULT '';
+CREATE TABLE IF NOT EXISTS workstation_store (
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY(kind, name)
+) WITHOUT ROWID;
+PRAGMA user_version=3;
 ";
 const TRIM_ROWS: usize = 256;
 const MIGRATION_TRIM_ROWS: usize = 8;
@@ -141,6 +158,8 @@ pub struct Filter {
     pub direction: Option<Direction>,
     pub text: String,
     pub application_only: bool,
+    pub hide_heartbeats: bool,
+    pub errors_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -253,6 +272,10 @@ impl Store {
                 }
                 1 => {
                     tx.execute_batch(CUSTOMER_SCHEMA)?;
+                    tx.commit()?;
+                }
+                2 => {
+                    tx.execute_batch(WORKSTATION_SCHEMA)?;
                     tx.commit()?;
                 }
                 SCHEMA_VERSION => return Ok(()),
@@ -445,16 +468,24 @@ impl Store {
         Ok(self
             .connection
             .query_row(
-                "SELECT symbol,side,quantity,price,customer FROM order_values WHERE profile=?1
-             AND (?2 IS NULL OR symbol=?2) ORDER BY recent DESC LIMIT 1",
+                "SELECT symbol,side,order_type,quantity,price,stop_price,
+                        time_in_force,expire_date,customer,optional_tags
+                 FROM order_values WHERE profile=?1
+                 AND (?2 IS NULL OR symbol=?2) ORDER BY recent DESC LIMIT 1",
                 params![id, symbol],
                 |row| {
+                    let optional_raw: String = row.get(9)?;
                     Ok(OrderValues {
                         symbol: row.get(0)?,
                         side: row.get(1)?,
-                        quantity: row.get(2)?,
-                        price: row.get(3)?,
-                        customer: row.get(4)?,
+                        order_type: row.get(2)?,
+                        quantity: row.get(3)?,
+                        price: row.get(4)?,
+                        stop_price: row.get(5)?,
+                        time_in_force: row.get(6)?,
+                        expire_date: row.get(7)?,
+                        customer: row.get(8)?,
+                        optional: decode_optional_tags(&optional_raw),
                     })
                 },
             )
@@ -607,7 +638,7 @@ impl Store {
     pub fn history(&self, id: i64, filter: &Filter, before: Option<i64>) -> Result<Vec<Entry>> {
         let mut query = self.connection.prepare(&format!(
             "SELECT id,time_ms,direction,kind,seq,summary,status,transferred,raw {WHERE_HISTORY}
-             AND (?6 IS NULL OR id<?6) ORDER BY id DESC LIMIT {PAGE_ROWS}",
+             AND (?8 IS NULL OR id<?8) ORDER BY id DESC LIMIT {PAGE_ROWS}",
         ))?;
         let rows = query.query_map(
             params![
@@ -616,6 +647,8 @@ impl Store {
                 filter.text,
                 filter.application_only,
                 retention_cutoff(),
+                filter.hide_heartbeats,
+                filter.errors_only,
                 before
             ],
             read_entry,
@@ -654,6 +687,8 @@ impl Store {
             filter.text,
             filter.application_only,
             retention_cutoff(),
+            filter.hide_heartbeats,
+            filter.errors_only,
         ])?;
         let mut count = 0;
         let mut remaining = self.limits.hard;
@@ -751,7 +786,11 @@ fn history_bytes(connection: &Connection) -> Result<usize> {
 const WHERE_HISTORY: &str = "FROM history WHERE profile=?1 AND (?2 IS NULL OR direction=?2)
  AND (?3='' OR instr(lower(CAST(raw AS TEXT)),lower(?3))>0 OR instr(lower(summary),lower(?3))>0
      OR instr(lower(status),lower(?3))>0)
- AND (?4=0 OR application=1) AND time_ms>=?5";
+ AND (?4=0 OR application=1) AND time_ms>=?5
+ AND (?6=0 OR kind<>'0')
+ AND (?7=0 OR kind IN ('3','j','9') OR status NOT IN ('Sent','Received')
+     OR (kind='8' AND (instr(CAST(raw AS TEXT), char(1)||'39=8'||char(1))>0
+         OR instr(CAST(raw AS TEXT), char(1)||'150=8'||char(1))>0)))";
 
 fn retention_cutoff() -> u64 {
     now().0.saturating_sub(RETENTION_MS)
@@ -802,11 +841,32 @@ fn read_profile(row: &Row<'_>) -> rusqlite::Result<SavedProfile> {
 
 fn remember(tx: &Transaction<'_>, id: i64, recent: i64, values: &OrderValues) -> Result<()> {
     let customer = values.customer.trim();
+    let optional = encode_optional_tags(&values.optional);
     tx.execute(
-        "INSERT INTO order_values(profile,symbol,side,quantity,price,customer,recent) VALUES(?1,?2,?3,?4,?5,?6,?7)
-         ON CONFLICT(profile,symbol) DO UPDATE SET side=excluded.side, quantity=excluded.quantity,
-         price=excluded.price, customer=excluded.customer, recent=excluded.recent",
-        params![id,values.symbol,values.side,values.quantity,values.price,customer,recent],
+        "INSERT INTO order_values(
+            profile,symbol,side,order_type,quantity,price,stop_price,
+            time_in_force,expire_date,customer,optional_tags,recent
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+         ON CONFLICT(profile,symbol) DO UPDATE SET
+            side=excluded.side, order_type=excluded.order_type, quantity=excluded.quantity,
+            price=excluded.price, stop_price=excluded.stop_price,
+            time_in_force=excluded.time_in_force, expire_date=excluded.expire_date,
+            customer=excluded.customer, optional_tags=excluded.optional_tags,
+            recent=excluded.recent",
+        params![
+            id,
+            values.symbol,
+            values.side,
+            values.order_type,
+            values.quantity,
+            values.price,
+            values.stop_price,
+            values.time_in_force,
+            values.expire_date,
+            customer,
+            optional,
+            recent
+        ],
     )?;
     tx.execute(
         "DELETE FROM order_values WHERE profile=?1 AND symbol IN (

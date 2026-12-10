@@ -100,8 +100,8 @@ fn run() -> Result<()> {
     let app = ui::Workspace::open(&database, report)?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1200.0, 760.0])
-            .with_min_inner_size([860.0, 580.0]),
+            .with_inner_size([1360.0, 820.0])
+            .with_min_inner_size([960.0, 600.0]),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };

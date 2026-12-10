@@ -2,6 +2,8 @@ mod additional;
 mod automation;
 pub(super) mod execution;
 mod grouped;
+mod order;
+mod templates;
 
 use std::path::PathBuf;
 use std::sync::mpsc::sync_channel;
@@ -10,6 +12,7 @@ use eframe::egui::{self, Key, Modifiers, RichText};
 use fix_codec::Decoder;
 use fix_dict::Version;
 use fix_session::Role;
+use fixtester_desktop::model::templates::OrderTemplate;
 use fixtester_desktop::model::{
     Application, FIELDS_MAX, MESSAGE_MAX, Order, OrderKind, OrderValues, Profile,
 };
@@ -21,13 +24,16 @@ use super::{ACCENT, MUTED, Workspace};
 
 pub(super) enum Dialog {
     Profile(ProfileDraft),
-    Order(OrderDraft),
+    Order(Box<OrderDraft>),
     Tags(TagDraft),
     Grouped(grouped::GroupedDraft),
     Execution(execution::ExecutionDraft),
     Automation(i64),
     Reset(i64),
     Export(String),
+    SaveLayout(String),
+    ExportTemplates(String),
+    ImportTemplates(String),
 }
 
 pub(super) struct ProfileDraft {
@@ -72,15 +78,27 @@ impl From<&SavedProfile> for ProfileDraft {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum OrderPanelMode {
+    #[default]
+    None,
+    Customize,
+    SaveTemplate,
+}
+
 pub(super) struct OrderDraft {
-    id: i64,
-    version: Version,
-    order: Order,
-    additional: String,
-    recalled_symbol: String,
-    selected_reference: bool,
-    focus: bool,
-    waiting: Option<u64>,
+    pub(super) id: i64,
+    pub(super) version: Version,
+    pub(super) order: Order,
+    pub(super) additional: String,
+    pub(super) recalled_symbol: String,
+    pub(super) selected_reference: bool,
+    pub(super) focus: bool,
+    pub(super) waiting: Option<u64>,
+    pub(super) keep_open: bool,
+    pub(super) panel: OrderPanelMode,
+    pub(super) template_name: String,
+    pub(super) save_name: String,
 }
 
 pub(super) struct TagDraft {
@@ -117,7 +135,7 @@ impl Workspace {
                 Err(error) => self.notice = error.to_string(),
             }
         }
-        self.dialog = Some(Dialog::Order(OrderDraft {
+        self.dialog = Some(Dialog::Order(Box::new(OrderDraft {
             id,
             version,
             recalled_symbol: order.values.symbol.clone(),
@@ -126,7 +144,35 @@ impl Workspace {
             additional: String::new(),
             focus: true,
             waiting: None,
-        }));
+            keep_open: false,
+            panel: OrderPanelMode::None,
+            template_name: String::new(),
+            save_name: String::new(),
+        })));
+    }
+
+    pub(super) fn open_order_template(&mut self, tpl: &OrderTemplate) {
+        let Some(saved) = self.selected() else {
+            return;
+        };
+        let id = saved.id;
+        let version = saved.profile.version;
+        self.notice.clear();
+        let order = Order::new(OrderKind::New, tpl.values.clone(), String::new());
+        self.dialog = Some(Dialog::Order(Box::new(OrderDraft {
+            id,
+            version,
+            recalled_symbol: order.values.symbol.clone(),
+            selected_reference: false,
+            order,
+            additional: tpl.additional.clone(),
+            focus: true,
+            waiting: None,
+            keep_open: false,
+            panel: OrderPanelMode::None,
+            template_name: tpl.name.clone(),
+            save_name: tpl.name.clone(),
+        })));
     }
 
     fn order_from_row(&self, kind: OrderKind) -> Result<Option<Order>> {
@@ -171,43 +217,58 @@ impl Workspace {
         };
         if self.send_finished(&mut dialog) {
             self.refresh = true;
-            return;
-        }
-        let pending = match &dialog {
-            Dialog::Order(draft) => draft.waiting.is_some(),
-            Dialog::Tags(draft) => draft.waiting.is_some(),
-            Dialog::Grouped(draft) => draft.waiting.is_some(),
-            Dialog::Execution(draft) => draft.waiting.is_some(),
-            _ => false,
-        };
-        let mut open = true;
-        egui::Modal::new(egui::Id::unique("dialog")).show(ctx, |ui| {
-            ui.set_width(370.0);
-            if pending {
-                ui.heading("Sending message");
-                ui.spinner();
+            let keep_open = matches!(&dialog, Dialog::Order(draft) if draft.keep_open);
+            if !keep_open {
                 return;
             }
-            match &mut dialog {
-                Dialog::Order(draft) => open = self.order_dialog(ui, draft),
-                Dialog::Tags(draft) => open = self.tags_dialog(ui, draft),
-                Dialog::Grouped(draft) => open = self.grouped_dialog(ui, draft),
-                Dialog::Execution(draft) => open = self.execution_dialog(ui, draft),
-                Dialog::Profile(draft) => open = self.profile_dialog(ui, draft),
-                Dialog::Automation(id) => open = self.automation_dialog(ui, *id),
-                Dialog::Reset(id) => open = self.reset_dialog(ui, *id),
-                Dialog::Export(path) => open = self.export_dialog(ui, path),
-            }
-            if !self.notice.is_empty() && additional::error(&self.notice).is_none() {
-                ui.label(RichText::new(&self.notice).color(ui.visuals().warn_fg_color));
-            }
-        });
+        }
+        let pending = is_pending(&dialog);
+        let title = dialog_title(&dialog);
+        let width = dialog_width(&dialog);
+        let mut window_open = true;
+        let mut body_open = true;
+        egui::Window::new(title)
+            .id(egui::Id::unique("floating-dialog"))
+            .open(&mut window_open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(width)
+            .default_pos(default_dialog_pos(ctx, width))
+            .show(ctx, |ui| {
+                ui.set_min_width(width);
+                if pending {
+                    ui.heading("Sending message");
+                    ui.spinner();
+                    return;
+                }
+                body_open = self.render_dialog_body(ui, &mut dialog);
+                if !self.notice.is_empty() && additional::error(&self.notice).is_none() {
+                    ui.label(RichText::new(&self.notice).color(ui.visuals().warn_fg_color));
+                }
+            });
+        let open = window_open && body_open;
         if open
             && (pending || !ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)))
         {
             self.dialog = Some(dialog);
         } else {
             self.notice.clear();
+        }
+    }
+
+    fn render_dialog_body(&mut self, ui: &mut egui::Ui, dialog: &mut Dialog) -> bool {
+        match dialog {
+            Dialog::Order(draft) => self.order_dialog(ui, draft),
+            Dialog::Tags(draft) => self.tags_dialog(ui, draft),
+            Dialog::Grouped(draft) => self.grouped_dialog(ui, draft),
+            Dialog::Execution(draft) => self.execution_dialog(ui, draft),
+            Dialog::Profile(draft) => self.profile_dialog(ui, draft),
+            Dialog::Automation(id) => self.automation_dialog(ui, *id),
+            Dialog::Reset(id) => self.reset_dialog(ui, *id),
+            Dialog::Export(path) => self.export_dialog(ui, path),
+            Dialog::SaveLayout(name) => self.save_layout_dialog(ui, name),
+            Dialog::ExportTemplates(path) => self.export_templates_dialog(ui, path),
+            Dialog::ImportTemplates(path) => self.import_templates_dialog(ui, path),
         }
     }
 
@@ -238,113 +299,7 @@ impl Workspace {
         false
     }
 
-    fn order_dialog(&mut self, ui: &mut egui::Ui, draft: &mut OrderDraft) -> bool {
-        let kind = draft.order.kind;
-        ui.heading(match kind {
-            OrderKind::New => "New limit order",
-            OrderKind::Replace => "Replace limit order",
-            OrderKind::Cancel => "Cancel order",
-        });
-        ui.add_space(6.0);
-        self.order_fields(ui, draft);
-        if draft.selected_reference && ui.link("Enter original details manually").clicked() {
-            draft.order = Order::new(kind, OrderValues::default(), String::new());
-            draft.selected_reference = false;
-            self.notice.clear();
-        }
-        if !draft.order.carried().is_empty() {
-            egui::CollapsingHeader::new("Carried FIX fields").show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(108.0)
-                    .show(ui, |ui| {
-                        for (tag, value) in draft.order.carried() {
-                            ui.monospace(format!("{tag}={value}"));
-                        }
-                    });
-            });
-        }
-        additional::show(ui, &mut draft.additional, &mut self.notice);
-        if let Some(confirm) = submit(ui, "Send") {
-            if !confirm {
-                return false;
-            }
-            let result = draft.order.validate().and_then(|()| {
-                self.queue(
-                    draft.id,
-                    Send::Order(draft.order.clone()),
-                    &draft.additional,
-                )
-            });
-            match result {
-                Ok(epoch) => {
-                    draft.waiting = Some(epoch);
-                    self.notice.clear();
-                }
-                Err(error) => self.notice = error.to_string(),
-            }
-        }
-        true
-    }
-
-    fn order_fields(&mut self, ui: &mut egui::Ui, draft: &mut OrderDraft) {
-        let kind = draft.order.kind;
-        let values = &mut draft.order.values;
-        egui::Grid::new("order")
-            .num_columns(2)
-            .spacing([18.0, 8.0])
-            .show(ui, |ui| {
-                if draft.selected_reference {
-                    ui.label("OrigClOrdID (read-only)");
-                    ui.monospace(&draft.order.original);
-                    ui.end_row();
-                } else if kind != OrderKind::New {
-                    field(ui, "OrigClOrdID", &mut draft.order.original, 128);
-                }
-                let symbol = field(ui, "Symbol", &mut values.symbol, 64);
-                if kind == OrderKind::New {
-                    if draft.focus {
-                        symbol.request_focus();
-                    }
-                    if symbol.lost_focus() && values.symbol != draft.recalled_symbol {
-                        draft.recalled_symbol.clone_from(&values.symbol);
-                        match self.store.last_values(draft.id, Some(&values.symbol)) {
-                            Ok(Some(saved)) => *values = saved,
-                            Ok(None) => {
-                                values.price.clear();
-                            }
-                            Err(error) => self.notice = error.to_string(),
-                        }
-                    }
-                }
-                ui.label("Side");
-                egui::ComboBox::from_id_salt("side")
-                    .selected_text(match values.side.as_str() {
-                        "1" => "Buy",
-                        "2" => "Sell",
-                        _ => "Select side",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut values.side, "1".into(), "Buy");
-                        ui.selectable_value(&mut values.side, "2".into(), "Sell");
-                    });
-                ui.end_row();
-                field(ui, "Quantity", &mut values.quantity, 24);
-                if kind != OrderKind::Cancel {
-                    let price = field(ui, "Limit price", &mut values.price, 24);
-                    if draft.focus && kind == OrderKind::Replace && !draft.order.original.is_empty()
-                    {
-                        price.request_focus();
-                    }
-                }
-                if kind == OrderKind::New {
-                    customer_field(ui, draft.version, &mut values.customer);
-                }
-            });
-        draft.focus = false;
-    }
-
     fn tags_dialog(&mut self, ui: &mut egui::Ui, draft: &mut TagDraft) -> bool {
-        ui.heading("Send application message");
         egui::Grid::new("tag-header").show(ui, |ui| {
             field(ui, "MsgType", &mut draft.kind, 16);
         });
@@ -355,7 +310,7 @@ impl Workspace {
         ui.add(
             egui::TextEdit::multiline(&mut draft.text)
                 .code_editor()
-                .desired_width(360.0)
+                .desired_width(380.0)
                 .desired_rows(9)
                 .char_limit(MESSAGE_MAX)
                 .hint_text("11=DEMO-1\n9001=Example"),
@@ -378,7 +333,7 @@ impl Workspace {
         true
     }
 
-    fn queue(&self, id: i64, message: Send, additional: &str) -> Result<u64> {
+    pub(super) fn queue(&self, id: i64, message: Send, additional: &str) -> Result<u64> {
         let epoch = self
             .sessions
             .status(id)
@@ -389,11 +344,6 @@ impl Workspace {
     }
 
     fn profile_dialog(&mut self, ui: &mut egui::Ui, draft: &mut ProfileDraft) -> bool {
-        ui.heading(if draft.id.is_some() {
-            "Edit profile"
-        } else {
-            "Add session profile"
-        });
         profile_fields(ui, draft);
         match submit(ui, "Save profile") {
             Some(false) => false,
@@ -438,7 +388,6 @@ impl Workspace {
             .store
             .checkpoint(id)
             .is_ok_and(|checkpoint| checkpoint.reset == Reset::Unconfirmed);
-        ui.heading("Reset sequence numbers?");
         if unconfirmed {
             ui.label("The peer did not confirm the last reset Logon. If the peer applied that reset, keep the reserved numbers. If not, reset to 1 again.");
             if ui.button("Keep reserved numbers").clicked() {
@@ -472,7 +421,6 @@ impl Workspace {
     }
 
     fn export_dialog(&mut self, ui: &mut egui::Ui, filename: &mut String) -> bool {
-        ui.heading("Export matching FIX bytes");
         ui.label("Exports captured bytes in timeline order to a new file.");
         ui.add(
             egui::TextEdit::singleline(filename)
@@ -510,6 +458,55 @@ impl Workspace {
         self.exporting = Some(rx);
         Ok(())
     }
+}
+
+fn is_pending(dialog: &Dialog) -> bool {
+    match dialog {
+        Dialog::Order(draft) => draft.waiting.is_some(),
+        Dialog::Tags(draft) => draft.waiting.is_some(),
+        Dialog::Grouped(draft) => draft.waiting.is_some(),
+        Dialog::Execution(draft) => draft.waiting.is_some(),
+        _ => false,
+    }
+}
+
+fn dialog_title(dialog: &Dialog) -> &'static str {
+    match dialog {
+        Dialog::Order(draft) => match draft.order.kind {
+            OrderKind::New => "New order (35=D)",
+            OrderKind::Replace => "Replace order (35=G)",
+            OrderKind::Cancel => "Cancel order (35=F)",
+        },
+        Dialog::Tags(_) => "Send application message",
+        Dialog::Grouped(_) => "Grouped order",
+        Dialog::Execution(_) => "Execution report",
+        Dialog::Profile(draft) => {
+            if draft.id.is_some() {
+                "Edit profile"
+            } else {
+                "Add session profile"
+            }
+        }
+        Dialog::Automation(_) => "Acceptor automation",
+        Dialog::Reset(_) => "Reset sequence numbers?",
+        Dialog::Export(_) => "Export matching FIX bytes",
+        Dialog::SaveLayout(_) => "Save workspace layout",
+        Dialog::ExportTemplates(_) => "Export order templates",
+        Dialog::ImportTemplates(_) => "Import order templates",
+    }
+}
+
+fn dialog_width(dialog: &Dialog) -> f32 {
+    match dialog {
+        Dialog::Order(_) => 450.0,
+        Dialog::Tags(_) | Dialog::Grouped(_) | Dialog::Execution(_) => 410.0,
+        _ => 380.0,
+    }
+}
+
+fn default_dialog_pos(ctx: &egui::Context, width: f32) -> egui::Pos2 {
+    let rect = ctx.content_rect();
+    egui::pos2((rect.center().x - width * 0.5).max(16.0), rect.top() + 56.0)
 }
 
 fn profile_fields(ui: &mut egui::Ui, draft: &mut ProfileDraft) {
@@ -577,30 +574,6 @@ fn profile_fields(ui: &mut egui::Ui, draft: &mut ProfileDraft) {
         });
 }
 
-fn customer_field(ui: &mut egui::Ui, version: Version, value: &mut String) {
-    let (hint, hover) = if version == Version::Fix42 {
-        (
-            "Optional · ClientID (109)",
-            "Optional. Sent as tag 109 (ClientID) in FIX 4.2.",
-        )
-    } else {
-        (
-            "Optional · PartyID (448)",
-            "Optional. Sent in Parties group: 453=1, 448=<Customer>, 447=D (Proprietary), 452=3 (ClientID).",
-        )
-    };
-    let label = ui.label("Customer");
-    ui.add(
-        egui::TextEdit::singleline(value)
-            .desired_width(210.0)
-            .char_limit(64)
-            .hint_text(hint),
-    )
-    .labelled_by(label.id)
-    .on_hover_text(hover);
-    ui.end_row();
-}
-
 fn field(ui: &mut egui::Ui, label: &str, value: &mut String, limit: usize) -> egui::Response {
     let label = ui.label(label);
     let response = text(ui, value, limit).labelled_by(label.id);
@@ -611,7 +584,7 @@ fn field(ui: &mut egui::Ui, label: &str, value: &mut String, limit: usize) -> eg
 fn text(ui: &mut egui::Ui, value: &mut String, limit: usize) -> egui::Response {
     ui.add(
         egui::TextEdit::singleline(value)
-            .desired_width(210.0)
+            .desired_width(220.0)
             .char_limit(limit),
     )
 }

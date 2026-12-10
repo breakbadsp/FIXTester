@@ -1,4 +1,7 @@
+mod blotter;
 mod dialogs;
+mod inspector;
+mod sidebar;
 mod timeline;
 
 use std::collections::BTreeMap;
@@ -14,13 +17,22 @@ use eframe::egui::{self, Color32, Key, Modifiers, RichText, TextStyle};
 use fix_dict::Version;
 use fix_session::{Role, State};
 use fixtester_desktop::Result;
-use fixtester_desktop::model::{OrderKind, SESSIONS_MAX, execution::automation::Settings};
+use fixtester_desktop::model::inspect::{BlotterOrder, build_blotter};
+use fixtester_desktop::model::templates::{
+    AutomationPreset, InspectorDock, OrderTemplate, WorkspaceLayout, builtin_layouts,
+};
+use fixtester_desktop::model::{OrderKind, execution::automation::Settings};
 use fixtester_desktop::store::{Entry, Filter, Reset, SavedProfile, Store};
 use fixtester_desktop::transport::{Phase, Sessions, Status, UNCONFIRMED_RESET};
 
 use dialogs::{Dialog, ProfileDraft};
+use inspector::InspectorState;
 
 const ACCENT: Color32 = Color32::from_rgb(99, 222, 193);
+const BUY_GREEN: Color32 = Color32::from_rgb(74, 222, 128);
+const SELL_RED: Color32 = Color32::from_rgb(248, 113, 113);
+const ERROR_RED: Color32 = Color32::from_rgb(248, 113, 113);
+const WARN_AMBER: Color32 = Color32::from_rgb(251, 191, 36);
 const MUTED: Color32 = Color32::from_rgb(156, 173, 195);
 const SURFACE: Color32 = Color32::from_rgb(21, 30, 44);
 const BACKGROUND: Color32 = Color32::from_rgb(13, 21, 34);
@@ -38,13 +50,13 @@ pub fn style(ctx: &egui::Context) {
     theme.visuals.widgets.hovered.bg_fill = Color32::from_rgb(43, 64, 82);
     theme.visuals.selection.bg_fill = Color32::from_rgb(26, 73, 74);
     theme.visuals.selection.stroke.color = ACCENT;
-    theme.spacing.item_spacing = egui::vec2(8.0, 8.0);
-    theme.spacing.interact_size.y = 28.0;
+    theme.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    theme.spacing.interact_size.y = 26.0;
     theme
         .text_styles
         .get_mut(&TextStyle::Body)
         .iter_mut()
-        .for_each(|font| font.size = 14.0);
+        .for_each(|font| font.size = 13.5);
     ctx.set_style_of(egui::Theme::Dark, theme);
     ctx.set_theme(egui::Theme::Dark);
 }
@@ -56,9 +68,17 @@ pub struct Workspace {
     profiles: Vec<SavedProfile>,
     selected: Option<i64>,
     entries: Vec<Entry>,
+    blotter: Vec<BlotterOrder>,
+    error_counts: BTreeMap<i64, usize>,
     selected_row: Option<i64>,
+    chain_filter: Option<Vec<i64>>,
     pages: Vec<Option<i64>>,
     filter: Filter,
+    layout: WorkspaceLayout,
+    saved_layouts: Vec<WorkspaceLayout>,
+    order_templates: Vec<OrderTemplate>,
+    automation_presets: Vec<AutomationPreset>,
+    inspector: InspectorState,
     last_revision: Option<u64>,
     refresh: bool,
     search_changed: Option<Instant>,
@@ -77,16 +97,39 @@ impl Workspace {
         let purged = store.purge()?;
         let profiles = store.profiles()?;
         let selected = profiles.first().map(|profile| profile.id);
+        let mut automation = store.load_profile_automation().unwrap_or_default();
+        // Safety invariant: saved automation rules persist across restarts,
+        // but sessions always launch disarmed until explicitly enabled.
+        for settings in automation.values_mut() {
+            settings.enabled = false;
+        }
+        let layout = store.load_active_layout().unwrap_or_default();
+        let saved_layouts = store.workspace_layouts().unwrap_or_default();
+        let order_templates = store.order_templates().unwrap_or_default();
+        let automation_presets = store.automation_presets().unwrap_or_default();
+        let error_counts = store.session_error_counts().unwrap_or_default();
+        let filter = Filter {
+            hide_heartbeats: layout.hide_heartbeats,
+            ..Filter::default()
+        };
         Ok(Self {
             store,
             sessions: Sessions::default(),
-            automation: BTreeMap::new(),
+            automation,
             profiles,
             selected,
             entries: Vec::new(),
+            blotter: Vec::new(),
+            error_counts,
             selected_row: None,
+            chain_filter: None,
             pages: Vec::new(),
-            filter: Filter::default(),
+            filter,
+            layout,
+            saved_layouts,
+            order_templates,
+            automation_presets,
+            inspector: InspectorState::initial(),
             last_revision: None,
             refresh: true,
             search_changed: None,
@@ -104,6 +147,7 @@ impl Workspace {
         if self.selected != Some(id) {
             self.selected = Some(id);
             self.notice.clear();
+            self.chain_filter = None;
             self.reset_page();
         }
     }
@@ -186,6 +230,66 @@ impl Workspace {
     fn disarm_automation(&mut self, id: i64) {
         if let Some(settings) = self.automation.get_mut(&id) {
             settings.enabled = false;
+            let _ = self.store.save_profile_automation(id, settings);
+        }
+    }
+
+    pub(super) fn persist_automation(&self, id: i64) {
+        if let Some(settings) = self.automation.get(&id) {
+            let _ = self.store.save_profile_automation(id, settings);
+        }
+    }
+
+    pub(super) fn apply_automation_preset(&mut self, id: i64, settings: &Settings) {
+        self.automation.insert(id, settings.clone());
+        let _ = self.store.save_profile_automation(id, settings);
+        self.notice = "Applied acceptor automation preset.".into();
+    }
+
+    pub(super) fn persist_active_layout(&self) {
+        let _ = self.store.save_active_layout(&self.layout);
+    }
+
+    pub(super) fn apply_layout(&mut self, layout: WorkspaceLayout) {
+        self.filter.hide_heartbeats = layout.hide_heartbeats;
+        self.layout = layout;
+        self.persist_active_layout();
+        self.reset_page();
+    }
+
+    pub(super) fn reload_templates(&mut self) {
+        if let Ok(items) = self.store.order_templates() {
+            self.order_templates = items;
+        }
+        if let Ok(presets) = self.store.automation_presets() {
+            self.automation_presets = presets;
+        }
+        if let Ok(layouts) = self.store.workspace_layouts() {
+            self.saved_layouts = layouts;
+        }
+    }
+
+    pub(super) fn delete_order_template(&mut self, id: i64) {
+        if let Err(error) = self.store.delete_order_template(id) {
+            self.notice = error.to_string();
+        } else {
+            self.reload_templates();
+        }
+    }
+
+    pub(super) fn delete_automation_preset(&mut self, id: i64) {
+        if let Err(error) = self.store.delete_automation_preset(id) {
+            self.notice = error.to_string();
+        } else {
+            self.reload_templates();
+        }
+    }
+
+    pub(super) fn delete_saved_layout(&mut self, id: i64) {
+        if let Err(error) = self.store.delete_workspace_layout(id) {
+            self.notice = error.to_string();
+        } else {
+            self.reload_templates();
         }
     }
 
@@ -203,22 +307,7 @@ impl Workspace {
             };
             self.next_purge = Instant::now() + purge_interval(done);
         }
-        if let Some(rx) = &self.exporting {
-            match rx.try_recv() {
-                Ok(result) => {
-                    self.notice = result.map_or_else(
-                        |error| error.to_string(),
-                        |count| format!("Exported {count} records."),
-                    );
-                    self.exporting = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.notice = "Export stopped.".into();
-                    self.exporting = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
-        }
+        self.poll_export();
 
         let Some(id) = self.selected else { return };
         if let Some(changed) = self.search_changed {
@@ -235,68 +324,38 @@ impl Workspace {
                 .store
                 .history(id, &self.filter, self.pages.last().copied().flatten())
             {
-                Ok(rows) => self.entries = rows,
+                Ok(rows) => {
+                    let version = self
+                        .selected()
+                        .map_or(Version::Fix44, |s| s.profile.version);
+                    self.blotter = build_blotter(version, &rows);
+                    self.entries = rows;
+                }
                 Err(error) => self.notice = error.to_string(),
+            }
+            if let Ok(counts) = self.store.session_error_counts() {
+                self.error_counts = counts;
             }
         }
     }
 
-    fn sidebar(&mut self, ui: &mut egui::Ui) {
-        ui.heading(RichText::new("FIXTester").size(25.0).strong());
-        ui.label(RichText::new("FIX session workspace").color(MUTED));
-        ui.add_space(18.0);
-        ui.horizontal(|ui| {
-            ui.strong("Sessions");
-            ui.label(
-                RichText::new(format!("{} / {SESSIONS_MAX}", self.sessions.count()))
-                    .color(MUTED)
-                    .monospace(),
-            );
-        });
-        ui.add_space(5.0);
-        if ui.button("+  Add profile").clicked() {
-            self.dialog = Some(Dialog::Profile(ProfileDraft::default()));
-        }
-        ui.add_space(6.0);
-        ui.separator();
-        egui::ScrollArea::vertical()
-            .id_salt("profiles")
-            .show(ui, |ui| {
-                let mut next = None;
-                for saved in &self.profiles {
-                    let phase = self
-                        .sessions
-                        .status(saved.id)
-                        .map_or(Phase::Stopped, |status| status.phase);
-                    let color = if phase == Phase::Link(State::Active) {
-                        ACCENT
-                    } else {
-                        MUTED
-                    };
-                    let role = if saved.profile.role == Role::Acceptor {
-                        "Listen"
-                    } else {
-                        "Connect"
-                    };
-                    let label = format!(
-                        "{}\n{} · {role} · {}",
-                        saved.profile.name,
-                        saved.profile.version.begin_string(),
-                        phase.label()
+    fn poll_export(&mut self) {
+        if let Some(rx) = &self.exporting {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.notice = result.map_or_else(
+                        |error| error.to_string(),
+                        |count| format!("Exported {count} records."),
                     );
-                    let button = egui::Button::selectable(
-                        self.selected == Some(saved.id),
-                        RichText::new(label).color(color),
-                    )
-                    .min_size(egui::vec2(ui.available_width(), 48.0));
-                    if ui.add(button).clicked() {
-                        next = Some(saved.id);
-                    }
+                    self.exporting = None;
                 }
-                if let Some(id) = next {
-                    self.select(id);
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.notice = "Export stopped.".into();
+                    self.exporting = None;
                 }
-            });
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
     }
 
     fn session_bar(&mut self, ui: &mut egui::Ui, saved: &SavedProfile) {
@@ -304,14 +363,40 @@ impl Workspace {
         let running = self.sessions.is_running(saved.id);
         ui.horizontal_wrapped(|ui| {
             ui.heading(&saved.profile.name);
-            let color = if self.active() { ACCENT } else { MUTED };
-            ui.label(RichText::new(status.phase.label()).color(color).strong());
+            let color = match status.phase {
+                Phase::Link(State::Active) => BUY_GREEN,
+                Phase::Listening => ACCENT,
+                Phase::Stopped => MUTED,
+                _ => WARN_AMBER,
+            };
+            ui.label(
+                RichText::new(format!("● {}", status.phase.label()))
+                    .color(color)
+                    .strong(),
+            );
             ui.separator();
             ui.monospace(format!(
                 "Next TX {:>3}   Next RX {:>3}",
                 status.seq.next_sender, status.seq.next_target
             ));
+            ui.separator();
+            self.layout_picker(ui);
         });
+        self.session_controls(ui, saved, running);
+        let notice = if self.notice.is_empty() {
+            &status.notice
+        } else {
+            &self.notice
+        };
+        if !notice.is_empty() {
+            let color = notice_color(notice);
+            ui.label(RichText::new(notice).color(color));
+        }
+        ui.separator();
+        self.actions(ui);
+    }
+
+    fn session_controls(&mut self, ui: &mut egui::Ui, saved: &SavedProfile, running: bool) {
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(format!(
@@ -352,16 +437,41 @@ impl Workspace {
                 self.dialog = Some(Dialog::Reset(saved.id));
             }
         });
-        let notice = if self.notice.is_empty() {
-            &status.notice
-        } else {
-            &self.notice
-        };
-        if !notice.is_empty() {
-            ui.label(RichText::new(notice).color(MUTED));
+    }
+
+    fn layout_picker(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Layout:").small().color(MUTED));
+        let mut chosen = None;
+        egui::ComboBox::from_id_salt("workspace-layout")
+            .selected_text(&self.layout.name)
+            .width(155.0)
+            .show_ui(ui, |ui| {
+                for item in builtin_layouts() {
+                    if ui
+                        .selectable_label(self.layout.name == item.name, &item.name)
+                        .clicked()
+                    {
+                        chosen = Some(item);
+                    }
+                }
+                if !self.saved_layouts.is_empty() {
+                    ui.separator();
+                    for item in &self.saved_layouts {
+                        if ui
+                            .selectable_label(self.layout.name == item.name, &item.name)
+                            .clicked()
+                        {
+                            chosen = Some(item.clone());
+                        }
+                    }
+                }
+            });
+        if let Some(layout) = chosen {
+            self.apply_layout(layout);
         }
-        ui.separator();
-        self.actions(ui);
+        if ui.small_button("Save layout").clicked() {
+            self.dialog = Some(Dialog::SaveLayout(self.layout.name.clone()));
+        }
     }
 
     fn actions(&mut self, ui: &mut egui::Ui) {
@@ -490,11 +600,42 @@ impl Workspace {
         }
         self.poll();
         self.keyboard(&ctx);
-        egui::Panel::left("sessions")
-            .exact_size(205.0)
+
+        // Column 1: Docked Sessions & Templates rail
+        let left_resp = egui::Panel::left("sessions")
+            .resizable(true)
+            .default_size(self.layout.left_width)
+            .size_range(165.0..=320.0)
             .show(ui, |ui| self.sidebar(ui));
+        self.layout.left_width = left_resp.response.rect.width();
+
+        let selected = self.selected().cloned();
+
+        // Column 3: Always-docked Inspector (Right or Bottom)
+        if let Some(saved) = selected.as_ref() {
+            match self.layout.inspector_dock {
+                InspectorDock::Right => {
+                    let right_resp = egui::Panel::right("inspector")
+                        .resizable(true)
+                        .default_size(self.layout.right_width)
+                        .size_range(240.0..=540.0)
+                        .show(ui, |ui| self.docked_inspector(ui, saved.profile.version));
+                    self.layout.right_width = right_resp.response.rect.width();
+                }
+                InspectorDock::Bottom => {
+                    let bot_resp = egui::Panel::bottom("inspector")
+                        .resizable(true)
+                        .default_size(self.layout.bottom_height)
+                        .size_range(130.0..=440.0)
+                        .show(ui, |ui| self.docked_inspector(ui, saved.profile.version));
+                    self.layout.bottom_height = bot_resp.response.rect.height();
+                }
+            }
+        }
+
+        // Column 2: Active session workspace (single session focus)
         egui::CentralPanel::default().show(ui, |ui| {
-            if let Some(saved) = self.selected().cloned() {
+            if let Some(saved) = selected {
                 self.session_bar(ui, &saved);
                 self.timeline(ui, &saved);
             } else {
@@ -506,9 +647,58 @@ impl Workspace {
                 }
             }
         });
+
+        self.draw_dock_overlay(&ctx);
         self.show_dialog(&ctx);
         self.smoke_frame(&ctx);
         ctx.request_repaint_after(Duration::from_millis(125));
+    }
+
+    fn draw_dock_overlay(&self, ctx: &egui::Context) {
+        if !self.inspector.dragging {
+            return;
+        }
+        let rect = ctx.content_rect();
+        let cursor = ctx.pointer_latest_pos().unwrap_or(rect.center());
+        let is_bottom = cursor.y > rect.bottom() - rect.height() * 0.34;
+        let zone = if is_bottom {
+            egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 180.0, rect.bottom() - rect.height() * 0.32),
+                rect.max,
+            )
+        } else {
+            egui::Rect::from_min_max(
+                egui::pos2(rect.right() - 320.0, rect.top() + 10.0),
+                rect.max,
+            )
+        };
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("dock-overlay"),
+        ));
+        painter.rect(
+            zone,
+            6.0,
+            Color32::from_rgba_unmultiplied(99, 222, 193, 38),
+            egui::Stroke::new(2.0, ACCENT),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+fn notice_color(notice: &str) -> Color32 {
+    let lower = notice.to_ascii_lowercase();
+    if lower.contains("not confirmed")
+        || lower.contains("failed")
+        || lower.contains("error")
+        || lower.contains("cannot")
+        || lower.contains("reject")
+    {
+        ERROR_RED
+    } else if lower.contains("stopping") || lower.contains("armed") || lower.contains("skipped") {
+        WARN_AMBER
+    } else {
+        MUTED
     }
 }
 

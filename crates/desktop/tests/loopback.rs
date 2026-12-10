@@ -101,7 +101,7 @@ fn order_flow_over_tcp_in_every_version_and_role() {
                 side: "1".into(),
                 quantity: "25".into(),
                 price: "12.50".into(),
-                customer: String::new(),
+                ..OrderValues::default()
             };
             sessions
                 .send(
@@ -205,6 +205,7 @@ fn order_flow_over_tcp_in_every_version_and_role() {
                 text: "demo".into(),
                 direction: Some(Direction::Received),
                 application_only: true,
+                ..Filter::default()
             };
             let history = reopened.history(id, &filtered, None).unwrap();
             assert_eq!(history.len(), 1);
@@ -518,6 +519,7 @@ fn checksum_error_preserves_the_following_frame_and_requests_recovery() {
                 direction: Some(Direction::Received),
                 text: String::new(),
                 application_only: true,
+                ..Filter::default()
             },
             None,
         )

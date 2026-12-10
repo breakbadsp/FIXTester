@@ -2,19 +2,58 @@ use eframe::egui;
 use fixtester_desktop::model::{
     OrderKind,
     execution::automation::{REQUESTS, Response, Rule},
+    templates::builtin_automation_presets,
 };
 
 use super::{MUTED, Workspace, field};
 
 impl Workspace {
     pub(super) fn automation_dialog(&mut self, ui: &mut egui::Ui, id: i64) -> bool {
-        ui.heading("Automation");
         let running = self.sessions.is_running(id);
         ui.label(if running {
             "Stop the listener to change the rules or turn automation off."
         } else {
-            "Set rules before Listen. Stop turns automation off."
+            "Set rules before Listen. Rules persist; Stop disarms active automation."
         });
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(!running, |ui| {
+                ui.menu_button("Load preset", |ui| {
+                    let mut presets = builtin_automation_presets();
+                    presets.extend(self.automation_presets.iter().cloned());
+                    for preset in presets {
+                        if ui.button(&preset.name).clicked() {
+                            self.automation.insert(id, preset.settings);
+                            self.persist_automation(id);
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            let preset_name = ui.data_mut(|d| {
+                d.get_temp_mut_or_default::<String>(egui::Id::unique("auto-preset-name"))
+                    .clone()
+            });
+            let mut name_buf = preset_name;
+            ui.add(
+                egui::TextEdit::singleline(&mut name_buf)
+                    .desired_width(140.0)
+                    .char_limit(64)
+                    .hint_text("Preset name"),
+            );
+            if ui.small_button("Save preset").clicked() {
+                let settings = self.automation.get(&id).cloned().unwrap_or_default();
+                match self.store.save_automation_preset(&name_buf, &settings) {
+                    Ok(_) => {
+                        name_buf.clear();
+                        self.reload_templates();
+                        self.notice = "Saved automation preset.".into();
+                    }
+                    Err(error) => self.notice = error.to_string(),
+                }
+            }
+            ui.data_mut(|d| d.insert_temp(egui::Id::unique("auto-preset-name"), name_buf));
+        });
+        let before = self.automation.entry(id).or_default().clone();
         let settings = self.automation.entry(id).or_default();
         ui.add_enabled_ui(!running, |ui| {
             ui.checkbox(&mut settings.enabled, "Enable automation");
@@ -23,7 +62,12 @@ impl Workspace {
                 rule_row(ui, kind, label, rule);
             }
         });
-        if settings.rules.iter().any(|rule| is_fill(rule.response)) {
+        let changed = *settings != before;
+        let any_fill = settings.rules.iter().any(|rule| is_fill(rule.response));
+        if changed {
+            self.persist_automation(id);
+        }
+        if any_fill {
             ui.label(egui::RichText::new("Leave the fill price blank to use the limit price. Market orders need an override.").color(MUTED));
         }
         ui.separator();

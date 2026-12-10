@@ -55,7 +55,7 @@ impl Response {
     }
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Rule {
     pub response: Response,
     pub quantity: String,
@@ -63,7 +63,7 @@ pub struct Rule {
     pub text: String,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Settings {
     pub enabled: bool,
     pub rules: [Rule; 3],

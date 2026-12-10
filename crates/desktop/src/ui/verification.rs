@@ -155,10 +155,7 @@ impl Driver {
         let since = Instant::now();
         loop {
             self.frame(Vec::new(), Modifiers::NONE);
-            if self
-                .context
-                .memory(|memory| memory.top_modal_layer().is_none())
-            {
+            if self.workspace.dialog.is_none() {
                 return;
             }
             assert!(
@@ -1164,4 +1161,169 @@ fn new_order_customer_uses_parties_in_fix44_and_fix43_and_client_id_in_fix42() {
         assert_eq!(blank_fields.get(109), None);
         assert_eq!(blank_fields.get(453), None);
     }
+}
+
+#[test]
+fn customizable_order_dialog_templates_keep_open_and_market_ioc() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("custom-order.db");
+    let (mut ui, mut peer) = connected_workspace(&db);
+
+    ui.key(Key::N, Modifiers::CTRL);
+    ui.click("Sell");
+    ui.click("Market");
+    ui.click("IOC");
+    ui.enter("Symbol", "ESZ6");
+    ui.enter("Quantity", "50");
+    ui.enter("Customer", "DESK-A");
+    // Account (1) is visible by default; also enable MinQty (110) via Customize fields.
+    ui.click("Customize fields");
+    let min_qty = ui.wait_for(accesskit::Role::CheckBox, "MinQty (110)");
+    ui.action(min_qty, accesskit::Action::Click);
+    ui.enter("Account (1)", "ACC-99");
+    ui.enter("MinQty (110)", "10");
+
+    // Save as a reusable template and send with Keep open enabled.
+    ui.click("Save template");
+    ui.click("Save");
+    let keep = ui.wait_for(accesskit::Role::CheckBox, "Keep open");
+    ui.action(keep, accesskit::Action::Click);
+    ui.click("Send");
+
+    let raw = peer.receive(b"D", 2);
+    let mut decoder = Decoder::new(256);
+    let fields = decoder.decode(&raw).unwrap().fields();
+    assert_eq!(fields.get(55), Some(&b"ESZ6"[..]));
+    assert_eq!(fields.get(54), Some(&b"2"[..]));
+    assert_eq!(fields.get(40), Some(&b"1"[..]));
+    assert_eq!(fields.get(44), None);
+    assert_eq!(fields.get(59), Some(&b"3"[..]));
+    assert_eq!(fields.get(1), Some(&b"ACC-99"[..]));
+    assert_eq!(fields.get(110), Some(&b"10"[..]));
+    assert_eq!(fields.get(448), Some(&b"DESK-A"[..]));
+
+    // Dialog stays open after Send when Keep open is checked.
+    ui.frame(Vec::new(), Modifiers::NONE);
+    assert!(ui.workspace.dialog.is_some());
+    ui.click("Close");
+    ui.wait_for_workspace();
+
+    // Persistence check on reopen: visible optional tags and saved order template survive.
+    drop(ui);
+    drop(peer);
+    let reopened = Driver::new(&db);
+    assert!(
+        reopened
+            .workspace
+            .layout
+            .visible_optional_tags
+            .contains(&110)
+    );
+    assert_eq!(reopened.workspace.order_templates.len(), 1);
+    assert_eq!(reopened.workspace.order_templates[0].name, "ESZ6 Sell");
+}
+
+#[test]
+fn docked_inspector_diagnosis_diff_pipe_raw_and_dock_toggle() {
+    use fixtester_desktop::model::templates::InspectorDock;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("inspector.db");
+    let (mut ui, mut peer) = connected_workspace(&db);
+
+    ui.key(Key::N, Modifiers::CTRL);
+    ui.enter("Symbol", "AAPL");
+    ui.enter("Quantity", "100");
+    ui.enter("Limit price", "182.50");
+    ui.click("Send");
+    let _ = peer.receive(b"D", 2);
+    ui.wait_for_workspace();
+
+    // Peer sends a Session Reject (35=3) pointing at RefSeqNum=2, RefTagID=44.
+    peer.send(
+        b"3",
+        2,
+        &[
+            (45, b"2"),
+            (371, b"44"),
+            (372, b"D"),
+            (373, b"5"),
+            (58, b"Price outside band"),
+        ],
+    );
+
+    ui.click("Reject");
+    ui.wait_for(accesskit::Role::Label, "RefTagID (371): 44 (Price)");
+    ui.wait_for(accesskit::Role::Label, "Price outside band");
+
+    // Diff tab automatically compares against Seq 2.
+    ui.click("Diff");
+    ui.wait_for(accesskit::Role::Label, "Comparing against Seq 2");
+
+    // Raw tab defaults to pipe-delimited view.
+    ui.click("Raw");
+    ui.wait_for(accesskit::Role::Button, "Pipe (|)");
+
+    // Dock Bottom toggle persists to SQLite.
+    ui.click("Dock Bottom");
+    assert_eq!(ui.workspace.layout.inspector_dock, InspectorDock::Bottom);
+    drop(ui);
+    drop(peer);
+    let reopened = Driver::new(&db);
+    assert_eq!(
+        reopened.workspace.layout.inspector_dock,
+        InspectorDock::Bottom
+    );
+}
+
+#[test]
+fn acceptor_one_click_queue_acknowledges_incoming_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    drop(socket);
+    let acceptor = Profile {
+        name: "Queue venue".into(),
+        version: Version::Fix44,
+        role: Role::Acceptor,
+        sender: "VENUE".into(),
+        target: "TRADER".into(),
+        address,
+        heartbeat: 30,
+    };
+    let mut ui = workspace_with_profile(&dir.path().join("queue.db"), &acceptor);
+    ui.key(Key::F5, Modifiers::NONE);
+    ui.wait_for(accesskit::Role::Label, "Listening");
+    let stream = std::net::TcpStream::connect(address).unwrap();
+    let mut peer = Wire::new(stream, &acceptor);
+    peer.logon(1, false);
+    peer.receive(b"A", 1);
+    ui.wait_for(accesskit::Role::Label, "Logon complete.");
+
+    peer.send(
+        b"D",
+        2,
+        &[
+            (11, b"IN-101"),
+            (55, b"MSFT"),
+            (54, b"1"),
+            (38, b"50"),
+            (40, b"2"),
+            (44, b"415.00"),
+            (60, b"20260101-00:00:00.000"),
+        ],
+    );
+
+    // Wait for the incoming order to appear in the 1-click Incoming Orders Queue and click Ack.
+    ui.wait_for(accesskit::Role::Label, "Incoming Orders Queue (1)");
+    ui.click("Ack");
+    ui.click("Send");
+    let raw = peer.receive(b"8", 2);
+    ui.wait_for_workspace();
+
+    let mut decoder = Decoder::new(256);
+    let fields = decoder.decode(&raw).unwrap().fields();
+    assert_eq!(fields.get(11), Some(&b"IN-101"[..]));
+    assert_eq!(fields.get(150), Some(&b"0"[..]));
+    assert_eq!(fields.get(39), Some(&b"0"[..]));
 }
