@@ -4,8 +4,10 @@ on:
   pull_request:
   push:
     branches: [main]
+    tags: ['v*']
   schedule:
     - cron: '23 3 * * 1'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -43,3 +45,26 @@ jobs:
           name: wire-fuzz-failures
           path: fuzz/artifacts/wire/
           if-no-files-found: ignore
+
+  alma-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo fetch --locked
+      - name: Run AlmaLinux 8 display and WSLg lifecycle smoke suite
+        env:
+          FIXTESTER_CONTAINER: docker
+        run: tools/native-smoke.sh alma
+
+  alma-asan:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install nightly --profile minimal --component rust-src
+      - run: cargo fetch --locked
+      - name: Run AlmaLinux 8 AddressSanitizer suite
+        env:
+          FIXTESTER_CONTAINER: docker
+        run: tools/native-smoke.sh alma-asan

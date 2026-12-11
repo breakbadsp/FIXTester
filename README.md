@@ -319,6 +319,7 @@ tools/check-tla.sh verification/send-durability/SendDurability.tla
 tools/check-tla.sh verification/session-recovery/SessionRecovery.tla
 tools/fuzz-wire.sh
 tools/native-smoke.sh alma /tmp/fixtester
+tools/native-smoke.sh alma-asan
 tools/native-smoke.sh host /tmp/fixtester
 ```
 
@@ -338,10 +339,19 @@ boundaries, migration, concurrent writes, and a purge and WAL truncate
 checkpoint during a blocked export write.
 
 The AlmaLinux command builds the release on AlmaLinux 8, runs the
-desktop crate tests there, checks the glibc ceiling of 2.28, and runs the
-finished binary with Xvfb and Mesa software OpenGL. The optional path
-keeps that binary. The host command verifies a rendered frame in the
-current desktop session. With no binary path, it builds a local debug
-binary. The v1 platform checks cover Omarchy Wayland and AlmaLinux 8
-X11 under Xvfb. Full installed GNOME and hardware OpenGL on AlmaLinux 8
-remain unverified. AlmaLinux 9 testing is deferred to v2.
+desktop crate tests there, checks the glibc ceiling of 2.28, exercises
+rendered frames and window lifecycle transitions (maximize, unmaximize,
+fullscreen, rapid toggles, resize, and minimize/restore) under Xvfb with
+Openbox and Mesa software OpenGL, and runs a WSLg simulation against
+headless Weston (Pixman renderer) with XWayland. The `alma-asan` mode
+runs the same AlmaLinux 8 test and display lifecycle suite with an
+AddressSanitizer-instrumented nightly binary. On WSL 2 / WSLg, FIXTester
+automatically selects X11 (XWayland) when `DISPLAY` is available (unless
+overridden via `WINIT_UNIX_BACKEND=wayland`) to avoid Weston's Pixman
+compositor crash on Wayland CSD resize. The optional path keeps that
+binary. The host command verifies a rendered frame and resize lifecycle
+in the current desktop session. With no binary path, it builds a local
+debug binary. The v1 platform checks cover Omarchy Wayland, AlmaLinux 8
+X11 under Xvfb/Openbox, and AlmaLinux 8 WSLg (Weston + XWayland). Full
+installed GNOME and hardware OpenGL on AlmaLinux 8 remain unverified.
+AlmaLinux 9 testing is deferred to v2.
