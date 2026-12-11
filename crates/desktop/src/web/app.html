@@ -90,12 +90,46 @@ tr.sev-success td:first-child{border-left:2px solid var(--buy)}
 .toast{position:fixed;right:14px;bottom:14px;z-index:80;max-width:420px;padding:8px 12px;border-radius:6px;border:1px solid var(--accent);background:var(--surface);box-shadow:0 8px 24px rgba(0,0,0,.5);display:none}
 .toast.show{display:block}
 .toast.err{border-color:var(--sell);background:var(--sell-bg);color:var(--sell)}
+.view-nav{display:flex;gap:4px;margin-left:10px}
+.view-btn{padding:4px 10px;font-size:12px;border-radius:5px;border:1px solid var(--border);background:var(--recessed);color:var(--muted)}
+.view-btn.active{border-color:var(--accent);background:var(--accent-bg);color:var(--accent-hi);font-weight:600}
+.load-main{display:grid;grid-template-columns:430px 1fr;min-height:0;overflow:hidden}
+@media(max-width:1050px){.load-main{grid-template-columns:1fr;overflow:auto}}
+.load-side{background:var(--surface);border-right:1px solid var(--border);display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.load-report{display:flex;flex-direction:column;min-height:0;overflow:auto;padding:12px;gap:10px}
+.lt-sec{border:1px solid var(--border);border-radius:6px;padding:9px 10px;margin-bottom:8px;background:var(--recessed)}
+.lt-sec h4{margin:0 0 7px;font-size:12px;text-transform:uppercase;letter-spacing:.5px;color:var(--accent-hi)}
+.lt-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px 10px;align-items:center}
+.lt-field{display:flex;flex-direction:column;gap:2px}
+.lt-field label{font-size:11px;color:var(--muted)}
+.lt-field input,.lt-field select,.lt-field textarea{width:100%;font-size:12px;padding:4px 6px}
+.lt-chk{display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;padding:2px 0}
+.lt-chk input{width:auto}
+details.lt-collapse{border:1px solid var(--border);border-radius:5px;padding:6px 8px;margin-top:6px;background:var(--surface)}
+details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:var(--accent-hi);user-select:none}
+.kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px}
+.kpi-card{background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:8px 10px}
+.kpi-card .kl{font-size:10.5px;text-transform:uppercase;color:var(--muted)}
+.kpi-card .kv{font-size:17px;font-weight:700;font-family:var(--mono);color:var(--accent-hi);margin-top:2px}
+.kpi-card .kd{font-size:11px;font-family:var(--mono);margin-top:2px}
+.prog-bar{height:8px;border-radius:999px;background:var(--recessed);border:1px solid var(--border);overflow:hidden;margin:6px 0}
+.prog-fill{height:100%;background:var(--accent);transition:width .18s}
+.chart-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(390px,1fr));gap:10px}
+.chart-box{background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:10px}
+.chart-box h4{margin:0 0 6px;font-size:12px;color:var(--accent-hi)}
+.warn-box{padding:8px 10px;border-radius:6px;margin-bottom:6px;border-left:3px solid var(--warn);background:var(--warn-bg);font-size:12px}
+.warn-box.critical{border-color:var(--sell);background:var(--sell-bg);color:var(--sell)}
+.warn-box.info{border-color:var(--rx);background:var(--rx-bg);color:var(--rx)}
 </style>
 </head>
 <body>
 <div class="app">
   <header class="topbar">
     <div class="brand"><span id="sse-dot" class="dot"></span> FIXTester <span class="pill">WEB</span></div>
+    <nav class="view-nav">
+      <button id="nav-workstation" class="view-btn active" data-view="workstation">Workstation</button>
+      <button id="nav-load" class="view-btn" data-view="load">⚡ Load &amp; Benchmark <span id="nav-load-badge" class="pill buy" style="display:none;margin-left:4px">RUN</span></button>
+    </nav>
     <span id="conn-label" class="muted mono" style="font-size:11px">Connecting…</span>
     <div class="spacer"></div>
     <label class="muted" style="font-size:12px">Theme
@@ -167,6 +201,255 @@ tr.sev-success td:first-child{border-left:2px solid var(--buy)}
       </div>
     </aside>
   </div>
+
+  <!-- Load & Benchmark Studio View -->
+  <div id="load-view" class="load-main" style="display:none">
+    <aside class="load-side">
+      <div class="pad" style="border-bottom:1px solid var(--border);background:var(--recessed)">
+        <div class="row" style="margin-bottom:6px">
+          <select id="lt-preset-sel" style="flex:1"></select>
+          <button id="lt-preset-load" class="sm">Load</button>
+          <button id="lt-preset-save" class="sm">Save</button>
+          <button id="lt-preset-del" class="sm danger">Del</button>
+        </div>
+        <div class="row">
+          <button id="lt-start" class="primary" style="flex:1">▶ Start Load Test</button>
+          <button id="lt-stop" class="warn" style="display:none">⏸ Stop (Drain)</button>
+          <button id="lt-abort" class="danger" style="display:none">⏹ Abort</button>
+        </div>
+      </div>
+      <div class="scroll pad">
+        <div class="lt-sec">
+          <h4>1. Topology &amp; Sessions</h4>
+          <div class="lt-field" style="margin-bottom:6px">
+            <label>Benchmark Run Name</label>
+            <input id="lt-name" value="OMS Load Benchmark">
+          </div>
+          <div class="muted" style="font-size:11px;margin-bottom:4px">Initiator Sessions (Order Generators)</div>
+          <div id="lt-init-list" style="margin-bottom:6px"></div>
+          <div class="muted" style="font-size:11px;margin-bottom:4px">Fast-Broker Acceptors (Optional — high-speed OMS/Venue sim)</div>
+          <div id="lt-acc-list"></div>
+        </div>
+
+        <div class="lt-sec">
+          <h4>2. Schedule &amp; Pacing</h4>
+          <div class="lt-grid">
+            <div class="lt-field" style="grid-column:1/-1">
+              <label>Schedule Mode</label>
+              <select id="lt-sched-type">
+                <option value="count_in_duration">Send X Orders in Y Seconds</option>
+                <option value="target_rate">Sustained Target Rate (ord/s)</option>
+                <option value="step_ladder">Capacity Step Ladder (Hockey-Stick)</option>
+                <option value="max_burst">Max Burst (Uncapped)</option>
+              </select>
+            </div>
+            <div class="lt-field lt-sched-grp" data-for="count_in_duration max_burst">
+              <label>Order Count (per Initiator)</label>
+              <input id="lt-count" type="number" min="1" value="5000">
+            </div>
+            <div class="lt-field lt-sched-grp" data-for="count_in_duration target_rate">
+              <label>Duration (seconds)</label>
+              <input id="lt-duration" type="number" min="0.1" step="0.5" value="5">
+            </div>
+            <div class="lt-field lt-sched-grp" data-for="target_rate">
+              <label>Target Rate (ord/s)</label>
+              <input id="lt-rate" type="number" min="1" value="1000">
+            </div>
+            <div class="lt-field lt-sched-grp" data-for="step_ladder">
+              <label>Start Rate (ord/s)</label>
+              <input id="lt-step-start" type="number" min="1" value="500">
+            </div>
+            <div class="lt-field lt-sched-grp" data-for="step_ladder">
+              <label>End Rate (ord/s)</label>
+              <input id="lt-step-end" type="number" min="1" value="5000">
+            </div>
+            <div class="lt-field lt-sched-grp" data-for="step_ladder">
+              <label>Step Increment (ord/s)</label>
+              <input id="lt-step-inc" type="number" min="1" value="500">
+            </div>
+            <div class="lt-field lt-sched-grp" data-for="step_ladder">
+              <label>Seconds per Step</label>
+              <input id="lt-step-secs" type="number" min="0.5" step="0.5" value="5">
+            </div>
+            <div class="lt-field">
+              <label>Injection Mode</label>
+              <select id="lt-inj-mode">
+                <option value="open_loop">Open-Loop (No Coord. Omission)</option>
+                <option value="closed_loop">Closed-Loop (Max In-Flight)</option>
+              </select>
+            </div>
+            <div class="lt-field" id="lt-inflight-wrap" style="display:none">
+              <label>Max In-Flight Orders</label>
+              <input id="lt-max-inflight" type="number" min="1" value="512">
+            </div>
+            <div class="lt-field">
+              <label>Warmup Exclude (s)</label>
+              <input id="lt-warmup" type="number" min="0" step="0.5" value="1">
+            </div>
+            <div class="lt-field">
+              <label>Drain Timeout (s)</label>
+              <input id="lt-drain" type="number" min="0" step="0.5" value="5">
+            </div>
+          </div>
+        </div>
+
+        <div class="lt-sec">
+          <h4>3. Batching &amp; Transport</h4>
+          <div class="lt-grid">
+            <div class="lt-field">
+              <label>Batch Size (frames)</label>
+              <input id="lt-batch-size" type="number" min="1" max="4096" value="16">
+            </div>
+            <div class="lt-field">
+              <label>Flush Interval (µs)</label>
+              <input id="lt-flush-us" type="number" min="0" value="200">
+            </div>
+            <div class="lt-field">
+              <label>Socket Buffer (KB)</label>
+              <input id="lt-sock-kb" type="number" min="16" value="256">
+            </div>
+            <div class="lt-field">
+              <label>Capture Mode</label>
+              <select id="lt-capture">
+                <option value="turbo">Turbo (Zero per-msg SQLite)</option>
+                <option value="sampled">Sampled (1 in 100)</option>
+              </select>
+            </div>
+          </div>
+          <label class="lt-chk" style="margin-top:4px"><input type="checkbox" id="lt-nodelay" checked> TCP_NODELAY (disable Nagle)</label>
+        </div>
+
+        <div class="lt-sec">
+          <h4>4. Initiator Order Mix &amp; Lifecycle</h4>
+          <div class="lt-grid">
+            <div class="lt-field" style="grid-column:1/-1">
+              <label>Symbols (comma-separated)</label>
+              <input id="lt-symbols" value="AAPL,MSFT,NVDA,AMZN,GOOG">
+            </div>
+            <div class="lt-field">
+              <label>Side Mix</label>
+              <select id="lt-side">
+                <option value="mixed">50/50 Mixed</option>
+                <option value="buy">Buy Only (1)</option>
+                <option value="sell">Sell Only (2)</option>
+              </select>
+            </div>
+            <div class="lt-field">
+              <label>Order Type (40)</label>
+              <select id="lt-ord-type">
+                <option value="2">Limit (2)</option>
+                <option value="1">Market (1)</option>
+              </select>
+            </div>
+            <div class="lt-field"><label>Qty Min</label><input id="lt-qty-min" type="number" min="1" value="100"></div>
+            <div class="lt-field"><label>Qty Max</label><input id="lt-qty-max" type="number" min="1" value="1000"></div>
+            <div class="lt-field"><label>Price Min</label><input id="lt-px-min" type="number" step="0.01" value="100.00"></div>
+            <div class="lt-field"><label>Price Max</label><input id="lt-px-max" type="number" step="0.01" value="250.00"></div>
+            <div class="lt-field">
+              <label>TimeInForce (59)</label>
+              <select id="lt-tif"><option value="0">Day (0)</option><option value="3">IOC (3)</option><option value="1">GTC (1)</option><option value="4">FOK (4)</option></select>
+            </div>
+            <div class="lt-field"><label>Account / Customer (1)</label><input id="lt-account" value="LOADQA"></div>
+            <div class="lt-field"><label>Replace % (0-100)</label><input id="lt-rep-pct" type="number" min="0" max="100" value="15"></div>
+            <div class="lt-field">
+              <label>Replace Trigger</label>
+              <select id="lt-rep-trig"><option value="on_ack">Immediately On Ack</option><option value="after_delay_ms">After Delay (ms)</option></select>
+            </div>
+            <div class="lt-field"><label>Replace Qty Delta</label><input id="lt-rep-qty" type="number" value="50"></div>
+            <div class="lt-field"><label>Replace Px Delta (bps)</label><input id="lt-rep-px" type="number" value="10"></div>
+            <div class="lt-field"><label>Replace Delay (ms)</label><input id="lt-rep-ms" type="number" min="0" value="10"></div>
+            <div class="lt-field"><label>Cancel % (0-100)</label><input id="lt-cxl-pct" type="number" min="0" max="100" value="10"></div>
+            <div class="lt-field">
+              <label>Cancel Trigger</label>
+              <select id="lt-cxl-trig"><option value="on_ack">Immediately On Ack</option><option value="after_first_partial">After 1st Partial Fill</option><option value="after_delay_ms">After Delay (ms)</option></select>
+            </div>
+            <div class="lt-field"><label>Cancel Delay (ms)</label><input id="lt-cxl-ms" type="number" min="0" value="15"></div>
+            <div class="lt-field"><label class="lt-chk" style="margin-top:14px"><input type="checkbox" id="lt-rand-sym"> Randomize Symbols</label></div>
+          </div>
+          <details id="lt-extra-tags-details" class="lt-collapse">
+            <summary>Additional FIX Tags (Optional)</summary>
+            <div class="lt-field" style="margin-top:6px">
+              <label>Extra Tags appended to each New Order (format: Tag=Value;Tag=Value)</label>
+              <textarea id="lt-extra-tags" rows="2" class="mono" placeholder="58=LOAD;100=XNAS"></textarea>
+            </div>
+          </details>
+        </div>
+
+        <div class="lt-sec">
+          <h4>5. Fast-Broker Simulator (Acceptor)</h4>
+          <div class="lt-grid">
+            <label class="lt-chk"><input type="checkbox" id="lt-brk-ack" checked> Auto-Ack (39=0)</label>
+            <label class="lt-chk"><input type="checkbox" id="lt-brk-full" checked> Full Fill Remainder</label>
+            <div class="lt-field"><label>Partial Fills (0-20)</label><input id="lt-brk-partials" type="number" min="0" max="20" value="2"></div>
+            <div class="lt-field">
+              <label>Partial Split Mode</label>
+              <select id="lt-brk-split"><option value="equal">Equal Chunks</option><option value="fixed_chunk">Fixed Qty Chunk</option><option value="percent">Percent per Partial</option></select>
+            </div>
+            <div class="lt-field"><label>Split Param (Qty or %)</label><input id="lt-brk-split-val" type="number" min="1" value="50"></div>
+            <div class="lt-field"><label>Venue Delay Min (µs)</label><input id="lt-brk-dmin" type="number" min="0" value="0"></div>
+            <div class="lt-field"><label>Venue Delay Max (µs)</label><input id="lt-brk-dmax" type="number" min="0" value="0"></div>
+            <div class="lt-field">
+              <label>On Replace (35=G)</label>
+              <select id="lt-brk-rep"><option value="ack">Ack Replaced (39=5)</option><option value="reject">Reject (35=9)</option></select>
+            </div>
+            <div class="lt-field">
+              <label>On Cancel (35=F)</label>
+              <select id="lt-brk-cxl"><option value="ack">Ack Canceled (39=4)</option><option value="fill_before_cancel">Fill Before Cancel</option><option value="reject">Reject (35=9)</option></select>
+            </div>
+            <div class="lt-field"><label>Reject % (0-100)</label><input id="lt-brk-rej" type="number" min="0" max="100" value="0"></div>
+            <div class="lt-field"><label>Reject Text (58)</label><input id="lt-brk-rej-txt" value="Simulated Risk Reject"></div>
+          </div>
+        </div>
+
+        <details class="lt-collapse" style="margin-bottom:8px">
+          <summary>6. Optional SLA Pass/Fail Thresholds</summary>
+          <div class="lt-grid" style="margin-top:6px">
+            <div class="lt-field"><label>Max p99 Ack (µs)</label><input id="lt-sla-p99" type="number" placeholder="e.g. 25000"></div>
+            <div class="lt-field"><label>Min Rate Achieved (%)</label><input id="lt-sla-rate" type="number" step="0.5" placeholder="e.g. 90"></div>
+            <div class="lt-field"><label>Max Reject Rate (%)</label><input id="lt-sla-rej" type="number" step="0.1" placeholder="e.g. 0.5"></div>
+            <div class="lt-field"><label>Max Unacked Orders</label><input id="lt-sla-unacked" type="number" placeholder="e.g. 0"></div>
+          </div>
+        </details>
+      </div>
+    </aside>
+
+    <section class="load-report">
+      <div id="lt-live-card" class="card">
+        <div class="row" style="justify-content:space-between">
+          <div>
+            <strong style="color:var(--accent-hi)">Live Benchmark Engine</strong>
+            <span id="lt-phase-pill" class="pill" style="margin-left:6px">Idle</span>
+          </div>
+          <div id="lt-live-rate" class="mono" style="font-size:13px;color:var(--accent-hi)">0 ord/s</div>
+        </div>
+        <div class="prog-bar"><div id="lt-prog-fill" class="prog-fill" style="width:0%"></div></div>
+        <div id="lt-live-stats" class="row mono muted" style="font-size:11.5px;gap:12px">
+          Configure parameters on the left and click ▶ Start Load Test.
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row" style="justify-content:space-between">
+          <div class="row">
+            <strong style="color:var(--accent-hi)">Benchmark Reports</strong>
+            <select id="lt-rep-sel" style="min-width:210px"></select>
+            <span class="muted" style="font-size:11px">vs Baseline:</span>
+            <select id="lt-base-sel" style="min-width:170px"><option value="">None</option></select>
+          </div>
+          <div class="row">
+            <button id="lt-dl-html" class="sm primary" disabled>HTML Report</button>
+            <button id="lt-dl-json" class="sm" disabled>JSON</button>
+            <button id="lt-dl-csv" class="sm" disabled>CSV</button>
+            <button id="lt-del-rep" class="sm danger" disabled>Delete</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="lt-report-body">
+        <div class="card muted">No benchmark report selected yet. Run a load test to inspect HdrHistogram quantiles, latency distributions, tail curves, warnings, and SLA checks.</div>
+      </div>
+    </section>
+  </div>
 </div>
 
 <!-- Auth Modal -->
@@ -201,6 +484,16 @@ const S = {
   inspection: null,
   inspTab: 'fields',
   railTab: 'sessions',
+  view: 'workstation',
+  loadStatus: null,
+  loadWasRunning: false,
+  loadPresets: [],
+  loadReports: [],
+  selectedReportId: null,
+  baselineReportId: '',
+  selectedInitIds: new Set(),
+  selectedAccIds: new Set(),
+  loadSessionsInitialized: false,
   authRequired: false,
   sse: null,
   refreshTimer: null,
@@ -288,7 +581,10 @@ function connectSSE() {
     $('sse-dot').className = 'dot ok';
     $('conn-label').textContent = 'Live SSE';
   };
-  es.addEventListener('sync', () => scheduleRefresh());
+  es.addEventListener('sync', () => {
+    scheduleRefresh();
+    if (S.view === 'load' || S.loadWasRunning) refreshLoadStatus();
+  });
   es.onerror = () => {
     $('sse-dot').className = 'dot warn';
     $('conn-label').textContent = 'Reconnecting…';
@@ -321,6 +617,7 @@ function render() {
   renderAutomation(prof);
   renderBlotter(prof);
   renderTimeline();
+  renderLoadSessionPickers();
 }
 
 function renderProfiles() {
@@ -958,6 +1255,570 @@ document.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') { e.preventDefault(); openOrderModal(); }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 't') { e.preventDefault(); openTagsModal(); }
 });
+
+// ==================== Load & Benchmark Studio ====================
+function fmtUs(us) {
+  if (!us || us <= 0) return '0 µs';
+  if (us < 1000) return `${us} µs`;
+  if (us < 1000000) return `${(us / 1000).toFixed(2)} ms`;
+  return `${(us / 1000000).toFixed(2)} s`;
+}
+
+function setView(v) {
+  S.view = v;
+  document.querySelector('.main').style.display = v === 'workstation' ? '' : 'none';
+  $('load-view').style.display = v === 'load' ? '' : 'none';
+  document.querySelectorAll('[data-view]').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
+  if (v === 'load') {
+    refreshLoadPresets();
+    refreshLoadReports();
+    refreshLoadStatus();
+  }
+}
+
+function updateSchedVisibility() {
+  const mode = $('lt-sched-type').value;
+  document.querySelectorAll('.lt-sched-grp').forEach((el) => {
+    el.style.display = el.dataset.for.split(' ').includes(mode) ? '' : 'none';
+  });
+  $('lt-inflight-wrap').style.display = $('lt-inj-mode').value === 'closed_loop' ? '' : 'none';
+}
+
+function renderLoadSessionPickers() {
+  if (!S.snap) return;
+  const inits = S.snap.profiles.filter((p) => p.role === 'initiator');
+  const accs = S.snap.profiles.filter((p) => p.role === 'acceptor');
+  if (!S.loadSessionsInitialized) {
+    if (inits.length) S.selectedInitIds.add(inits[0].id);
+    if (accs.length) S.selectedAccIds.add(accs[0].id);
+    if (inits.length || accs.length) S.loadSessionsInitialized = true;
+  }
+  const renderList = (elId, list, set, kind) => {
+    const el = $(elId);
+    if (!list.length) {
+      el.innerHTML = `<div class="muted" style="font-size:11px">No ${kind} profiles saved yet.</div>`;
+      return;
+    }
+    el.innerHTML = list.map((p) => `
+      <label class="lt-chk">
+        <input type="checkbox" data-lt-prof="${p.id}" data-lt-kind="${kind}" ${set.has(p.id) ? 'checked' : ''}>
+        <span>${esc(p.name)}</span>
+        <span class="muted mono" style="font-size:10.5px">(${esc(p.address)})</span>
+        ${p.running ? '<span class="pill warn" style="font-size:10px">Running</span>' : ''}
+      </label>
+    `).join('');
+    el.querySelectorAll('input[data-lt-prof]').forEach((cb) => {
+      cb.onchange = () => {
+        const id = Number(cb.dataset.ltProf);
+        if (cb.checked) set.add(id); else set.delete(id);
+      };
+    });
+  };
+  renderList('lt-init-list', inits, S.selectedInitIds, 'initiator');
+  renderList('lt-acc-list', accs, S.selectedAccIds, 'acceptor');
+}
+
+function readLoadConfig() {
+  const schedType = $('lt-sched-type').value;
+  let schedule;
+  if (schedType === 'count_in_duration') {
+    schedule = { type: 'count_in_duration', count: Math.max(1, Number($('lt-count').value) || 1), duration_secs: Math.max(0.1, Number($('lt-duration').value) || 1) };
+  } else if (schedType === 'target_rate') {
+    schedule = { type: 'target_rate', rate_per_sec: Math.max(1, Number($('lt-rate').value) || 1), duration_secs: Math.max(0.1, Number($('lt-duration').value) || 1) };
+  } else if (schedType === 'step_ladder') {
+    schedule = {
+      type: 'step_ladder',
+      start_rate: Math.max(1, Number($('lt-step-start').value) || 100),
+      end_rate: Math.max(1, Number($('lt-step-end').value) || 1000),
+      step_rate: Math.max(1, Number($('lt-step-inc').value) || 100),
+      step_secs: Math.max(0.5, Number($('lt-step-secs').value) || 3),
+    };
+  } else {
+    schedule = { type: 'max_burst', count: Math.max(1, Number($('lt-count').value) || 1) };
+  }
+  const injection = $('lt-inj-mode').value === 'closed_loop'
+    ? { type: 'closed_loop', max_inflight: Math.max(1, Number($('lt-max-inflight').value) || 64) }
+    : { type: 'open_loop' };
+  const capture_mode = $('lt-capture').value === 'sampled' ? { sampled: { every_n: 100 } } : 'turbo';
+  const trig = (selId, msId) => {
+    const v = $(selId).value;
+    if (v === 'after_delay_ms') return { type: 'after_delay_ms', delay_ms: Math.max(0, Number($(msId).value) || 0) };
+    return { type: v };
+  };
+  const splitMode = $('lt-brk-split').value;
+  const splitVal = Math.max(1, Number($('lt-brk-split-val').value) || 50);
+  const partial_split = splitMode === 'fixed_chunk' ? { type: 'fixed_chunk', qty: splitVal }
+    : splitMode === 'percent' ? { type: 'percent', pct: Math.min(99, splitVal) }
+    : { type: 'equal' };
+  const optNum = (id) => { const v = $(id).value.trim(); return v === '' ? null : Number(v); };
+
+  return {
+    name: $('lt-name').value.trim() || 'Load Benchmark',
+    initiator_profile_ids: Array.from(S.selectedInitIds),
+    acceptor_profile_ids: Array.from(S.selectedAccIds),
+    schedule,
+    injection,
+    warmup_secs: Math.max(0, Number($('lt-warmup').value) || 0),
+    drain_timeout_secs: Math.max(0, Number($('lt-drain').value) || 0),
+    batching: {
+      batch_size: Math.max(1, Number($('lt-batch-size').value) || 1),
+      flush_interval_us: Math.max(0, Number($('lt-flush-us').value) || 0),
+      tcp_nodelay: $('lt-nodelay').checked,
+      socket_buf_kb: Math.max(0, Number($('lt-sock-kb').value) || 0),
+      capture_mode,
+    },
+    orders: {
+      symbols: $('lt-symbols').value.trim() || 'AAPL',
+      random_symbols: $('lt-rand-sym').checked,
+      side: $('lt-side').value,
+      order_type: $('lt-ord-type').value,
+      qty_min: Math.max(1, Number($('lt-qty-min').value) || 100),
+      qty_max: Math.max(1, Number($('lt-qty-max').value) || 500),
+      price_min: Math.max(0.01, Number($('lt-px-min').value) || 100),
+      price_max: Math.max(0.01, Number($('lt-px-max').value) || 200),
+      time_in_force: $('lt-tif').value,
+      customer: $('lt-account').value.trim(),
+      additional_tags: $('lt-extra-tags').value.trim(),
+      replace_pct: Math.min(100, Math.max(0, Number($('lt-rep-pct').value) || 0)),
+      replace_qty_delta: Number($('lt-rep-qty').value) || 0,
+      replace_price_bps: Number($('lt-rep-px').value) || 0,
+      replace_trigger: trig('lt-rep-trig', 'lt-rep-ms'),
+      cancel_pct: Math.min(100, Math.max(0, Number($('lt-cxl-pct').value) || 0)),
+      cancel_trigger: trig('lt-cxl-trig', 'lt-cxl-ms'),
+    },
+    broker: {
+      auto_ack: $('lt-brk-ack').checked,
+      partial_fills: Math.min(20, Math.max(0, Number($('lt-brk-partials').value) || 0)),
+      partial_split,
+      full_fill_remainder: $('lt-brk-full').checked,
+      venue_delay_min_us: Math.max(0, Number($('lt-brk-dmin').value) || 0),
+      venue_delay_max_us: Math.max(0, Number($('lt-brk-dmax').value) || 0),
+      replace_policy: $('lt-brk-rep').value,
+      cancel_policy: $('lt-brk-cxl').value,
+      reject_pct: Math.min(100, Math.max(0, Number($('lt-brk-rej').value) || 0)),
+      reject_text: $('lt-brk-rej-txt').value.trim() || 'Simulated broker reject',
+    },
+    sla: {
+      max_p99_ack_us: optNum('lt-sla-p99'),
+      max_reject_pct: optNum('lt-sla-rej'),
+      max_unacked: optNum('lt-sla-unacked'),
+      min_sustained_rate_pct: optNum('lt-sla-rate'),
+    },
+  };
+}
+
+function applyLoadConfig(c) {
+  if (!c) return;
+  $('lt-name').value = c.name || 'Load Benchmark';
+  if (c.schedule) {
+    $('lt-sched-type').value = c.schedule.type || 'count_in_duration';
+    if (c.schedule.count != null) $('lt-count').value = c.schedule.count;
+    if (c.schedule.duration_secs != null) $('lt-duration').value = c.schedule.duration_secs;
+    if (c.schedule.rate_per_sec != null) $('lt-rate').value = c.schedule.rate_per_sec;
+    if (c.schedule.start_rate != null) $('lt-step-start').value = c.schedule.start_rate;
+    if (c.schedule.end_rate != null) $('lt-step-end').value = c.schedule.end_rate;
+    if (c.schedule.step_rate != null) $('lt-step-inc').value = c.schedule.step_rate;
+    if (c.schedule.step_secs != null) $('lt-step-secs').value = c.schedule.step_secs;
+  }
+  if (c.injection) {
+    $('lt-inj-mode').value = c.injection.type || 'open_loop';
+    if (c.injection.max_inflight != null) $('lt-max-inflight').value = c.injection.max_inflight;
+  }
+  $('lt-warmup').value = c.warmup_secs ?? 1;
+  $('lt-drain').value = c.drain_timeout_secs ?? 5;
+  if (c.batching) {
+    $('lt-batch-size').value = c.batching.batch_size ?? 16;
+    $('lt-flush-us').value = c.batching.flush_interval_us ?? 250;
+    $('lt-nodelay').checked = c.batching.tcp_nodelay !== false;
+    $('lt-sock-kb').value = c.batching.socket_buf_kb ?? 256;
+    $('lt-capture').value = c.batching.capture_mode === 'turbo' ? 'turbo' : 'sampled';
+  }
+  if (c.orders) {
+    $('lt-symbols').value = c.orders.symbols || 'AAPL,MSFT,NVDA';
+    $('lt-rand-sym').checked = !!c.orders.random_symbols;
+    $('lt-side').value = c.orders.side || 'mixed';
+    $('lt-ord-type').value = c.orders.order_type || '2';
+    $('lt-qty-min').value = c.orders.qty_min ?? 100;
+    $('lt-qty-max').value = c.orders.qty_max ?? 500;
+    $('lt-px-min').value = c.orders.price_min ?? 185;
+    $('lt-px-max').value = c.orders.price_max ?? 195;
+    $('lt-tif').value = c.orders.time_in_force || '0';
+    $('lt-account').value = c.orders.customer || '';
+    $('lt-extra-tags').value = c.orders.additional_tags || '';
+    if (c.orders.additional_tags) $('lt-extra-tags-details').open = true;
+    $('lt-rep-pct').value = c.orders.replace_pct ?? 0;
+    $('lt-rep-qty').value = c.orders.replace_qty_delta ?? 0;
+    $('lt-rep-px').value = c.orders.replace_price_bps ?? 0;
+    if (c.orders.replace_trigger) {
+      $('lt-rep-trig').value = c.orders.replace_trigger.type || 'on_ack';
+      if (c.orders.replace_trigger.delay_ms != null) $('lt-rep-ms').value = c.orders.replace_trigger.delay_ms;
+    }
+    $('lt-cxl-pct').value = c.orders.cancel_pct ?? 0;
+    if (c.orders.cancel_trigger) {
+      $('lt-cxl-trig').value = c.orders.cancel_trigger.type || 'on_ack';
+      if (c.orders.cancel_trigger.delay_ms != null) $('lt-cxl-ms').value = c.orders.cancel_trigger.delay_ms;
+    }
+  }
+  if (c.broker) {
+    $('lt-brk-ack').checked = c.broker.auto_ack !== false;
+    $('lt-brk-full').checked = c.broker.full_fill_remainder !== false;
+    $('lt-brk-partials').value = c.broker.partial_fills ?? 1;
+    if (c.broker.partial_split) {
+      $('lt-brk-split').value = c.broker.partial_split.type || 'equal';
+      if (c.broker.partial_split.qty != null) $('lt-brk-split-val').value = c.broker.partial_split.qty;
+      if (c.broker.partial_split.pct != null) $('lt-brk-split-val').value = c.broker.partial_split.pct;
+    }
+    $('lt-brk-dmin').value = c.broker.venue_delay_min_us ?? 0;
+    $('lt-brk-dmax').value = c.broker.venue_delay_max_us ?? 0;
+    $('lt-brk-rep').value = c.broker.replace_policy || 'ack';
+    $('lt-brk-cxl').value = c.broker.cancel_policy || 'ack';
+    $('lt-brk-rej').value = c.broker.reject_pct ?? 0;
+    $('lt-brk-rej-txt').value = c.broker.reject_text || '';
+  }
+  if (c.sla) {
+    $('lt-sla-p99').value = c.sla.max_p99_ack_us ?? '';
+    $('lt-sla-rej').value = c.sla.max_reject_pct ?? '';
+    $('lt-sla-unacked').value = c.sla.max_unacked ?? '';
+    $('lt-sla-rate').value = c.sla.min_sustained_rate_pct ?? '';
+  }
+  updateSchedVisibility();
+}
+
+async function refreshLoadPresets() {
+  try {
+    S.loadPresets = await api('/api/load/presets');
+    $('lt-preset-sel').innerHTML = S.loadPresets.map((p, idx) =>
+      `<option value="${idx}">${esc(p.name)}${p.builtin ? ' (Built-in)' : ''}</option>`
+    ).join('');
+  } catch (e) { toast(e.message, true); }
+}
+
+async function refreshLoadReports(selectId = null) {
+  try {
+    S.loadReports = await api('/api/load/reports');
+    if (selectId && S.loadReports.some((r) => r.id === selectId)) {
+      S.selectedReportId = selectId;
+    } else if (!S.selectedReportId || !S.loadReports.some((r) => r.id === S.selectedReportId)) {
+      S.selectedReportId = S.loadReports[0] ? S.loadReports[0].id : null;
+    }
+    $('lt-rep-sel').innerHTML = S.loadReports.length
+      ? S.loadReports.map((r) => `<option value="${esc(r.id)}" ${r.id === S.selectedReportId ? 'selected' : ''}>${esc(r.name)} (${esc(r.status)}) · ${Math.round(r.sustained_orders_per_sec)}/s</option>`).join('')
+      : '<option value="">No saved runs</option>';
+    $('lt-base-sel').innerHTML = '<option value="">None</option>' + S.loadReports
+      .filter((r) => r.id !== S.selectedReportId)
+      .map((r) => `<option value="${esc(r.id)}" ${r.id === S.baselineReportId ? 'selected' : ''}>${esc(r.name)} (${Math.round(r.sustained_orders_per_sec)}/s)</option>`).join('');
+    const has = !!S.selectedReportId;
+    ['lt-dl-html','lt-dl-json','lt-dl-csv','lt-del-rep'].forEach((id) => $(id).disabled = !has);
+    renderLoadReport();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function refreshLoadStatus() {
+  try {
+    const st = await api('/api/load/status');
+    S.loadStatus = st;
+    $('nav-load-badge').style.display = st.running ? '' : 'none';
+    $('lt-start').style.display = st.running ? 'none' : '';
+    $('lt-stop').style.display = st.running ? '' : 'none';
+    $('lt-abort').style.display = st.running ? '' : 'none';
+    const pp = $('lt-phase-pill');
+    pp.textContent = st.phase;
+    pp.className = 'pill ' + (st.running ? 'buy' : (st.last_error ? 'sell' : (st.phase === 'Complete' ? 'rx' : '')));
+    $('lt-live-rate').textContent = `${Math.round(st.current_rate).toLocaleString()} ord/s · ${st.elapsed_secs.toFixed(1)}s`;
+    const pct = st.planned_orders > 0 ? Math.min(100, (st.orders_sent / st.planned_orders) * 100) : (st.running ? 50 : 0);
+    $('lt-prog-fill').style.width = `${pct.toFixed(1)}%`;
+    if (st.last_error) {
+      $('lt-live-stats').innerHTML = `<span style="color:var(--sell)">Error: ${esc(st.last_error)}</span>`;
+    } else if (st.running || st.orders_sent > 0 || st.broker_received > 0) {
+      $('lt-live-stats').innerHTML = `
+        <span>Sent: <b>${st.orders_sent.toLocaleString()}</b>/${st.planned_orders.toLocaleString()}</span>
+        <span>Ack: <b>${st.acked.toLocaleString()}</b></span>
+        <span>Partials: <b>${st.partial_fills.toLocaleString()}</b></span>
+        <span>Full: <b>${st.full_fills.toLocaleString()}</b></span>
+        <span>Rep: <b>${st.replaces_sent.toLocaleString()}</b></span>
+        <span>Cxl: <b>${st.cancels_sent.toLocaleString()}</b></span>
+        <span>Rej: <b>${st.rejected.toLocaleString()}</b></span>
+        <span>In-Flight: <b>${st.inflight.toLocaleString()}</b></span>
+        <span>Live p50/p99/p99.9: <b>${fmtUs(st.latest_p50_us)} / ${fmtUs(st.latest_p99_us)} / ${fmtUs(st.latest_p99_9_us)}</b></span>
+      `;
+    }
+    if (S.loadWasRunning && !st.running) {
+      await refreshLoadReports(st.latest_report ? st.latest_report.id : null);
+    }
+    S.loadWasRunning = st.running;
+  } catch (e) { /* ignore transient poll error */ }
+}
+
+function deltaBadge(curr, base, lowerIsBetter) {
+  if (base == null || base === 0) return '';
+  const pct = ((curr - base) / base) * 100;
+  const good = lowerIsBetter ? pct <= 0 : pct >= 0;
+  const sign = pct >= 0 ? '+' : '';
+  return `<div class="kd" style="color:${good ? 'var(--buy)' : 'var(--sell)'}">${sign}${pct.toFixed(1)}% vs base</div>`;
+}
+
+function svgHistChart(buckets) {
+  if (!buckets || !buckets.length) return '<div class="muted">No histogram samples.</div>';
+  const w = 520, h = 190, maxC = Math.max(1, ...buckets.map((b) => b.count));
+  const bw = (w - 40) / buckets.length;
+  let bars = '';
+  buckets.forEach((b, i) => {
+    const bh = Math.round((b.count / maxC) * 130);
+    const x = 20 + i * bw, y = 152 - bh;
+    bars += `<rect x="${(x + 3).toFixed(1)}" y="${y}" width="${Math.max(4, bw - 6).toFixed(1)}" height="${bh}" fill="var(--accent)" rx="2"/>`;
+    bars += `<text x="${(x + bw / 2).toFixed(1)}" y="170" fill="var(--muted)" font-size="9" text-anchor="middle">${esc(b.label)}</text>`;
+    if (b.pct >= 0.5) bars += `<text x="${(x + bw / 2).toFixed(1)}" y="${Math.max(10, y - 3)}" fill="var(--text)" font-size="9" text-anchor="middle">${b.pct.toFixed(1)}%</text>`;
+  });
+  return `<svg viewBox="0 0 ${w} ${h}" width="100%" style="max-height:200px">${bars}</svg>`;
+}
+
+function svgTailChart(pts) {
+  if (!pts || pts.length < 2) return '<div class="muted">No tail samples.</div>';
+  const w = 520, h = 190;
+  const maxV = Math.max(1, ...pts.map((p) => Math.max(p.service_us, p.corrected_us)));
+  const n = pts.length;
+  let svc = '', cor = '', lbl = '';
+  pts.forEach((p, i) => {
+    const x = 35 + (i * (w - 65)) / (n - 1);
+    const ys = 152 - (p.service_us / maxV) * 125;
+    const yc = 152 - (p.corrected_us / maxV) * 125;
+    svc += `${x.toFixed(1)},${ys.toFixed(1)} `;
+    cor += `${x.toFixed(1)},${yc.toFixed(1)} `;
+    lbl += `<text x="${x.toFixed(1)}" y="172" fill="var(--muted)" font-size="9" text-anchor="middle">${esc(p.label)}</text>`;
+  });
+  return `<svg viewBox="0 0 ${w} ${h}" width="100%" style="max-height:200px">
+    <polyline fill="none" stroke="var(--warn)" stroke-width="2" stroke-dasharray="5,3" points="${cor}"/>
+    <polyline fill="none" stroke="var(--accent)" stroke-width="2.5" points="${svc}"/>
+    ${lbl}
+    <text x="35" y="14" fill="var(--accent-hi)" font-size="10">— Service Latency</text>
+    <text x="155" y="14" fill="var(--warn)" font-size="10">-- Open-Loop Corrected (max ${esc(fmtUs(maxV))})</text>
+  </svg>`;
+}
+
+function svgTimeSeriesChart(series) {
+  if (!series || !series.length) return '<div class="muted">Run too short for 1-second buckets.</div>';
+  const w = 520, h = 190;
+  const maxTx = Math.max(1, ...series.map((p) => p.tx_orders));
+  const maxP99 = Math.max(1, ...series.map((p) => p.p99_us));
+  const n = Math.max(2, series.length);
+  let txPts = '', p99Pts = '';
+  series.forEach((p, i) => {
+    const x = 35 + (series.length === 1 ? (w - 70) / 2 : (i * (w - 70)) / (n - 1));
+    const yt = 155 - (p.tx_orders / maxTx) * 125;
+    const yp = 155 - (p.p99_us / maxP99) * 125;
+    txPts += `${x.toFixed(1)},${yt.toFixed(1)} `;
+    p99Pts += `${x.toFixed(1)},${yp.toFixed(1)} `;
+  });
+  return `<svg viewBox="0 0 ${w} ${h}" width="100%" style="max-height:200px">
+    <polyline fill="none" stroke="var(--rx)" stroke-width="2" points="${txPts}"/>
+    <polyline fill="none" stroke="var(--sell)" stroke-width="2" points="${p99Pts}"/>
+    <text x="35" y="14" fill="var(--rx)" font-size="10">— TX ord/s (peak ${maxTx.toLocaleString()})</text>
+    <text x="210" y="14" fill="var(--sell)" font-size="10">— p99 Ack (peak ${esc(fmtUs(maxP99))})</text>
+    <text x="35" y="176" fill="var(--muted)" font-size="9">t = 0s</text>
+    <text x="${w - 35}" y="176" fill="var(--muted)" font-size="9" text-anchor="end">t = ${series[series.length - 1].second}s</text>
+  </svg>`;
+}
+
+function svgLadderChart(steps) {
+  if (!steps || !steps.length) return '';
+  const w = 520, h = 190;
+  const maxLat = Math.max(1, ...steps.map((s) => s.p99_us));
+  const n = Math.max(2, steps.length);
+  let p50 = '', p99 = '', lbl = '';
+  steps.forEach((s, i) => {
+    const x = 40 + (steps.length === 1 ? (w - 80) / 2 : (i * (w - 80)) / (n - 1));
+    const y5 = 152 - (s.p50_us / maxLat) * 125;
+    const y9 = 152 - (s.p99_us / maxLat) * 125;
+    p50 += `${x.toFixed(1)},${y5.toFixed(1)} `;
+    p99 += `${x.toFixed(1)},${y9.toFixed(1)} `;
+    lbl += `<text x="${x.toFixed(1)}" y="172" fill="var(--muted)" font-size="9" text-anchor="middle">${s.target_rate}/s</text>`;
+  });
+  return `<div class="chart-box"><h4>Capacity Ladder — Hockey-Stick Curve (Rate vs p50 / p99)</h4>
+    <svg viewBox="0 0 ${w} ${h}" width="100%" style="max-height:200px">
+      <polyline fill="none" stroke="var(--accent)" stroke-width="2" points="${p50}"/>
+      <polyline fill="none" stroke="var(--sell)" stroke-width="2.5" points="${p99}"/>
+      ${lbl}
+      <text x="40" y="14" fill="var(--accent-hi)" font-size="10">— p50</text>
+      <text x="95" y="14" fill="var(--sell)" font-size="10">— p99 (max ${esc(fmtUs(maxLat))})</text>
+    </svg></div>`;
+}
+
+function renderLoadReport() {
+  const el = $('lt-report-body');
+  const r = S.loadReports.find((x) => x.id === S.selectedReportId);
+  if (!r) {
+    el.innerHTML = '<div class="card muted">No benchmark report selected yet. Run a load test to inspect HdrHistogram quantiles, latency distributions, tail curves, warnings, and SLA checks.</div>';
+    return;
+  }
+  const base = S.baselineReportId ? S.loadReports.find((x) => x.id === S.baselineReportId) : null;
+  const statusCls = r.status === 'Passed' ? 'buy' : (r.status.includes('Fail') ? 'sell' : 'warn');
+  const warnsHtml = r.warnings.length
+    ? r.warnings.map((w) => `<div class="warn-box ${esc(w.severity)}"><strong>[${esc(w.severity.toUpperCase())}] ${esc(w.title)}</strong><div style="margin-top:2px">${esc(w.detail)}</div></div>`).join('')
+    : '<div class="notice ok">✓ No anomalies detected — zero pacing slips, zero TCP backpressure stalls, zero unacked orphans, and healthy tail latency.</div>';
+  const slaHtml = r.sla_checks.length ? `
+    <div class="card">
+      <strong style="color:var(--accent-hi)">SLA Verification</strong>
+      <table style="margin-top:6px"><thead><tr><th>Check</th><th>Target</th><th>Actual</th><th>Result</th></tr></thead><tbody>
+      ${r.sla_checks.map((c) => `<tr><td>${esc(c.name)}</td><td class="mono">${esc(c.target)}</td><td class="mono">${esc(c.actual)}</td><td><span class="pill ${c.passed ? 'buy' : 'sell'}">${c.passed ? 'PASS' : 'FAIL'}</span></td></tr>`).join('')}
+      </tbody></table>
+    </div>` : '';
+  const qRows = [
+    ['New → Ack (Service)', r.ack_service],
+    ['New → Ack (Open-Loop Corrected)', r.ack_corrected],
+    ['New → 1st Fill', r.first_fill],
+    ['New → Full Fill', r.full_fill],
+    ['Replace → Ack', r.replace_ack],
+    ['Cancel → Ack', r.cancel_ack],
+  ].map(([lbl, q]) => `<tr>
+    <td>${esc(lbl)}</td><td class="mono">${q.count.toLocaleString()}</td>
+    <td class="mono">${fmtUs(q.min_us)}</td><td class="mono">${fmtUs(Math.round(q.mean_us))}</td>
+    <td class="mono">${fmtUs(Math.round(q.stddev_us))}</td><td class="mono">${fmtUs(q.p50_us)}</td>
+    <td class="mono">${fmtUs(q.p90_us)}</td><td class="mono">${fmtUs(q.p95_us)}</td>
+    <td class="mono" style="color:var(--accent-hi);font-weight:600">${fmtUs(q.p99_us)}</td>
+    <td class="mono">${fmtUs(q.p99_9_us)}</td><td class="mono">${fmtUs(q.p99_99_us)}</td><td class="mono">${fmtUs(q.max_us)}</td>
+  </tr>`).join('');
+  const rejEntries = Object.entries(r.reject_reasons || {});
+  const rejHtml = rejEntries.length ? `<div class="card"><strong style="color:var(--sell)">Reject Reasons Breakdown</strong>
+    <table style="margin-top:6px"><thead><tr><th>Reason (Tag 58)</th><th>Count</th></tr></thead><tbody>
+    ${rejEntries.map(([k, v]) => `<tr><td>${esc(k)}</td><td class="mono">${v.toLocaleString()}</td></tr>`).join('')}
+    </tbody></table></div>` : '';
+
+  el.innerHTML = `
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <div><strong style="font-size:15px">${esc(r.name)}</strong> <span class="pill ${statusCls}">${esc(r.status)}</span></div>
+        <span class="muted mono" style="font-size:11px">Run ${esc(r.id)} · Duration ${r.duration_secs.toFixed(2)}s · Steady ${r.steady_secs.toFixed(2)}s</span>
+      </div>
+      ${warnsHtml}
+    </div>
+    ${slaHtml}
+    <div class="kpi-grid">
+      <div class="kpi-card"><div class="kl">Sustained Rate</div><div class="kv">${Math.round(r.sustained_orders_per_sec).toLocaleString()}/s</div>${base ? deltaBadge(r.sustained_orders_per_sec, base.sustained_orders_per_sec, false) : ''}</div>
+      <div class="kpi-card"><div class="kl">Peak 1s Rate</div><div class="kv">${r.peak_orders_per_sec.toLocaleString()}/s</div>${base ? deltaBadge(r.peak_orders_per_sec, base.peak_orders_per_sec, false) : ''}</div>
+      <div class="kpi-card"><div class="kl">p50 Ack Latency</div><div class="kv">${fmtUs(r.ack_service.p50_us)}</div>${base ? deltaBadge(r.ack_service.p50_us, base.ack_service.p50_us, true) : ''}</div>
+      <div class="kpi-card"><div class="kl">p99 Ack Latency</div><div class="kv">${fmtUs(r.ack_service.p99_us)}</div>${base ? deltaBadge(r.ack_service.p99_us, base.ack_service.p99_us, true) : ''}</div>
+      <div class="kpi-card"><div class="kl">p99.9 Ack Latency</div><div class="kv">${fmtUs(r.ack_service.p99_9_us)}</div>${base ? deltaBadge(r.ack_service.p99_9_us, base.ack_service.p99_9_us, true) : ''}</div>
+      <div class="kpi-card"><div class="kl">p99 Corrected (CO)</div><div class="kv">${fmtUs(r.ack_corrected.p99_us)}</div>${base ? deltaBadge(r.ack_corrected.p99_us, base.ack_corrected.p99_us, true) : ''}</div>
+      <div class="kpi-card"><div class="kl">Total FIX Frames</div><div class="kv">${(r.total_tx_msgs + r.total_rx_msgs).toLocaleString()}</div><div class="kd muted">TX ${r.total_tx_msgs.toLocaleString()} · RX ${r.total_rx_msgs.toLocaleString()}</div></div>
+      <div class="kpi-card"><div class="kl">Order Funnel</div><div class="kv">${r.funnel.orders_sent.toLocaleString()}</div><div class="kd muted">Ack ${r.funnel.acked} · Fill ${r.funnel.full_fills} · Rej ${r.funnel.rejected}</div></div>
+    </div>
+    <div class="card">
+      <strong style="color:var(--accent-hi)">HdrHistogram Latency Quantiles (3 sig-figs)</strong>
+      <div style="overflow:auto;margin-top:6px">
+        <table>
+          <thead><tr><th>Lifecycle Hop</th><th>Count</th><th>Min</th><th>Mean</th><th>StdDev</th><th>p50</th><th>p90</th><th>p95</th><th>p99</th><th>p99.9</th><th>p99.99</th><th>Max</th></tr></thead>
+          <tbody>${qRows}</tbody>
+        </table>
+      </div>
+    </div>
+    <div class="chart-grid">
+      <div class="chart-box"><h4>Ack Latency Distribution (Log Buckets)</h4>${svgHistChart(r.ack_histogram)}</div>
+      <div class="chart-box"><h4>Gil Tene Tail Latency Curve (Service vs Corrected)</h4>${svgTailChart(r.tail_curve)}</div>
+      <div class="chart-box"><h4>1-Second Throughput &amp; p99 Latency Time-Series</h4>${svgTimeSeriesChart(r.time_series)}</div>
+      ${svgLadderChart(r.capacity_ladder)}
+    </div>
+    <div class="card">
+      <strong style="color:var(--accent-hi)">Order Lifecycle Funnel &amp; Per-Session Telemetry</strong>
+      <div class="row mono" style="font-size:11.5px;margin:6px 0;gap:12px">
+        <span>Sent: <b>${r.funnel.orders_sent}</b> (warmup ${r.funnel.warmup_orders})</span>
+        <span>Acked: <b>${r.funnel.acked}</b></span>
+        <span>Partials: <b>${r.funnel.partial_fills}</b></span>
+        <span>Full Fills: <b>${r.funnel.full_fills}</b></span>
+        <span>Replaces: <b>${r.funnel.replaces_sent}</b> (ack ${r.funnel.replaces_acked})</span>
+        <span>Cancels: <b>${r.funnel.cancels_sent}</b> (ack ${r.funnel.cancels_acked})</span>
+        <span>Rejected: <b>${r.funnel.rejected}</b></span>
+        <span>Unacked: <b>${r.funnel.unacked_or_orphan}</b></span>
+      </div>
+      <div style="overflow:auto">
+        <table>
+          <thead><tr><th>Session</th><th>Role</th><th>TX</th><th>RX</th><th>Orders</th><th>Acks</th><th>Partials</th><th>Full</th><th>Rej</th><th>Backpressure</th><th>Pacing Slips</th><th>Seq Gaps</th><th>Error</th></tr></thead>
+          <tbody>${r.sessions.map((s) => `<tr>
+            <td>${esc(s.name)}</td><td class="mono">${esc(s.role)}</td>
+            <td class="mono">${s.tx_msgs}</td><td class="mono">${s.rx_msgs}</td>
+            <td class="mono">${s.orders_sent}</td><td class="mono">${s.acks}</td>
+            <td class="mono">${s.partial_fills}</td><td class="mono">${s.full_fills}</td>
+            <td class="mono">${s.rejects}</td><td class="mono">${s.backpressure_events}</td>
+            <td class="mono">${s.pacing_slips}</td><td class="mono">${s.seq_gaps}</td>
+            <td style="color:var(--sell)">${esc(s.error || '')}</td>
+          </tr>`).join('')}</tbody>
+        </table>
+      </div>
+    </div>
+    ${rejHtml}
+  `;
+}
+
+async function downloadReport(fmt) {
+  if (!S.selectedReportId) return;
+  try {
+    const res = await fetch(`/api/load/reports/${encodeURIComponent(S.selectedReportId)}/export?format=${fmt}`, { credentials: 'same-origin' });
+    if (!res.ok) throw new Error(`Export failed (${res.status})`);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `fixtester-load-${S.selectedReportId}.${fmt}`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (e) { toast(e.message, true); }
+}
+
+document.querySelectorAll('[data-view]').forEach((b) => b.onclick = () => setView(b.dataset.view));
+$('lt-sched-type').onchange = updateSchedVisibility;
+$('lt-inj-mode').onchange = updateSchedVisibility;
+updateSchedVisibility();
+$('lt-preset-load').onclick = () => {
+  const p = S.loadPresets[Number($('lt-preset-sel').value)];
+  if (p) { applyLoadConfig(p.config); toast(`Loaded preset "${p.name}"`); }
+};
+$('lt-preset-save').onclick = async () => {
+  const name = prompt('Preset name:', $('lt-name').value || 'My Load Preset');
+  if (!name || !name.trim()) return;
+  try {
+    await api('/api/load/presets', { method: 'POST', body: JSON.stringify({ name: name.trim(), config: readLoadConfig() }) });
+    toast(`Saved preset "${name.trim()}"`);
+    await refreshLoadPresets();
+  } catch (e) { toast(e.message, true); }
+};
+$('lt-preset-del').onclick = async () => {
+  const p = S.loadPresets[Number($('lt-preset-sel').value)];
+  if (!p) return;
+  if (p.builtin) { toast('Built-in presets cannot be deleted.', true); return; }
+  try {
+    await api(`/api/load/presets/${encodeURIComponent(p.name)}`, { method: 'DELETE' });
+    toast(`Deleted preset "${p.name}"`);
+    await refreshLoadPresets();
+  } catch (e) { toast(e.message, true); }
+};
+$('lt-start').onclick = async () => {
+  try {
+    await api('/api/load/start', { method: 'POST', body: JSON.stringify(readLoadConfig()) });
+    S.loadWasRunning = true;
+    toast('Load benchmark started!');
+    await refreshLoadStatus();
+  } catch (e) { toast(e.message, true); }
+};
+$('lt-stop').onclick = async () => {
+  try { await api('/api/load/stop', { method: 'POST', body: JSON.stringify({ abort: false }) }); toast('Draining in-flight orders…'); } catch (e) { toast(e.message, true); }
+};
+$('lt-abort').onclick = async () => {
+  try { await api('/api/load/stop', { method: 'POST', body: JSON.stringify({ abort: true }) }); toast('Load test aborted.'); } catch (e) { toast(e.message, true); }
+};
+$('lt-rep-sel').onchange = (e) => { S.selectedReportId = e.target.value || null; refreshLoadReports(S.selectedReportId); };
+$('lt-base-sel').onchange = (e) => { S.baselineReportId = e.target.value || ''; renderLoadReport(); };
+$('lt-dl-html').onclick = () => downloadReport('html');
+$('lt-dl-json').onclick = () => downloadReport('json');
+$('lt-dl-csv').onclick = () => downloadReport('csv');
+$('lt-del-rep').onclick = async () => {
+  if (!S.selectedReportId) return;
+  try {
+    await api(`/api/load/reports/${encodeURIComponent(S.selectedReportId)}`, { method: 'DELETE' });
+    S.selectedReportId = null;
+    toast('Report deleted.');
+    await refreshLoadReports();
+  } catch (e) { toast(e.message, true); }
+};
+setInterval(() => { if (S.view === 'load' || S.loadWasRunning) refreshLoadStatus(); }, 400);
 
 (async () => {
   const st = await api('/api/auth/status');

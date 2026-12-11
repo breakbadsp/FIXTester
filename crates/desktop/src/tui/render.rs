@@ -9,6 +9,7 @@ use ratatui::widgets::{
 };
 
 use crate::engine::FieldNodeDto;
+use crate::load::{WarningSeverity, fmt_us};
 
 use super::{Focus, FormModal, ModalKind, TuiApp};
 
@@ -31,7 +32,11 @@ pub(crate) fn draw(frame: &mut Frame<'_>, app: &TuiApp) {
         .split(frame.area());
 
     draw_header(frame, app, root[0]);
-    draw_body(frame, app, root[1]);
+    if app.load_mode {
+        draw_load_studio(frame, app, root[1]);
+    } else {
+        draw_body(frame, app, root[1]);
+    }
     draw_footer(frame, app, root[2]);
 
     if let Some(modal) = &app.modal {
@@ -430,6 +435,7 @@ fn draw_modal(frame: &mut Frame<'_>, modal: &FormModal, area: Rect) {
             "m / M           : Toggle Auto-Match / One-shot Match Peer",
             "r / T / H       : Local seq reset (0/0) / Send TestReq / Send Heartbeat",
             "p / n / t       : Add Profile / New Order (35=D) / Raw FIX Tags",
+            "L               : Open Load & Benchmark Studio (configure/run/histograms)",
             "a / f / x       : Acceptor one-click Ack / Full Fill / Reject",
             "c / A           : Initiator Cancel order / Cycle Acceptor Auto preset",
             "/ / h / e       : Search timeline / Toggle Heartbeats / Errors only",
@@ -459,4 +465,265 @@ fn draw_modal(frame: &mut Frame<'_>, modal: &FormModal, area: Rect) {
             .border_style(Style::default().fg(ACCENT_HI)),
     );
     frame.render_widget(widget, rect);
+}
+
+fn draw_load_studio(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Length(38), Constraint::Min(40)])
+        .split(area);
+
+    draw_load_config_pane(frame, app, cols[0]);
+    draw_load_results_pane(frame, app, cols[1]);
+}
+
+#[allow(clippy::too_many_lines)]
+fn draw_load_config_pane(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
+    let cfg = &app.load_config;
+    let extra = if cfg.orders.additional_tags.is_empty() {
+        "(none)".into()
+    } else {
+        cfg.orders.additional_tags.clone()
+    };
+    let lines = vec![
+        Line::from(vec![
+            Span::styled("Run: ", Style::default().fg(MUTED)),
+            Span::styled(&cfg.name, Style::default().add_modifier(Modifier::BOLD)),
+        ]),
+        Line::from(vec![
+            Span::styled("Initiators: ", Style::default().fg(MUTED)),
+            Span::raw(format!("{:?}", cfg.initiator_profile_ids)),
+        ]),
+        Line::from(vec![
+            Span::styled("Fast Brokers: ", Style::default().fg(MUTED)),
+            Span::raw(format!("{:?}", cfg.acceptor_profile_ids)),
+        ]),
+        Line::from(vec![
+            Span::styled("Schedule: ", Style::default().fg(MUTED)),
+            Span::styled(cfg.schedule.label(), Style::default().fg(ACCENT_HI)),
+        ]),
+        Line::from(vec![
+            Span::styled("Batching: ", Style::default().fg(MUTED)),
+            Span::raw(format!(
+                "batch={} flush={}µs nodelay={}",
+                cfg.batching.batch_size, cfg.batching.flush_interval_us, cfg.batching.tcp_nodelay
+            )),
+        ]),
+        Line::from(vec![
+            Span::styled("Symbols: ", Style::default().fg(MUTED)),
+            Span::raw(&cfg.orders.symbols),
+        ]),
+        Line::from(vec![
+            Span::styled("Lifecycle: ", Style::default().fg(MUTED)),
+            Span::raw(format!(
+                "Replace {}% · Cancel {}%",
+                cfg.orders.replace_pct, cfg.orders.cancel_pct
+            )),
+        ]),
+        Line::from(vec![
+            Span::styled("Extra Tags: ", Style::default().fg(MUTED)),
+            Span::raw(extra),
+        ]),
+        Line::from(vec![
+            Span::styled("Fast Broker: ", Style::default().fg(MUTED)),
+            Span::raw(format!(
+                "partials={} delay={}..{}µs rej={}%",
+                cfg.broker.partial_fills,
+                cfg.broker.venue_delay_min_us,
+                cfg.broker.venue_delay_max_us,
+                cfg.broker.reject_pct
+            )),
+        ]),
+        Line::raw(""),
+        Line::styled(
+            "Keys:",
+            Style::default().fg(ACCENT_HI).add_modifier(Modifier::BOLD),
+        ),
+        Line::raw(" [c] Configure params & Extra Tags"),
+        Line::raw(" [s / Enter] Start / Stop (Drain)"),
+        Line::raw(" [x] Abort run immediately"),
+        Line::raw(" [w] Export standalone HTML report"),
+        Line::raw(" [L / Esc] Return to Workstation"),
+    ];
+    let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+        Block::default()
+            .title(" Load & Benchmark Setup ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(ACCENT)),
+    );
+    frame.render_widget(p, area);
+}
+
+fn draw_load_results_pane(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(5),
+            Constraint::Min(9),
+            Constraint::Length(11),
+        ])
+        .split(area);
+
+    // Live status strip
+    let st = &app.load_status;
+    let phase_col = if st.running {
+        BUY
+    } else if st.last_error.is_some() {
+        SELL
+    } else {
+        RX
+    };
+    let mut live_lines = vec![Line::from(vec![
+        Span::styled(
+            format!(" {} ", st.phase),
+            Style::default().fg(phase_col).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(format!(
+            "  {:.0} ord/s · {:.1}s · Sent {}/{} · InFlight {}",
+            st.current_rate, st.elapsed_secs, st.orders_sent, st.planned_orders, st.inflight
+        )),
+    ])];
+    if let Some(err) = &st.last_error {
+        live_lines.push(Line::styled(
+            format!(" Error: {err}"),
+            Style::default().fg(SELL),
+        ));
+    } else {
+        live_lines.push(Line::raw(format!(
+            " Ack {} · Part {} · Full {} · Rep {} · Cxl {} · Rej {} · Live p50/p99/p99.9 {}/{}/{}",
+            st.acked,
+            st.partial_fills,
+            st.full_fills,
+            st.replaces_sent,
+            st.cancels_sent,
+            st.rejected,
+            fmt_us(st.latest_p50_us),
+            fmt_us(st.latest_p99_us),
+            fmt_us(st.latest_p99_9_us),
+        )));
+    }
+    let live_box = Paragraph::new(live_lines).block(
+        Block::default()
+            .title(" Live Benchmark Telemetry ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(phase_col)),
+    );
+    frame.render_widget(live_box, rows[0]);
+
+    // Quantiles + Warnings
+    if let Some(rep) = &app.load_report {
+        draw_load_quantiles_and_warnings(frame, rep, rows[1]);
+        draw_ascii_histogram(frame, rep, rows[2]);
+    } else {
+        let empty = Paragraph::new(" No benchmark report yet. Press [c] to tune or [s] to start.")
+            .style(Style::default().fg(MUTED))
+            .block(
+                Block::default()
+                    .title(" Benchmark Report ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(MUTED)),
+            );
+        frame.render_widget(empty, rows[1]);
+    }
+}
+
+fn draw_load_quantiles_and_warnings(
+    frame: &mut Frame<'_>,
+    rep: &crate::load::BenchmarkReport,
+    area: Rect,
+) {
+    let mut lines = Vec::new();
+    lines.push(Line::from(vec![
+        Span::styled(&rep.name, Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw("  ["),
+        Span::styled(
+            &rep.status,
+            Style::default()
+                .fg(if rep.status == "Passed" { BUY } else { WARN })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(format!(
+            "]  Sustained {:.0}/s · Peak {}/s · Sent {} · Full {}",
+            rep.sustained_orders_per_sec,
+            rep.peak_orders_per_sec,
+            rep.funnel.orders_sent,
+            rep.funnel.full_fills
+        )),
+    ]));
+    for w in rep.warnings.iter().take(2) {
+        let col = match w.severity {
+            WarningSeverity::Critical => SELL,
+            WarningSeverity::Warning => WARN,
+            WarningSeverity::Info => RX,
+        };
+        lines.push(Line::styled(
+            format!(" ! {} — {}", w.title, w.detail),
+            Style::default().fg(col),
+        ));
+    }
+    lines.push(Line::styled(
+        " Hop               Count     p50       p95       p99       p99.9     Max",
+        Style::default().fg(MUTED),
+    ));
+    for (lbl, q) in [
+        ("New->Ack (Svc)", &rep.ack_service),
+        ("New->Ack (CO) ", &rep.ack_corrected),
+        ("New->1st Fill ", &rep.first_fill),
+        ("New->Full Fill", &rep.full_fill),
+        ("Replace->Ack  ", &rep.replace_ack),
+        ("Cancel->Ack   ", &rep.cancel_ack),
+    ] {
+        lines.push(Line::raw(format!(
+            " {lbl:<16} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9}",
+            q.count,
+            fmt_us(q.p50_us),
+            fmt_us(q.p95_us),
+            fmt_us(q.p99_us),
+            fmt_us(q.p99_9_us),
+            fmt_us(q.max_us),
+        )));
+    }
+    let widget = Paragraph::new(lines).block(
+        Block::default()
+            .title(" HdrHistogram Quantiles & Warnings ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(ACCENT_HI)),
+    );
+    frame.render_widget(widget, area);
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn draw_ascii_histogram(frame: &mut Frame<'_>, rep: &crate::load::BenchmarkReport, area: Rect) {
+    let max_c = rep
+        .ack_histogram
+        .iter()
+        .map(|b| b.count)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let max_bar = usize::from(area.width.saturating_sub(28)).clamp(6, 48);
+    let mut lines = Vec::new();
+    for b in &rep.ack_histogram {
+        if b.count == 0 {
+            continue;
+        }
+        let len = ((b.count as f64 / max_c as f64) * max_bar as f64).round() as usize;
+        let bar = "█".repeat(len.max(1));
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {:>9} ", b.label), Style::default().fg(MUTED)),
+            Span::styled(bar, Style::default().fg(ACCENT)),
+            Span::raw(format!(" {} ({:.1}%)", b.count, b.pct)),
+        ]));
+    }
+    let widget = Paragraph::new(lines).block(
+        Block::default()
+            .title(" Ack Latency Histogram (ASCII) ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(ACCENT)),
+    );
+    frame.render_widget(widget, area);
 }

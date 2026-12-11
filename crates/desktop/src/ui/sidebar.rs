@@ -34,6 +34,25 @@ impl Workspace {
             });
         });
         ui.add_space(6.0);
+        let load_running = self.load_panel.coordinator.is_running();
+        let load_label = if load_running {
+            "⚡ Load (RUN)"
+        } else {
+            "⚡ Load Test"
+        };
+        ui.horizontal(|ui| {
+            let ws_btn = ui.selectable_label(!self.load_mode, "Workstation");
+            if ws_btn.clicked() {
+                self.load_mode = false;
+            }
+            let lt_btn =
+                ui.selectable_label(self.load_mode, RichText::new(load_label).color(p.accent));
+            if lt_btn.clicked() {
+                self.load_mode = true;
+                self.load_panel.refresh_lists(&self.store, &self.profiles);
+            }
+        });
+        ui.add_space(4.0);
         let prev_tab = self.layout.left_tab;
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.layout.left_tab, LeftTab::Sessions, "Sessions");

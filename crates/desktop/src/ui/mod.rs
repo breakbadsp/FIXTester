@@ -1,6 +1,7 @@
 mod blotter;
 mod dialogs;
 mod inspector;
+mod load;
 mod session_controls;
 mod sidebar;
 mod theme;
@@ -168,6 +169,8 @@ pub struct Workspace {
     smoke: Option<SmokeConfig>,
     exporting: Option<Receiver<Result<usize>>>,
     close_started: Option<Instant>,
+    load_mode: bool,
+    load_panel: load::LoadPanelState,
 }
 
 impl Workspace {
@@ -225,6 +228,8 @@ impl Workspace {
             smoke,
             exporting: None,
             close_started: None,
+            load_mode: false,
+            load_panel: load::LoadPanelState::default(),
         })
     }
 
@@ -292,6 +297,10 @@ impl Workspace {
         let Some(saved) = self.selected().cloned() else {
             return;
         };
+        if self.load_panel.coordinator.uses_profile(saved.id) {
+            self.notice = "This profile is currently used by an active load test.".into();
+            return;
+        }
         if self.sessions.is_running(saved.id) {
             self.pending_ops.remove(&saved.id);
             self.sessions.stop(saved.id);
@@ -755,7 +764,7 @@ impl Workspace {
     }
 
     fn keyboard(&mut self, ctx: &egui::Context) {
-        if self.dialog.is_some() {
+        if self.dialog.is_some() || self.load_mode {
             return;
         }
         let command = |key| ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, key));
@@ -840,6 +849,9 @@ impl Workspace {
     }
 
     fn close(&mut self, ctx: &egui::Context) {
+        if ctx.input(|input| input.viewport().close_requested()) {
+            self.load_panel.coordinator.shutdown();
+        }
         if self.sessions.count() == 0 {
             return;
         }
@@ -892,11 +904,13 @@ impl Workspace {
         self.layout.left_width = left_resp.response.rect.width();
 
         let selected = self.selected().cloned();
-        if let Some(saved) = selected.as_ref() {
+        if !self.load_mode
+            && let Some(saved) = selected.as_ref()
+        {
             self.draw_inspector_panel(ui, panel_frame, saved.profile.version);
         }
 
-        // Column 2: Active session workspace (single session focus)
+        // Column 2: Active session workspace OR Load & Benchmark Studio
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
@@ -904,7 +918,10 @@ impl Workspace {
                     .inner_margin(egui::Margin::symmetric(12, 10)),
             )
             .show(ui, |ui| {
-                if let Some(saved) = selected {
+                if self.load_mode {
+                    self.load_panel
+                        .show(ui, &self.store, &self.sessions, &self.profiles, &p);
+                } else if let Some(saved) = selected {
                     self.session_bar(ui, &saved);
                     self.timeline(ui, &saved);
                 } else {
@@ -916,6 +933,7 @@ impl Workspace {
         self.show_dialog(&ctx);
         self.smoke_frame(&ctx);
         let animating = self.sessions.count() > 0
+            || self.load_panel.coordinator.is_running()
             || self.motion.is_active()
             || self.inspector.dragging
             || self.profiles.is_empty();

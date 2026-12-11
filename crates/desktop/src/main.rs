@@ -25,8 +25,12 @@ Modes:
   (default)             Native CPU-rendered desktop GUI (zero OpenGL/Mesa)
   --web                 Embedded Web UI server (local or external access)
   --tui                 Native Terminal UI (works over SSH, zero GUI libs)
+  --load-config PATH    Headless load/benchmark runner from a LoadConfig JSON file
   --smoke               Verify rendered desktop frame and exit
   --smoke-resize        Verify desktop resize/maximize lifecycle and exit
+
+Load options (with --load-config):
+  --load-report-out PATH  Write standalone report (.html, .json, or .csv)
 
 Web options (with --web):
   --listen IP:PORT      Bind address (default: 127.0.0.1:8080; use 0.0.0.0:8080 for LAN)
@@ -55,6 +59,7 @@ enum AppMode {
     Gui,
     Web,
     Tui,
+    Load,
 }
 
 #[derive(Debug)]
@@ -67,6 +72,8 @@ struct CliArgs {
     no_auth: bool,
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
+    load_config: Option<PathBuf>,
+    load_report_out: Option<PathBuf>,
     show_help: bool,
 }
 
@@ -87,6 +94,8 @@ fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<CliArgs> 
         no_auth: false,
         tls_cert: None,
         tls_key: None,
+        load_config: None,
+        load_report_out: None,
         show_help: false,
     };
 
@@ -164,6 +173,11 @@ fn apply_flag(
         cli.tls_cert = Some(PathBuf::from(next_arg(iter, "--tls-cert")?));
     } else if arg == "--tls-key" {
         cli.tls_key = Some(PathBuf::from(next_arg(iter, "--tls-key")?));
+    } else if arg == "--load-config" {
+        cli.load_config = Some(PathBuf::from(next_arg(iter, "--load-config")?));
+        set_mode(cli, requested_mode, AppMode::Load)?;
+    } else if arg == "--load-report-out" {
+        cli.load_report_out = Some(PathBuf::from(next_arg(iter, "--load-report-out")?));
     } else if arg == "--smoke" {
         cli.smoke = SmokeMode::Frame;
     } else if arg == "--smoke-resize" {
@@ -293,7 +307,73 @@ fn run() -> Result<()> {
         AppMode::Gui => run_gui(&database, cli.smoke),
         AppMode::Web => run_web(&database, cli),
         AppMode::Tui => run_tui(&database),
+        AppMode::Load => run_headless_load(&database, &cli),
     }
+}
+
+fn run_headless_load(database: &Path, cli: &CliArgs) -> Result<()> {
+    let cfg_path = cli
+        .load_config
+        .as_ref()
+        .ok_or_else(|| invalid("--load-config PATH is required."))?;
+    let raw = std::fs::read_to_string(cfg_path)?;
+    let config: fixtester_desktop::load::LoadConfig = serde_json::from_str(&raw)
+        .map_err(|err| invalid(format!("Invalid load config JSON: {err}")))?;
+    let engine = fixtester_desktop::engine::Engine::open(database)?;
+    engine.start_load_test(config)?;
+    let report = loop {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let st = engine.load_status();
+        if !st.running {
+            if let Some(err) = st.last_error {
+                engine.shutdown();
+                return Err(invalid(err));
+            }
+            if let Some(rep) = st.latest_report {
+                break rep;
+            }
+            engine.shutdown();
+            return Err(invalid("Load test ended without producing a report."));
+        }
+    };
+    println!(
+        "FIXTester Load Benchmark: {} [{}]",
+        report.name, report.status
+    );
+    println!(
+        "  Sustained: {:.0} ord/s | Peak 1s: {} ord/s | Sent: {} | Acked: {} | Full Fills: {} | Rejected: {}",
+        report.sustained_orders_per_sec,
+        report.peak_orders_per_sec,
+        report.funnel.orders_sent,
+        report.funnel.acked,
+        report.funnel.full_fills,
+        report.funnel.rejected,
+    );
+    println!(
+        "  Ack Latency (Service):   p50={} | p95={} | p99={} | p99.9={} | max={}",
+        fixtester_desktop::load::fmt_us(report.ack_service.p50_us),
+        fixtester_desktop::load::fmt_us(report.ack_service.p95_us),
+        fixtester_desktop::load::fmt_us(report.ack_service.p99_us),
+        fixtester_desktop::load::fmt_us(report.ack_service.p99_9_us),
+        fixtester_desktop::load::fmt_us(report.ack_service.max_us),
+    );
+    for w in &report.warnings {
+        println!("  [WARN {:?}] {}: {}", w.severity, w.title, w.detail);
+    }
+    if let Some(out_path) = &cli.load_report_out {
+        let ext = out_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("html");
+        let (_, _, bytes) = engine.export_load_report(&report.id, ext)?;
+        std::fs::write(out_path, bytes)?;
+        println!("  Report written to {}", out_path.display());
+    }
+    engine.shutdown();
+    if !report.sla_passed || report.status == "Failed" {
+        return Err(invalid(format!("Benchmark status: {}", report.status)));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "gui")]

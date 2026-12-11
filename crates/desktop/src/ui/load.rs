@@ -1,0 +1,1329 @@
+use std::path::PathBuf;
+
+use egui::{self, Color32, Pos2, Rect, RichText, Stroke, Vec2};
+use fix_session::Role;
+use fixtester_desktop::load::{
+    BatchingConfig, BenchmarkReport, BrokerCancelPolicy, BrokerReplacePolicy, CaptureMode,
+    FastBrokerConfig, InjectionMode, LifecycleTrigger, LoadConfig, LoadCoordinator, LoadPreset,
+    LoadStatus, OrderMixConfig, PartialSplit, ScheduleKind, SideMix, WarningSeverity, fmt_us,
+    report as load_report,
+};
+use fixtester_desktop::store::{SavedProfile, Store};
+use fixtester_desktop::transport::Sessions;
+
+use super::theme::{self, Palette};
+
+pub(super) struct LoadPanelState {
+    pub(super) coordinator: LoadCoordinator,
+    pub(super) config: LoadConfig,
+    pub(super) presets: Vec<LoadPreset>,
+    pub(super) selected_preset: usize,
+    pub(super) reports: Vec<BenchmarkReport>,
+    pub(super) selected_report_id: Option<String>,
+    pub(super) baseline_report_id: Option<String>,
+    pub(super) notice: String,
+    pub(super) notice_error: bool,
+    pub(super) was_running: bool,
+    pub(super) initialized: bool,
+    pub(super) sla_p99_text: String,
+    pub(super) sla_rate_text: String,
+    pub(super) sla_rej_text: String,
+    pub(super) sla_unacked_text: String,
+}
+
+impl Default for LoadPanelState {
+    fn default() -> Self {
+        let config = LoadConfig::default();
+        Self {
+            coordinator: LoadCoordinator::default(),
+            sla_p99_text: config
+                .sla
+                .max_p99_ack_us
+                .map_or_else(String::new, |v| v.to_string()),
+            sla_rate_text: config
+                .sla
+                .min_sustained_rate_pct
+                .map_or_else(String::new, |v| format!("{v:.0}")),
+            sla_rej_text: config
+                .sla
+                .max_reject_pct
+                .map_or_else(String::new, |v| format!("{v:.1}")),
+            sla_unacked_text: config
+                .sla
+                .max_unacked
+                .map_or_else(String::new, |v| v.to_string()),
+            config,
+            presets: Vec::new(),
+            selected_preset: 0,
+            reports: Vec::new(),
+            selected_report_id: None,
+            baseline_report_id: None,
+            notice: String::new(),
+            notice_error: false,
+            was_running: false,
+            initialized: false,
+        }
+    }
+}
+
+impl LoadPanelState {
+    pub(super) fn refresh_lists(&mut self, store: &Store, profiles: &[SavedProfile]) {
+        self.presets = load_report::list_presets(store).unwrap_or_default();
+        self.reports = load_report::list_reports(store).unwrap_or_default();
+        if self.selected_report_id.is_none()
+            || !self
+                .reports
+                .iter()
+                .any(|r| Some(&r.id) == self.selected_report_id.as_ref())
+        {
+            self.selected_report_id = self.reports.first().map(|r| r.id.clone());
+        }
+        if !self.initialized {
+            if let Some(p) = profiles.iter().find(|p| p.profile.role == Role::Initiator) {
+                self.config.initiator_profile_ids.push(p.id);
+            }
+            if let Some(p) = profiles.iter().find(|p| p.profile.role == Role::Acceptor) {
+                self.config.acceptor_profile_ids.push(p.id);
+            }
+            self.initialized = true;
+        }
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        store: &Store,
+        sessions: &Sessions,
+        profiles: &[SavedProfile],
+        p: &Palette,
+    ) {
+        if !self.initialized {
+            self.refresh_lists(store, profiles);
+        }
+        let status = self.coordinator.status();
+        if self.was_running && !status.running {
+            self.refresh_lists(store, profiles);
+            if let Some(rep) = &status.latest_report {
+                self.selected_report_id = Some(rep.id.clone());
+            }
+        }
+        self.was_running = status.running;
+
+        ui.horizontal(|ui| {
+            ui.heading(
+                RichText::new("⚡ Load & Benchmark Studio")
+                    .size(18.0)
+                    .strong()
+                    .color(p.accent),
+            );
+            ui.add_space(10.0);
+            let (fg, fill) = if status.running {
+                (p.buy, p.buy_fill)
+            } else {
+                (p.muted, p.surface_recessed)
+            };
+            theme::pill_badge(ui, &status.phase, fg, fill, fg);
+            if !self.notice.is_empty() {
+                ui.add_space(8.0);
+                let col = if self.notice_error {
+                    p.sell_bright
+                } else {
+                    p.buy
+                };
+                ui.label(RichText::new(&self.notice).color(col));
+            }
+        });
+        ui.add_space(6.0);
+
+        let avail = ui.available_size();
+        let left_w = (avail.x * 0.36).clamp(320.0, 440.0);
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, avail.y - 4.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    self.draw_setup_column(ui, store, sessions, profiles, &status, p);
+                },
+            );
+            ui.separator();
+            ui.allocate_ui_with_layout(
+                Vec2::new((avail.x - left_w - 16.0).max(280.0), avail.y - 4.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    self.draw_report_column(ui, store, &status, p);
+                },
+            );
+        });
+    }
+
+    fn draw_setup_column(
+        &mut self,
+        ui: &mut egui::Ui,
+        store: &Store,
+        sessions: &Sessions,
+        profiles: &[SavedProfile],
+        status: &LoadStatus,
+        p: &Palette,
+    ) {
+        self.draw_action_header(ui, store, sessions, status, p);
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical()
+            .id_salt("load_setup_scroll")
+            .show(ui, |ui| {
+                self.draw_topology_section(ui, sessions, profiles, p);
+                self.draw_schedule_section(ui, p);
+                self.draw_batching_section(ui, p);
+                self.draw_order_mix_section(ui, p);
+                self.draw_broker_section(ui, p);
+                self.draw_sla_section(ui, p);
+            });
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn draw_action_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        store: &Store,
+        sessions: &Sessions,
+        status: &LoadStatus,
+        p: &Palette,
+    ) {
+        ui.horizontal(|ui| {
+            let cur_name = self
+                .presets
+                .get(self.selected_preset)
+                .map_or("Preset", |pr| pr.name.as_str());
+            egui::ComboBox::from_id_salt("lt_preset_cb")
+                .selected_text(cur_name)
+                .width(170.0)
+                .show_ui(ui, |ui| {
+                    for (idx, preset) in self.presets.iter().enumerate() {
+                        ui.selectable_value(&mut self.selected_preset, idx, &preset.name);
+                    }
+                });
+            if ui.button("Load").clicked()
+                && let Some(pr) = self.presets.get(self.selected_preset).cloned()
+            {
+                let inits = self.config.initiator_profile_ids.clone();
+                let accs = self.config.acceptor_profile_ids.clone();
+                self.config = pr.config;
+                self.config.initiator_profile_ids = inits;
+                self.config.acceptor_profile_ids = accs;
+                self.sync_sla_texts();
+                self.set_ok(format!("Loaded preset '{}'.", pr.name));
+            }
+            if ui.button("Save").clicked() {
+                self.apply_sla_texts();
+                let preset = LoadPreset {
+                    name: self.config.name.clone(),
+                    config: self.config.clone(),
+                };
+                match load_report::save_preset(store, &preset) {
+                    Ok(()) => {
+                        self.presets = load_report::list_presets(store).unwrap_or_default();
+                        self.set_ok(format!("Saved preset '{}'.", preset.name));
+                    }
+                    Err(err) => self.set_err(err.to_string()),
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if status.running {
+                if ui
+                    .add(theme::tinted_button(
+                        RichText::new("⏸ Stop (Drain)").strong().color(p.warn),
+                        p.warn_fill,
+                        p.warn,
+                    ))
+                    .clicked()
+                {
+                    self.coordinator.stop(false);
+                    self.set_ok("Draining in-flight orders…".into());
+                }
+                if ui
+                    .add(theme::tinted_button(
+                        RichText::new("⏹ Abort").strong().color(p.sell_bright),
+                        p.sell_fill,
+                        p.sell,
+                    ))
+                    .clicked()
+                {
+                    self.coordinator.stop(true);
+                    self.set_ok("Load test aborted.".into());
+                }
+            } else if ui
+                .add_sized(
+                    [ui.available_width(), 30.0],
+                    theme::tinted_button(
+                        RichText::new("▶  Start Load Test").strong().color(p.buy),
+                        p.buy_fill,
+                        p.buy,
+                    ),
+                )
+                .clicked()
+            {
+                self.start_clicked(store, sessions);
+            }
+        });
+    }
+
+    fn start_clicked(&mut self, store: &Store, sessions: &Sessions) {
+        self.apply_sla_texts();
+        for &id in self
+            .config
+            .initiator_profile_ids
+            .iter()
+            .chain(self.config.acceptor_profile_ids.iter())
+        {
+            if sessions.is_running(id) {
+                self.set_err(format!(
+                    "Profile {id} is running interactively. Stop it before starting a load test."
+                ));
+                return;
+            }
+        }
+        match self.coordinator.start(store, self.config.clone()) {
+            Ok(()) => {
+                self.was_running = true;
+                self.set_ok("Load benchmark started.".into());
+            }
+            Err(err) => self.set_err(err.to_string()),
+        }
+    }
+
+    fn draw_topology_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        sessions: &Sessions,
+        profiles: &[SavedProfile],
+        p: &Palette,
+    ) {
+        section_frame(ui, p, "1. Topology & Sessions", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Run name:");
+                ui.text_edit_singleline(&mut self.config.name);
+            });
+            ui.label(
+                RichText::new("Initiators (Order Generators):")
+                    .small()
+                    .color(p.muted),
+            );
+            for prof in profiles
+                .iter()
+                .filter(|x| x.profile.role == Role::Initiator)
+            {
+                let mut checked = self.config.initiator_profile_ids.contains(&prof.id);
+                let label = if sessions.is_running(prof.id) {
+                    format!("{} ({}) [Running]", prof.profile.name, prof.profile.address)
+                } else {
+                    format!("{} ({})", prof.profile.name, prof.profile.address)
+                };
+                if ui.checkbox(&mut checked, label).changed() {
+                    toggle_id(&mut self.config.initiator_profile_ids, prof.id, checked);
+                }
+            }
+            ui.label(
+                RichText::new("Fast-Broker Acceptors (Optional):")
+                    .small()
+                    .color(p.muted),
+            );
+            for prof in profiles.iter().filter(|x| x.profile.role == Role::Acceptor) {
+                let mut checked = self.config.acceptor_profile_ids.contains(&prof.id);
+                let label = if sessions.is_running(prof.id) {
+                    format!("{} ({}) [Running]", prof.profile.name, prof.profile.address)
+                } else {
+                    format!("{} ({})", prof.profile.name, prof.profile.address)
+                };
+                if ui.checkbox(&mut checked, label).changed() {
+                    toggle_id(&mut self.config.acceptor_profile_ids, prof.id, checked);
+                }
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn draw_schedule_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        section_frame(ui, p, "2. Schedule & Pacing", |ui| {
+            let mode_idx = match self.config.schedule {
+                ScheduleKind::CountInDuration { .. } => 0,
+                ScheduleKind::TargetRate { .. } => 1,
+                ScheduleKind::StepLadder { .. } => 2,
+                ScheduleKind::MaxBurst { .. } => 3,
+            };
+            let modes = [
+                "X Orders in Y Sec",
+                "Target Rate (ord/s)",
+                "Capacity Step Ladder",
+                "Max Burst",
+            ];
+            let mut next_idx = mode_idx;
+            egui::ComboBox::from_id_salt("lt_sched_cb")
+                .selected_text(modes[mode_idx])
+                .show_ui(ui, |ui| {
+                    for (idx, lbl) in modes.iter().enumerate() {
+                        ui.selectable_value(&mut next_idx, idx, *lbl);
+                    }
+                });
+            if next_idx != mode_idx {
+                self.config.schedule = match next_idx {
+                    1 => ScheduleKind::TargetRate {
+                        rate_per_sec: 1_000,
+                        duration_secs: 10.0,
+                    },
+                    2 => ScheduleKind::StepLadder {
+                        start_rate: 500,
+                        end_rate: 5_000,
+                        step_rate: 500,
+                        step_secs: 5.0,
+                    },
+                    3 => ScheduleKind::MaxBurst { count: 10_000 },
+                    _ => ScheduleKind::CountInDuration {
+                        count: 5_000,
+                        duration_secs: 5.0,
+                    },
+                };
+            }
+            match &mut self.config.schedule {
+                ScheduleKind::CountInDuration {
+                    count,
+                    duration_secs,
+                } => {
+                    ui.horizontal(|ui| {
+                        ui.label("Orders:");
+                        ui.add(egui::DragValue::new(count).range(1..=10_000_000));
+                        ui.label("in sec:");
+                        ui.add(
+                            egui::DragValue::new(duration_secs)
+                                .speed(0.5)
+                                .range(0.1..=3600.0),
+                        );
+                    });
+                }
+                ScheduleKind::TargetRate {
+                    rate_per_sec,
+                    duration_secs,
+                } => {
+                    ui.horizontal(|ui| {
+                        ui.label("Rate/s:");
+                        ui.add(egui::DragValue::new(rate_per_sec).range(1..=1_000_000));
+                        ui.label("for sec:");
+                        ui.add(
+                            egui::DragValue::new(duration_secs)
+                                .speed(0.5)
+                                .range(0.1..=3600.0),
+                        );
+                    });
+                }
+                ScheduleKind::StepLadder {
+                    start_rate,
+                    end_rate,
+                    step_rate,
+                    step_secs,
+                } => {
+                    ui.horizontal(|ui| {
+                        ui.label("Start:");
+                        ui.add(egui::DragValue::new(start_rate).range(1..=1_000_000));
+                        ui.label("End:");
+                        ui.add(egui::DragValue::new(end_rate).range(1..=1_000_000));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Step:");
+                        ui.add(egui::DragValue::new(step_rate).range(1..=500_000));
+                        ui.label("Sec/step:");
+                        ui.add(
+                            egui::DragValue::new(step_secs)
+                                .speed(0.5)
+                                .range(0.5..=600.0),
+                        );
+                    });
+                }
+                ScheduleKind::MaxBurst { count } => {
+                    ui.horizontal(|ui| {
+                        ui.label("Burst orders:");
+                        ui.add(egui::DragValue::new(count).range(1..=10_000_000));
+                    });
+                }
+            }
+            let mut is_closed = matches!(self.config.injection, InjectionMode::ClosedLoop { .. });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut is_closed, "Closed-Loop (Max In-Flight)");
+                if is_closed {
+                    let cur = match self.config.injection {
+                        InjectionMode::ClosedLoop { max_inflight } => max_inflight,
+                        InjectionMode::OpenLoop => 512,
+                    };
+                    let mut val = cur;
+                    ui.add(egui::DragValue::new(&mut val).range(1..=100_000));
+                    self.config.injection = InjectionMode::ClosedLoop { max_inflight: val };
+                } else {
+                    self.config.injection = InjectionMode::OpenLoop;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Warmup(s):");
+                ui.add(
+                    egui::DragValue::new(&mut self.config.warmup_secs)
+                        .speed(0.5)
+                        .range(0.0..=300.0),
+                );
+                ui.label("Drain(s):");
+                ui.add(
+                    egui::DragValue::new(&mut self.config.drain_timeout_secs)
+                        .speed(0.5)
+                        .range(0.0..=120.0),
+                );
+            });
+        });
+    }
+
+    fn draw_batching_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        section_frame(ui, p, "3. Batching & Transport", |ui| {
+            let b: &mut BatchingConfig = &mut self.config.batching;
+            ui.horizontal(|ui| {
+                ui.label("Batch size:");
+                ui.add(egui::DragValue::new(&mut b.batch_size).range(1..=4096));
+                ui.label("Flush µs:");
+                ui.add(egui::DragValue::new(&mut b.flush_interval_us).range(0..=100_000));
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut b.tcp_nodelay, "TCP_NODELAY");
+                let mut sampled = matches!(b.capture_mode, CaptureMode::Sampled { .. });
+                if ui.checkbox(&mut sampled, "Sampled (1/100)").changed() {
+                    b.capture_mode = if sampled {
+                        CaptureMode::Sampled { every_n: 100 }
+                    } else {
+                        CaptureMode::Turbo
+                    };
+                }
+            });
+        });
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn draw_order_mix_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        section_frame(ui, p, "4. Initiator Order Mix & Lifecycle", |ui| {
+            let o: &mut OrderMixConfig = &mut self.config.orders;
+            ui.horizontal(|ui| {
+                ui.label("Symbols:");
+                ui.text_edit_singleline(&mut o.symbols);
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut o.random_symbols, "Random");
+                egui::ComboBox::from_id_salt("lt_side_cb")
+                    .selected_text(format!("{:?}", o.side))
+                    .width(80.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut o.side, SideMix::Mixed, "Mixed");
+                        ui.selectable_value(&mut o.side, SideMix::Buy, "Buy");
+                        ui.selectable_value(&mut o.side, SideMix::Sell, "Sell");
+                    });
+                ui.label("Acct:");
+                ui.add(egui::TextEdit::singleline(&mut o.customer).desired_width(80.0));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Qty:");
+                ui.add(egui::DragValue::new(&mut o.qty_min).range(1..=1_000_000));
+                ui.label("..");
+                ui.add(egui::DragValue::new(&mut o.qty_max).range(1..=1_000_000));
+                ui.label("Px:");
+                ui.add(
+                    egui::DragValue::new(&mut o.price_min)
+                        .speed(1.0)
+                        .range(0.01..=100_000.0),
+                );
+                ui.label("..");
+                ui.add(
+                    egui::DragValue::new(&mut o.price_max)
+                        .speed(1.0)
+                        .range(0.01..=100_000.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label("Replace %:");
+                ui.add(egui::DragValue::new(&mut o.replace_pct).range(0..=100));
+                ui.label("Qty Δ:");
+                ui.add(egui::DragValue::new(&mut o.replace_qty_delta).range(-10_000..=10_000));
+                ui.label("Bps:");
+                ui.add(egui::DragValue::new(&mut o.replace_price_bps).range(-500..=500));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Cancel %:");
+                ui.add(egui::DragValue::new(&mut o.cancel_pct).range(0..=100));
+                let trig_lbl = match o.cancel_trigger {
+                    LifecycleTrigger::OnAck => "OnAck",
+                    LifecycleTrigger::AfterFirstPartial => "After1stPartial",
+                    LifecycleTrigger::AfterDelayMs { .. } => "DelayMs",
+                };
+                egui::ComboBox::from_id_salt("lt_cxl_trig_cb")
+                    .selected_text(trig_lbl)
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut o.cancel_trigger,
+                            LifecycleTrigger::OnAck,
+                            "OnAck",
+                        );
+                        ui.selectable_value(
+                            &mut o.cancel_trigger,
+                            LifecycleTrigger::AfterFirstPartial,
+                            "After 1st Partial",
+                        );
+                        ui.selectable_value(
+                            &mut o.cancel_trigger,
+                            LifecycleTrigger::AfterDelayMs { delay_ms: 10 },
+                            "After 10ms",
+                        );
+                    });
+            });
+            egui::CollapsingHeader::new("Additional FIX Tags (Optional)")
+                .id_salt("lt_extra_tags_hdr")
+                .default_open(!o.additional_tags.is_empty())
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Format: Tag=Value;Tag2=Value2 (e.g. 58=LOAD;100=XNAS)")
+                            .small()
+                            .color(p.muted),
+                    );
+                    ui.add(
+                        egui::TextEdit::multiline(&mut o.additional_tags)
+                            .desired_rows(2)
+                            .code_editor(),
+                    );
+                });
+        });
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn draw_broker_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        section_frame(ui, p, "5. Fast-Broker Simulator (Acceptor)", |ui| {
+            let b: &mut FastBrokerConfig = &mut self.config.broker;
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut b.auto_ack, "Auto-Ack");
+                ui.checkbox(&mut b.full_fill_remainder, "Full Fill Remainder");
+            });
+            ui.horizontal(|ui| {
+                ui.label("Partials:");
+                ui.add(egui::DragValue::new(&mut b.partial_fills).range(0..=20));
+                let split_lbl = match b.partial_split {
+                    PartialSplit::Equal => "Equal",
+                    PartialSplit::FixedChunk { .. } => "FixedChunk",
+                    PartialSplit::Percent { .. } => "Percent",
+                };
+                egui::ComboBox::from_id_salt("lt_split_cb")
+                    .selected_text(split_lbl)
+                    .width(95.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut b.partial_split, PartialSplit::Equal, "Equal");
+                        ui.selectable_value(
+                            &mut b.partial_split,
+                            PartialSplit::FixedChunk { qty: 50 },
+                            "Fixed 50",
+                        );
+                        ui.selectable_value(
+                            &mut b.partial_split,
+                            PartialSplit::Percent { pct: 25 },
+                            "25% each",
+                        );
+                    });
+            });
+            ui.horizontal(|ui| {
+                ui.label("Delay µs:");
+                ui.add(egui::DragValue::new(&mut b.venue_delay_min_us).range(0..=5_000_000));
+                ui.label("..");
+                ui.add(egui::DragValue::new(&mut b.venue_delay_max_us).range(0..=5_000_000));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Rep:");
+                egui::ComboBox::from_id_salt("lt_brk_rep")
+                    .selected_text(format!("{:?}", b.replace_policy))
+                    .width(70.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut b.replace_policy, BrokerReplacePolicy::Ack, "Ack");
+                        ui.selectable_value(
+                            &mut b.replace_policy,
+                            BrokerReplacePolicy::Reject,
+                            "Reject",
+                        );
+                    });
+                ui.label("Cxl:");
+                egui::ComboBox::from_id_salt("lt_brk_cxl")
+                    .selected_text(format!("{:?}", b.cancel_policy))
+                    .width(105.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut b.cancel_policy, BrokerCancelPolicy::Ack, "Ack");
+                        ui.selectable_value(
+                            &mut b.cancel_policy,
+                            BrokerCancelPolicy::FillBeforeCancel,
+                            "FillBeforeCancel",
+                        );
+                        ui.selectable_value(
+                            &mut b.cancel_policy,
+                            BrokerCancelPolicy::Reject,
+                            "Reject",
+                        );
+                    });
+            });
+            ui.horizontal(|ui| {
+                ui.label("Reject %:");
+                ui.add(egui::DragValue::new(&mut b.reject_pct).range(0..=100));
+                ui.add(egui::TextEdit::singleline(&mut b.reject_text).desired_width(130.0));
+            });
+        });
+    }
+
+    fn draw_sla_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        egui::CollapsingHeader::new(RichText::new("6. Optional SLA Thresholds").color(p.accent))
+            .id_salt("lt_sla_hdr")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Max p99 µs:");
+                    ui.add(egui::TextEdit::singleline(&mut self.sla_p99_text).desired_width(70.0));
+                    ui.label("Min Rate %:");
+                    ui.add(egui::TextEdit::singleline(&mut self.sla_rate_text).desired_width(50.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Max Rej %:");
+                    ui.add(egui::TextEdit::singleline(&mut self.sla_rej_text).desired_width(55.0));
+                    ui.label("Max Unacked:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.sla_unacked_text).desired_width(55.0),
+                    );
+                });
+            });
+    }
+
+    fn draw_report_column(
+        &mut self,
+        ui: &mut egui::Ui,
+        store: &Store,
+        status: &LoadStatus,
+        p: &Palette,
+    ) {
+        draw_live_bar(ui, status, p);
+        ui.add_space(6.0);
+        self.draw_report_toolbar(ui, store, p);
+        ui.add_space(6.0);
+        let selected = self
+            .reports
+            .iter()
+            .find(|r| Some(&r.id) == self.selected_report_id.as_ref())
+            .cloned();
+        let baseline = self
+            .reports
+            .iter()
+            .find(|r| Some(&r.id) == self.baseline_report_id.as_ref())
+            .cloned();
+        egui::ScrollArea::vertical()
+            .id_salt("load_report_scroll")
+            .show(ui, |ui| {
+                if let Some(report) = selected.as_ref() {
+                    draw_report_body(ui, report, baseline.as_ref(), p);
+                } else {
+                    ui.label(
+                        RichText::new("Run a load test to inspect HdrHistogram quantiles, warnings, and charts.")
+                            .color(p.muted),
+                    );
+                }
+            });
+    }
+
+    fn draw_report_toolbar(&mut self, ui: &mut egui::Ui, store: &Store, p: &Palette) {
+        ui.horizontal_wrapped(|ui| {
+            let sel_label = self
+                .reports
+                .iter()
+                .find(|r| Some(&r.id) == self.selected_report_id.as_ref())
+                .map_or_else(
+                    || "No saved reports".into(),
+                    |r| format!("{} ({})", r.name, r.status),
+                );
+            egui::ComboBox::from_id_salt("lt_rep_sel_cb")
+                .selected_text(sel_label)
+                .width(220.0)
+                .show_ui(ui, |ui| {
+                    for r in &self.reports {
+                        let lbl = format!(
+                            "{} · {:.0}/s ({})",
+                            r.name, r.sustained_orders_per_sec, r.status
+                        );
+                        ui.selectable_value(&mut self.selected_report_id, Some(r.id.clone()), lbl);
+                    }
+                });
+            ui.label(RichText::new("vs Base:").small().color(p.muted));
+            let base_lbl = self
+                .reports
+                .iter()
+                .find(|r| Some(&r.id) == self.baseline_report_id.as_ref())
+                .map_or_else(|| "None".into(), |r| r.name.clone());
+            egui::ComboBox::from_id_salt("lt_base_sel_cb")
+                .selected_text(base_lbl)
+                .width(140.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.baseline_report_id, None, "None");
+                    for r in &self.reports {
+                        if Some(&r.id) != self.selected_report_id.as_ref() {
+                            ui.selectable_value(
+                                &mut self.baseline_report_id,
+                                Some(r.id.clone()),
+                                &r.name,
+                            );
+                        }
+                    }
+                });
+            if let Some(rep) = self
+                .reports
+                .iter()
+                .find(|r| Some(&r.id) == self.selected_report_id.as_ref())
+                .cloned()
+            {
+                if ui.button("Export HTML").clicked() {
+                    self.export_to_disk(&rep, "html");
+                }
+                if ui.button("JSON").clicked() {
+                    self.export_to_disk(&rep, "json");
+                }
+                if ui.button("CSV").clicked() {
+                    self.export_to_disk(&rep, "csv");
+                }
+                if ui.button("Delete").clicked() {
+                    let _ = load_report::delete_report(store, &rep.id);
+                    self.reports = load_report::list_reports(store).unwrap_or_default();
+                    self.selected_report_id = self.reports.first().map(|r| r.id.clone());
+                }
+            }
+        });
+    }
+
+    fn export_to_disk(&mut self, report: &BenchmarkReport, fmt: &str) {
+        let filename = format!("fixtester-load-{}.{fmt}", report.id);
+        let path: PathBuf = std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(&filename);
+        let bytes = match fmt {
+            "json" => serde_json::to_vec_pretty(report).ok(),
+            "csv" => Some(load_report::render_csv_report(report).into_bytes()),
+            _ => Some(load_report::render_html_report(report).into_bytes()),
+        };
+        match bytes.and_then(|b| std::fs::write(&path, b).ok()) {
+            Some(()) => self.set_ok(format!("Saved {}", path.display())),
+            None => self.set_err(format!("Failed to write {}", path.display())),
+        }
+    }
+
+    fn apply_sla_texts(&mut self) {
+        self.config.sla.max_p99_ack_us = self.sla_p99_text.trim().parse().ok();
+        self.config.sla.min_sustained_rate_pct = self.sla_rate_text.trim().parse().ok();
+        self.config.sla.max_reject_pct = self.sla_rej_text.trim().parse().ok();
+        self.config.sla.max_unacked = self.sla_unacked_text.trim().parse().ok();
+    }
+
+    fn sync_sla_texts(&mut self) {
+        self.sla_p99_text = self
+            .config
+            .sla
+            .max_p99_ack_us
+            .map_or_else(String::new, |v| v.to_string());
+        self.sla_rate_text = self
+            .config
+            .sla
+            .min_sustained_rate_pct
+            .map_or_else(String::new, |v| format!("{v:.0}"));
+        self.sla_rej_text = self
+            .config
+            .sla
+            .max_reject_pct
+            .map_or_else(String::new, |v| format!("{v:.1}"));
+        self.sla_unacked_text = self
+            .config
+            .sla
+            .max_unacked
+            .map_or_else(String::new, |v| v.to_string());
+    }
+
+    fn set_ok(&mut self, msg: String) {
+        self.notice = msg;
+        self.notice_error = false;
+    }
+
+    fn set_err(&mut self, msg: String) {
+        self.notice = msg;
+        self.notice_error = true;
+    }
+}
+
+fn toggle_id(list: &mut Vec<i64>, id: i64, checked: bool) {
+    if checked {
+        if !list.contains(&id) {
+            list.push(id);
+        }
+    } else {
+        list.retain(|&x| x != id);
+    }
+}
+
+fn section_frame(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    title: &str,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    egui::Frame::NONE
+        .fill(p.surface_recessed)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(title).strong().small().color(p.accent));
+            ui.add_space(4.0);
+            add_contents(ui);
+        });
+    ui.add_space(6.0);
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn draw_live_bar(ui: &mut egui::Ui, status: &LoadStatus, p: &Palette) {
+    egui::Frame::NONE
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{}  ·  {:.0} ord/s  ·  {:.1}s",
+                        status.phase, status.current_rate, status.elapsed_secs
+                    ))
+                    .monospace()
+                    .strong()
+                    .color(p.accent),
+                );
+            });
+            let frac = if status.planned_orders > 0 {
+                (status.orders_sent as f32 / status.planned_orders as f32).clamp(0.0, 1.0)
+            } else if status.running {
+                0.5
+            } else {
+                0.0
+            };
+            ui.add(egui::ProgressBar::new(frac).desired_height(8.0));
+            if let Some(err) = &status.last_error {
+                ui.label(RichText::new(format!("Error: {err}")).color(p.sell_bright));
+            } else {
+                ui.label(
+                    RichText::new(format!(
+                        "Sent {}/{} · Ack {} · Part {} · Full {} · Rep {} · Cxl {} · Rej {} · InFlight {} · Live p50/p99/p99.9 {}/{}/{}",
+                        status.orders_sent,
+                        status.planned_orders,
+                        status.acked,
+                        status.partial_fills,
+                        status.full_fills,
+                        status.replaces_sent,
+                        status.cancels_sent,
+                        status.rejected,
+                        status.inflight,
+                        fmt_us(status.latest_p50_us),
+                        fmt_us(status.latest_p99_us),
+                        fmt_us(status.latest_p99_9_us),
+                    ))
+                    .monospace()
+                    .small()
+                    .color(p.muted),
+                );
+            }
+        });
+}
+
+#[allow(clippy::too_many_lines)]
+fn draw_report_body(
+    ui: &mut egui::Ui,
+    report: &BenchmarkReport,
+    baseline: Option<&BenchmarkReport>,
+    p: &Palette,
+) {
+    // 1. Warnings
+    if report.warnings.is_empty() {
+        ui.label(
+            RichText::new("✓ No anomalies detected — zero pacing slips, zero backpressure stalls, zero unacked orphans.")
+                .color(p.buy),
+        );
+    } else {
+        for w in &report.warnings {
+            let (col, fill) = match w.severity {
+                WarningSeverity::Critical => (p.sell_bright, p.sell_fill),
+                WarningSeverity::Warning => (p.warn, p.warn_fill),
+                WarningSeverity::Info => (p.rx, p.rx_fill),
+            };
+            egui::Frame::NONE
+                .fill(fill)
+                .stroke(Stroke::new(1.0, col))
+                .corner_radius(egui::CornerRadius::same(5))
+                .inner_margin(egui::Margin::same(6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(&w.title).strong().color(col));
+                    ui.label(RichText::new(&w.detail).small().color(p.text));
+                });
+            ui.add_space(4.0);
+        }
+    }
+
+    // 2. KPI summary strip
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        kpi_box(
+            ui,
+            p,
+            "Sustained",
+            &format!("{:.0}/s", report.sustained_orders_per_sec),
+            baseline
+                .map(|b| pct_delta(report.sustained_orders_per_sec, b.sustained_orders_per_sec)),
+        );
+        kpi_box(
+            ui,
+            p,
+            "Peak 1s",
+            &format!("{}/s", report.peak_orders_per_sec),
+            None,
+        );
+        kpi_box(
+            ui,
+            p,
+            "p50 Ack",
+            &fmt_us(report.ack_service.p50_us),
+            baseline.map(|b| pct_delta_u64(report.ack_service.p50_us, b.ack_service.p50_us)),
+        );
+        kpi_box(
+            ui,
+            p,
+            "p99 Ack",
+            &fmt_us(report.ack_service.p99_us),
+            baseline.map(|b| pct_delta_u64(report.ack_service.p99_us, b.ack_service.p99_us)),
+        );
+        kpi_box(
+            ui,
+            p,
+            "p99.9 Ack",
+            &fmt_us(report.ack_service.p99_9_us),
+            None,
+        );
+        kpi_box(
+            ui,
+            p,
+            "p99 Corrected",
+            &fmt_us(report.ack_corrected.p99_us),
+            None,
+        );
+    });
+
+    // 3. SLA Checks
+    if !report.sla_checks.is_empty() {
+        ui.add_space(6.0);
+        ui.label(RichText::new("SLA Verification").strong().color(p.accent));
+        egui::Grid::new("lt_sla_grid").striped(true).show(ui, |ui| {
+            for c in &report.sla_checks {
+                ui.label(&c.name);
+                ui.monospace(&c.target);
+                ui.monospace(&c.actual);
+                let col = if c.passed { p.buy } else { p.sell_bright };
+                ui.label(
+                    RichText::new(if c.passed { "PASS" } else { "FAIL" })
+                        .strong()
+                        .color(col),
+                );
+                ui.end_row();
+            }
+        });
+    }
+
+    // 4. HdrHistogram Quantiles Table
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new("HdrHistogram Latency Quantiles")
+            .strong()
+            .color(p.accent),
+    );
+    egui::Grid::new("lt_q_grid")
+        .striped(true)
+        .spacing([10.0, 3.0])
+        .show(ui, |ui| {
+            for hdr in [
+                "Hop", "Count", "Min", "Mean", "p50", "p90", "p95", "p99", "p99.9", "Max",
+            ] {
+                ui.label(RichText::new(hdr).small().color(p.muted));
+            }
+            ui.end_row();
+            for (lbl, q) in [
+                ("New→Ack (Svc)", &report.ack_service),
+                ("New→Ack (CO)", &report.ack_corrected),
+                ("New→1st Fill", &report.first_fill),
+                ("New→Full Fill", &report.full_fill),
+                ("Replace→Ack", &report.replace_ack),
+                ("Cancel→Ack", &report.cancel_ack),
+            ] {
+                ui.label(lbl);
+                ui.monospace(q.count.to_string());
+                ui.monospace(fmt_us(q.min_us));
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                ui.monospace(fmt_us(q.mean_us.round() as u64));
+                ui.monospace(fmt_us(q.p50_us));
+                ui.monospace(fmt_us(q.p90_us));
+                ui.monospace(fmt_us(q.p95_us));
+                ui.label(
+                    RichText::new(fmt_us(q.p99_us))
+                        .monospace()
+                        .strong()
+                        .color(p.accent),
+                );
+                ui.monospace(fmt_us(q.p99_9_us));
+                ui.monospace(fmt_us(q.max_us));
+                ui.end_row();
+            }
+        });
+
+    // 5. Painter Charts
+    ui.add_space(8.0);
+    paint_histogram_chart(ui, report, p);
+    ui.add_space(6.0);
+    paint_tail_chart(ui, report, p);
+    if !report.time_series.is_empty() {
+        ui.add_space(6.0);
+        paint_timeseries_chart(ui, report, p);
+    }
+
+    // 6. Per-Session Table
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new("Per-Session Telemetry")
+            .strong()
+            .color(p.accent),
+    );
+    egui::Grid::new("lt_sess_grid")
+        .striped(true)
+        .spacing([10.0, 3.0])
+        .show(ui, |ui| {
+            for h in [
+                "Session", "Role", "TX", "RX", "Orders", "Acks", "Part", "Full", "Rej", "Backp",
+                "Slip",
+            ] {
+                ui.label(RichText::new(h).small().color(p.muted));
+            }
+            ui.end_row();
+            for s in &report.sessions {
+                ui.label(&s.name);
+                ui.monospace(&s.role);
+                ui.monospace(s.tx_msgs.to_string());
+                ui.monospace(s.rx_msgs.to_string());
+                ui.monospace(s.orders_sent.to_string());
+                ui.monospace(s.acks.to_string());
+                ui.monospace(s.partial_fills.to_string());
+                ui.monospace(s.full_fills.to_string());
+                ui.monospace(s.rejects.to_string());
+                ui.monospace(s.backpressure_events.to_string());
+                ui.monospace(s.pacing_slips.to_string());
+                ui.end_row();
+            }
+        });
+}
+
+fn kpi_box(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str, delta: Option<String>) {
+    egui::Frame::NONE
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).small().color(p.muted));
+            ui.label(
+                RichText::new(value)
+                    .monospace()
+                    .strong()
+                    .size(15.0)
+                    .color(p.accent),
+            );
+            if let Some(d) = delta {
+                ui.label(RichText::new(d).monospace().small().color(p.muted));
+            }
+        });
+}
+
+fn pct_delta(curr: f64, base: f64) -> String {
+    if base.abs() < f64::EPSILON {
+        return String::new();
+    }
+    let pct = ((curr - base) / base) * 100.0;
+    format!("{pct:+.1}% vs base")
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn pct_delta_u64(curr: u64, base: u64) -> String {
+    pct_delta(curr as f64, base as f64)
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn paint_histogram_chart(ui: &mut egui::Ui, report: &BenchmarkReport, p: &Palette) {
+    ui.label(
+        RichText::new("Ack Latency Distribution (Log Buckets)")
+            .strong()
+            .small()
+            .color(p.accent),
+    );
+    let desired = Vec2::new(ui.available_width().max(260.0), 130.0);
+    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 5.0, p.surface_recessed);
+    painter.rect_stroke(
+        rect,
+        5.0,
+        Stroke::new(1.0, p.border),
+        egui::StrokeKind::Inside,
+    );
+    let max_c = report
+        .ack_histogram
+        .iter()
+        .map(|b| b.count)
+        .max()
+        .unwrap_or(1)
+        .max(1) as f32;
+    let count = report.ack_histogram.len().max(1) as f32;
+    let pad = 10.0;
+    let bar_w = (rect.width() - pad * 2.0) / count;
+    let plot_h = rect.height() - 28.0;
+    for (idx, bucket) in report.ack_histogram.iter().enumerate() {
+        let h = (bucket.count as f32 / max_c) * (plot_h - 8.0);
+        let x0 = rect.left() + pad + idx as f32 * bar_w + 2.0;
+        let x1 = (x0 + bar_w - 4.0).max(x0 + 2.0);
+        let y1 = rect.bottom() - 18.0;
+        let y0 = y1 - h;
+        painter.rect_filled(
+            Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1)),
+            2.0,
+            p.accent,
+        );
+        painter.text(
+            Pos2::new(f32::midpoint(x0, x1), rect.bottom() - 9.0),
+            egui::Align2::CENTER_CENTER,
+            &bucket.label,
+            egui::FontId::monospace(9.0),
+            p.muted,
+        );
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn paint_tail_chart(ui: &mut egui::Ui, report: &BenchmarkReport, p: &Palette) {
+    ui.label(
+        RichText::new("Gil Tene Tail Latency Curve (Green = Service, Amber = Open-Loop Corrected)")
+            .strong()
+            .small()
+            .color(p.accent),
+    );
+    let desired = Vec2::new(ui.available_width().max(260.0), 130.0);
+    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 5.0, p.surface_recessed);
+    painter.rect_stroke(
+        rect,
+        5.0,
+        Stroke::new(1.0, p.border),
+        egui::StrokeKind::Inside,
+    );
+    if report.tail_curve.len() < 2 {
+        return;
+    }
+    let max_v_u64 = report
+        .tail_curve
+        .iter()
+        .map(|pt| pt.service_us.max(pt.corrected_us))
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let max_v = max_v_u64 as f32;
+    let n = (report.tail_curve.len() - 1) as f32;
+    let mut svc_pts = Vec::with_capacity(report.tail_curve.len());
+    let mut cor_pts = Vec::with_capacity(report.tail_curve.len());
+    for (idx, pt) in report.tail_curve.iter().enumerate() {
+        let x = rect.left() + 18.0 + (idx as f32 / n) * (rect.width() - 36.0);
+        let y_s = rect.bottom() - 20.0 - (pt.service_us as f32 / max_v) * (rect.height() - 36.0);
+        let y_c = rect.bottom() - 20.0 - (pt.corrected_us as f32 / max_v) * (rect.height() - 36.0);
+        svc_pts.push(Pos2::new(x, y_s));
+        cor_pts.push(Pos2::new(x, y_c));
+        painter.text(
+            Pos2::new(x, rect.bottom() - 9.0),
+            egui::Align2::CENTER_CENTER,
+            &pt.label,
+            egui::FontId::monospace(9.0),
+            p.muted,
+        );
+    }
+    painter.add(egui::Shape::line(cor_pts, Stroke::new(1.8, p.warn)));
+    painter.add(egui::Shape::line(svc_pts, Stroke::new(2.2, p.accent)));
+    painter.text(
+        Pos2::new(rect.right() - 8.0, rect.top() + 10.0),
+        egui::Align2::RIGHT_CENTER,
+        format!("max {}", fmt_us(max_v_u64)),
+        egui::FontId::monospace(9.5),
+        p.muted,
+    );
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn paint_timeseries_chart(ui: &mut egui::Ui, report: &BenchmarkReport, p: &Palette) {
+    ui.label(
+        RichText::new("1-Second Time-Series (Blue = TX ord/s, Red = p99 Ack)")
+            .strong()
+            .small()
+            .color(p.accent),
+    );
+    let desired = Vec2::new(ui.available_width().max(260.0), 120.0);
+    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 5.0, p.surface_recessed);
+    painter.rect_stroke(
+        rect,
+        5.0,
+        Stroke::new(1.0, p.border),
+        egui::StrokeKind::Inside,
+    );
+    if report.time_series.len() < 2 {
+        return;
+    }
+    let max_tx_u64 = report
+        .time_series
+        .iter()
+        .map(|pt| pt.tx_orders)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let max_p99_u64 = report
+        .time_series
+        .iter()
+        .map(|pt| pt.p99_us)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let max_tx = max_tx_u64 as f32;
+    let max_p99 = max_p99_u64 as f32;
+    let n = (report.time_series.len() - 1) as f32;
+    let mut tx_pts = Vec::with_capacity(report.time_series.len());
+    let mut p99_pts = Vec::with_capacity(report.time_series.len());
+    for (idx, pt) in report.time_series.iter().enumerate() {
+        let x = rect.left() + 12.0 + (idx as f32 / n) * (rect.width() - 24.0);
+        let yt = rect.bottom() - 14.0 - (pt.tx_orders as f32 / max_tx) * (rect.height() - 28.0);
+        let yp = rect.bottom() - 14.0 - (pt.p99_us as f32 / max_p99) * (rect.height() - 28.0);
+        tx_pts.push(Pos2::new(x, yt));
+        p99_pts.push(Pos2::new(x, yp));
+    }
+    painter.add(egui::Shape::line(tx_pts, Stroke::new(2.0, p.rx)));
+    painter.add(egui::Shape::line(p99_pts, Stroke::new(1.8, p.sell_bright)));
+    painter.text(
+        Pos2::new(rect.left() + 8.0, rect.top() + 9.0),
+        egui::Align2::LEFT_CENTER,
+        format!("Peak TX {max_tx_u64}/s · Peak p99 {}", fmt_us(max_p99_u64)),
+        egui::FontId::monospace(9.5),
+        Color32::from_gray(190),
+    );
+}

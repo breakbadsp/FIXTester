@@ -1,0 +1,469 @@
+//! Standalone offline HTML (with inline SVG charts), JSON, and CSV benchmark report exporters,
+//! plus SQLite persistence for saved runs and load presets.
+
+use std::fmt::Write as _;
+
+use crate::store::Store;
+use crate::{Result, invalid};
+
+use super::config::{LoadPreset, builtin_load_presets};
+use super::metrics::{BenchmarkReport, Quantiles, WarningSeverity, fmt_us};
+
+const KIND_LOAD_REPORT: &str = "load_report";
+const KIND_LOAD_PRESET: &str = "load_preset";
+const MAX_SAVED_REPORTS: usize = 30;
+
+pub fn save_report(store: &Store, report: &BenchmarkReport) -> Result<()> {
+    let payload = serde_json::to_string(report)
+        .map_err(|err| invalid(format!("Failed to serialize benchmark report: {err}")))?;
+    store.put_kv(KIND_LOAD_REPORT, &report.id, &payload)?;
+    if let Ok(all) = store.list_kv(KIND_LOAD_REPORT)
+        && all.len() > MAX_SAVED_REPORTS
+    {
+        for (old_id, _) in all.into_iter().skip(MAX_SAVED_REPORTS) {
+            let _ = store.delete_kv(KIND_LOAD_REPORT, &old_id);
+        }
+    }
+    Ok(())
+}
+
+pub fn list_reports(store: &Store) -> Result<Vec<BenchmarkReport>> {
+    let rows = store.list_kv(KIND_LOAD_REPORT)?;
+    let mut out = Vec::new();
+    for (_, payload) in rows {
+        if let Ok(rep) = serde_json::from_str::<BenchmarkReport>(&payload) {
+            out.push(rep);
+        }
+    }
+    Ok(out)
+}
+
+pub fn get_report(store: &Store, id: &str) -> Result<BenchmarkReport> {
+    let payload = store
+        .get_kv(KIND_LOAD_REPORT, id)
+        .ok_or_else(|| invalid("Benchmark report not found."))?;
+    serde_json::from_str(&payload)
+        .map_err(|err| invalid(format!("Corrupt benchmark report: {err}")))
+}
+
+pub fn delete_report(store: &Store, id: &str) -> Result<()> {
+    store.delete_kv(KIND_LOAD_REPORT, id)
+}
+
+pub fn list_presets(store: &Store) -> Result<Vec<LoadPreset>> {
+    let mut out = builtin_load_presets();
+    for (name, payload) in store.list_kv(KIND_LOAD_PRESET)? {
+        if let Ok(mut preset) = serde_json::from_str::<LoadPreset>(&payload) {
+            preset.name = name;
+            out.push(preset);
+        }
+    }
+    Ok(out)
+}
+
+pub fn save_preset(store: &Store, preset: &LoadPreset) -> Result<()> {
+    let name = preset.name.trim();
+    if name.is_empty() || name.len() > 80 {
+        return Err(invalid("Enter a preset name (1 to 80 characters)."));
+    }
+    let payload = serde_json::to_string(preset)
+        .map_err(|err| invalid(format!("Failed to serialize preset: {err}")))?;
+    store.put_kv(KIND_LOAD_PRESET, name, &payload)
+}
+
+pub fn delete_preset(store: &Store, name: &str) -> Result<()> {
+    store.delete_kv(KIND_LOAD_PRESET, name)
+}
+
+pub fn render_csv_report(report: &BenchmarkReport) -> String {
+    let mut out = String::with_capacity(4096);
+    out.push_str("# FIXTester Benchmark Report\n");
+    let _ = writeln!(out, "# Name,{}", csv_esc(&report.name));
+    let _ = writeln!(
+        out,
+        "# Schedule,{}",
+        csv_esc(&report.config.schedule.label())
+    );
+    let _ = writeln!(
+        out,
+        "# SustainedOrdPerSec,{:.2},PeakOrdPerSec,{},OrdersSent,{},Acked,{},FullFills,{},Rejected,{},Unreconciled,{}",
+        report.sustained_orders_per_sec,
+        report.peak_orders_per_sec,
+        report.funnel.orders_sent,
+        report.funnel.acked,
+        report.funnel.full_fills,
+        report.funnel.rejected,
+        report.funnel.unacked_or_orphan,
+    );
+    out.push_str("\n# Latency Quantiles (microseconds)\n");
+    out.push_str("metric,count,min_us,mean_us,stddev_us,p50_us,p90_us,p95_us,p99_us,p99_9_us,p99_99_us,max_us\n");
+    for (label, q) in [
+        ("new_to_ack_service", &report.ack_service),
+        ("new_to_ack_corrected", &report.ack_corrected),
+        ("new_to_first_fill", &report.first_fill),
+        ("new_to_full_fill", &report.full_fill),
+        ("replace_to_ack", &report.replace_ack),
+        ("cancel_to_ack", &report.cancel_ack),
+    ] {
+        let _ = writeln!(
+            out,
+            "{label},{},{},{:.2},{:.2},{},{},{},{},{},{},{}",
+            q.count,
+            q.min_us,
+            q.mean_us,
+            q.stddev_us,
+            q.p50_us,
+            q.p90_us,
+            q.p95_us,
+            q.p99_us,
+            q.p99_9_us,
+            q.p99_99_us,
+            q.max_us,
+        );
+    }
+    out.push_str("\n# Time Series (1-second buckets)\n");
+    out.push_str("second,tx_orders,tx_replaces,tx_cancels,rx_acks,rx_fills,rx_rejects,inflight,p50_us,p99_us,p99_9_us,target_rate\n");
+    for pt in &report.time_series {
+        let _ = writeln!(
+            out,
+            "{},{},{},{},{},{},{},{},{},{},{},{}",
+            pt.second,
+            pt.tx_orders,
+            pt.tx_replaces,
+            pt.tx_cancels,
+            pt.rx_acks,
+            pt.rx_fills,
+            pt.rx_rejects,
+            pt.inflight,
+            pt.p50_us,
+            pt.p99_us,
+            pt.p99_9_us,
+            pt.target_rate,
+        );
+    }
+    out
+}
+
+fn csv_esc(s: &str) -> String {
+    if s.contains([',', '"', '\n']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_owned()
+    }
+}
+
+/// Generates a self-contained offline HTML report with inline SVG histograms & tail curves.
+pub fn render_html_report(r: &BenchmarkReport) -> String {
+    let mut h = String::with_capacity(16_384);
+    let badge_cls = if r.sla_passed
+        && r.warnings
+            .iter()
+            .all(|w| w.severity != WarningSeverity::Critical)
+    {
+        "pass"
+    } else {
+        "fail"
+    };
+    let badge_txt = if badge_cls == "pass" {
+        "PASS"
+    } else {
+        "WARNINGS / SLA FAIL"
+    };
+
+    let _ = write!(
+        h,
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+        <title>FIXTester Benchmark — {}</title>\
+        <style>\
+        body{{margin:0;padding:24px;background:#0b0d0e;color:#e4ece8;font:13px/1.5 system-ui,sans-serif}}\
+        .wrap{{max-width:1180px;margin:0 auto}}\
+        h1,h2{{margin:0 0 10px;color:#34d399}} h2{{font-size:15px;margin-top:22px}}\
+        .grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin:14px 0}}\
+        .kpi{{background:#111517;border:1px solid #202a2e;border-left:3px solid #10b981;border-radius:6px;padding:10px}}\
+        .kpi .l{{font-size:11px;color:#7f948e;text-transform:uppercase}} .kpi .v{{font:700 20px/1.2 ui-monospace,monospace;margin-top:4px}}\
+        .badge{{display:inline-block;padding:2px 10px;border-radius:999px;font:700 12px ui-monospace,monospace}}\
+        .pass{{background:#09261c;color:#10b981;border:1px solid #10b981}}\
+        .fail{{background:#2d1215;color:#f87171;border:1px solid #f87171}}\
+        .warn{{background:#2c220a;color:#fbbf24;border:1px solid #fbbf24;padding:8px 10px;border-radius:6px;margin:6px 0}}\
+        .crit{{background:#2d1215;color:#f87171;border:1px solid #f87171;padding:8px 10px;border-radius:6px;margin:6px 0}}\
+        .info{{background:#0b2330;color:#38bdf8;border:1px solid #38bdf8;padding:8px 10px;border-radius:6px;margin:6px 0}}\
+        table{{width:100%;border-collapse:collapse;background:#111517;border:1px solid #202a2e;margin:8px 0}}\
+        th,td{{padding:6px 8px;border-bottom:1px solid #202a2e;text-align:right;font-family:ui-monospace,monospace;font-size:12px}}\
+        th:first-child,td:first-child{{text-align:left;font-family:system-ui,sans-serif}}\
+        th{{color:#7f948e;background:#080a0b}}\
+        .card{{background:#111517;border:1px solid #202a2e;border-radius:6px;padding:12px;margin:10px 0}}\
+        </style></head><body><div class=\"wrap\">\
+        <h1>FIXTester Benchmark Report — {} <span class=\"badge {badge_cls}\">{badge_txt}</span></h1>\
+        <p style=\"color:#7f948e\">Schedule: {} · Batch: {} · TCP_NODELAY: {} · Duration: {:.2}s (Steady: {:.2}s)</p>",
+        html_esc(&r.name),
+        html_esc(&r.name),
+        html_esc(&r.config.schedule.label()),
+        r.config.batching.batch_size,
+        r.config.batching.tcp_nodelay,
+        r.duration_secs,
+        r.steady_secs,
+    );
+
+    append_kpis(&mut h, r);
+    append_warnings(&mut h, r);
+    append_sla_table(&mut h, r);
+    append_quantile_table(&mut h, r);
+    append_svg_charts(&mut h, r);
+    append_sessions_table(&mut h, r);
+
+    h.push_str("</div></body></html>");
+    h
+}
+
+fn append_kpis(h: &mut String, r: &BenchmarkReport) {
+    h.push_str("<div class=\"grid\">");
+    for (label, val) in [
+        (
+            "Sustained Rate",
+            format!("{:.0} ord/s", r.sustained_orders_per_sec),
+        ),
+        ("Peak 1s Rate", format!("{} ord/s", r.peak_orders_per_sec)),
+        ("Orders Sent", r.funnel.orders_sent.to_string()),
+        ("Full Fills", r.funnel.full_fills.to_string()),
+        ("Ack p50", fmt_us(r.ack_service.p50_us)),
+        ("Ack p99", fmt_us(r.ack_service.p99_us)),
+        ("Ack p99.9", fmt_us(r.ack_service.p99_9_us)),
+        ("Ack Max", fmt_us(r.ack_service.max_us)),
+        ("Rejected", r.funnel.rejected.to_string()),
+        ("Orphan / Unacked", r.funnel.unacked_or_orphan.to_string()),
+    ] {
+        let _ = write!(
+            h,
+            "<div class=\"kpi\"><div class=\"l\">{label}</div><div class=\"v\">{}</div></div>",
+            html_esc(&val)
+        );
+    }
+    h.push_str("</div>");
+}
+
+fn append_warnings(h: &mut String, r: &BenchmarkReport) {
+    if r.warnings.is_empty() {
+        h.push_str("<div class=\"card\" style=\"border-left:3px solid #10b981;color:#34d399\">No benchmark anomalies or protocol warnings detected.</div>");
+        return;
+    }
+    h.push_str("<h2>Warnings &amp; Anomaly Detection</h2>");
+    for w in &r.warnings {
+        let cls = match w.severity {
+            WarningSeverity::Critical => "crit",
+            WarningSeverity::Warning => "warn",
+            WarningSeverity::Info => "info",
+        };
+        let _ = write!(
+            h,
+            "<div class=\"{cls}\"><strong>[{}] {}</strong> — {}</div>",
+            html_esc(&w.code),
+            html_esc(&w.title),
+            html_esc(&w.detail)
+        );
+    }
+}
+
+fn append_sla_table(h: &mut String, r: &BenchmarkReport) {
+    if r.sla_checks.is_empty() {
+        return;
+    }
+    h.push_str("<h2>SLA Verdict</h2><table><thead><tr><th>Check</th><th>Target</th><th>Actual</th><th>Result</th></tr></thead><tbody>");
+    for c in &r.sla_checks {
+        let cls = if c.passed { "pass" } else { "fail" };
+        let txt = if c.passed { "PASS" } else { "FAIL" };
+        let _ = write!(
+            h,
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td><span class=\"badge {cls}\">{txt}</span></td></tr>",
+            html_esc(&c.name),
+            html_esc(&c.target),
+            html_esc(&c.actual),
+        );
+    }
+    h.push_str("</tbody></table>");
+}
+
+fn append_quantile_table(h: &mut String, r: &BenchmarkReport) {
+    h.push_str(
+        "<h2>HdrHistogram Latency Distribution</h2><table><thead><tr>\
+        <th>Metric</th><th>Count</th><th>Min</th><th>Mean</th><th>Jitter (σ)</th>\
+        <th>p50</th><th>p90</th><th>p95</th><th>p99</th><th>p99.9</th><th>p99.99</th><th>Max</th>\
+        </tr></thead><tbody>",
+    );
+    for (name, q) in [
+        ("New → Ack (Service)", &r.ack_service),
+        ("New → Ack (Open-Loop Corrected)", &r.ack_corrected),
+        ("New → First Fill", &r.first_fill),
+        ("New → Full Fill", &r.full_fill),
+        ("Replace → Ack", &r.replace_ack),
+        ("Cancel → Ack", &r.cancel_ack),
+    ] {
+        append_quantile_row(h, name, q);
+    }
+    h.push_str("</tbody></table>");
+}
+
+fn append_quantile_row(h: &mut String, name: &str, q: &Quantiles) {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let mean_u = q.mean_us.round().max(0.0) as u64;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let std_u = q.stddev_us.round().max(0.0) as u64;
+    let _ = write!(
+        h,
+        "<tr><td>{name}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+        q.count,
+        fmt_us(q.min_us),
+        fmt_us(mean_u),
+        fmt_us(std_u),
+        fmt_us(q.p50_us),
+        fmt_us(q.p90_us),
+        fmt_us(q.p95_us),
+        fmt_us(q.p99_us),
+        fmt_us(q.p99_9_us),
+        fmt_us(q.p99_99_us),
+        fmt_us(q.max_us),
+    );
+}
+
+fn append_svg_charts(h: &mut String, r: &BenchmarkReport) {
+    if !r.ack_histogram.is_empty() {
+        h.push_str("<h2>New → Ack Latency Histogram</h2><div class=\"card\">");
+        h.push_str(&svg_histogram(r));
+        h.push_str("</div>");
+    }
+    if !r.tail_curve.is_empty() {
+        h.push_str(
+            "<h2>Percentile Tail Curve (Service vs. Open-Loop Corrected)</h2><div class=\"card\">",
+        );
+        h.push_str(&svg_tail_curve(r));
+        h.push_str("</div>");
+    }
+}
+
+fn svg_histogram(report: &BenchmarkReport) -> String {
+    let width = 920usize;
+    let height = 210usize;
+    let max_count = report
+        .ack_histogram
+        .iter()
+        .map(|bucket| bucket.count)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let bucket_count = report.ack_histogram.len().max(1);
+    let bar_width = (width - 60) / bucket_count;
+    let mut svg =
+        format!("<svg viewBox=\"0 0 {width} {height}\" width=\"100%\" style=\"max-height:220px\">");
+    for (idx, bucket) in report.ack_histogram.iter().enumerate() {
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss
+        )]
+        let bar_height = ((bucket.count as f64 / max_count as f64) * 145.0).round() as usize;
+        let x_pos = 30 + idx * bar_width;
+        let y_pos = 165 - bar_height;
+        let _ = write!(
+            svg,
+            "<rect x=\"{}\" y=\"{y_pos}\" width=\"{}\" height=\"{bar_height}\" fill=\"#10b981\" rx=\"3\"/>\
+            <text x=\"{}\" y=\"182\" fill=\"#7f948e\" font-size=\"10\" text-anchor=\"middle\">{}</text>\
+            <text x=\"{}\" y=\"{}\" fill=\"#e4ece8\" font-size=\"10\" text-anchor=\"middle\">{:.1}%</text>",
+            x_pos + 4,
+            bar_width.saturating_sub(10).max(4),
+            x_pos + bar_width / 2,
+            html_esc(&bucket.label),
+            x_pos + bar_width / 2,
+            y_pos.saturating_sub(4),
+            bucket.pct,
+        );
+    }
+    svg.push_str("</svg>");
+    svg
+}
+
+fn svg_tail_curve(report: &BenchmarkReport) -> String {
+    let width = 920usize;
+    let height = 210usize;
+    let max_val = report
+        .tail_curve
+        .iter()
+        .map(|pt| pt.service_us.max(pt.corrected_us))
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let point_count = report.tail_curve.len().max(2);
+    let mut svc_pts = String::new();
+    let mut cor_pts = String::new();
+    let mut labels = String::new();
+    for (idx, pt) in report.tail_curve.iter().enumerate() {
+        let x_pos = 50 + (idx * (width - 90)) / (point_count - 1);
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss
+        )]
+        let y_svc = 165 - ((pt.service_us as f64 / max_val as f64) * 140.0).round() as usize;
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss
+        )]
+        let y_cor = 165 - ((pt.corrected_us as f64 / max_val as f64) * 140.0).round() as usize;
+        let _ = write!(svc_pts, "{x_pos},{y_svc} ");
+        let _ = write!(cor_pts, "{x_pos},{y_cor} ");
+        let _ = write!(
+            labels,
+            "<text x=\"{x_pos}\" y=\"184\" fill=\"#7f948e\" font-size=\"10\" text-anchor=\"middle\">{}</text>",
+            html_esc(&pt.label)
+        );
+    }
+    format!(
+        "<svg viewBox=\"0 0 {width} {height}\" width=\"100%\" style=\"max-height:220px\">\
+        <polyline fill=\"none\" stroke=\"#fbbf24\" stroke-width=\"2\" stroke-dasharray=\"5,4\" points=\"{cor_pts}\"/>\
+        <polyline fill=\"none\" stroke=\"#10b981\" stroke-width=\"2.5\" points=\"{svc_pts}\"/>\
+        {labels}\
+        <text x=\"50\" y=\"16\" fill=\"#10b981\" font-size=\"11\">— Service Latency</text>\
+        <text x=\"185\" y=\"16\" fill=\"#fbbf24\" font-size=\"11\">-- Open-Loop Corrected (max {})</text>\
+        </svg>",
+        fmt_us(max_val)
+    )
+}
+
+fn append_sessions_table(h: &mut String, r: &BenchmarkReport) {
+    h.push_str("<h2>Per-Session Telemetry</h2><table><thead><tr>\
+        <th>Session</th><th>Role</th><th>TX</th><th>RX</th><th>Orders</th><th>Acks</th>\
+        <th>Partials</th><th>Full Fills</th><th>Rejects</th><th>Backpressure</th><th>Pacing Slips</th>\
+        </tr></thead><tbody>");
+    for s in &r.sessions {
+        let _ = write!(
+            h,
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            html_esc(&s.name),
+            html_esc(&s.role),
+            s.tx_msgs,
+            s.rx_msgs,
+            s.orders_sent.max(s.orders_received),
+            s.acks,
+            s.partial_fills,
+            s.full_fills,
+            s.rejects,
+            s.backpressure_events,
+            s.pacing_slips,
+        );
+    }
+    h.push_str("</tbody></table>");
+}
+
+fn html_esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}

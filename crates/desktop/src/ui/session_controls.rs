@@ -457,6 +457,10 @@ impl Workspace {
     }
 
     fn run_or_queue_op(&mut self, id: i64, op: PendingSessionOp, waiting_notice: &str) {
+        if self.load_panel.coordinator.uses_profile(id) {
+            self.notice = "This profile is currently used by an active load test.".into();
+            return;
+        }
         if self.sessions.is_running(id) {
             self.sessions.stop(id);
             self.pending_ops.insert(id, op);
@@ -542,6 +546,10 @@ impl Workspace {
     }
 
     pub(super) fn start_session_with_options(&mut self, id: i64, auto_match_once: bool) {
+        if self.load_panel.coordinator.uses_profile(id) {
+            self.notice = "This profile is currently used by an active load test.".into();
+            return;
+        }
         let Some(saved) = self.profiles.iter().find(|p| p.id == id).cloned() else {
             return;
         };

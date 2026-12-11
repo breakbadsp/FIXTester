@@ -19,6 +19,9 @@ use fix_codec::Decoder;
 use fix_dict::Version;
 use fix_session::SequenceNumbers;
 
+use crate::load::{
+    BenchmarkReport, LoadConfig, LoadCoordinator, LoadPreset, LoadStatus, report as load_report,
+};
 use crate::model::execution::automation::Settings;
 use crate::model::execution::{Action, Context, Report};
 use crate::model::inspect::{
@@ -43,6 +46,7 @@ struct EngineState {
     sessions: Sessions,
     automation: BTreeMap<i64, Settings>,
     auto_match: BTreeMap<i64, bool>,
+    load: LoadCoordinator,
 }
 
 /// Thread-safe handle to the FIXTester session & storage engine.
@@ -67,6 +71,7 @@ impl Engine {
                 sessions: Sessions::default(),
                 automation,
                 auto_match,
+                load: LoadCoordinator::default(),
             })),
             revision: Arc::new(AtomicU64::new(1)),
         })
@@ -86,8 +91,13 @@ impl Engine {
     /// Operates purely in memory (zero SQLite I/O).
     pub fn state_fingerprint(&self) -> u64 {
         let rev = self.revision.load(Ordering::Relaxed);
-        let worker_fp = self.lock().sessions.status_fingerprint();
-        rev.wrapping_mul(31).wrapping_add(worker_fp)
+        let guard = self.lock();
+        let worker_fp = guard.sessions.status_fingerprint();
+        let load_fp = guard.load.fingerprint();
+        rev.wrapping_mul(31)
+            .wrapping_add(worker_fp)
+            .wrapping_mul(31)
+            .wrapping_add(load_fp)
     }
 
     pub fn profiles(&self) -> Result<Vec<ProfileSnapshot>> {
@@ -101,6 +111,7 @@ impl Engine {
         let id = {
             let mut guard = self.lock();
             if let Some(id) = input.id {
+                require_not_in_load(&guard, id)?;
                 guard.sessions.require_stopped(id)?;
             }
             guard.store.save_profile(input.id, &profile)?
@@ -111,6 +122,7 @@ impl Engine {
 
     pub fn start_session(&self, id: i64, auto_match_once: bool) -> Result<()> {
         let mut guard = self.lock();
+        require_not_in_load(&guard, id)?;
         disarm_finished_sessions(&mut guard);
         start_locked(&mut guard, id, auto_match_once)?;
         drop(guard);
@@ -156,6 +168,7 @@ impl Engine {
     }
 
     pub fn clean_start_session(&self, id: i64) -> Result<()> {
+        require_not_in_load(&self.lock(), id)?;
         self.stop_session(id);
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
@@ -173,6 +186,7 @@ impl Engine {
         }
         {
             let mut guard = self.lock();
+            require_not_in_load(&guard, id)?;
             disarm_finished_sessions(&mut guard);
             guard.sessions.require_stopped(id)?;
             let EngineState {
@@ -189,6 +203,7 @@ impl Engine {
     pub fn set_sequences(&self, id: i64, outbound: u64, inbound: u64) -> Result<SequenceNumbers> {
         let seq = {
             let mut guard = self.lock();
+            require_not_in_load(&guard, id)?;
             let EngineState {
                 store, sessions, ..
             } = &mut *guard;
@@ -205,6 +220,7 @@ impl Engine {
     pub fn arm_reset(&self, id: i64) -> Result<()> {
         {
             let mut guard = self.lock();
+            require_not_in_load(&guard, id)?;
             let EngineState {
                 store, sessions, ..
             } = &mut *guard;
@@ -513,8 +529,108 @@ impl Engine {
         self.lock().store.purge()
     }
 
+    pub fn start_load_test(&self, config: LoadConfig) -> Result<()> {
+        {
+            let mut guard = self.lock();
+            for &id in config
+                .initiator_profile_ids
+                .iter()
+                .chain(config.acceptor_profile_ids.iter())
+            {
+                if guard.sessions.is_running(id) {
+                    return Err(invalid(format!(
+                        "Profile {id} is currently running as an interactive session. Stop it before starting a load test."
+                    )));
+                }
+            }
+            let EngineState { store, load, .. } = &mut *guard;
+            load.start(store, config)?;
+        }
+        self.bump();
+        Ok(())
+    }
+
+    pub fn stop_load_test(&self, abort: bool) {
+        self.lock().load.stop(abort);
+        self.bump();
+    }
+
+    pub fn load_status(&self) -> LoadStatus {
+        self.lock().load.status()
+    }
+
+    pub fn load_reports(&self) -> Result<Vec<BenchmarkReport>> {
+        load_report::list_reports(&self.lock().store)
+    }
+
+    pub fn load_report(&self, id: &str) -> Result<BenchmarkReport> {
+        load_report::get_report(&self.lock().store, id)
+    }
+
+    pub fn delete_load_report(&self, id: &str) -> Result<()> {
+        load_report::delete_report(&self.lock().store, id)?;
+        self.bump();
+        Ok(())
+    }
+
+    pub fn export_load_report(&self, id: &str, format: &str) -> Result<(String, String, Vec<u8>)> {
+        let report = self.load_report(id)?;
+        let safe_id: String = report
+            .id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        match format.to_ascii_lowercase().as_str() {
+            "json" => {
+                let bytes = serde_json::to_vec_pretty(&report)
+                    .map_err(|err| invalid(format!("Failed to serialize report JSON: {err}")))?;
+                Ok((
+                    format!("fixtester-load-{safe_id}.json"),
+                    "application/json; charset=utf-8".into(),
+                    bytes,
+                ))
+            }
+            "csv" => Ok((
+                format!("fixtester-load-{safe_id}.csv"),
+                "text/csv; charset=utf-8".into(),
+                load_report::render_csv_report(&report).into_bytes(),
+            )),
+            "html" | "" => Ok((
+                format!("fixtester-load-{safe_id}.html"),
+                "text/html; charset=utf-8".into(),
+                load_report::render_html_report(&report).into_bytes(),
+            )),
+            other => Err(invalid(format!(
+                "Unsupported report export format '{other}'. Use html, json, or csv."
+            ))),
+        }
+    }
+
+    pub fn load_presets(&self) -> Result<Vec<LoadPreset>> {
+        load_report::list_presets(&self.lock().store)
+    }
+
+    pub fn save_load_preset(&self, preset: &LoadPreset) -> Result<()> {
+        load_report::save_preset(&self.lock().store, preset)?;
+        self.bump();
+        Ok(())
+    }
+
+    pub fn delete_load_preset(&self, name: &str) -> Result<()> {
+        load_report::delete_preset(&self.lock().store, name)?;
+        self.bump();
+        Ok(())
+    }
+
     pub fn shutdown(&self) {
         let mut guard = self.lock();
+        guard.load.shutdown();
         if let Ok(profiles) = guard.store.profiles() {
             for saved in profiles {
                 guard.sessions.stop(saved.id);
@@ -522,6 +638,15 @@ impl Engine {
         }
         guard.sessions = Sessions::default();
     }
+}
+
+fn require_not_in_load(guard: &EngineState, id: i64) -> Result<()> {
+    if guard.load.uses_profile(id) {
+        return Err(invalid(format!(
+            "Profile {id} is currently in use by an active load test. Stop the load test first."
+        )));
+    }
+    Ok(())
 }
 
 fn start_locked(guard: &mut EngineState, id: i64, auto_match_once: bool) -> Result<()> {
