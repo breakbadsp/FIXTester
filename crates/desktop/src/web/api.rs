@@ -13,6 +13,7 @@ use crate::engine::{
     AutomationSettingsDto, Engine, EngineSnapshot, EntryInspection, OrderRequest, ProfileInput,
     QuickExecutionRequest, TemplateInput,
 };
+use crate::load::{BenchmarkReport, LoadConfig, LoadPreset, LoadStatus};
 use crate::model::OrderKind;
 use crate::store::{Direction, Filter};
 use crate::{Error, invalid};
@@ -403,4 +404,116 @@ pub async fn delete_template(
 ) -> std::result::Result<Json<OkResponse>, ApiError> {
     run_blocking(&state.engine, move |e| e.delete_template(&name)).await?;
     Ok(ok_msg("Template deleted."))
+}
+
+pub async fn load_status(
+    State(state): State<WebState>,
+) -> std::result::Result<Json<LoadStatus>, ApiError> {
+    run_blocking(&state.engine, |e| Ok(e.load_status()))
+        .await
+        .map(Json)
+}
+
+pub async fn load_start(
+    State(state): State<WebState>,
+    Json(config): Json<LoadConfig>,
+) -> std::result::Result<Json<OkResponse>, ApiError> {
+    run_blocking(&state.engine, move |e| e.start_load_test(config)).await?;
+    Ok(ok_msg("Load benchmark started."))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct LoadStopBody {
+    #[serde(default)]
+    pub abort: bool,
+}
+
+pub async fn load_stop(
+    State(state): State<WebState>,
+    Json(body): Json<LoadStopBody>,
+) -> std::result::Result<Json<OkResponse>, ApiError> {
+    let abort = body.abort;
+    run_blocking(&state.engine, move |e| {
+        e.stop_load_test(abort);
+        Ok(())
+    })
+    .await?;
+    Ok(ok_msg(if abort {
+        "Load test aborted."
+    } else {
+        "Load test stopping (draining in-flight orders)…"
+    }))
+}
+
+pub async fn load_reports(
+    State(state): State<WebState>,
+) -> std::result::Result<Json<Vec<BenchmarkReport>>, ApiError> {
+    run_blocking(&state.engine, Engine::load_reports)
+        .await
+        .map(Json)
+}
+
+pub async fn load_report_get(
+    State(state): State<WebState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<BenchmarkReport>, ApiError> {
+    run_blocking(&state.engine, move |e| e.load_report(&id))
+        .await
+        .map(Json)
+}
+
+pub async fn load_report_delete(
+    State(state): State<WebState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<OkResponse>, ApiError> {
+    run_blocking(&state.engine, move |e| e.delete_load_report(&id)).await?;
+    Ok(ok_msg("Benchmark report deleted."))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ExportFormatQuery {
+    #[serde(default)]
+    pub format: String,
+}
+
+pub async fn load_report_export(
+    State(state): State<WebState>,
+    Path(id): Path<String>,
+    Query(query): Query<ExportFormatQuery>,
+) -> std::result::Result<Response, ApiError> {
+    let format = query.format;
+    let (filename, content_type, bytes) =
+        run_blocking(&state.engine, move |e| e.export_load_report(&id, &format)).await?;
+    let mut resp = Response::new(axum::body::Body::from(bytes));
+    if let Ok(ct) = HeaderValue::from_str(&content_type) {
+        resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+    }
+    if let Ok(disp) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, disp);
+    }
+    Ok(resp)
+}
+
+pub async fn load_presets(
+    State(state): State<WebState>,
+) -> std::result::Result<Json<Vec<LoadPreset>>, ApiError> {
+    run_blocking(&state.engine, Engine::load_presets)
+        .await
+        .map(Json)
+}
+
+pub async fn load_preset_save(
+    State(state): State<WebState>,
+    Json(preset): Json<LoadPreset>,
+) -> std::result::Result<Json<OkResponse>, ApiError> {
+    run_blocking(&state.engine, move |e| e.save_load_preset(&preset)).await?;
+    Ok(ok_msg("Load preset saved."))
+}
+
+pub async fn load_preset_delete(
+    State(state): State<WebState>,
+    Path(name): Path<String>,
+) -> std::result::Result<Json<OkResponse>, ApiError> {
+    run_blocking(&state.engine, move |e| e.delete_load_preset(&name)).await?;
+    Ok(ok_msg("Load preset deleted."))
 }

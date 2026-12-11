@@ -239,6 +239,7 @@ fn spawn_background_tasks(
     });
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn build_router(state: WebState) -> Router {
     let protected = Router::new()
         .route("/api/events", get(sse_events))
@@ -283,6 +284,23 @@ pub(crate) fn build_router(state: WebState) -> Router {
         .route("/api/sessions/{id}/export", get(api::export_history))
         .route("/api/templates", post(api::save_template))
         .route("/api/templates/{name}", delete(api::delete_template))
+        .route("/api/load/status", get(api::load_status))
+        .route("/api/load/start", post(api::load_start))
+        .route("/api/load/stop", post(api::load_stop))
+        .route("/api/load/reports", get(api::load_reports))
+        .route(
+            "/api/load/reports/{id}",
+            get(api::load_report_get).delete(api::load_report_delete),
+        )
+        .route(
+            "/api/load/reports/{id}/export",
+            get(api::load_report_export),
+        )
+        .route(
+            "/api/load/presets",
+            get(api::load_presets).post(api::load_preset_save),
+        )
+        .route("/api/load/presets/{name}", delete(api::load_preset_delete))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -706,6 +724,130 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(snap.status(), StatusCode::OK);
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn web_api_runs_load_benchmark_and_exports_reports() {
+        use crate::engine::ProfileInput;
+        use crate::load::{LoadConfig, ScheduleKind};
+        use axum::body::to_bytes;
+        use std::net::TcpListener as StdTcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("web_load.sqlite3")).unwrap();
+        let addr = StdTcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string();
+        let acc = engine
+            .save_profile(&ProfileInput {
+                id: None,
+                name: "Web Broker".into(),
+                version: "FIX.4.4".into(),
+                sender: "WBRK".into(),
+                target: "WCLI".into(),
+                role: "acceptor".into(),
+                address: addr.clone(),
+                heartbeat: 30,
+            })
+            .unwrap();
+        let init = engine
+            .save_profile(&ProfileInput {
+                id: None,
+                name: "Web Client".into(),
+                version: "FIX.4.4".into(),
+                sender: "WCLI".into(),
+                target: "WBRK".into(),
+                role: "initiator".into(),
+                address: addr,
+                heartbeat: 30,
+            })
+            .unwrap();
+
+        let state = WebState::new(engine.clone(), None, false, false);
+        let app = build_router(state);
+
+        let mut cfg = LoadConfig {
+            name: "Web API Load Check".into(),
+            initiator_profile_ids: vec![init],
+            acceptor_profile_ids: vec![acc],
+            schedule: ScheduleKind::MaxBurst { count: 120 },
+            warmup_secs: 0.0,
+            drain_timeout_secs: 3.0,
+            ..LoadConfig::default()
+        };
+        cfg.orders.additional_tags = "58=WEBQA".into();
+
+        let start = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/load/start")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&cfg).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start.status(), StatusCode::OK);
+
+        let mut report_id = None;
+        for _ in 0..120 {
+            let st_resp = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .uri("/api/load/status")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(st_resp.status(), StatusCode::OK);
+            let bytes = to_bytes(st_resp.into_body(), 4 * 1024 * 1024)
+                .await
+                .unwrap();
+            let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if !val["running"].as_bool().unwrap_or(true) {
+                report_id = val["latest_report"]["id"].as_str().map(str::to_owned);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let report_id = report_id.expect("expected benchmark report id");
+
+        let html_resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(format!("/api/load/reports/{report_id}/export?format=html"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(html_resp.status(), StatusCode::OK);
+        let html_bytes = to_bytes(html_resp.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        let html = String::from_utf8(html_bytes.to_vec()).unwrap();
+        assert!(html.contains("Web API Load Check"));
+        assert!(html.contains("<svg"));
+
+        let csv_resp = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(format!("/api/load/reports/{report_id}/export?format=csv"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(csv_resp.status(), StatusCode::OK);
         engine.shutdown();
     }
 }

@@ -21,6 +21,7 @@ use crate::engine::{
     Engine, EngineSnapshot, EntryInspection, OrderRequest, ProfileInput, ProfileSnapshot,
     QuickExecutionRequest,
 };
+use crate::load::{BenchmarkReport, LoadConfig, LoadStatus, ScheduleKind};
 use crate::model::OrderKind;
 use crate::store::Filter;
 
@@ -66,6 +67,7 @@ pub(crate) enum ModalKind {
     AddProfile,
     RawTags,
     Search,
+    LoadConfig,
     Help,
 }
 
@@ -84,6 +86,10 @@ pub(crate) struct TuiApp {
     pub(crate) notice_error: bool,
     pub(crate) modal: Option<FormModal>,
     pub(crate) quit: bool,
+    pub(crate) load_mode: bool,
+    pub(crate) load_config: LoadConfig,
+    pub(crate) load_status: LoadStatus,
+    pub(crate) load_report: Option<BenchmarkReport>,
     last_fp: u64,
     preset_idx: usize,
 }
@@ -97,6 +103,18 @@ impl TuiApp {
         let snap = engine.snapshot(None, &filter)?;
         let selected_profile = snap.selected_profile;
         let last_fp = engine.state_fingerprint();
+        let mut load_config = LoadConfig::default();
+        if let Some(p) = snap.profiles.iter().find(|p| p.role == "initiator") {
+            load_config.initiator_profile_ids.push(p.id);
+        }
+        if let Some(p) = snap.profiles.iter().find(|p| p.role == "acceptor") {
+            load_config.acceptor_profile_ids.push(p.id);
+        }
+        let load_status = engine.load_status();
+        let load_report = engine
+            .load_reports()
+            .ok()
+            .and_then(|v| v.into_iter().next());
         let mut app = Self {
             engine,
             snap,
@@ -107,11 +125,15 @@ impl TuiApp {
             timeline_idx: 0,
             inspector_scroll: 0,
             filter,
-            notice: "Press ? for shortcuts · s Connect/Stop · n New Order · p Add Profile · q Quit"
+            notice: "Press ? for shortcuts · L Load Benchmark · s Connect/Stop · n New Order · p Add Profile · q Quit"
                 .into(),
             notice_error: false,
             modal: None,
             quit: false,
+            load_mode: false,
+            load_config,
+            load_status,
+            load_report,
             last_fp,
             preset_idx: 0,
         };
@@ -135,8 +157,13 @@ impl TuiApp {
 
     pub(crate) fn poll(&mut self) -> bool {
         let fp = self.engine.state_fingerprint();
-        if fp != self.last_fp {
+        let was_running = self.load_status.running;
+        if fp != self.last_fp || was_running {
             self.last_fp = fp;
+            self.load_status = self.engine.load_status();
+            if let Some(rep) = self.load_status.latest_report.clone() {
+                self.load_report = Some(rep);
+            }
             let _ = self.reload();
             return true;
         }
@@ -199,8 +226,25 @@ impl TuiApp {
             self.handle_modal_key(key);
             return;
         }
+        if self.load_mode {
+            self.handle_load_key(key);
+            return;
+        }
         match key.code {
             KeyCode::Char('q') => self.quit = true,
+            KeyCode::Char('L') => {
+                self.load_mode = true;
+                self.sync_load_defaults();
+                self.load_status = self.engine.load_status();
+                if self.load_report.is_none() {
+                    self.load_report = self
+                        .engine
+                        .load_reports()
+                        .ok()
+                        .and_then(|v| v.into_iter().next());
+                }
+                self.set_ok("Load & Benchmark Studio · c Configure · s Start/Stop · x Abort · w Export HTML · L Back");
+            }
             KeyCode::Tab => {
                 self.focus = self.focus.next();
                 self.refresh_inspection();
@@ -581,8 +625,175 @@ impl TuiApp {
             ModalKind::AddProfile => self.submit_profile_modal(modal),
             ModalKind::NewOrder => self.submit_order_modal(modal),
             ModalKind::RawTags => self.submit_tags_modal(modal),
+            ModalKind::LoadConfig => self.submit_load_config_modal(modal),
             ModalKind::Help => {}
         }
+    }
+
+    fn sync_load_defaults(&mut self) {
+        if self.load_config.initiator_profile_ids.is_empty()
+            && let Some(p) = self.snap.profiles.iter().find(|p| p.role == "initiator")
+        {
+            self.load_config.initiator_profile_ids.push(p.id);
+        }
+        if self.load_config.acceptor_profile_ids.is_empty()
+            && let Some(p) = self.snap.profiles.iter().find(|p| p.role == "acceptor")
+        {
+            self.load_config.acceptor_profile_ids.push(p.id);
+        }
+    }
+
+    fn handle_load_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Char('L') | KeyCode::Esc => {
+                self.load_mode = false;
+                self.set_ok("Returned to Workstation view.");
+            }
+            KeyCode::Char('c') => self.open_load_config_modal(),
+            KeyCode::Char('s') | KeyCode::Enter => {
+                self.load_status = self.engine.load_status();
+                if self.load_status.running {
+                    self.engine.stop_load_test(false);
+                    self.set_ok("Draining in-flight orders…");
+                } else {
+                    self.sync_load_defaults();
+                    match self.engine.start_load_test(self.load_config.clone()) {
+                        Ok(()) => {
+                            self.load_status = self.engine.load_status();
+                            self.set_ok("Load benchmark started!");
+                        }
+                        Err(err) => self.set_err(err.to_string()),
+                    }
+                }
+            }
+            KeyCode::Char('x') => {
+                self.engine.stop_load_test(true);
+                self.set_ok("Load test aborted.");
+            }
+            KeyCode::Char('w') => {
+                if let Some(rep) = &self.load_report {
+                    match self.engine.export_load_report(&rep.id, "html") {
+                        Ok((filename, _, bytes)) => match std::fs::write(&filename, bytes) {
+                            Ok(()) => self.set_ok(format!("Exported {filename}")),
+                            Err(err) => self.set_err(err.to_string()),
+                        },
+                        Err(err) => self.set_err(err.to_string()),
+                    }
+                } else {
+                    self.set_err("No benchmark report to export yet.");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn open_load_config_modal(&mut self) {
+        let (cnt, dur) = match self.load_config.schedule {
+            ScheduleKind::CountInDuration {
+                count,
+                duration_secs,
+            } => (count, duration_secs),
+            ScheduleKind::TargetRate {
+                rate_per_sec,
+                duration_secs,
+            } =>
+            {
+                #[allow(
+                    clippy::cast_precision_loss,
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss
+                )]
+                (
+                    ((rate_per_sec as f64) * duration_secs).round() as u64,
+                    duration_secs,
+                )
+            }
+            ScheduleKind::MaxBurst { count } => (count, 0.0),
+            ScheduleKind::StepLadder {
+                end_rate,
+                step_secs,
+                ..
+            } => (end_rate, step_secs),
+        };
+        self.modal = Some(FormModal {
+            kind: ModalKind::LoadConfig,
+            title: "Configure Load Test (Tab next · Enter Save · Esc Cancel)".into(),
+            fields: vec![
+                ("Order Count", cnt.to_string()),
+                ("Duration (s, 0=Burst)", format!("{dur:.1}")),
+                (
+                    "Batch Size",
+                    self.load_config.batching.batch_size.to_string(),
+                ),
+                ("Replace %", self.load_config.orders.replace_pct.to_string()),
+                ("Cancel %", self.load_config.orders.cancel_pct.to_string()),
+                (
+                    "Broker Partials",
+                    self.load_config.broker.partial_fills.to_string(),
+                ),
+                (
+                    "Venue Delay µs",
+                    self.load_config.broker.venue_delay_min_us.to_string(),
+                ),
+                ("Symbols", self.load_config.orders.symbols.clone()),
+                (
+                    "Additional FIX Tags",
+                    self.load_config.orders.additional_tags.clone(),
+                ),
+            ],
+            active: 0,
+        });
+    }
+
+    fn submit_load_config_modal(&mut self, modal: &FormModal) {
+        let count = modal_field(modal, 0)
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(1_000)
+            .max(1);
+        let dur = modal_field(modal, 1)
+            .trim()
+            .parse::<f64>()
+            .unwrap_or(5.0)
+            .max(0.0);
+        self.load_config.schedule = if dur <= 0.0 {
+            ScheduleKind::MaxBurst { count }
+        } else {
+            ScheduleKind::CountInDuration {
+                count,
+                duration_secs: dur,
+            }
+        };
+        self.load_config.batching.batch_size = modal_field(modal, 2)
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(16)
+            .clamp(1, 4096);
+        self.load_config.orders.replace_pct = modal_field(modal, 3)
+            .trim()
+            .parse::<u8>()
+            .unwrap_or(0)
+            .min(100);
+        self.load_config.orders.cancel_pct = modal_field(modal, 4)
+            .trim()
+            .parse::<u8>()
+            .unwrap_or(0)
+            .min(100);
+        self.load_config.broker.partial_fills = modal_field(modal, 5)
+            .trim()
+            .parse::<u8>()
+            .unwrap_or(0)
+            .min(20);
+        let delay = modal_field(modal, 6).trim().parse::<u64>().unwrap_or(0);
+        self.load_config.broker.venue_delay_min_us = delay;
+        self.load_config.broker.venue_delay_max_us = delay;
+        let syms = modal_field(modal, 7);
+        if !syms.trim().is_empty() {
+            self.load_config.orders.symbols = syms;
+        }
+        self.load_config.orders.additional_tags = modal_field(modal, 8);
+        self.set_ok("Load configuration updated. Press 's' or Enter to start.");
     }
 
     fn submit_profile_modal(&mut self, modal: &FormModal) {
@@ -797,6 +1008,20 @@ mod tests {
         short_term.draw(|f| render::draw(f, &app)).unwrap();
 
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        // Open Load & Benchmark Studio (`L`), open its config modal (`c`), render on normal & short terminals.
+        app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE));
+        assert!(app.load_mode);
+        terminal.draw(|f| render::draw(f, &app)).unwrap();
+        let load_text = buffer_to_string(terminal.backend().buffer());
+        assert!(load_text.contains("Load & Benchmark"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        terminal.draw(|f| render::draw(f, &app)).unwrap();
+        short_term.draw(|f| render::draw(f, &app)).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE));
+        assert!(!app.load_mode);
+
         app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
         assert!(app.quit);
         engine.shutdown();

@@ -33,10 +33,43 @@ binary**:
 
 # 5. Native Terminal UI over SSH (zero X11/Wayland/OpenGL)
 ./fixtester --tui
+
+# 6. Headless Load & Benchmark runner (CI/CD & automated QA)
+./fixtester --load-config ./load-config.json --load-report-out ./report.html
 ```
 
 You can also compile a minimal headless binary (Web + TUI only, zero windowing
 crates) with `cargo build --release --no-default-features --features web,tui`.
+
+## Load generation & OMS benchmarking
+
+FIXTester includes a built-in **⚡ Load & Benchmark Studio** available in the
+Desktop GUI, Embedded Web UI (`⚡ Load & Benchmark` tab), Terminal UI (`L`), and
+headless CLI (`--load-config`). Every parameter is configurable before starting
+a run:
+
+- **Multi-session topology:** Select 1+ Initiator sessions (order generators)
+  and/or 1+ Fast-Broker Acceptors (100k+ concurrent orders, Ack + configurable
+  `0..N` partial fills + full fill + simulated venue delay in microseconds +
+  Replace/Cancel/Reject rules).
+- **Schedules & pacing:** Send `X` orders in `Y` seconds, sustained `TargetRate`
+  (`ord/s`), `StepLadder` capacity hockey-stick curves, or uncapped `MaxBurst`,
+  using industry-standard **Open-Loop pacing** (measuring both Service Latency
+  and Open-Loop Corrected latency to prevent Coordinated Omission) or
+  Closed-Loop max in-flight concurrency, plus configurable Warmup and Drain
+  windows.
+- **Configurable TCP batching & order lifecycle:** Tune `batch_size`,
+  `flush_interval_us`, `TCP_NODELAY`, `Turbo` zero-SQLite hot path, symbol
+  pools, side/qty/price mixes, Replace `%` & Cancel `%` triggers, plus a
+  collapsible **Additional FIX Tags** (`Tag=Value;`) section.
+- **Deep benchmark reports & warnings:** 3-sig-fig `HdrHistogram` quantiles
+  (`min, mean, stddev, p50, p90, p95, p99, p99.9, p99.99, max`) across all
+  lifecycle hops, automated anomaly warnings (pacing slips / Coordinated
+  Omission, TCP backpressure, unacked orphans, sequence gaps, tail spikes,
+  rejects), optional SLA Pass/Fail checks, Latency Distribution Histogram, Gil
+  Tene `1/(1-p)` Tail Curve, 1-second Time-Series, Capacity Ladder chart,
+  saved run history with Baseline Diff comparison, and standalone offline
+  **HTML / JSON / CSV** report exports.
 
 ## Start a session
 

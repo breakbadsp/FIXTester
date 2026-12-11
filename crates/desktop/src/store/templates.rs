@@ -268,7 +268,17 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    fn get_kv(&self, kind: &str, name: &str) -> Option<String> {
+    pub(crate) fn list_kv(&self, kind: &str) -> Result<Vec<(String, String)>> {
+        let mut query = self.connection.prepare(
+            "SELECT name,payload FROM workstation_store WHERE kind=?1 ORDER BY name DESC",
+        )?;
+        let rows = query.query_map([kind], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn get_kv(&self, kind: &str, name: &str) -> Option<String> {
         self.connection
             .query_row(
                 "SELECT payload FROM workstation_store WHERE kind=?1 AND name=?2",
@@ -278,7 +288,7 @@ impl Store {
             .ok()
     }
 
-    fn put_kv(&self, kind: &str, name: &str, payload: &str) -> Result<()> {
+    pub(crate) fn put_kv(&self, kind: &str, name: &str, payload: &str) -> Result<()> {
         let tx = self.write_transaction()?;
         tx.execute(
             "INSERT INTO workstation_store(kind,name,payload) VALUES(?1,?2,?3)
@@ -289,7 +299,7 @@ impl Store {
         Ok(())
     }
 
-    fn delete_kv(&self, kind: &str, name: &str) -> Result<()> {
+    pub(crate) fn delete_kv(&self, kind: &str, name: &str) -> Result<()> {
         let tx = self.write_transaction()?;
         tx.execute(
             "DELETE FROM workstation_store WHERE kind=?1 AND name=?2",
