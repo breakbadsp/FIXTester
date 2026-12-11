@@ -1,15 +1,39 @@
+#[cfg(feature = "gui")]
 mod software;
+#[cfg(feature = "gui")]
 mod ui;
 
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+
+use fixtester_desktop::{Result, invalid};
+
+#[cfg(feature = "gui")]
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 
-use fixtester_desktop::{Result, invalid};
+#[cfg(feature = "gui")]
 use software::{HostOptions, UnixBackend};
+
+const USAGE: &str = "Usage: fixtester [--data-dir PATH] [MODE] [OPTIONS]
+
+Modes:
+  (default)             Native CPU-rendered desktop GUI (zero OpenGL/Mesa)
+  --web                 Embedded Web UI server (local or external access)
+  --tui                 Native Terminal UI (works over SSH, zero GUI libs)
+  --smoke               Verify rendered desktop frame and exit
+  --smoke-resize        Verify desktop resize/maximize lifecycle and exit
+
+Web options (with --web):
+  --listen HOST:PORT    Bind address (default: 127.0.0.1:8080; use 0.0.0.0:8080 for LAN)
+  --token SECRET        Access token (or FIXTESTER_WEB_TOKEN env; auto-generated on non-loopback)
+  --no-auth             Disable token auth on non-loopback binds
+  --tls-cert PATH       PEM certificate chain for pure-Rust HTTPS (rustls)
+  --tls-key PATH        PEM private key for pure-Rust HTTPS (rustls)";
 
 fn main() -> std::process::ExitCode {
     if let Err(error) = run() {
@@ -26,43 +50,120 @@ enum SmokeMode {
     Resize,
 }
 
-fn arguments() -> Result<(PathBuf, SmokeMode)> {
-    let mut args = std::env::args_os().skip(1);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppMode {
+    Gui,
+    Web,
+    Tui,
+}
+
+#[derive(Debug)]
+struct CliArgs {
+    directory: PathBuf,
+    mode: AppMode,
+    smoke: SmokeMode,
+    listen: SocketAddr,
+    token: Option<String>,
+    no_auth: bool,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    show_help: bool,
+}
+
+fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<CliArgs> {
+    let mut iter = args.into_iter();
     let mut directory = None;
-    let mut smoke = SmokeMode::None;
-    while let Some(arg) = args.next() {
-        if arg == "--data-dir" {
-            directory = Some(PathBuf::from(
-                args.next()
-                    .ok_or_else(|| invalid("--data-dir requires a path."))?,
-            ));
-        } else if arg == "--smoke" {
-            smoke = SmokeMode::Frame;
-        } else if arg == "--smoke-resize" {
-            smoke = SmokeMode::Resize;
-        } else {
-            return Err(invalid(
-                "Usage: fixtester [--data-dir PATH] [--smoke | --smoke-resize]",
-            ));
-        }
+    let mut cli = CliArgs {
+        directory: PathBuf::new(),
+        mode: AppMode::Gui,
+        smoke: SmokeMode::None,
+        listen: "127.0.0.1:8080"
+            .parse()
+            .map_err(|_| invalid("Invalid default listen address."))?,
+        token: std::env::var("FIXTESTER_WEB_TOKEN")
+            .ok()
+            .filter(|v| !v.trim().is_empty()),
+        no_auth: false,
+        tls_cert: None,
+        tls_key: None,
+        show_help: false,
+    };
+
+    while let Some(arg) = iter.next() {
+        apply_flag(&arg, &mut iter, &mut cli, &mut directory)?;
     }
-    if smoke != SmokeMode::None && directory.is_none() {
+
+    if cli.smoke != SmokeMode::None && directory.is_none() {
         return Err(invalid("--smoke requires a separate --data-dir."));
     }
-    let default_directory = || {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
-            })
-            .map(|base| base.join("fixtester"))
-    };
-    Ok((
-        directory
-            .or_else(default_directory)
-            .ok_or_else(|| invalid("Set --data-dir, XDG_DATA_HOME, or HOME."))?,
-        smoke,
-    ))
+    if !cli.show_help {
+        cli.directory = directory
+            .or_else(default_data_directory)
+            .ok_or_else(|| invalid("Set --data-dir, XDG_DATA_HOME, or HOME."))?;
+    }
+    Ok(cli)
+}
+
+fn apply_flag(
+    arg: &OsString,
+    iter: &mut impl Iterator<Item = OsString>,
+    cli: &mut CliArgs,
+    directory: &mut Option<PathBuf>,
+) -> Result<()> {
+    if arg == "--help" || arg == "-h" {
+        cli.show_help = true;
+    } else if arg == "--data-dir" {
+        *directory = Some(PathBuf::from(next_arg(iter, "--data-dir")?));
+    } else if arg == "--web" {
+        cli.mode = AppMode::Web;
+    } else if arg == "--tui" {
+        cli.mode = AppMode::Tui;
+    } else if arg == "--listen" {
+        let raw = next_arg(iter, "--listen")?;
+        let text = raw
+            .to_str()
+            .ok_or_else(|| invalid("--listen must be valid UTF-8."))?;
+        cli.listen = text
+            .parse()
+            .map_err(|_| invalid("Invalid --listen address (use IP:PORT, e.g. 0.0.0.0:8080)."))?;
+        cli.mode = AppMode::Web;
+    } else if arg == "--token" {
+        let raw = next_arg(iter, "--token")?;
+        let text = raw
+            .to_str()
+            .ok_or_else(|| invalid("--token must be valid UTF-8."))?
+            .trim()
+            .to_owned();
+        if text.is_empty() {
+            return Err(invalid("--token cannot be empty."));
+        }
+        cli.token = Some(text);
+    } else if arg == "--no-auth" {
+        cli.no_auth = true;
+    } else if arg == "--tls-cert" {
+        cli.tls_cert = Some(PathBuf::from(next_arg(iter, "--tls-cert")?));
+    } else if arg == "--tls-key" {
+        cli.tls_key = Some(PathBuf::from(next_arg(iter, "--tls-key")?));
+    } else if arg == "--smoke" {
+        cli.smoke = SmokeMode::Frame;
+    } else if arg == "--smoke-resize" {
+        cli.smoke = SmokeMode::Resize;
+    } else {
+        return Err(invalid(USAGE));
+    }
+    Ok(())
+}
+
+fn next_arg(iter: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<OsString> {
+    iter.next()
+        .ok_or_else(|| invalid(format!("{flag} requires a value.")))
+}
+
+fn default_data_directory() -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .map(|base| base.join("fixtester"))
 }
 
 fn lock_database(path: &Path) -> Result<(PathBuf, File)> {
@@ -97,11 +198,13 @@ fn lock_database(path: &Path) -> Result<(PathBuf, File)> {
     Ok((database, lock))
 }
 
+#[cfg(feature = "gui")]
 fn is_wsl_osrelease(osrelease: &str) -> bool {
     let lower = osrelease.to_ascii_lowercase();
     lower.contains("microsoft") || lower.contains("wsl")
 }
 
+#[cfg(feature = "gui")]
 fn is_wsl() -> bool {
     std::env::var_os("WSL_DISTRO_NAME").is_some()
         || std::env::var_os("WSL_INTEROP").is_some()
@@ -110,6 +213,7 @@ fn is_wsl() -> bool {
             .is_ok_and(|content| is_wsl_osrelease(&content))
 }
 
+#[cfg(feature = "gui")]
 fn select_unix_backend(
     explicit_override: Option<&str>,
     has_x11_display: bool,
@@ -133,6 +237,7 @@ fn select_unix_backend(
     None
 }
 
+#[cfg(feature = "gui")]
 fn configured_unix_backend() -> Option<UnixBackend> {
     let explicit = std::env::var("WINIT_UNIX_BACKEND").ok();
     let has_display = std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty());
@@ -142,19 +247,33 @@ fn configured_unix_backend() -> Option<UnixBackend> {
 fn run() -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
 
-    let (directory, smoke) = arguments()?;
+    let cli = parse_arguments(std::env::args_os().skip(1))?;
+    if cli.show_help {
+        println!("{USAGE}");
+        return Ok(());
+    }
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(&directory)?;
-    let (database, _lock) = lock_database(&directory.join("fixtester.sqlite3"))?;
+        .create(&cli.directory)?;
+    let (database, _lock) = lock_database(&cli.directory.join("fixtester.sqlite3"))?;
+
+    match cli.mode {
+        AppMode::Gui => run_gui(&database, cli.smoke),
+        AppMode::Web => run_web(&database, cli),
+        AppMode::Tui => run_tui(&database),
+    }
+}
+
+#[cfg(feature = "gui")]
+fn run_gui(database: &Path, smoke: SmokeMode) -> Result<()> {
     let rendered = Arc::new(AtomicBool::new(false));
     let smoke_config = match smoke {
         SmokeMode::None => None,
         SmokeMode::Frame => Some(ui::SmokeConfig::frame(Arc::clone(&rendered))),
         SmokeMode::Resize => Some(ui::SmokeConfig::resize(Arc::clone(&rendered))),
     };
-    let mut app = ui::Workspace::open(&database, smoke_config)?;
+    let mut app = ui::Workspace::open(database, smoke_config)?;
     let options = HostOptions {
         title: "FIXTester".into(),
         inner_size: [1360.0, 820.0],
@@ -169,6 +288,42 @@ fn run() -> Result<()> {
         println!("Verified a rendered FIXTester workspace.");
     }
     Ok(())
+}
+
+#[cfg(not(feature = "gui"))]
+fn run_gui(_database: &Path, _smoke: SmokeMode) -> Result<()> {
+    Err(invalid(
+        "This binary was built without the 'gui' feature. Run with --web or --tui.",
+    ))
+}
+
+#[cfg(feature = "web")]
+fn run_web(database: &Path, cli: CliArgs) -> Result<()> {
+    let engine = fixtester_desktop::engine::Engine::open(database)?;
+    let config = fixtester_desktop::web::WebConfig {
+        listen: cli.listen,
+        auth_token: cli.token,
+        no_auth: cli.no_auth,
+        tls_cert: cli.tls_cert,
+        tls_key: cli.tls_key,
+    };
+    fixtester_desktop::web::run(engine, config)
+}
+
+#[cfg(not(feature = "web"))]
+fn run_web(_database: &Path, _cli: CliArgs) -> Result<()> {
+    Err(invalid("This binary was built without the 'web' feature."))
+}
+
+#[cfg(feature = "tui")]
+fn run_tui(database: &Path) -> Result<()> {
+    let engine = fixtester_desktop::engine::Engine::open(database)?;
+    fixtester_desktop::tui::run(&engine)
+}
+
+#[cfg(not(feature = "tui"))]
+fn run_tui(_database: &Path) -> Result<()> {
+    Err(invalid("This binary was built without the 'tui' feature."))
 }
 
 #[cfg(test)]
@@ -192,6 +347,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "gui")]
     #[test]
     fn wsl_prefers_x11_when_display_is_available_and_respects_overrides() {
         assert_eq!(
@@ -212,5 +368,32 @@ mod tests {
         assert!(is_wsl_osrelease("6.6.36.3-WSL2"));
         assert!(!is_wsl_osrelease("7.3.6-11-omarchy"));
         assert!(!is_wsl_osrelease("4.18.0-553.el8_10.x86_64"));
+    }
+
+    #[test]
+    fn cli_parses_web_tui_and_tls_modes() -> Result<()> {
+        let web = parse_arguments(
+            [
+                "--data-dir",
+                "/tmp/ft",
+                "--listen",
+                "0.0.0.0:9090",
+                "--token",
+                "abc",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        )?;
+        assert_eq!(web.mode, AppMode::Web);
+        assert_eq!(web.listen.to_string(), "0.0.0.0:9090");
+        assert_eq!(web.token.as_deref(), Some("abc"));
+
+        let tui = parse_arguments(
+            ["--data-dir", "/tmp/ft", "--tui"]
+                .into_iter()
+                .map(OsString::from),
+        )?;
+        assert_eq!(tui.mode, AppMode::Tui);
+        Ok(())
     }
 }

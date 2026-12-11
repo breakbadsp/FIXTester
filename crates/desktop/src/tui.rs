@@ -1,0 +1,760 @@
+//! Native Terminal UI (`ratatui` + `crossterm`) sharing the same FIXTester `Engine`.
+//!
+//! Runs over pure SSH and in bare-minimum Linux containers with zero X11, Wayland,
+//! OpenGL, or Mesa libraries installed.
+
+mod render;
+
+use std::io;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+
+use crate::Result;
+use crate::engine::{
+    Engine, EngineSnapshot, EntryInspection, OrderRequest, ProfileInput, ProfileSnapshot,
+    QuickExecutionRequest,
+};
+use crate::model::OrderKind;
+use crate::store::Filter;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Focus {
+    Profiles,
+    Blotter,
+    Timeline,
+    Inspector,
+}
+
+impl Focus {
+    fn next(self) -> Self {
+        match self {
+            Self::Profiles => Self::Blotter,
+            Self::Blotter => Self::Timeline,
+            Self::Timeline => Self::Inspector,
+            Self::Inspector => Self::Profiles,
+        }
+    }
+
+    fn prev(self) -> Self {
+        match self {
+            Self::Profiles => Self::Inspector,
+            Self::Blotter => Self::Profiles,
+            Self::Timeline => Self::Blotter,
+            Self::Inspector => Self::Timeline,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FormModal {
+    pub(crate) kind: ModalKind,
+    pub(crate) title: String,
+    pub(crate) fields: Vec<(&'static str, String)>,
+    pub(crate) active: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModalKind {
+    NewOrder,
+    AddProfile,
+    RawTags,
+    Search,
+    Help,
+}
+
+#[derive(Debug)]
+pub(crate) struct TuiApp {
+    engine: Engine,
+    pub(crate) snap: EngineSnapshot,
+    pub(crate) inspection: Option<EntryInspection>,
+    pub(crate) focus: Focus,
+    pub(crate) selected_profile: Option<i64>,
+    pub(crate) blotter_idx: usize,
+    pub(crate) timeline_idx: usize,
+    pub(crate) inspector_scroll: u16,
+    pub(crate) filter: Filter,
+    pub(crate) notice: String,
+    pub(crate) notice_error: bool,
+    pub(crate) modal: Option<FormModal>,
+    pub(crate) quit: bool,
+    last_fp: u64,
+    preset_idx: usize,
+}
+
+impl TuiApp {
+    pub(crate) fn new(engine: Engine) -> Result<Self> {
+        let filter = Filter {
+            hide_heartbeats: true,
+            ..Filter::default()
+        };
+        let snap = engine.snapshot(None, &filter)?;
+        let selected_profile = snap.selected_profile;
+        let last_fp = engine.state_fingerprint();
+        let mut app = Self {
+            engine,
+            snap,
+            inspection: None,
+            focus: Focus::Profiles,
+            selected_profile,
+            blotter_idx: 0,
+            timeline_idx: 0,
+            inspector_scroll: 0,
+            filter,
+            notice: "Press ? for shortcuts · s Connect/Stop · n New Order · p Add Profile · q Quit"
+                .into(),
+            notice_error: false,
+            modal: None,
+            quit: false,
+            last_fp,
+            preset_idx: 0,
+        };
+        app.refresh_inspection();
+        Ok(app)
+    }
+
+    pub(crate) fn current_profile(&self) -> Option<&ProfileSnapshot> {
+        let id = self.selected_profile?;
+        self.snap.profiles.iter().find(|p| p.id == id)
+    }
+
+    pub(crate) fn visible_blotter(&self) -> Vec<&crate::engine::BlotterOrderDto> {
+        let is_acc = self.current_profile().is_some_and(|p| p.role == "acceptor");
+        self.snap
+            .blotter
+            .iter()
+            .filter(|o| if is_acc { o.incoming } else { !o.incoming })
+            .collect()
+    }
+
+    pub(crate) fn poll(&mut self) {
+        let fp = self.engine.state_fingerprint();
+        if fp != self.last_fp {
+            self.last_fp = fp;
+            let _ = self.reload();
+        }
+    }
+
+    fn reload(&mut self) -> Result<()> {
+        self.snap = self.engine.snapshot(self.selected_profile, &self.filter)?;
+        self.selected_profile = self.snap.selected_profile;
+        let blotter_len = self.visible_blotter().len();
+        if blotter_len == 0 {
+            self.blotter_idx = 0;
+        } else {
+            self.blotter_idx = self.blotter_idx.min(blotter_len - 1);
+        }
+        if self.snap.entries.is_empty() {
+            self.timeline_idx = 0;
+        } else {
+            self.timeline_idx = self.timeline_idx.min(self.snap.entries.len() - 1);
+        }
+        self.refresh_inspection();
+        Ok(())
+    }
+
+    fn refresh_inspection(&mut self) {
+        let Some(pid) = self.selected_profile else {
+            self.inspection = None;
+            return;
+        };
+        let entry_id = if self.focus == Focus::Blotter {
+            self.visible_blotter()
+                .get(self.blotter_idx)
+                .map(|o| o.latest_entry_id)
+                .or_else(|| self.snap.entries.get(self.timeline_idx).map(|e| e.id))
+        } else {
+            self.snap.entries.get(self.timeline_idx).map(|e| e.id)
+        };
+        self.inspection = entry_id.and_then(|eid| self.engine.inspect_entry(pid, eid).ok());
+    }
+
+    fn set_ok(&mut self, msg: impl Into<String>) {
+        self.notice = msg.into();
+        self.notice_error = false;
+    }
+
+    fn set_err(&mut self, msg: impl Into<String>) {
+        self.notice = msg.into();
+        self.notice_error = true;
+    }
+
+    pub(crate) fn handle_key(&mut self, key: KeyEvent) {
+        if key.kind != KeyEventKind::Press {
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            self.quit = true;
+            return;
+        }
+        if self.modal.is_some() {
+            self.handle_modal_key(key);
+            return;
+        }
+        match key.code {
+            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Tab => {
+                self.focus = self.focus.next();
+                self.refresh_inspection();
+            }
+            KeyCode::BackTab => {
+                self.focus = self.focus.prev();
+                self.refresh_inspection();
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
+            KeyCode::Char('s') | KeyCode::F(5) => self.toggle_session(),
+            KeyCode::Char('C') => self.clean_start(),
+            KeyCode::Char('m') => self.toggle_auto_match(),
+            KeyCode::Char('M') => self.match_peer_once(),
+            KeyCode::Char('r') => self.reset_local(),
+            KeyCode::Char('T') => self.send_admin(true),
+            KeyCode::Char('H') => self.send_admin(false),
+            KeyCode::Char('A') => self.cycle_automation_preset(),
+            KeyCode::Char('h') => {
+                self.filter.hide_heartbeats = !self.filter.hide_heartbeats;
+                let _ = self.reload();
+            }
+            KeyCode::Char('e') => {
+                self.filter.errors_only = !self.filter.errors_only;
+                let _ = self.reload();
+            }
+            KeyCode::Char('n') => self.open_new_order_modal(),
+            KeyCode::Char('p') => self.open_add_profile_modal(),
+            KeyCode::Char('t') => self.open_raw_tags_modal(),
+            KeyCode::Char('/') => self.open_search_modal(),
+            KeyCode::Char('?') => self.open_help_modal(),
+            KeyCode::Char('a') => self.quick_blotter_action("ack"),
+            KeyCode::Char('f') => self.quick_blotter_action("fill"),
+            KeyCode::Char('x') => self.quick_blotter_action("reject"),
+            KeyCode::Char('c') => self.cancel_selected_order(),
+            _ => {}
+        }
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        match self.focus {
+            Focus::Profiles => {
+                if self.snap.profiles.is_empty() {
+                    return;
+                }
+                let cur = self
+                    .selected_profile
+                    .and_then(|id| self.snap.profiles.iter().position(|p| p.id == id))
+                    .unwrap_or(0);
+                let next = step_index(cur, self.snap.profiles.len(), delta);
+                self.selected_profile = Some(self.snap.profiles[next].id);
+                self.timeline_idx = 0;
+                self.blotter_idx = 0;
+                self.inspector_scroll = 0;
+                let _ = self.reload();
+            }
+            Focus::Blotter => {
+                let len = self.visible_blotter().len();
+                if len > 0 {
+                    self.blotter_idx = step_index(self.blotter_idx, len, delta);
+                    self.inspector_scroll = 0;
+                    self.refresh_inspection();
+                }
+            }
+            Focus::Timeline => {
+                let len = self.snap.entries.len();
+                if len > 0 {
+                    self.timeline_idx = step_index(self.timeline_idx, len, delta);
+                    self.inspector_scroll = 0;
+                    self.refresh_inspection();
+                }
+            }
+            Focus::Inspector => {
+                if delta < 0 {
+                    self.inspector_scroll = self.inspector_scroll.saturating_sub(2);
+                } else {
+                    self.inspector_scroll = self.inspector_scroll.saturating_add(2);
+                }
+            }
+        }
+    }
+
+    fn toggle_session(&mut self) {
+        let Some(p) = self.current_profile().cloned() else {
+            self.set_err("Add or select a profile first.");
+            return;
+        };
+        if p.running {
+            self.engine.stop_session(p.id);
+            self.set_ok(format!("Stopping {}…", p.name));
+        } else {
+            match self.engine.start_session(p.id, false) {
+                Ok(()) => self.set_ok(format!("Started {}.", p.name)),
+                Err(err) => self.set_err(err.to_string()),
+            }
+        }
+        let _ = self.reload();
+    }
+
+    fn clean_start(&mut self) {
+        let Some(p) = self.current_profile().cloned() else {
+            return;
+        };
+        match self.engine.clean_start_session(p.id) {
+            Ok(()) => self.set_ok(format!("Clean start complete for {}.", p.name)),
+            Err(err) => self.set_err(err.to_string()),
+        }
+        let _ = self.reload();
+    }
+
+    fn toggle_auto_match(&mut self) {
+        let Some(p) = self.current_profile().cloned() else {
+            return;
+        };
+        match self.engine.set_auto_match(p.id, !p.auto_match) {
+            Ok(()) => self.set_ok(if p.auto_match {
+                "Auto-match disabled."
+            } else {
+                "Auto-match enabled."
+            }),
+            Err(err) => self.set_err(err.to_string()),
+        }
+        let _ = self.reload();
+    }
+
+    fn match_peer_once(&mut self) {
+        let Some(p) = self.current_profile().cloned() else {
+            return;
+        };
+        match self.engine.start_session(p.id, true) {
+            Ok(()) => self.set_ok(format!("Match Peer started for {}.", p.name)),
+            Err(err) => self.set_err(err.to_string()),
+        }
+        let _ = self.reload();
+    }
+
+    fn reset_local(&mut self) {
+        let Some(p) = self.current_profile().cloned() else {
+            return;
+        };
+        match self.engine.reset_local(p.id) {
+            Ok(seq) => self.set_ok(format!(
+                "Reset locally to TX {} / RX {}.",
+                seq.next_sender, seq.next_target
+            )),
+            Err(err) => self.set_err(err.to_string()),
+        }
+        let _ = self.reload();
+    }
+
+    fn send_admin(&mut self, test_request: bool) {
+        let Some(p) = self.current_profile().cloned() else {
+            return;
+        };
+        let res = if test_request {
+            self.engine.send_test_request(p.id)
+        } else {
+            self.engine.send_heartbeat(p.id)
+        };
+        match res {
+            Ok(()) => self.set_ok(if test_request {
+                "Sent TestRequest (35=1)."
+            } else {
+                "Sent Heartbeat (35=0)."
+            }),
+            Err(err) => self.set_err(err.to_string()),
+        }
+        let _ = self.reload();
+    }
+
+    fn cycle_automation_preset(&mut self) {
+        let Some(p) = self.current_profile().cloned() else {
+            return;
+        };
+        if p.role != "acceptor" {
+            self.set_err("Automation applies to Acceptor profiles only.");
+            return;
+        }
+        let presets = &self.snap.automation_presets;
+        if presets.is_empty() {
+            return;
+        }
+        let preset = presets[self.preset_idx % presets.len()].clone();
+        self.preset_idx = (self.preset_idx + 1) % presets.len();
+        match preset
+            .settings
+            .to_settings()
+            .and_then(|s| self.engine.set_automation(p.id, s))
+        {
+            Ok(()) => self.set_ok(format!("Automation preset: {}", preset.name)),
+            Err(err) => self.set_err(err.to_string()),
+        }
+        let _ = self.reload();
+    }
+
+    fn quick_blotter_action(&mut self, action: &str) {
+        let Some(p) = self.current_profile().cloned() else {
+            return;
+        };
+        if p.role != "acceptor" {
+            return;
+        }
+        let Some(order) = self
+            .visible_blotter()
+            .get(self.blotter_idx)
+            .copied()
+            .cloned()
+        else {
+            self.set_err("Select an incoming order in the queue.");
+            return;
+        };
+        let px = (order.price != "MKT").then_some(order.price);
+        let req = QuickExecutionRequest {
+            entry_id: order.latest_order_entry_id,
+            action: action.to_owned(),
+            quantity: None,
+            price: px,
+            text: None,
+        };
+        match self.engine.send_quick_execution(p.id, &req) {
+            Ok(()) => self.set_ok(format!("Sent {action} for {}.", order.symbol)),
+            Err(err) => self.set_err(err.to_string()),
+        }
+        let _ = self.reload();
+    }
+
+    fn cancel_selected_order(&mut self) {
+        let Some(p) = self.current_profile().cloned() else {
+            return;
+        };
+        if p.role == "acceptor" {
+            return;
+        }
+        let Some(order) = self
+            .visible_blotter()
+            .get(self.blotter_idx)
+            .copied()
+            .cloned()
+        else {
+            self.set_err("Select an order in the blotter to cancel.");
+            return;
+        };
+        match self.engine.send_order_action_from_entry(
+            p.id,
+            order.latest_order_entry_id,
+            OrderKind::Cancel,
+            None,
+            None,
+            "",
+        ) {
+            Ok(()) => self.set_ok(format!("Sent Cancel for {}.", order.latest_cl_ord_id)),
+            Err(err) => self.set_err(err.to_string()),
+        }
+        let _ = self.reload();
+    }
+
+    fn open_new_order_modal(&mut self) {
+        self.modal = Some(FormModal {
+            kind: ModalKind::NewOrder,
+            title: "New Order Single (35=D) — Tab next, Enter send, Esc cancel".into(),
+            fields: vec![
+                ("Symbol (55)", "AAPL".into()),
+                ("Side (1=Buy 2=Sell)", "1".into()),
+                ("Type (1=Mkt 2=Lmt)", "2".into()),
+                ("Quantity (38)", "100".into()),
+                ("Price (44)", "190.50".into()),
+                ("Customer", String::new()),
+                ("Extra Tags (Tag=Val;)", String::new()),
+            ],
+            active: 0,
+        });
+    }
+
+    fn open_add_profile_modal(&mut self) {
+        self.modal = Some(FormModal {
+            kind: ModalKind::AddProfile,
+            title: "Add FIX Profile — Tab next, Enter save, Esc cancel".into(),
+            fields: vec![
+                ("Name", "QA Session".into()),
+                ("Version (4.2/4.3/4.4)", "FIX.4.4".into()),
+                ("SenderCompID", "CLIENT".into()),
+                ("TargetCompID", "BROKER".into()),
+                ("Role (initiator/acceptor)", "initiator".into()),
+                ("Address (IP:port)", "127.0.0.1:9876".into()),
+                ("Heartbeat (s)", "30".into()),
+            ],
+            active: 0,
+        });
+    }
+
+    fn open_raw_tags_modal(&mut self) {
+        self.modal = Some(FormModal {
+            kind: ModalKind::RawTags,
+            title: "Send Raw FIX Tags — Tab next, Enter send, Esc cancel".into(),
+            fields: vec![
+                ("MsgType (35)", "8".into()),
+                ("Tags (semicolon separated)", "58=Manual".into()),
+            ],
+            active: 0,
+        });
+    }
+
+    fn open_search_modal(&mut self) {
+        self.modal = Some(FormModal {
+            kind: ModalKind::Search,
+            title: "Filter Timeline — Enter apply, Esc cancel".into(),
+            fields: vec![("Search text", self.filter.text.clone())],
+            active: 0,
+        });
+    }
+
+    fn open_help_modal(&mut self) {
+        self.modal = Some(FormModal {
+            kind: ModalKind::Help,
+            title: "FIXTester TUI Shortcuts — Press Esc or Enter to close".into(),
+            fields: Vec::new(),
+            active: 0,
+        });
+    }
+
+    fn handle_modal_key(&mut self, key: KeyEvent) {
+        let Some(modal) = self.modal.as_mut() else {
+            return;
+        };
+        if modal.kind == ModalKind::Help {
+            if matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | '?')
+            ) {
+                self.modal = None;
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => self.modal = None,
+            KeyCode::Tab | KeyCode::Down => {
+                if !modal.fields.is_empty() {
+                    modal.active = (modal.active + 1) % modal.fields.len();
+                }
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                if !modal.fields.is_empty() {
+                    modal.active = (modal.active + modal.fields.len() - 1) % modal.fields.len();
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some((_, val)) = modal.fields.get_mut(modal.active) {
+                    val.pop();
+                }
+            }
+            KeyCode::Char(ch) => {
+                if let Some((_, val)) = modal.fields.get_mut(modal.active) {
+                    val.push(ch);
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(m) = self.modal.take() {
+                    self.submit_modal(&m);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn submit_modal(&mut self, modal: &FormModal) {
+        match modal.kind {
+            ModalKind::Search => {
+                self.filter.text = modal_field(modal, 0);
+                let _ = self.reload();
+                self.set_ok("Timeline filter updated.");
+            }
+            ModalKind::AddProfile => self.submit_profile_modal(modal),
+            ModalKind::NewOrder => self.submit_order_modal(modal),
+            ModalKind::RawTags => self.submit_tags_modal(modal),
+            ModalKind::Help => {}
+        }
+    }
+
+    fn submit_profile_modal(&mut self, modal: &FormModal) {
+        let input = ProfileInput {
+            id: None,
+            name: modal_field(modal, 0),
+            version: modal_field(modal, 1),
+            sender: modal_field(modal, 2),
+            target: modal_field(modal, 3),
+            role: modal_field(modal, 4),
+            address: modal_field(modal, 5),
+            heartbeat: modal_field(modal, 6).trim().parse().unwrap_or(30),
+        };
+        match self.engine.save_profile(&input) {
+            Ok(id) => {
+                self.selected_profile = Some(id);
+                self.set_ok("Profile saved.");
+                let _ = self.reload();
+            }
+            Err(err) => self.set_err(err.to_string()),
+        }
+    }
+
+    fn submit_order_modal(&mut self, modal: &FormModal) {
+        let Some(pid) = self.selected_profile else {
+            self.set_err("Select a profile first.");
+            return;
+        };
+        let req = OrderRequest {
+            kind: "new".into(),
+            symbol: modal_field(modal, 0),
+            side: modal_field(modal, 1),
+            order_type: modal_field(modal, 2),
+            quantity: modal_field(modal, 3),
+            price: modal_field(modal, 4),
+            customer: modal_field(modal, 5),
+            additional: modal_field(modal, 6),
+            ..OrderRequest::default()
+        };
+        match self.engine.send_order(pid, req) {
+            Ok(()) => {
+                self.set_ok("Order sent.");
+                let _ = self.reload();
+            }
+            Err(err) => self.set_err(err.to_string()),
+        }
+    }
+
+    fn submit_tags_modal(&mut self, modal: &FormModal) {
+        let Some(pid) = self.selected_profile else {
+            self.set_err("Select a profile first.");
+            return;
+        };
+        let lines = modal_field(modal, 1)
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        match self.engine.send_tags(pid, &modal_field(modal, 0), &lines) {
+            Ok(()) => {
+                self.set_ok("Raw FIX message sent.");
+                let _ = self.reload();
+            }
+            Err(err) => self.set_err(err.to_string()),
+        }
+    }
+}
+
+fn modal_field(modal: &FormModal, idx: usize) -> String {
+    modal.fields.get(idx).map_or_default(|f| f.1.clone())
+}
+
+fn step_index(current: usize, len: usize, delta: isize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    if delta < 0 {
+        current.saturating_sub(delta.unsigned_abs())
+    } else {
+        (current + delta.unsigned_abs()).min(len - 1)
+    }
+}
+
+/// Runs the interactive Terminal UI until `q` or `Ctrl+C`.
+pub fn run(engine: &Engine) -> Result<()> {
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+
+    let run_result = run_loop(&mut terminal, engine.clone());
+
+    let _ = disable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = terminal.show_cursor();
+    engine.shutdown();
+    run_result
+}
+
+fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, engine: Engine) -> Result<()> {
+    let mut app = TuiApp::new(engine)?;
+    let mut last_purge = Instant::now();
+    while !app.quit {
+        app.poll();
+        terminal.draw(|frame| render::draw(frame, &app))?;
+        if event::poll(Duration::from_millis(80))?
+            && let Event::Key(key) = event::read()?
+        {
+            app.handle_key(key);
+        }
+        if last_purge.elapsed() >= Duration::from_secs(30) {
+            let _ = app.engine.purge_tick();
+            last_purge = Instant::now();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn tui_renders_profiles_timeline_inspector_and_modals_on_test_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("tui.sqlite3")).unwrap();
+        let _ = engine
+            .save_profile(&ProfileInput {
+                id: None,
+                name: "SSH Client".into(),
+                version: "FIX.4.4".into(),
+                sender: "SSH_INIT".into(),
+                target: "OMS".into(),
+                role: "initiator".into(),
+                address: "127.0.0.1:9876".into(),
+                heartbeat: 30,
+            })
+            .unwrap();
+
+        let mut app = TuiApp::new(engine.clone()).unwrap();
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        terminal.draw(|f| render::draw(f, &app)).unwrap();
+        let buffer_text = buffer_to_string(terminal.backend().buffer());
+        assert!(buffer_text.contains("FIXTester TUI"));
+        assert!(buffer_text.contains("SSH Client"));
+
+        // Open New Order modal, verify rendering, then close with Escape.
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        terminal.draw(|f| render::draw(f, &app)).unwrap();
+        let modal_text = buffer_to_string(terminal.backend().buffer());
+        assert!(modal_text.contains("New Order Single"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.modal.is_none());
+
+        // Open Help modal, verify rendering, then quit.
+        app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        terminal.draw(|f| render::draw(f, &app)).unwrap();
+        let help_text = buffer_to_string(terminal.backend().buffer());
+        assert!(help_text.contains("Shortcuts"));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(app.quit);
+        engine.shutdown();
+    }
+
+    fn buffer_to_string(buf: &ratatui::buffer::Buffer) -> String {
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+}

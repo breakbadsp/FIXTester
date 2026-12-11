@@ -1,6 +1,11 @@
+pub mod engine;
 pub mod model;
 pub mod store;
 pub mod transport;
+#[cfg(feature = "tui")]
+pub mod tui;
+#[cfg(feature = "web")]
+pub mod web;
 
 pub type Result<T> = std::result::Result<T, Error>;
 

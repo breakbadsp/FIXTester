@@ -1,0 +1,446 @@
+//! Matte Emerald `ratatui` layout and widget rendering for FIXTester TUI.
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Row, Table, Wrap};
+
+use crate::engine::FieldNodeDto;
+
+use super::{Focus, FormModal, ModalKind, TuiApp};
+
+const ACCENT: Color = Color::Rgb(16, 185, 129);
+const ACCENT_HI: Color = Color::Rgb(52, 211, 153);
+const BUY: Color = Color::Rgb(16, 185, 129);
+const SELL: Color = Color::Rgb(248, 113, 113);
+const RX: Color = Color::Rgb(56, 189, 248);
+const WARN: Color = Color::Rgb(251, 191, 36);
+const MUTED: Color = Color::Rgb(127, 148, 142);
+
+pub(crate) fn draw(frame: &mut Frame<'_>, app: &TuiApp) {
+    let root = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(10),
+            Constraint::Length(2),
+        ])
+        .split(frame.area());
+
+    draw_header(frame, app, root[0]);
+    draw_body(frame, app, root[1]);
+    draw_footer(frame, app, root[2]);
+
+    if let Some(modal) = &app.modal {
+        draw_modal(frame, modal, frame.area());
+    }
+}
+
+fn border_style(focused: bool) -> Style {
+    if focused {
+        Style::default().fg(ACCENT_HI)
+    } else {
+        Style::default().fg(MUTED)
+    }
+}
+
+fn draw_header(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
+    let summary = if let Some(p) = app.current_profile() {
+        let phase_color = if p.active {
+            BUY
+        } else if p.running {
+            WARN
+        } else {
+            SELL
+        };
+        Line::from(vec![
+            Span::styled(
+                " FIXTester TUI ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(&p.name, Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw("  ["),
+            Span::styled(
+                &p.phase,
+                Style::default()
+                    .fg(phase_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!(
+                "]  {} {}→{} {}  TX:{} RX:{}",
+                p.version, p.sender, p.target, p.address, p.next_sender, p.next_target
+            )),
+            Span::styled(
+                if p.role == "acceptor" && p.automation.enabled {
+                    "  [AUTO ON]"
+                } else {
+                    ""
+                },
+                Style::default().fg(BUY).add_modifier(Modifier::BOLD),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(
+                " FIXTester TUI ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "  No profiles yet — press 'p' to add one.",
+                Style::default().fg(MUTED),
+            ),
+        ])
+    };
+    let bar = Paragraph::new(summary).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(ACCENT)),
+    );
+    frame.render_widget(bar, area);
+}
+
+fn draw_body(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Length(28),
+            Constraint::Min(44),
+            Constraint::Length(42),
+        ])
+        .split(area);
+
+    draw_profiles(frame, app, cols[0]);
+    draw_center(frame, app, cols[1]);
+    draw_inspector(frame, app, cols[2]);
+}
+
+fn draw_profiles(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
+    let items: Vec<ListItem<'_>> = app
+        .snap
+        .profiles
+        .iter()
+        .map(|p| {
+            let selected = Some(p.id) == app.selected_profile;
+            let dot = if p.active {
+                Span::styled("● ", Style::default().fg(BUY))
+            } else if p.running {
+                Span::styled("◐ ", Style::default().fg(WARN))
+            } else {
+                Span::styled("○ ", Style::default().fg(SELL))
+            };
+            let role = if p.role == "acceptor" { "ACC" } else { "INI" };
+            let line = Line::from(vec![
+                dot,
+                Span::styled(
+                    &p.name,
+                    if selected {
+                        Style::default().fg(ACCENT_HI).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    },
+                ),
+                Span::styled(
+                    format!(" [{role}] {}/{}", p.next_sender, p.next_target),
+                    Style::default().fg(MUTED),
+                ),
+            ]);
+            ListItem::new(line)
+        })
+        .collect();
+    let list = List::new(items).block(
+        Block::default()
+            .title(" Profiles (p:Add s:Start) ")
+            .borders(Borders::ALL)
+            .border_style(border_style(app.focus == Focus::Profiles)),
+    );
+    frame.render_widget(list, area);
+}
+
+fn draw_center(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(10), Constraint::Min(8)])
+        .split(area);
+    draw_blotter(frame, app, rows[0]);
+    draw_timeline(frame, app, rows[1]);
+}
+
+fn draw_blotter(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
+    let is_acc = app.current_profile().is_some_and(|p| p.role == "acceptor");
+    let title = if is_acc {
+        " Incoming Queue (a:Ack f:Fill x:Rej A:Auto) "
+    } else {
+        " Live Order Blotter (n:New c:Cancel) "
+    };
+    let orders = app.visible_blotter();
+    let table_rows: Vec<Row<'_>> = orders
+        .iter()
+        .enumerate()
+        .map(|(i, o)| {
+            let side = if o.side == "2" { "SELL" } else { "BUY" };
+            let mut style = Style::default();
+            if app.focus == Focus::Blotter && i == app.blotter_idx {
+                style = style
+                    .bg(Color::Rgb(14, 42, 33))
+                    .add_modifier(Modifier::BOLD);
+            }
+            Row::new(vec![
+                o.symbol.clone(),
+                side.to_owned(),
+                format!("{}/{}", o.cum_qty, o.quantity),
+                o.price.clone(),
+                o.status_badge.clone(),
+            ])
+            .style(style)
+        })
+        .collect();
+
+    let table = Table::new(
+        table_rows,
+        [
+            Constraint::Length(10),
+            Constraint::Length(6),
+            Constraint::Length(12),
+            Constraint::Length(10),
+            Constraint::Min(10),
+        ],
+    )
+    .header(
+        Row::new(["Symbol", "Side", "Fill/Qty", "Px", "Status"])
+            .style(Style::default().fg(MUTED).add_modifier(Modifier::BOLD)),
+    )
+    .block(
+        Block::default()
+            .title(title)
+            .borders(Borders::ALL)
+            .border_style(border_style(app.focus == Focus::Blotter)),
+    );
+    frame.render_widget(table, area);
+}
+
+fn draw_timeline(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
+    let hb = if app.filter.hide_heartbeats {
+        "HB:off"
+    } else {
+        "HB:on"
+    };
+    let err = if app.filter.errors_only { " ERR" } else { "" };
+    let search = if app.filter.text.is_empty() {
+        String::new()
+    } else {
+        format!(" /{}/", app.filter.text)
+    };
+    let title = format!(" Timeline ({hb}{err}{search}) [/ Search h:HB e:Err] ");
+
+    let rows: Vec<Row<'_>> = app
+        .snap
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let mut style = match e.severity.as_str() {
+                "error" => Style::default().fg(SELL),
+                "warning" => Style::default().fg(WARN),
+                "success" => Style::default().fg(BUY),
+                _ if e.direction == "RX" => Style::default().fg(RX),
+                _ => Style::default(),
+            };
+            if i == app.timeline_idx {
+                style = style
+                    .bg(Color::Rgb(14, 42, 33))
+                    .add_modifier(Modifier::BOLD);
+            }
+            Row::new(vec![
+                e.direction.clone(),
+                e.kind.clone(),
+                e.seq.clone(),
+                e.badge.clone().unwrap_or_default(),
+                e.summary.clone(),
+            ])
+            .style(style)
+        })
+        .collect();
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(4),
+            Constraint::Length(4),
+            Constraint::Length(6),
+            Constraint::Length(10),
+            Constraint::Min(16),
+        ],
+    )
+    .header(
+        Row::new(["Dir", "35", "Seq", "Tag", "Summary"])
+            .style(Style::default().fg(MUTED).add_modifier(Modifier::BOLD)),
+    )
+    .block(
+        Block::default()
+            .title(title)
+            .borders(Borders::ALL)
+            .border_style(border_style(app.focus == Focus::Timeline)),
+    );
+    frame.render_widget(table, area);
+}
+
+fn draw_inspector(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    if let Some(ins) = &app.inspection {
+        if let Some(diag) = &ins.diagnosis {
+            lines.push(Line::from(Span::styled(
+                format!("! {}", diag.title),
+                Style::default().fg(SELL).add_modifier(Modifier::BOLD),
+            )));
+            if let Some(t) = &diag.text {
+                lines.push(Line::from(Span::styled(
+                    format!("  Text: {t}"),
+                    Style::default().fg(WARN),
+                )));
+            }
+            lines.push(Line::raw(""));
+        }
+        push_field_lines(&ins.fields, 0, &mut lines);
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            "Wire (pipe):",
+            Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(Span::styled(
+            ins.pipe_text.clone(),
+            Style::default().fg(RX),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "Select a timeline or blotter entry to inspect decoded FIX fields.",
+            Style::default().fg(MUTED),
+        )));
+    }
+    let para = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .scroll((app.inspector_scroll, 0))
+        .block(
+            Block::default()
+                .title(" Inspector (j/k scroll) ")
+                .borders(Borders::ALL)
+                .border_style(border_style(app.focus == Focus::Inspector)),
+        );
+    frame.render_widget(para, area);
+}
+
+fn push_field_lines(nodes: &[FieldNodeDto], depth: usize, out: &mut Vec<Line<'_>>) {
+    let pad = "  ".repeat(depth);
+    for node in nodes {
+        match node {
+            FieldNodeDto::Scalar {
+                tag,
+                name,
+                value,
+                highlight,
+            } => {
+                let style = if *highlight {
+                    Style::default().fg(WARN).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                out.push(Line::from(vec![
+                    Span::styled(format!("{pad}{tag:>4} "), Style::default().fg(ACCENT)),
+                    Span::styled(format!("{name}: "), Style::default().fg(MUTED)),
+                    Span::styled(value.clone(), style),
+                ]));
+            }
+            FieldNodeDto::Group {
+                count_tag,
+                name,
+                count,
+                entries,
+            } => {
+                out.push(Line::from(Span::styled(
+                    format!("{pad}{count_tag:>4} {name} ({count})"),
+                    Style::default().fg(ACCENT_HI).add_modifier(Modifier::BOLD),
+                )));
+                for group in entries {
+                    push_field_lines(group, depth + 1, out);
+                }
+            }
+        }
+    }
+}
+
+fn draw_footer(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
+    let style = if app.notice_error {
+        Style::default().fg(SELL).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(ACCENT_HI)
+    };
+    let para = Paragraph::new(Line::from(vec![
+        Span::styled(format!(" {}", app.notice), style),
+        Span::styled("  |  Tab:Pane  ?:Help  q:Quit", Style::default().fg(MUTED)),
+    ]));
+    frame.render_widget(para, area);
+}
+
+fn draw_modal(frame: &mut Frame<'_>, modal: &FormModal, area: Rect) {
+    let width = area.width.saturating_sub(8).min(70);
+    let height = if modal.kind == ModalKind::Help {
+        18
+    } else {
+        u16::try_from(modal.fields.len() + 5)
+            .unwrap_or(14)
+            .min(area.height)
+    };
+    let rect = Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, rect);
+    let mut lines = Vec::new();
+    if modal.kind == ModalKind::Help {
+        for help in [
+            "Tab / Shift+Tab : Switch pane (Profiles / Blotter / Timeline / Inspector)",
+            "j/k or Up/Down  : Move selection or scroll Inspector",
+            "s or F5         : Connect / Listen / Stop selected profile",
+            "C               : Clean Start (stop, clear history, reset 0/0, reconnect)",
+            "m / M           : Toggle Auto-Match / One-shot Match Peer",
+            "r / T / H       : Local seq reset (0/0) / Send TestReq / Send Heartbeat",
+            "p / n / t       : Add Profile / New Order (35=D) / Raw FIX Tags",
+            "a / f / x       : Acceptor one-click Ack / Full Fill / Reject",
+            "c / A           : Initiator Cancel order / Cycle Acceptor Auto preset",
+            "/ / h / e       : Search timeline / Toggle Heartbeats / Errors only",
+            "q or Ctrl+C     : Quit cleanly",
+        ] {
+            lines.push(Line::raw(format!(" {help}")));
+        }
+    } else {
+        for (i, (label, val)) in modal.fields.iter().enumerate() {
+            let active = i == modal.active;
+            let cursor = if active { "█" } else { "" };
+            let style = if active {
+                Style::default().fg(ACCENT_HI).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {label:<26}: "), Style::default().fg(MUTED)),
+                Span::styled(format!("{val}{cursor}"), style),
+            ]));
+        }
+    }
+    let widget = Paragraph::new(lines).block(
+        Block::default()
+            .title(format!(" {} ", modal.title))
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(ACCENT_HI)),
+    );
+    frame.render_widget(widget, rect);
+}

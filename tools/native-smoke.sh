@@ -296,6 +296,63 @@ if [[ "$weston_state" != running ]]; then
 fi
 echo "Verified AlmaLinux 8 WSLg (Weston Pixman + XWayland) maximize/resize lifecycle."
 
+echo "=== Stock bare-minimum AlmaLinux 8 headless --web verification ($mode) ==="
+mkdir -p "$tmp/web-data"
+"$container" run --rm \
+    -v "$binary:/fixtester:ro" \
+    -v "$tmp/web-data:/smoke/web" \
+    -e ASAN_OPTIONS="detect_leaks=0:abort_on_error=1" \
+    -e RUST_BACKTRACE=1 \
+    "$( [[ "$mode" == alma-asan ]] && echo "$bare_image" || echo "docker.io/library/almalinux:8" )" \
+    bash -ec 'if [[ -z "${ASAN_OPTIONS:-}" ]] || [[ "$(rpm -q libX11 2>/dev/null || true)" == *"not installed"* ]]; then
+            echo "Running --web on stock AlmaLinux 8 with ZERO X11, ZERO Wayland, ZERO Mesa, ZERO OpenGL!"
+        fi
+        /fixtester --web --listen 0.0.0.0:18080 --token smoke-token --data-dir /smoke/web &
+        web_pid=$!
+        trap "kill \$web_pid 2>/dev/null || true; wait \$web_pid 2>/dev/null || true" EXIT
+        for ((retry = 0; retry < 50; retry++)); do
+            curl -fsS http://127.0.0.1:18080/api/health >/dev/null 2>&1 && break
+            sleep 0.1
+        done
+        curl -fsS http://127.0.0.1:18080/ | grep -q "FIXTester Web Workstation"
+        code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/api/snapshot)
+        if [[ "$code" != "401" ]]; then
+            echo "Expected 401 without token, got $code" >&2
+            exit 1
+        fi
+        H="Authorization: Bearer smoke-token"
+        curl -fsS -H "$H" -H "Content-Type: application/json" \
+            -d "{\"id\":null,\"name\":\"Broker\",\"version\":\"FIX.4.4\",\"sender\":\"BRK\",\"target\":\"CLI\",\"role\":\"acceptor\",\"address\":\"127.0.0.1:19876\",\"heartbeat\":30}" \
+            http://127.0.0.1:18080/api/profiles >/dev/null
+        curl -fsS -H "$H" -H "Content-Type: application/json" \
+            -d "{\"id\":null,\"name\":\"Client\",\"version\":\"FIX.4.4\",\"sender\":\"CLI\",\"target\":\"BRK\",\"role\":\"initiator\",\"address\":\"127.0.0.1:19876\",\"heartbeat\":30}" \
+            http://127.0.0.1:18080/api/profiles >/dev/null
+        curl -fsS -H "$H" -H "Content-Type: application/json" \
+            -d "{\"enabled\":true,\"new_rule\":{\"response\":\"full_fill\",\"quantity\":\"\",\"price\":\"\",\"text\":\"\"},\"replace_rule\":{\"response\":\"manual\",\"quantity\":\"\",\"price\":\"\",\"text\":\"\"},\"cancel_rule\":{\"response\":\"manual\",\"quantity\":\"\",\"price\":\"\",\"text\":\"\"}}" \
+            http://127.0.0.1:18080/api/sessions/1/automation >/dev/null
+        curl -fsS -X POST -H "$H" http://127.0.0.1:18080/api/sessions/1/start >/dev/null
+        curl -fsS -X POST -H "$H" http://127.0.0.1:18080/api/sessions/2/start >/dev/null
+        for ((retry = 0; retry < 50; retry++)); do
+            curl -fsS -H "$H" "http://127.0.0.1:18080/api/snapshot?profile=2" | grep -q "\"active\":true" && break
+            sleep 0.1
+        done
+        curl -fsS -H "$H" -H "Content-Type: application/json" \
+            -d "{\"kind\":\"new\",\"symbol\":\"AAPL\",\"side\":\"1\",\"order_type\":\"2\",\"quantity\":\"100\",\"price\":\"195.25\"}" \
+            http://127.0.0.1:18080/api/sessions/2/order >/dev/null
+        filled=0
+        for ((retry = 0; retry < 50; retry++)); do
+            if curl -fsS -H "$H" "http://127.0.0.1:18080/api/snapshot?profile=2" | grep -q "\"cum_qty\":\"100\""; then
+                filled=1
+                break
+            fi
+            sleep 0.1
+        done
+        if [[ "$filled" != "1" ]]; then
+            echo "Expected automated full fill via --web API!" >&2
+            exit 1
+        fi
+        echo "Verified FIXTester --web end-to-end FIX loopback + auth on bare AlmaLinux 8."'
+
 if [[ "$mode" == alma && -n "${2:-}" ]]; then
     install -m 0755 "$binary" "$2"
 fi
