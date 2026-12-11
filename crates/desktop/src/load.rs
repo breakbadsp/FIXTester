@@ -97,6 +97,7 @@ struct ActiveRun {
     started: Instant,
     planned_orders: u64,
     warmup_secs: f64,
+    active_profile_ids: Vec<i64>,
     live: Arc<LiveCounters>,
     stop: Arc<AtomicBool>,
     abort: Arc<AtomicBool>,
@@ -122,6 +123,12 @@ impl LoadCoordinator {
         self.active
             .as_ref()
             .is_some_and(|a| !a.done.load(Ordering::Acquire))
+    }
+
+    pub fn uses_profile(&self, id: i64) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|a| !a.done.load(Ordering::Acquire) && a.active_profile_ids.contains(&id))
     }
 
     pub fn fingerprint(&self) -> u64 {
@@ -166,6 +173,10 @@ impl LoadCoordinator {
             let cp = store.checkpoint(p.id)?;
             acc_pairs.push((p, cp.seq));
         }
+
+        let mut active_profile_ids = Vec::with_capacity(init_pairs.len() + acc_pairs.len());
+        active_profile_ids.extend(init_pairs.iter().map(|(p, _)| p.id));
+        active_profile_ids.extend(acc_pairs.iter().map(|(p, _)| p.id));
 
         let planned_orders = config
             .schedule
@@ -215,6 +226,7 @@ impl LoadCoordinator {
             started: Instant::now(),
             planned_orders,
             warmup_secs,
+            active_profile_ids,
             live,
             stop,
             abort,
@@ -505,8 +517,27 @@ fn assemble_report(
             entry.p99_9_us = entry.p99_9_us.max(pt.p99_9_us);
             entry.target_rate += pt.target_rate;
         }
-        if step_summaries.is_empty() && !o.step_summaries.is_empty() {
-            step_summaries.clone_from(&o.step_summaries);
+        if !o.step_summaries.is_empty() {
+            if step_summaries.is_empty() {
+                step_summaries.clone_from(&o.step_summaries);
+            } else {
+                for s in &o.step_summaries {
+                    if let Some(acc) = step_summaries
+                        .iter_mut()
+                        .find(|x| x.step_index == s.step_index)
+                    {
+                        acc.target_rate = acc.target_rate.saturating_add(s.target_rate);
+                        acc.achieved_rate += s.achieved_rate;
+                        acc.orders_sent = acc.orders_sent.saturating_add(s.orders_sent);
+                        acc.p50_us = acc.p50_us.max(s.p50_us);
+                        acc.p99_us = acc.p99_us.max(s.p99_us);
+                        acc.p99_9_us = acc.p99_9_us.max(s.p99_9_us);
+                        acc.rejects = acc.rejects.saturating_add(s.rejects);
+                    } else {
+                        step_summaries.push(s.clone());
+                    }
+                }
+            }
         }
     }
     for b in brokers {
@@ -717,5 +748,101 @@ mod tests {
         let saved = report::list_reports(&store).unwrap();
         assert_eq!(saved.len(), 1);
         assert!(store.checkpoint(init).unwrap().seq.next_sender > 500);
+    }
+
+    #[test]
+    fn validation_blocks_dos_injection_and_rng_overflow() {
+        let mut cfg = LoadConfig {
+            initiator_profile_ids: vec![1],
+            schedule: ScheduleKind::StepLadder {
+                start_rate: 1,
+                end_rate: 100_000_000,
+                step_rate: 1,
+                step_secs: 1.0,
+            },
+            ..LoadConfig::default()
+        };
+        assert!(cfg.validate().is_err());
+
+        cfg.schedule = ScheduleKind::MaxBurst { count: 10 };
+        cfg.injection = InjectionMode::ClosedLoop { max_inflight: 0 };
+        assert!(cfg.validate().is_err());
+
+        cfg.injection = InjectionMode::OpenLoop;
+        cfg.orders.symbols = "AAPL\x0154=2".into();
+        assert!(cfg.validate().is_err());
+
+        cfg.orders.symbols = "AAPL".into();
+        cfg.broker.reject_text = "Bad\x0139=2".into();
+        assert!(cfg.validate().is_err());
+
+        let mut rng = wire::FastRng::new(42);
+        let _ = rng.range_u64(0, u64::MAX);
+    }
+
+    #[test]
+    fn delayed_replace_and_fill_lifecycle_leaves_zero_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("load_rep.sqlite3")).unwrap();
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let acc = store
+            .save_profile(
+                None,
+                &Profile {
+                    name: "DelayedBroker".into(),
+                    version: Version::Fix44,
+                    sender: "DBRK".into(),
+                    target: "DCLI".into(),
+                    role: Role::Acceptor,
+                    address: addr,
+                    heartbeat: 30,
+                },
+            )
+            .unwrap();
+        let init = store
+            .save_profile(
+                None,
+                &Profile {
+                    name: "DelayedClient".into(),
+                    version: Version::Fix44,
+                    sender: "DCLI".into(),
+                    target: "DBRK".into(),
+                    role: Role::Initiator,
+                    address: addr,
+                    heartbeat: 30,
+                },
+            )
+            .unwrap();
+
+        let mut cfg = LoadConfig {
+            name: "Delayed Replace + Fill Lifecycle".into(),
+            initiator_profile_ids: vec![init],
+            acceptor_profile_ids: vec![acc],
+            schedule: ScheduleKind::MaxBurst { count: 40 },
+            warmup_secs: 0.0,
+            drain_timeout_secs: 4.0,
+            ..LoadConfig::default()
+        };
+        cfg.orders.replace_pct = 50;
+        cfg.orders.cancel_pct = 25;
+        cfg.broker.partial_fills = 1;
+        cfg.broker.venue_delay_min_us = 2_000;
+        cfg.broker.venue_delay_max_us = 3_000;
+
+        let mut coord = LoadCoordinator::default();
+        coord.start(&store, cfg).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while coord.is_running() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let st = coord.status();
+        assert!(!st.running);
+        let rep = st.latest_report.expect("expected report");
+        assert_eq!(rep.funnel.orders_sent, 40);
+        assert_eq!(rep.funnel.unacked_or_orphan, 0);
+        assert!(rep.funnel.replaces_acked > 0);
     }
 }

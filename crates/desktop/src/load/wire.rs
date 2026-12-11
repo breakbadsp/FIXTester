@@ -16,6 +16,7 @@ use super::config::BatchingConfig;
 
 pub const STREAM_TOKEN: Token = Token(1);
 const READ_CHUNK: usize = 16_384;
+const TX_BUF_MAX: usize = 64 * 1024 * 1024;
 
 /// Fast xorshift64 PRNG (zero-allocation, deterministic when seeded).
 #[derive(Debug, Clone)]
@@ -45,7 +46,9 @@ impl FastRng {
         if max <= min {
             return min;
         }
-        min + (self.next_u64() % (max - min + 1))
+        let span = u128::from(max - min) + 1;
+        let offset = u64::try_from(u128::from(self.next_u64()) % span).unwrap_or(0);
+        min.saturating_add(offset)
     }
 
     #[inline]
@@ -112,6 +115,7 @@ pub struct FastLink {
     pub max_write_stall_us: u64,
     pub seq_gaps: u64,
     write_interest: bool,
+    tx_blocked: bool,
     stall_started: Option<Instant>,
 }
 
@@ -167,6 +171,7 @@ impl FastLink {
             max_write_stall_us: 0,
             seq_gaps: 0,
             write_interest: true,
+            tx_blocked: false,
             stall_started: None,
         };
         let t = link.session_time();
@@ -195,14 +200,21 @@ impl FastLink {
     pub fn poll_once(&mut self, timeout: Duration) -> Result<()> {
         let effective = if self.should_flush_now() {
             Duration::ZERO
-        } else if let Some(since) = self.batch_since {
+        } else if !self.tx_blocked
+            && let Some(since) = self.batch_since
+        {
             let flush_dur = Duration::from_micros(self.batching.flush_interval_us);
             timeout.min(flush_dur.saturating_sub(since.elapsed()))
         } else {
             timeout
         };
         match self.poll.poll(&mut self.events, Some(effective)) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if self.events.iter().any(mio::event::Event::is_writable) {
+                    self.tx_blocked = false;
+                }
+                Ok(())
+            }
             Err(err) if err.kind() == ErrorKind::Interrupted => Ok(()),
             Err(err) => Err(err.into()),
         }
@@ -309,6 +321,11 @@ impl FastLink {
             })
             .map_err(|err| invalid(format!("FIX encode error: {err:?}")))?;
         self.drain_session_output();
+        if self.tx_buf.len().saturating_sub(self.tx_offset) > TX_BUF_MAX {
+            return Err(invalid(
+                "Outbound TCP buffer exceeded 64 MiB under sustained backpressure.",
+            ));
+        }
         self.pending_frames += 1;
         if self.batch_since.is_none() {
             self.batch_since = Some(Instant::now());
@@ -320,8 +337,11 @@ impl FastLink {
     }
 
     pub fn should_flush_now(&self) -> bool {
+        if self.tx_blocked {
+            return false;
+        }
         if self.pending_frames == 0 {
-            // Session/admin output (Logon, Heartbeat, Logout) or residual backpressure bytes flush immediately.
+            // Session/admin output (Logon, Heartbeat, Logout) or writable residual bytes flush immediately.
             return self.tx_offset < self.tx_buf.len();
         }
         if self.pending_frames >= self.batching.batch_size {
@@ -370,6 +390,11 @@ impl FastLink {
                 }
                 Err(err) if err.kind() == ErrorKind::WouldBlock => {
                     self.backpressure_events += 1;
+                    self.tx_blocked = true;
+                    if self.tx_offset >= 65_536 || self.tx_offset * 2 >= self.tx_buf.len() {
+                        self.tx_buf.drain(..self.tx_offset);
+                        self.tx_offset = 0;
+                    }
                     if self.stall_started.is_none() {
                         self.stall_started = Some(Instant::now());
                     }
@@ -382,6 +407,7 @@ impl FastLink {
         }
         self.tx_buf.clear();
         self.tx_offset = 0;
+        self.tx_blocked = false;
         self.set_write_interest(false)?;
         Ok(())
     }

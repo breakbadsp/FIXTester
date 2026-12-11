@@ -49,18 +49,18 @@ struct BrokerOrder {
     closed: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum PlannedReply {
     Ack {
-        cl_ord_id: String,
+        uid: u64,
     },
     Fill {
-        cl_ord_id: String,
+        uid: u64,
         fill_qty: u64,
         is_final: bool,
     },
     Reject {
-        cl_ord_id: String,
+        uid: u64,
     },
 }
 
@@ -69,7 +69,8 @@ struct BrokerEngine {
     cfg: FastBrokerConfig,
     rng: FastRng,
     live: Arc<LiveCounters>,
-    orders: HashMap<String, BrokerOrder>,
+    orders: HashMap<u64, BrokerOrder>,
+    cl_to_uid: HashMap<String, u64>,
     timers: BinaryHeap<Reverse<(Instant, PlannedReply)>>,
     stats: SessionStats,
     order_seq: u64,
@@ -79,7 +80,7 @@ struct BrokerEngine {
 #[allow(clippy::too_many_arguments)]
 pub fn run_broker_worker(
     saved: &SavedProfile,
-    seq: SequenceNumbers,
+    mut seq: SequenceNumbers,
     broker_cfg: FastBrokerConfig,
     batching: &BatchingConfig,
     live: Arc<LiveCounters>,
@@ -89,7 +90,9 @@ pub fn run_broker_worker(
 ) -> BrokerOutcome {
     let profile_id = saved.id;
     let profile_name = saved.profile.name.clone();
-    match run_broker_inner(saved, seq, broker_cfg, batching, live, ready, stop, abort) {
+    match run_broker_inner(
+        saved, &mut seq, broker_cfg, batching, live, ready, stop, abort,
+    ) {
         Ok(outcome) => outcome,
         Err(err) => BrokerOutcome {
             stats: SessionStats {
@@ -107,7 +110,7 @@ pub fn run_broker_worker(
 #[allow(clippy::too_many_arguments)]
 fn run_broker_inner(
     saved: &SavedProfile,
-    mut seq: SequenceNumbers,
+    seq: &mut SequenceNumbers,
     broker_cfg: FastBrokerConfig,
     batching: &BatchingConfig,
     live: Arc<LiveCounters>,
@@ -129,7 +132,8 @@ fn run_broker_inner(
         cfg: broker_cfg,
         rng: FastRng::new(seed),
         live,
-        orders: HashMap::with_capacity(32_768),
+        orders: HashMap::with_capacity(16_384),
+        cl_to_uid: HashMap::with_capacity(16_384),
         timers: BinaryHeap::new(),
         stats: SessionStats {
             profile_id: saved.id,
@@ -144,10 +148,10 @@ fn run_broker_inner(
     while !stop.load(Ordering::Relaxed) && !abort.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
-                let mut link = FastLink::new(stream, &saved.profile, seq, batching.clone())?;
-                serve_connection(&mut link, &mut engine, stop, abort)?;
+                let mut link = FastLink::new(stream, &saved.profile, *seq, batching.clone())?;
+                let conn_res = serve_connection(&mut link, &mut engine, stop, abort);
                 link.send_logout_and_flush();
-                seq = link.session.sequence_numbers();
+                *seq = link.session.sequence_numbers();
                 engine.stats.tx_msgs += link.tx_msgs;
                 engine.stats.rx_msgs += link.rx_msgs;
                 engine.stats.backpressure_events += link.backpressure_events;
@@ -155,7 +159,9 @@ fn run_broker_inner(
                     engine.stats.max_write_stall_us.max(link.max_write_stall_us);
                 engine.stats.seq_gaps += link.seq_gaps;
                 engine.orders.clear();
+                engine.cl_to_uid.clear();
                 engine.timers.clear();
+                conn_res?;
             }
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
                 let _ = listen_poll.poll(&mut listen_events, Some(Duration::from_millis(15)));
@@ -166,7 +172,7 @@ fn run_broker_inner(
 
     Ok(BrokerOutcome {
         stats: engine.stats,
-        final_seq: seq,
+        final_seq: *seq,
     })
 }
 
@@ -240,7 +246,8 @@ impl BrokerEngine {
         let price = extract_tag_str(raw, 44).unwrap_or("100.00").to_owned();
 
         self.order_seq += 1;
-        let order_id = format!("BRK-{}", self.order_seq);
+        let uid = self.order_seq;
+        let order_id = format!("BRK-{uid}");
         self.stats.orders_received += 1;
         self.live.broker_received.fetch_add(1, Ordering::Relaxed);
 
@@ -254,24 +261,26 @@ impl BrokerEngine {
             price,
             closed: false,
         };
-        self.orders.insert(cl_ord_id.clone(), order);
+        self.orders.insert(uid, order);
+        self.cl_to_uid.insert(cl_ord_id, uid);
 
         if self.rng.pct_hit(self.cfg.reject_pct) {
-            self.dispatch_or_schedule(link, PlannedReply::Reject { cl_ord_id });
+            self.dispatch_or_schedule(link, PlannedReply::Reject { uid });
             return;
         }
         if self.cfg.auto_ack {
-            self.dispatch_or_schedule(
-                link,
-                PlannedReply::Ack {
-                    cl_ord_id: cl_ord_id.clone(),
-                },
-            );
+            self.dispatch_or_schedule(link, PlannedReply::Ack { uid });
         }
-        self.plan_fills(link, &cl_ord_id, qty);
+        self.plan_fills(link, uid, qty);
     }
 
-    fn plan_fills(&mut self, link: &mut FastLink, cl_ord_id: &str, total_qty: u64) {
+    fn evict_order(&mut self, uid: u64) {
+        if let Some(order) = self.orders.remove(&uid) {
+            self.cl_to_uid.remove(&order.cl_ord_id);
+        }
+    }
+
+    fn plan_fills(&mut self, link: &mut FastLink, uid: u64, total_qty: u64) {
         let mut remaining = total_qty;
         let partials = u64::from(self.cfg.partial_fills);
         let base_delay = self.next_delay();
@@ -288,15 +297,19 @@ impl BrokerEngine {
                         (remaining / denom.max(1)).max(1).min(remaining - 1)
                     }
                     PartialSplit::FixedChunk { qty } => qty.max(1).min(remaining - 1),
-                    PartialSplit::Percent { pct } => ((total_qty * u64::from(pct.clamp(1, 99)))
-                        / 100)
-                        .max(1)
-                        .min(remaining - 1),
+                    PartialSplit::Percent { pct } => {
+                        let raw_part =
+                            u128::from(total_qty) * u128::from(pct.clamp(1, 99)) / 100u128;
+                        u64::try_from(raw_part)
+                            .unwrap_or(total_qty)
+                            .max(1)
+                            .min(remaining - 1)
+                    }
                 };
                 remaining -= slice;
                 cumulative_delay += self.next_delay();
                 let reply = PlannedReply::Fill {
-                    cl_ord_id: cl_ord_id.to_owned(),
+                    uid,
                     fill_qty: slice,
                     is_final: false,
                 };
@@ -312,7 +325,7 @@ impl BrokerEngine {
         if self.cfg.full_fill_remainder && remaining > 0 {
             cumulative_delay += self.next_delay();
             let reply = PlannedReply::Fill {
-                cl_ord_id: cl_ord_id.to_owned(),
+                uid,
                 fill_qty: remaining,
                 is_final: true,
             };
@@ -330,13 +343,18 @@ impl BrokerEngine {
         let orig_id = extract_tag_str(raw, 41).unwrap_or_default().to_owned();
         self.stats.replaces += 1;
 
-        let reject = self.cfg.replace_policy == BrokerReplacePolicy::Reject
-            || self.orders.get(&orig_id).is_none_or(|o| o.closed);
-        if reject {
+        let Some(&uid) = self.cl_to_uid.get(&orig_id) else {
+            let _ = self.send_cancel_reject(link, &cl_id, &orig_id, "2", "Replace rejected");
+            return;
+        };
+        if self.cfg.replace_policy == BrokerReplacePolicy::Reject
+            || self.orders.get(&uid).is_none_or(|o| o.closed)
+        {
             let _ = self.send_cancel_reject(link, &cl_id, &orig_id, "2", "Replace rejected");
             return;
         }
-        if let Some(mut order) = self.orders.remove(&orig_id) {
+        let mut done_now = false;
+        let snapshot = if let Some(order) = self.orders.get_mut(&uid) {
             if let Some(new_qty) = extract_tag_str(raw, 38)
                 .and_then(|s| s.split('.').next())
                 .and_then(|s| s.parse::<u64>().ok())
@@ -348,12 +366,22 @@ impl BrokerEngine {
             }
             cl_id.clone_into(&mut order.cl_ord_id);
             let leaves = order.qty.saturating_sub(order.cum_qty);
-            let ord_status = if leaves == 0 {
+            if leaves == 0 {
                 order.closed = true;
-                "2"
+                done_now = true;
+            }
+            Some((order.clone(), leaves))
+        } else {
+            None
+        };
+        self.cl_to_uid.remove(&orig_id);
+        if let Some((order, leaves)) = snapshot {
+            if done_now {
+                self.orders.remove(&uid);
             } else {
-                "5"
-            };
+                self.cl_to_uid.insert(cl_id, uid);
+            }
+            let ord_status = if leaves == 0 { "2" } else { "5" };
             let _ = self.send_exec_report(
                 link,
                 &order,
@@ -364,7 +392,6 @@ impl BrokerEngine {
                 leaves,
                 None,
             );
-            self.orders.insert(cl_id, order);
         }
     }
 
@@ -373,8 +400,12 @@ impl BrokerEngine {
         let orig_id = extract_tag_str(raw, 41).unwrap_or_default().to_owned();
         self.stats.cancels += 1;
 
-        let Some(order) = self.orders.get_mut(&orig_id) else {
-            let _ = self.send_cancel_reject(link, &cl_id, &orig_id, "1", "Unknown order");
+        let Some(&uid) = self.cl_to_uid.get(&orig_id) else {
+            let _ = self.send_cancel_reject(link, &cl_id, &orig_id, "1", "Too late to cancel");
+            return;
+        };
+        let Some(order) = self.orders.get_mut(&uid) else {
+            let _ = self.send_cancel_reject(link, &cl_id, &orig_id, "1", "Too late to cancel");
             return;
         };
         if order.closed {
@@ -390,6 +421,7 @@ impl BrokerEngine {
                 order.cum_qty = order.qty;
                 order.closed = true;
                 let snapshot = order.clone();
+                self.evict_order(uid);
                 let exec_type = if self.version == Version::Fix42 {
                     "2"
                 } else {
@@ -402,6 +434,7 @@ impl BrokerEngine {
                 order.closed = true;
                 let mut snapshot = order.clone();
                 cl_id.clone_into(&mut snapshot.cl_ord_id);
+                self.evict_order(uid);
                 let _ =
                     self.send_exec_report(link, &snapshot, Some(&orig_id), "4", "4", 0, 0, None);
             }
@@ -433,8 +466,8 @@ impl BrokerEngine {
     #[allow(clippy::too_many_lines)]
     fn emit_reply(&mut self, link: &mut FastLink, reply: PlannedReply) -> Result<()> {
         match reply {
-            PlannedReply::Ack { cl_ord_id } => {
-                let Some(order) = self.orders.get(&cl_ord_id).cloned() else {
+            PlannedReply::Ack { uid } => {
+                let Some(order) = self.orders.get(&uid).cloned() else {
                     return Ok(());
                 };
                 if order.closed {
@@ -444,22 +477,23 @@ impl BrokerEngine {
                 self.stats.acks += 1;
                 self.send_exec_report(link, &order, None, "0", "0", 0, leaves, None)
             }
-            PlannedReply::Reject { cl_ord_id } => {
-                let Some(order) = self.orders.get_mut(&cl_ord_id) else {
+            PlannedReply::Reject { uid } => {
+                let Some(order) = self.orders.get_mut(&uid) else {
                     return Ok(());
                 };
                 order.closed = true;
                 let snap = order.clone();
+                self.evict_order(uid);
                 let text = self.cfg.reject_text.clone();
                 self.stats.rejects += 1;
                 self.send_exec_report(link, &snap, None, "8", "8", 0, 0, Some(&text))
             }
             PlannedReply::Fill {
-                cl_ord_id,
+                uid,
                 fill_qty,
                 is_final,
             } => {
-                let Some(order) = self.orders.get_mut(&cl_ord_id) else {
+                let Some(order) = self.orders.get_mut(&uid) else {
                     return Ok(());
                 };
                 if order.closed {
@@ -468,6 +502,7 @@ impl BrokerEngine {
                 let rem = order.qty.saturating_sub(order.cum_qty);
                 if rem == 0 {
                     order.closed = true;
+                    self.evict_order(uid);
                     return Ok(());
                 }
                 let actual = if is_final { rem } else { fill_qty.min(rem) };
@@ -481,6 +516,9 @@ impl BrokerEngine {
                     self.stats.partial_fills += 1;
                 }
                 let snap = order.clone();
+                if done {
+                    self.evict_order(uid);
+                }
                 let (exec_type, ord_status) = if done {
                     (
                         if self.version == Version::Fix42 {

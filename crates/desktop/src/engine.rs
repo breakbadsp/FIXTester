@@ -111,6 +111,7 @@ impl Engine {
         let id = {
             let mut guard = self.lock();
             if let Some(id) = input.id {
+                require_not_in_load(&guard, id)?;
                 guard.sessions.require_stopped(id)?;
             }
             guard.store.save_profile(input.id, &profile)?
@@ -121,6 +122,7 @@ impl Engine {
 
     pub fn start_session(&self, id: i64, auto_match_once: bool) -> Result<()> {
         let mut guard = self.lock();
+        require_not_in_load(&guard, id)?;
         disarm_finished_sessions(&mut guard);
         start_locked(&mut guard, id, auto_match_once)?;
         drop(guard);
@@ -166,6 +168,7 @@ impl Engine {
     }
 
     pub fn clean_start_session(&self, id: i64) -> Result<()> {
+        require_not_in_load(&self.lock(), id)?;
         self.stop_session(id);
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
@@ -183,6 +186,7 @@ impl Engine {
         }
         {
             let mut guard = self.lock();
+            require_not_in_load(&guard, id)?;
             disarm_finished_sessions(&mut guard);
             guard.sessions.require_stopped(id)?;
             let EngineState {
@@ -199,6 +203,7 @@ impl Engine {
     pub fn set_sequences(&self, id: i64, outbound: u64, inbound: u64) -> Result<SequenceNumbers> {
         let seq = {
             let mut guard = self.lock();
+            require_not_in_load(&guard, id)?;
             let EngineState {
                 store, sessions, ..
             } = &mut *guard;
@@ -215,6 +220,7 @@ impl Engine {
     pub fn arm_reset(&self, id: i64) -> Result<()> {
         {
             let mut guard = self.lock();
+            require_not_in_load(&guard, id)?;
             let EngineState {
                 store, sessions, ..
             } = &mut *guard;
@@ -632,6 +638,15 @@ impl Engine {
         }
         guard.sessions = Sessions::default();
     }
+}
+
+fn require_not_in_load(guard: &EngineState, id: i64) -> Result<()> {
+    if guard.load.uses_profile(id) {
+        return Err(invalid(format!(
+            "Profile {id} is currently in use by an active load test. Stop the load test first."
+        )));
+    }
+    Ok(())
 }
 
 fn start_locked(guard: &mut EngineState, id: i64, auto_match_once: bool) -> Result<()> {

@@ -60,6 +60,9 @@ pub struct InitiatorOutcome {
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
 struct LiveOrder {
+    active_cl_ord_id: String,
+    replace_cl_ord_id: Option<String>,
+    cancel_cl_ord_id: Option<String>,
     symbol: String,
     side: u8,
     qty: u64,
@@ -105,6 +108,7 @@ struct RateStep {
     rate_per_sec: u64,
     target_orders: u64,
     step_secs: f64,
+    actual_elapsed_secs: f64,
     hist: hdrhistogram::Histogram<u64>,
     actual_sent: u64,
     actual_rejects: u64,
@@ -131,6 +135,7 @@ impl SchedulePlan {
                     rate_per_sec: rate,
                     target_orders: count,
                     step_secs: duration_secs,
+                    actual_elapsed_secs: 0.0,
                     hist: new_hist()?,
                     actual_sent: 0,
                     actual_rejects: 0,
@@ -146,6 +151,7 @@ impl SchedulePlan {
                     rate_per_sec,
                     target_orders,
                     step_secs: duration_secs,
+                    actual_elapsed_secs: 0.0,
                     hist: new_hist()?,
                     actual_sent: 0,
                     actual_rejects: 0,
@@ -159,13 +165,14 @@ impl SchedulePlan {
             } => {
                 let mut r = start_rate;
                 let inc = step_rate.max(1);
-                while r <= end_rate {
+                while r <= end_rate && steps.len() < 256 {
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                     let target_orders = ((r as f64) * step_secs).round().max(1.0) as u64;
                     steps.push(RateStep {
                         rate_per_sec: r,
                         target_orders,
                         step_secs,
+                        actual_elapsed_secs: 0.0,
                         hist: new_hist()?,
                         actual_sent: 0,
                         actual_rejects: 0,
@@ -182,6 +189,7 @@ impl SchedulePlan {
                     rate_per_sec: 0,
                     target_orders: count,
                     step_secs: 0.0,
+                    actual_elapsed_secs: 0.0,
                     hist: new_hist()?,
                     actual_sent: 0,
                     actual_rejects: 0,
@@ -208,9 +216,13 @@ impl SchedulePlan {
         if self.finished {
             return None;
         }
+        let multi_step = self.steps.len() > 1;
         while self.cur_step < self.steps.len() {
-            let step = &self.steps[self.cur_step];
-            if self.sent_in_step >= step.target_orders {
+            let elapsed = now.saturating_duration_since(self.step_start).as_secs_f64();
+            let step = &mut self.steps[self.cur_step];
+            let time_expired = multi_step && step.step_secs > 0.0 && elapsed >= step.step_secs;
+            if self.sent_in_step >= step.target_orders || time_expired {
+                step.actual_elapsed_secs = elapsed.max(0.001);
                 self.cur_step += 1;
                 self.sent_in_step = 0;
                 self.step_start = now;
@@ -229,6 +241,17 @@ impl SchedulePlan {
         }
         self.finished = true;
         None
+    }
+
+    fn finalize_current_step(&mut self, now: Instant) {
+        if let Some(step) = self.steps.get_mut(self.cur_step)
+            && step.actual_elapsed_secs <= 0.0
+        {
+            step.actual_elapsed_secs = now
+                .saturating_duration_since(self.step_start)
+                .as_secs_f64()
+                .max(0.001);
+        }
     }
 
     fn time_until_next(&self, now: Instant) -> Duration {
@@ -288,7 +311,7 @@ struct InitiatorState {
 #[allow(clippy::too_many_lines)]
 pub fn run_initiator_worker(
     saved: SavedProfile,
-    seq: SequenceNumbers,
+    mut seq: SequenceNumbers,
     config: LoadConfig,
     live: Arc<LiveCounters>,
     stop: &Arc<AtomicBool>,
@@ -296,7 +319,7 @@ pub fn run_initiator_worker(
 ) -> InitiatorOutcome {
     let profile_id = saved.id;
     let profile_name = saved.profile.name.clone();
-    match run_initiator_inner(saved, seq, config, live, stop, abort) {
+    match run_initiator_inner(saved, &mut seq, config, live, stop, abort) {
         Ok(outcome) => outcome,
         Err(err) => InitiatorOutcome {
             stats: SessionStats {
@@ -322,7 +345,7 @@ pub fn run_initiator_worker(
 #[allow(clippy::too_many_lines)]
 fn run_initiator_inner(
     saved: SavedProfile,
-    seq: SequenceNumbers,
+    seq: &mut SequenceNumbers,
     config: LoadConfig,
     live: Arc<LiveCounters>,
     stop: &Arc<AtomicBool>,
@@ -331,20 +354,23 @@ fn run_initiator_inner(
     let symbols = config.symbol_list();
     let extra_tags = config.parsed_additional_tags()?;
     let stream = connect_nonblocking(saved.profile.address, Duration::from_secs(5))?;
-    let mut link = FastLink::new(stream, &saved.profile, seq, config.batching.clone())?;
+    let mut link = FastLink::new(stream, &saved.profile, *seq, config.batching.clone())?;
 
     // Wait up to 5 seconds for FIX Logon -> Active.
     let logon_deadline = Instant::now() + Duration::from_secs(5);
     while !link.is_active() && !link.is_disconnected() && !abort.load(Ordering::Relaxed) {
         if Instant::now() >= logon_deadline {
+            *seq = link.session.sequence_numbers();
             return Err(invalid("Timed out waiting for FIX Logon Active."));
         }
         link.poll_once(Duration::from_millis(10))?;
         if link.read_and_process(|_, _, _| {})? {
+            *seq = link.session.sequence_numbers();
             return Err(invalid("Peer closed connection during Logon."));
         }
         link.flush_tx()?;
     }
+    *seq = link.session.sequence_numbers();
     if !link.is_active() {
         return Err(invalid("FIX session did not reach Active state."));
     }
@@ -385,23 +411,25 @@ fn run_initiator_inner(
         open_count: 0,
     };
 
-    run_active_and_drain(&mut link, &mut st, &mut plan, stop, abort)?;
-
+    let run_res = run_active_and_drain(&mut link, &mut st, &mut plan, stop, abort);
+    plan.finalize_current_step(Instant::now());
     link.send_logout_and_flush();
+    *seq = link.session.sequence_numbers();
+    run_res?;
     st.flush_second_bucket(plan.current_target_rate(), true);
     st.stats.tx_msgs = link.tx_msgs;
     st.stats.rx_msgs = link.rx_msgs;
     st.stats.backpressure_events = link.backpressure_events;
     st.stats.max_write_stall_us = link.max_write_stall_us;
     st.stats.seq_gaps = link.seq_gaps;
-    st.stats.unacked = st.orders.values().filter(|o| !o.terminal).count() as u64;
+    st.stats.unacked = st.open_count;
 
     let step_summaries = build_step_summaries(&plan);
     let steady_secs = st.steady_start.map_or(0.0, |s| s.elapsed().as_secs_f64());
 
     Ok(InitiatorOutcome {
         stats: st.stats,
-        final_seq: link.session.sequence_numbers(),
+        final_seq: *seq,
         histograms: Some(st.hists),
         time_series: st.time_series,
         step_summaries,
@@ -582,8 +610,11 @@ impl InitiatorState {
         }
 
         self.orders.insert(
-            cl_ord_id,
+            cl_ord_id.clone(),
             LiveOrder {
+                active_cl_ord_id: cl_ord_id,
+                replace_cl_ord_id: None,
+                cancel_cl_ord_id: None,
                 symbol,
                 side,
                 qty,
@@ -641,10 +672,10 @@ impl InitiatorState {
             .qty
             .saturating_add_signed(self.config.orders.replace_qty_delta)
             .max(1);
-        let bps = i64::from(self.config.orders.replace_price_bps);
-        let new_px = ((i64::try_from(order.price_cents).unwrap_or(100) * (10_000 + bps)) / 10_000)
-            .max(1)
-            .cast_unsigned();
+        let bps = i128::from(self.config.orders.replace_price_bps);
+        let scaled = (i128::from(order.price_cents) * (10_000i128 + bps)) / 10_000i128;
+        let new_px = u64::try_from(scaled.clamp(1, i128::from(u64::MAX / 2))).unwrap_or(1);
+        let orig_cl_id = order.active_cl_ord_id.clone();
         let symbol = order.symbol.clone();
         let side = order.side;
         order.qty = new_qty;
@@ -653,6 +684,9 @@ impl InitiatorState {
         order.replace_sent_at = Some(Instant::now());
 
         let rep_id = self.next_cl_ord_id("R");
+        if let Some(o) = self.orders.get_mut(root_id) {
+            o.replace_cl_ord_id = Some(rep_id.clone());
+        }
         self.orig_to_root.insert(rep_id.clone(), root_id.to_owned());
 
         let mut body = std::mem::take(&mut link.body_scratch);
@@ -660,7 +694,7 @@ impl InitiatorState {
         encode_replace_body(
             &mut body,
             &rep_id,
-            root_id,
+            &orig_cl_id,
             &symbol,
             side,
             new_qty,
@@ -684,6 +718,7 @@ impl InitiatorState {
         if order.terminal || order.cancel_sent {
             return Ok(());
         }
+        let orig_cl_id = order.active_cl_ord_id.clone();
         let symbol = order.symbol.clone();
         let side = order.side;
         let qty = order.qty;
@@ -691,6 +726,9 @@ impl InitiatorState {
         order.cancel_sent_at = Some(Instant::now());
 
         let cxl_id = self.next_cl_ord_id("C");
+        if let Some(o) = self.orders.get_mut(root_id) {
+            o.cancel_cl_ord_id = Some(cxl_id.clone());
+        }
         self.orig_to_root.insert(cxl_id.clone(), root_id.to_owned());
 
         let mut body = std::mem::take(&mut link.body_scratch);
@@ -698,7 +736,7 @@ impl InitiatorState {
         encode_cancel_body(
             &mut body,
             &cxl_id,
-            root_id,
+            &orig_cl_id,
             &symbol,
             side,
             qty,
@@ -760,6 +798,7 @@ impl InitiatorState {
         let ord_status = extract_tag_bytes(raw, 39).unwrap_or_default();
         let mut trigger_replace = false;
         let mut trigger_cancel = false;
+        let mut became_terminal = false;
 
         if let Some(order) = self.orders.get_mut(&root_key) {
             let svc_us =
@@ -789,19 +828,34 @@ impl InitiatorState {
                     && self.config.orders.replace_trigger == LifecycleTrigger::OnAck
                 {
                     trigger_replace = true;
-                }
-                if order.want_cancel && self.config.orders.cancel_trigger == LifecycleTrigger::OnAck
+                } else if order.want_cancel
+                    && self.config.orders.cancel_trigger == LifecycleTrigger::OnAck
                 {
                     trigger_cancel = true;
                 }
             } else if exec_type == b"5" || ord_status == b"5" {
                 self.replaces_acked += 1;
+                if !cl_id.is_empty() {
+                    cl_id.clone_into(&mut order.active_cl_ord_id);
+                }
                 if let Some(rep_t) = order.replace_sent_at
                     && !order.warmup
                 {
                     let us = u64::try_from(recv_at.saturating_duration_since(rep_t).as_micros())
                         .unwrap_or(u64::MAX);
                     record_us(&mut self.hists.replace_ack, us);
+                }
+                if ord_status == b"2" {
+                    self.stats.full_fills += 1;
+                    self.cur_sec_point.rx_fills += 1;
+                    self.live.full_fills.fetch_add(1, Ordering::Relaxed);
+                    mark_terminal(order, &mut self.open_count, &self.live);
+                    became_terminal = true;
+                } else if order.want_cancel
+                    && !order.cancel_sent
+                    && self.config.orders.cancel_trigger == LifecycleTrigger::OnAck
+                {
+                    trigger_cancel = true;
                 }
             } else if exec_type == b"4" || ord_status == b"4" {
                 self.cancels_acked += 1;
@@ -813,6 +867,7 @@ impl InitiatorState {
                     record_us(&mut self.hists.cancel_ack, us);
                 }
                 mark_terminal(order, &mut self.open_count, &self.live);
+                became_terminal = true;
             } else if exec_type == b"8" || ord_status == b"8" {
                 self.stats.rejects += 1;
                 self.cur_sec_point.rx_rejects += 1;
@@ -825,6 +880,7 @@ impl InitiatorState {
                     .to_owned();
                 *self.reject_reasons.entry(reason).or_insert(0) += 1;
                 mark_terminal(order, &mut self.open_count, &self.live);
+                became_terminal = true;
             } else if matches!(ord_status, b"1" | b"2") || matches!(exec_type, b"1" | b"2" | b"F") {
                 if !order.first_fill_seen {
                     order.first_fill_seen = true;
@@ -846,12 +902,25 @@ impl InitiatorState {
                         record_us(&mut self.hists.full_fill, svc_us);
                     }
                     mark_terminal(order, &mut self.open_count, &self.live);
+                    became_terminal = true;
                 } else {
                     self.stats.partial_fills += 1;
                     self.cur_sec_point.rx_fills += 1;
                     self.live.partial_fills.fetch_add(1, Ordering::Relaxed);
                 }
             }
+        }
+
+        if became_terminal {
+            if let Some(evicted) = self.orders.remove(&root_key) {
+                if let Some(rep_id) = evicted.replace_cl_ord_id {
+                    self.orig_to_root.remove(&rep_id);
+                }
+                if let Some(cxl_id) = evicted.cancel_cl_ord_id {
+                    self.orig_to_root.remove(&cxl_id);
+                }
+            }
+            return;
         }
 
         if trigger_replace {
@@ -907,9 +976,14 @@ fn build_step_summaries(plan: &SchedulePlan) -> Vec<StepSummary> {
         .iter()
         .enumerate()
         .map(|(i, s)| {
+            let elapsed = if s.actual_elapsed_secs > 0.0 {
+                s.actual_elapsed_secs
+            } else {
+                s.step_secs
+            };
             #[allow(clippy::cast_precision_loss)]
-            let achieved = if s.step_secs > 0.0 {
-                (s.actual_sent as f64) / s.step_secs
+            let achieved = if elapsed > 0.0 {
+                (s.actual_sent as f64) / elapsed
             } else {
                 0.0
             };

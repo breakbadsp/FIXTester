@@ -297,6 +297,10 @@ impl Workspace {
         let Some(saved) = self.selected().cloned() else {
             return;
         };
+        if self.load_panel.coordinator.uses_profile(saved.id) {
+            self.notice = "This profile is currently used by an active load test.".into();
+            return;
+        }
         if self.sessions.is_running(saved.id) {
             self.pending_ops.remove(&saved.id);
             self.sessions.stop(saved.id);
@@ -760,7 +764,7 @@ impl Workspace {
     }
 
     fn keyboard(&mut self, ctx: &egui::Context) {
-        if self.dialog.is_some() {
+        if self.dialog.is_some() || self.load_mode {
             return;
         }
         let command = |key| ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, key));

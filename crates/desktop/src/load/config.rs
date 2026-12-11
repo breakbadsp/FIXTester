@@ -57,9 +57,12 @@ impl ScheduleKind {
                 let mut total = 0u64;
                 let mut rate = start_rate;
                 let step = step_rate.max(1);
-                while rate <= end_rate {
-                    total =
-                        total.saturating_add(((rate as f64) * step_secs.max(0.1)).round() as u64);
+                let mut steps = 0usize;
+                while rate <= end_rate && steps < 256 {
+                    total = total.saturating_add(
+                        ((rate as f64) * step_secs.clamp(0.1, 3_600.0)).round() as u64,
+                    );
+                    steps += 1;
                     match rate.checked_add(step) {
                         Some(next) if next > rate => rate = next,
                         _ => break,
@@ -350,11 +353,18 @@ impl LoadConfig {
             ));
         }
         validate_schedule(&self.schedule)?;
+        if let InjectionMode::ClosedLoop { max_inflight } = self.injection
+            && !(1..=1_000_000).contains(&max_inflight)
+        {
+            return Err(invalid(
+                "Closed-loop max in-flight orders must be between 1 and 1,000,000.",
+            ));
+        }
         if !(1..=2048).contains(&self.batching.batch_size) {
             return Err(invalid("Batch size must be between 1 and 2048."));
         }
-        if self.warmup_secs < 0.0 || !self.warmup_secs.is_finite() {
-            return Err(invalid("Warmup seconds must be non-negative."));
+        if self.warmup_secs < 0.0 || self.warmup_secs > 3_600.0 || !self.warmup_secs.is_finite() {
+            return Err(invalid("Warmup seconds must be between 0 and 3600."));
         }
         if self.drain_timeout_secs < 0.0
             || self.drain_timeout_secs > 300.0
@@ -369,14 +379,19 @@ impl LoadConfig {
         if self.broker.reject_pct > 100 || self.broker.partial_fills > 20 {
             return Err(invalid("Reject % must be 0–100 and partial fills 0–20."));
         }
-        if self.broker.venue_delay_max_us < self.broker.venue_delay_min_us {
+        if self.broker.venue_delay_max_us < self.broker.venue_delay_min_us
+            || self.broker.venue_delay_max_us > 60_000_000
+        {
             return Err(invalid(
-                "Broker max venue delay must be >= min venue delay.",
+                "Broker venue delay must satisfy 0 <= min <= max <= 60,000,000 µs.",
             ));
         }
+        validate_fix_value("Broker reject text", &self.broker.reject_text)?;
         Ok(())
     }
 }
+
+const MAX_LADDER_STEPS: u64 = 256;
 
 fn validate_schedule(schedule: &ScheduleKind) -> Result<()> {
     match *schedule {
@@ -384,16 +399,28 @@ fn validate_schedule(schedule: &ScheduleKind) -> Result<()> {
             count,
             duration_secs,
         } => {
-            if count == 0 || !duration_secs.is_finite() || duration_secs <= 0.0 {
-                return Err(invalid("Order count and duration must be positive."));
+            if count == 0
+                || !duration_secs.is_finite()
+                || duration_secs <= 0.0
+                || duration_secs > 86_400.0
+            {
+                return Err(invalid(
+                    "Order count must be > 0 and duration between 0 and 86400 seconds.",
+                ));
             }
         }
         ScheduleKind::TargetRate {
             rate_per_sec,
             duration_secs,
         } => {
-            if rate_per_sec == 0 || !duration_secs.is_finite() || duration_secs <= 0.0 {
-                return Err(invalid("Target rate and duration must be positive."));
+            if rate_per_sec == 0
+                || !duration_secs.is_finite()
+                || duration_secs <= 0.0
+                || duration_secs > 86_400.0
+            {
+                return Err(invalid(
+                    "Target rate must be > 0 and duration between 0 and 86400 seconds.",
+                ));
             }
         }
         ScheduleKind::StepLadder {
@@ -407,10 +434,17 @@ fn validate_schedule(schedule: &ScheduleKind) -> Result<()> {
                 || step_rate == 0
                 || !step_secs.is_finite()
                 || step_secs <= 0.0
+                || step_secs > 3_600.0
             {
                 return Err(invalid(
-                    "Step ladder requires positive rates, end >= start, and positive step duration.",
+                    "Step ladder requires positive rates, end >= start, and step duration <= 3600s.",
                 ));
+            }
+            let step_count = (end_rate - start_rate) / step_rate + 1;
+            if step_count > MAX_LADDER_STEPS {
+                return Err(invalid(format!(
+                    "Step ladder has {step_count} steps; maximum allowed is {MAX_LADDER_STEPS}."
+                )));
             }
         }
         ScheduleKind::MaxBurst { count } => {
@@ -418,6 +452,18 @@ fn validate_schedule(schedule: &ScheduleKind) -> Result<()> {
                 return Err(invalid("Burst order count must be positive."));
             }
         }
+    }
+    Ok(())
+}
+
+fn validate_fix_value(field: &str, value: &str) -> Result<()> {
+    if value
+        .bytes()
+        .any(|b| b == 0x01 || b == b'\r' || b == b'\n' || b < 0x20 || b == 0x7f)
+    {
+        return Err(invalid(format!(
+            "{field} must not contain SOH or ASCII control characters."
+        )));
     }
     Ok(())
 }
@@ -432,19 +478,41 @@ fn validate_order_mix(orders: &OrderMixConfig) -> Result<()> {
     if syms.is_empty() {
         return Err(invalid("Enter at least one symbol (e.g. AAPL,MSFT)."));
     }
-    if orders.qty_min == 0 || orders.qty_max < orders.qty_min {
-        return Err(invalid("Order quantity min must be > 0 and max >= min."));
+    for sym in &syms {
+        validate_fix_value("Symbol", sym)?;
+    }
+    if orders.order_type != "1" && orders.order_type != "2" {
+        return Err(invalid("Order type must be '1' (Market) or '2' (Limit)."));
+    }
+    if orders.time_in_force.trim().is_empty() {
+        return Err(invalid("TimeInForce must not be empty."));
+    }
+    validate_fix_value("TimeInForce", &orders.time_in_force)?;
+    validate_fix_value("Customer/Account", &orders.customer)?;
+    if orders.qty_min == 0 || orders.qty_max < orders.qty_min || orders.qty_max > 1_000_000_000_000
+    {
+        return Err(invalid(
+            "Order quantity must satisfy 0 < min <= max <= 1,000,000,000,000.",
+        ));
     }
     if orders.order_type != "1"
         && (!orders.price_min.is_finite()
             || !orders.price_max.is_finite()
             || orders.price_min <= 0.0
-            || orders.price_max < orders.price_min)
+            || orders.price_max < orders.price_min
+            || orders.price_max > 1_000_000_000.0)
     {
-        return Err(invalid("Limit price min must be > 0 and max >= min."));
+        return Err(invalid(
+            "Limit price must satisfy 0 < min <= max <= 1,000,000,000.",
+        ));
     }
     if orders.replace_pct > 100 || orders.cancel_pct > 100 {
         return Err(invalid("Replace % and Cancel % must be between 0 and 100."));
+    }
+    if !(-9_999..=50_000).contains(&orders.replace_price_bps) {
+        return Err(invalid(
+            "Replace price delta (bps) must be between -9999 and 50000.",
+        ));
     }
     Ok(())
 }
