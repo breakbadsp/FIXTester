@@ -9,7 +9,8 @@ use fixtester_desktop::store::{Direction, Entry, PAGE_ROWS, SavedProfile};
 
 use super::dialogs::{Dialog, execution};
 use super::inspector::message_name;
-use super::{ACCENT, BUY_GREEN, ERROR_RED, MUTED, WARN_AMBER, Workspace};
+use super::theme::{self, Palette};
+use super::{Workspace, paint_left_accent};
 
 impl Workspace {
     pub(super) fn timeline(&mut self, ui: &mut egui::Ui, saved: &SavedProfile) {
@@ -79,12 +80,13 @@ impl Workspace {
                 .clicked()
             {
                 self.notice.clear();
-                self.dialog = Some(Dialog::Export(String::new()));
+                self.open_dialog(Dialog::Export(String::new()));
             }
         });
     }
 
     fn rows(&mut self, ui: &mut egui::Ui, version: Version) {
+        let p = self.palette();
         self.timeline_pagination(ui);
         ui.label(
             RichText::new(format!(
@@ -93,7 +95,7 @@ impl Workspace {
             ))
             .monospace()
             .small()
-            .color(MUTED),
+            .color(p.muted),
         );
         let visible_indices: Vec<usize> = self
             .entries
@@ -107,7 +109,7 @@ impl Workspace {
             .map(|(idx, _)| idx)
             .collect();
         if visible_indices.is_empty() {
-            ui.label(RichText::new("No matching messages.").color(MUTED));
+            ui.label(RichText::new("No matching messages.").color(p.muted));
             return;
         }
         let active = self.active();
@@ -115,28 +117,15 @@ impl Workspace {
         egui::ScrollArea::vertical()
             .id_salt(("messages", self.selected, self.pages.len()))
             .max_height(ui.available_height())
-            .show_rows(ui, 25.0, visible_indices.len(), |ui, range| {
+            .show_rows(ui, 26.0, visible_indices.len(), |ui, range| {
                 for slot in range {
                     let row = &self.entries[visible_indices[slot]];
-                    let color = row_text_color(ui, row);
-                    let label = row_label(row, version);
-                    let mut button = egui::Button::selectable(
-                        self.selected_row == Some(row.id),
-                        RichText::new(label).monospace().color(color),
-                    )
-                    .truncate()
-                    .min_size(egui::vec2(ui.available_width(), 25.0));
-                    if self.selected_row != Some(row.id)
-                        && let Some(fill) = row_tint(row)
-                    {
-                        button = button.fill(fill);
-                    }
-                    let row_scope =
-                        egui::UiBuilder::new().scope_id(egui::Id::unique(("timeline-row", row.id)));
-                    let response = ui
-                        .scope_builder(row_scope, |ui| ui.add(button))
-                        .inner
-                        .on_hover_text(format!("{} · {}", row.status, row.summary));
+                    let selected = self.selected_row == Some(row.id);
+                    let arrival_t = theme::flash_factor(
+                        self.motion.entry_arrivals.get(&row.id).copied(),
+                        720.0,
+                    );
+                    let response = timeline_row_button(ui, row, version, selected, arrival_t, &p);
                     let can_report = active && Source::identify(version, row).is_some();
                     if response.clicked() || (can_report && response.secondary_clicked()) {
                         self.selected_row = Some(row.id);
@@ -154,6 +143,7 @@ impl Workspace {
     }
 
     fn timeline_pagination(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette();
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(!self.pages.is_empty(), egui::Button::new("Newer"))
@@ -181,7 +171,7 @@ impl Workspace {
                     self.entries.len()
                 ))
                 .small()
-                .color(MUTED),
+                .color(p.muted),
             );
             let blotter_label = if self.layout.show_blotter {
                 "▾ Blotter"
@@ -196,6 +186,34 @@ impl Workspace {
     }
 }
 
+fn timeline_row_button(
+    ui: &mut egui::Ui,
+    row: &Entry,
+    version: Version,
+    selected: bool,
+    arrival_t: f32,
+    p: &Palette,
+) -> egui::Response {
+    let color = row_text_color(row, p);
+    let stripe = row_stripe_color(row, p);
+    let label = row_label(row, version);
+    let mut button =
+        egui::Button::selectable(selected, RichText::new(label).monospace().color(color))
+            .truncate()
+            .corner_radius(egui::CornerRadius::same(4))
+            .min_size(egui::vec2(ui.available_width(), 25.0));
+    if !selected && let Some(fill) = row_fill(row, arrival_t, stripe, p) {
+        button = button.fill(fill);
+    }
+    let row_scope = egui::UiBuilder::new().scope_id(egui::Id::unique(("timeline-row", row.id)));
+    let response = ui
+        .scope_builder(row_scope, |ui| ui.add(button))
+        .inner
+        .on_hover_text(format!("{} · {}", row.status, row.summary));
+    paint_left_accent(ui, response.rect, stripe, if selected { 3.5 } else { 2.5 });
+    response
+}
+
 fn direction_name(direction: Option<Direction>) -> &'static str {
     match direction {
         None => "Both",
@@ -204,30 +222,54 @@ fn direction_name(direction: Option<Direction>) -> &'static str {
     }
 }
 
-fn row_text_color(ui: &egui::Ui, row: &Entry) -> Color32 {
+fn row_text_color(row: &Entry, p: &Palette) -> Color32 {
     if is_heartbeat(row) {
-        return MUTED;
+        return p.muted;
     }
     match entry_severity(row) {
-        Severity::Error => ERROR_RED,
-        Severity::Warning => WARN_AMBER,
-        Severity::Success => BUY_GREEN,
+        Severity::Error => p.sell_bright,
+        Severity::Warning => p.warn,
+        Severity::Success => p.buy,
         Severity::Normal => {
             if row.direction == Direction::Received {
-                ACCENT
+                p.rx
             } else {
-                ui.visuals().text_color()
+                p.text
             }
         }
     }
 }
 
-fn row_tint(row: &Entry) -> Option<Color32> {
-    match entry_severity(row) {
-        Severity::Error => Some(Color32::from_rgb(52, 20, 24)),
-        Severity::Warning => Some(Color32::from_rgb(48, 36, 16)),
-        _ => None,
+fn row_stripe_color(row: &Entry, p: &Palette) -> Color32 {
+    if is_heartbeat(row) {
+        return p.border;
     }
+    match entry_severity(row) {
+        Severity::Error => p.sell,
+        Severity::Warning => p.warn,
+        Severity::Success => p.buy,
+        Severity::Normal => {
+            if row.direction == Direction::Received {
+                p.rx
+            } else {
+                p.accent
+            }
+        }
+    }
+}
+
+fn row_fill(row: &Entry, arrival_t: f32, stripe: Color32, p: &Palette) -> Option<Color32> {
+    let base = match entry_severity(row) {
+        Severity::Error => Some(p.sell_fill),
+        Severity::Warning => Some(p.warn_fill),
+        Severity::Success => Some(theme::lerp_color(p.bg, p.buy_fill, 0.55)),
+        Severity::Normal => None,
+    };
+    if arrival_t > 0.01 {
+        let start = base.unwrap_or(p.surface);
+        return Some(theme::lerp_color(start, stripe, arrival_t * 0.28));
+    }
+    base
 }
 
 fn row_label(row: &Entry, version: Version) -> String {

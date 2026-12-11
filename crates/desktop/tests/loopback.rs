@@ -716,3 +716,161 @@ fn grouped_orders_send_versioned_counts_and_entries() {
 
 #[path = "support/automation.rs"]
 mod automation;
+
+#[test]
+fn auto_match_syncs_inbound_and_outbound_sequences_for_initiator_and_acceptor() {
+    use fixtester_desktop::transport::StartOptions;
+
+    // 1. Initiator: TX too low (1 vs peer expected 45) & RX too high (50 vs peer 13).
+    let dir = tempfile::tempdir().unwrap();
+    let listener = reserve();
+    let (_, store, saved) = setup(
+        dir.path(),
+        profile(
+            Role::Initiator,
+            Version::Fix44,
+            listener.local_addr().unwrap(),
+            1,
+        ),
+    );
+    let id = saved.id;
+    let mut sessions = Sessions::default();
+    sessions.set_sequences(&store, id, 1, 50).unwrap();
+    sessions
+        .start_with_options(
+            &store,
+            saved.clone(),
+            &StartOptions {
+                auto_match: true,
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+
+    // First attempt: peer rejects Logon(1) with Logout specifying expected 45.
+    let mut peer1 = connect(&sessions, &saved, Some(&listener));
+    peer1.receive(b"A", 1);
+    peer1.send(
+        b"5",
+        12,
+        &[(58, b"MsgSeqNum too low, expecting 45 but received 1")],
+    );
+    drop(peer1);
+
+    // Second attempt: initiator automatically reconnects with 34=45 and accepts peer 34=13.
+    let mut peer2 = connect(&sessions, &saved, Some(&listener));
+    peer2.receive(b"A", 45);
+    peer2.logon(13, false);
+    wait(|| {
+        sessions
+            .status(id)
+            .is_some_and(|s| s.phase == Phase::Link(State::Active))
+    });
+    let cp = store.checkpoint(id).unwrap();
+    assert_eq!((cp.seq.next_sender, cp.seq.next_target), (46, 14));
+    sessions.stop(id);
+    peer2.receive(b"5", 46);
+    peer2.send(b"5", 14, &[]);
+    wait(|| !sessions.is_running(id));
+
+    // 2. Acceptor: peer sends Logon(34=7, 789=25) -> Acceptor matches both on first try.
+    let acceptor_listener = reserve();
+    let acceptor_addr = acceptor_listener.local_addr().unwrap();
+    drop(acceptor_listener);
+    let acc_dir = dir.path().join("acc");
+    std::fs::create_dir_all(&acc_dir).unwrap();
+    let (_, a_store, a_saved) = setup(
+        &acc_dir,
+        profile(Role::Acceptor, Version::Fix44, acceptor_addr, 2),
+    );
+    let aid = a_saved.id;
+    let mut a_sessions = Sessions::default();
+    a_sessions.set_sequences(&a_store, aid, 1, 50).unwrap();
+    a_sessions
+        .start_with_options(
+            &a_store,
+            a_saved.clone(),
+            &StartOptions {
+                auto_match: true,
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    let mut peer = connect(&a_sessions, &a_saved, None);
+    peer.send(b"A", 7, &[(98, b"0"), (108, b"30"), (789, b"25")]);
+    peer.receive(b"A", 25);
+    wait(|| {
+        a_sessions
+            .status(aid)
+            .is_some_and(|s| s.phase == Phase::Link(State::Active))
+    });
+    let cp = a_store.checkpoint(aid).unwrap();
+    assert_eq!((cp.seq.next_sender, cp.seq.next_target), (26, 8));
+
+    // 3. Acceptor Logout mismatch: peer reconnects after reporting expecting 60.
+    peer.send(
+        b"5",
+        8,
+        &[(58, b"MsgSeqNum too low, expecting 60 but received 25")],
+    );
+    peer.receive(b"5", 26);
+    drop(peer);
+    wait(|| {
+        a_sessions
+            .status(aid)
+            .is_some_and(|s| s.phase == Phase::Listening)
+            && a_store.checkpoint(aid).unwrap().seq.next_sender == 60
+    });
+    let mut peer = connect(&a_sessions, &a_saved, None);
+    peer.logon(9, false);
+    peer.receive(b"A", 60);
+    wait(|| {
+        a_sessions
+            .status(aid)
+            .is_some_and(|s| s.phase == Phase::Link(State::Active))
+    });
+    let cp = a_store.checkpoint(aid).unwrap();
+    assert_eq!((cp.seq.next_sender, cp.seq.next_target), (61, 10));
+}
+
+#[test]
+fn manual_test_request_heartbeat_and_force_disconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = reserve();
+    let (_, store, saved) = setup(
+        dir.path(),
+        profile(
+            Role::Initiator,
+            Version::Fix44,
+            listener.local_addr().unwrap(),
+            1,
+        ),
+    );
+    let id = saved.id;
+    let mut sessions = Sessions::default();
+    sessions.start(&store, saved.clone()).unwrap();
+    let mut wire = connect(&sessions, &saved, Some(&listener));
+    handshake(&sessions, id, &mut wire, 1, 1, false);
+
+    sessions.send_test_request(id).unwrap();
+    let tr = wire.receive(b"1", 2);
+    let mut decoder = Decoder::new(64);
+    let tr_id = decoder
+        .decode(&tr)
+        .unwrap()
+        .fields()
+        .get(112)
+        .unwrap()
+        .to_vec();
+    wire.send(b"0", 2, &[(112, &tr_id)]);
+    wait(|| store.checkpoint(id).unwrap().seq.next_target == 3);
+
+    sessions.send_heartbeat(id).unwrap();
+    wire.receive(b"0", 3);
+
+    // Force disconnect closes TCP immediately without sending Logout (35=5).
+    sessions.force_stop(id);
+    let mut buf = [0u8; 64];
+    assert_eq!(std::io::Read::read(&mut wire.stream, &mut buf).unwrap(), 0);
+    wait(|| !sessions.is_running(id));
+}

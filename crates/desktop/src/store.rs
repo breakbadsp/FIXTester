@@ -17,6 +17,7 @@ use crate::{Result, invalid};
 
 const RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub const PAGE_ROWS: u32 = 200;
+pub const SEQ_MAX: u64 = (i64::MAX - 1) as u64;
 const PROFILES_MAX: i64 = 128;
 const SCHEMA: &str = include_str!("schema.sql");
 const QUOTA_SCHEMA: &str = include_str!("store/history-quota.sql");
@@ -464,6 +465,60 @@ impl Store {
         Ok(())
     }
 
+    /// Sets the next outbound and inbound sequence numbers locally and clears
+    /// any armed/unconfirmed reset flag. A value of `0` resets to the start of
+    /// a session (next MsgSeqNum = 1).
+    pub fn set_sequences(&self, id: i64, outbound: u64, inbound: u64) -> Result<SequenceNumbers> {
+        let seq = SequenceNumbers {
+            next_sender: normalize_sequence(outbound)?,
+            next_target: normalize_sequence(inbound)?,
+        };
+        let tx = self.write_transaction()?;
+        let updated = tx.execute(
+            "UPDATE profile SET next_send=?1,next_receive=?2,reset=?3 WHERE id=?4",
+            params![seq.next_sender, seq.next_target, Reset::None, id],
+        )?;
+        if updated != 1 {
+            return Err(invalid("Select a saved profile."));
+        }
+        tx.commit()?;
+        Ok(seq)
+    }
+
+    /// Resets outbound and inbound sequence numbers to 0 (next MsgSeqNum = 1)
+    /// locally without requiring `ResetSeqNumFlag=Y`.
+    pub fn reset_sequences_local(&self, id: i64) -> Result<SequenceNumbers> {
+        self.set_sequences(id, 0, 0)
+    }
+
+    /// Clears any armed or unconfirmed reset state while keeping the stored
+    /// sequence numbers intact.
+    pub(crate) fn clear_reset_state(&self, id: i64) -> Result<()> {
+        let tx = self.write_transaction()?;
+        let updated = tx.execute(
+            "UPDATE profile SET reset=?1 WHERE id=?2",
+            params![Reset::None, id],
+        )?;
+        if updated != 1 {
+            return Err(invalid("Select a saved profile."));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Removes stored history rows for a profile while respecting in-flight
+    /// write pins. Sequence checkpoints and profile settings are untouched.
+    pub fn clear_history(&self, id: i64) -> Result<usize> {
+        let tx = self.write_transaction()?;
+        let removed = tx.execute(
+            "DELETE FROM history WHERE profile=?1
+             AND id NOT IN (SELECT value FROM json_each(?2))",
+            params![id, self.pinned_ids()],
+        )?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
     pub fn last_values(&self, id: i64, symbol: Option<&str>) -> Result<Option<OrderValues>> {
         Ok(self
             .connection
@@ -726,6 +781,16 @@ impl Store {
         }
         Ok((count, chunks))
     }
+}
+
+/// Converts a user-supplied sequence value into a valid FIX next-sequence
+/// number (`1..=SEQ_MAX`). Entering `0` resets to the start of a session
+/// (next MsgSeqNum = 1).
+pub fn normalize_sequence(value: u64) -> Result<u64> {
+    if value > SEQ_MAX {
+        return Err(invalid("Sequence number exceeds the storage limit."));
+    }
+    Ok(value.max(1))
 }
 
 fn trim_oldest(

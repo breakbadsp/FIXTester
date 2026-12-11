@@ -1,11 +1,11 @@
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 use fix_dict::Version;
 use fixtester_desktop::model::templates::{OPTIONAL_ORDER_FIELDS, OrderTemplate};
 use fixtester_desktop::model::{Order, OrderKind, OrderValues};
 use fixtester_desktop::transport::Send;
 
 use super::{OrderDraft, OrderPanelMode, Workspace, additional, field};
-use crate::ui::{ACCENT, BUY_GREEN, MUTED, SELL_RED};
+use crate::ui::theme::{self, Palette};
 
 impl Workspace {
     pub(super) fn order_dialog(&mut self, ui: &mut egui::Ui, draft: &mut OrderDraft) -> bool {
@@ -40,17 +40,20 @@ impl Workspace {
             });
         }
         additional::show(ui, &mut draft.additional, &mut self.notice);
-        wire_preview_box(ui, &draft.order, draft.version, &draft.additional);
+        let p = self.palette();
+        wire_preview_box(ui, &draft.order, draft.version, &draft.additional, &p);
         self.order_submit_row(ui, draft)
     }
 
     fn order_template_bar(&mut self, ui: &mut egui::Ui, draft: &mut OrderDraft) {
+        let p = self.palette();
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(draft.version.begin_string())
-                    .monospace()
-                    .small()
-                    .color(ACCENT),
+            theme::pill_badge(
+                ui,
+                draft.version.begin_string(),
+                p.accent_bright,
+                p.accent_fill,
+                p.accent,
             );
             let mut chosen: Option<OrderTemplate> = None;
             egui::ComboBox::from_id_salt("order-template-picker")
@@ -109,12 +112,13 @@ impl Workspace {
     }
 
     fn customize_fields_panel(&mut self, ui: &mut egui::Ui) {
-        ui.group(|ui| {
+        let p = self.palette();
+        theme::recessed_frame(&p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
                 RichText::new("Toggle frequent optional FIX fields to show in New Order:")
                     .small()
-                    .color(MUTED),
+                    .color(p.muted),
             );
             let mut changed = false;
             egui::Grid::new("customize-fields-grid")
@@ -204,7 +208,8 @@ impl Workspace {
                         }
                     }
                 }
-                side_row(ui, &mut draft.order.values.side);
+                let p = self.palette();
+                side_row(ui, &mut draft.order.values.side, &p);
                 if kind != OrderKind::Cancel {
                     order_type_row(ui, &mut draft.order.values.order_type);
                 }
@@ -248,13 +253,22 @@ impl Workspace {
     }
 
     fn order_submit_row(&mut self, ui: &mut egui::Ui, draft: &mut OrderDraft) -> bool {
+        let p = self.palette();
         ui.add_space(6.0);
         let is_sell = draft.order.values.side == "2";
-        let cta_color = if is_sell { SELL_RED } else { BUY_GREEN };
+        let (cta_fg, cta_fill, cta_border) = if is_sell {
+            (p.sell_bright, p.sell_fill, p.sell)
+        } else {
+            (p.buy, p.buy_fill, p.buy)
+        };
         let mut keep_open = true;
         ui.horizontal(|ui| {
             if ui
-                .button(RichText::new("Send").strong().color(cta_color))
+                .add(theme::tinted_button(
+                    RichText::new("Send").strong().color(cta_fg),
+                    cta_fill,
+                    cta_border,
+                ))
                 .clicked()
             {
                 let result = draft.order.validate().and_then(|()| {
@@ -286,29 +300,33 @@ impl Workspace {
     }
 }
 
-fn side_row(ui: &mut egui::Ui, side: &mut String) {
+fn side_row(ui: &mut egui::Ui, side: &mut String, p: &Palette) {
     ui.label("Side");
     ui.horizontal(|ui| {
-        let buy = ui.selectable_label(
-            side == "1",
-            RichText::new("Buy").strong().color(if side == "1" {
-                BUY_GREEN
-            } else {
-                Color32::LIGHT_GRAY
-            }),
-        );
-        if buy.clicked() {
+        let is_buy = side == "1";
+        let buy_btn = if is_buy {
+            theme::tinted_button(
+                RichText::new("Buy").strong().color(p.buy),
+                p.buy_fill,
+                p.buy,
+            )
+        } else {
+            egui::Button::new(RichText::new("Buy").color(p.muted))
+        };
+        if ui.add(buy_btn).clicked() {
             *side = "1".into();
         }
-        let sell = ui.selectable_label(
-            side == "2",
-            RichText::new("Sell").strong().color(if side == "2" {
-                SELL_RED
-            } else {
-                Color32::LIGHT_GRAY
-            }),
-        );
-        if sell.clicked() {
+        let is_sell = side == "2";
+        let sell_btn = if is_sell {
+            theme::tinted_button(
+                RichText::new("Sell").strong().color(p.sell_bright),
+                p.sell_fill,
+                p.sell,
+            )
+        } else {
+            egui::Button::new(RichText::new("Sell").color(p.muted))
+        };
+        if ui.add(sell_btn).clicked() {
             *side = "2".into();
         }
     });
@@ -403,16 +421,17 @@ fn customer_field(ui: &mut egui::Ui, version: Version, value: &mut String) {
     ui.end_row();
 }
 
-fn wire_preview_box(ui: &mut egui::Ui, order: &Order, version: Version, additional: &str) {
+fn wire_preview_box(
+    ui: &mut egui::Ui,
+    order: &Order,
+    version: Version,
+    additional: &str,
+    p: &Palette,
+) {
     ui.add_space(4.0);
     let preview = order.wire_preview(version, additional);
-    egui::Frame::NONE
-        .fill(Color32::from_rgb(10, 17, 28))
-        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(38, 54, 76)))
-        .corner_radius(4.0)
-        .inner_margin(6.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(preview).monospace().small().color(MUTED));
-        });
+    theme::recessed_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(preview).monospace().small().color(p.muted));
+    });
 }

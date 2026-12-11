@@ -1,4 +1,5 @@
 mod peer;
+pub mod sync;
 
 use std::collections::BTreeMap;
 use std::net::{TcpListener, TcpStream};
@@ -24,6 +25,7 @@ use crate::store::{Reset, SavedProfile, Store};
 use crate::{Result, invalid};
 
 const POLL: Duration = Duration::from_millis(25);
+const MAX_AUTO_MATCH_RETRIES: usize = 3;
 /// The operator decision that an interrupted reset needs.
 pub const UNCONFIRMED_RESET: &str = "The last reset Logon was not confirmed. The peer may or \
      may not have reset. Check its next numbers, then reset again or keep the reserved numbers.";
@@ -72,6 +74,15 @@ impl Default for Status {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct StartOptions {
+    pub automation: Settings,
+    /// Continuously auto-match inbound and outbound sequences to the peer on Logon.
+    pub auto_match: bool,
+    /// Auto-match once until synchronization completes, then revert to strict checks.
+    pub auto_match_once: bool,
+}
+
 #[derive(Debug)]
 pub enum Send {
     Tags(Application),
@@ -87,10 +98,18 @@ struct SendRequest {
 }
 
 #[derive(Debug)]
+enum Command {
+    App(Box<SendRequest>),
+    TestRequest,
+    Heartbeat,
+}
+
+#[derive(Debug)]
 struct Worker {
     stop: Arc<AtomicBool>,
+    force_stop: Arc<AtomicBool>,
     status: Arc<Mutex<Status>>,
-    send: SyncSender<SendRequest>,
+    send: SyncSender<Command>,
     thread: JoinHandle<()>,
 }
 
@@ -127,7 +146,7 @@ impl Sessions {
     }
 
     pub fn start(&mut self, store: &Store, saved: SavedProfile) -> Result<()> {
-        self.start_with_automation(store, saved, &Settings::default())
+        self.start_with_options(store, saved, &StartOptions::default())
     }
 
     pub fn start_with_automation(
@@ -136,9 +155,25 @@ impl Sessions {
         saved: SavedProfile,
         settings: &Settings,
     ) -> Result<()> {
+        self.start_with_options(
+            store,
+            saved,
+            &StartOptions {
+                automation: settings.clone(),
+                ..StartOptions::default()
+            },
+        )
+    }
+
+    pub fn start_with_options(
+        &mut self,
+        store: &Store,
+        saved: SavedProfile,
+        options: &StartOptions,
+    ) -> Result<()> {
         self.require_stopped(saved.id)?;
         let rules = if saved.profile.role == Role::Acceptor {
-            settings.compile()?
+            options.automation.compile()?
         } else {
             None
         };
@@ -147,13 +182,19 @@ impl Sessions {
                 "Eight sessions are already running. Stop one to start another.",
             ));
         }
+        let matching = options.auto_match || options.auto_match_once;
         let checkpoint = store.checkpoint(saved.id)?;
         if checkpoint.reset == Reset::Unconfirmed {
-            return Err(invalid(UNCONFIRMED_RESET));
+            if matching {
+                store.clear_reset_state(saved.id)?;
+            } else {
+                return Err(invalid(UNCONFIRMED_RESET));
+            }
         }
         let open = store.connector();
         let id = saved.id;
         let stop = Arc::new(AtomicBool::new(false));
+        let force_stop = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(Status {
             seq: checkpoint.seq,
             ..Status::default()
@@ -161,9 +202,12 @@ impl Sessions {
         let (send, commands) = sync_channel(1);
         let control = Control {
             stop: Arc::clone(&stop),
+            force_stop: Arc::clone(&force_stop),
             status: Arc::clone(&status),
             commands,
             rules,
+            auto_match: AtomicBool::new(matching),
+            auto_match_once: options.auto_match_once && !options.auto_match,
         };
         let thread = thread::Builder::new()
             .name(format!("fix-session-{id}"))
@@ -180,6 +224,7 @@ impl Sessions {
             id,
             Worker {
                 stop,
+                force_stop,
                 status,
                 send,
                 thread,
@@ -194,11 +239,44 @@ impl Sessions {
         }
     }
 
+    /// Drops the TCP connection immediately without waiting for a Logout handshake.
+    pub fn force_stop(&self, id: i64) {
+        if let Some(worker) = self.workers.get(&id) {
+            worker.force_stop.store(true, Ordering::Relaxed);
+            worker.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
     pub fn reset(&mut self, store: &Store, id: i64) -> Result<()> {
         self.require_stopped(id)?;
         store.arm_reset(id)?;
         self.workers.remove(&id);
         Ok(())
+    }
+
+    /// Resets outbound and inbound sequences to 0 (next MsgSeqNum = 1) locally
+    /// without requiring `ResetSeqNumFlag=Y`.
+    pub fn reset_local(&mut self, store: &Store, id: i64) -> Result<SequenceNumbers> {
+        self.set_sequences(store, id, 0, 0)
+    }
+
+    /// Sets custom outbound and inbound sequence numbers locally (`0` maps to next `1`).
+    pub fn set_sequences(
+        &mut self,
+        store: &Store,
+        id: i64,
+        outbound: u64,
+        inbound: u64,
+    ) -> Result<SequenceNumbers> {
+        self.require_stopped(id)?;
+        let seq = store.set_sequences(id, outbound, inbound)?;
+        self.workers.remove(&id);
+        Ok(seq)
+    }
+
+    /// Removes stored timeline messages for a profile without resetting sequence numbers.
+    pub fn clear_history(&self, store: &Store, id: i64) -> Result<usize> {
+        store.clear_history(id)
     }
 
     /// The operator checked that the peer applied an unconfirmed reset.
@@ -222,6 +300,26 @@ impl Sessions {
         if !additional.is_empty() && matches!(message, Send::Tags(_)) {
             return Err(invalid("Enter raw tags in the tag editor."));
         }
+        self.dispatch(
+            id,
+            Command::App(Box::new(SendRequest {
+                message,
+                additional: additional.to_owned(),
+            })),
+        )
+    }
+
+    /// Sends a manual TestRequest (35=1) on an active session.
+    pub fn send_test_request(&self, id: i64) -> Result<()> {
+        self.dispatch(id, Command::TestRequest)
+    }
+
+    /// Sends an unsolicited Heartbeat (35=0) on an active session.
+    pub fn send_heartbeat(&self, id: i64) -> Result<()> {
+        self.dispatch(id, Command::Heartbeat)
+    }
+
+    fn dispatch(&self, id: i64, command: Command) -> Result<()> {
         let worker = self
             .workers
             .get(&id)
@@ -236,10 +334,7 @@ impl Sessions {
         // The acceptor changes phase under this lock before it drains commands.
         worker
             .send
-            .try_send(SendRequest {
-                message,
-                additional: additional.to_owned(),
-            })
+            .try_send(command)
             .map_err(|_| invalid("The session cannot accept another command."))
     }
 
@@ -264,14 +359,31 @@ impl Drop for Sessions {
 
 struct Control {
     stop: Arc<AtomicBool>,
+    force_stop: Arc<AtomicBool>,
     status: Arc<Mutex<Status>>,
-    commands: Receiver<SendRequest>,
+    commands: Receiver<Command>,
     rules: Option<Rules>,
+    auto_match: AtomicBool,
+    auto_match_once: bool,
 }
 
 impl Control {
     fn stopping(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+    }
+
+    fn force_stopping(&self) -> bool {
+        self.force_stop.load(Ordering::Relaxed)
+    }
+
+    fn auto_matching(&self) -> bool {
+        self.auto_match.load(Ordering::Relaxed)
+    }
+
+    fn finish_one_shot_match(&self) {
+        if self.auto_match_once {
+            self.auto_match.store(false, Ordering::Relaxed);
+        }
     }
 
     fn update(&self, change: impl FnOnce(&mut Status)) {
@@ -286,46 +398,82 @@ impl Control {
 
 fn run(store: &mut Store, saved: &SavedProfile, control: &Control) -> Result<()> {
     match saved.profile.role {
-        Role::Initiator => {
-            let stream =
-                TcpStream::connect_timeout(&saved.profile.address, Duration::from_secs(3))?;
-            if !control.stopping() {
-                peer::connect(stream, store, saved, control)?;
-            }
-            Ok(())
-        }
+        Role::Initiator => run_initiator(store, saved, control),
         Role::Acceptor => listen(store, saved, control),
+    }
+}
+
+fn run_initiator(store: &mut Store, saved: &SavedProfile, control: &Control) -> Result<()> {
+    let mut retries = 0;
+    let mut prior_matched_outbound = None;
+    loop {
+        let stream = TcpStream::connect_timeout(&saved.profile.address, Duration::from_secs(3))?;
+        if control.stopping() {
+            return Ok(());
+        }
+        match peer::connect(stream, store, saved, control, prior_matched_outbound)? {
+            peer::ConnectOutcome::Done => return Ok(()),
+            peer::ConnectOutcome::RetryWithSender(expected) => {
+                retries += 1;
+                if retries > MAX_AUTO_MATCH_RETRIES || control.stopping() {
+                    return Err(invalid(format!(
+                        "Auto-match could not synchronize outbound sequence (peer expects {expected})."
+                    )));
+                }
+                prior_matched_outbound = Some(expected);
+                control.update(|status| {
+                    status.notice =
+                        format!("Auto-matching outbound seq to {expected}; reconnecting…");
+                });
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
     }
 }
 
 fn listen(store: &mut Store, saved: &SavedProfile, control: &Control) -> Result<()> {
     let listener = TcpListener::bind(saved.profile.address)?;
     listener.set_nonblocking(true)?;
+    let mut prior_matched_outbound = None;
     while !control.stopping() {
         control.update(|status| status.phase = Phase::Listening);
         match listener.accept() {
             Ok((stream, _)) => {
-                let result = peer::connect(stream, store, saved, control);
+                let result = peer::connect(stream, store, saved, control, prior_matched_outbound);
                 if matches!(result, Err(crate::Error::Database(_))) {
-                    return result;
+                    return result.map(|_| ());
                 }
+                prior_matched_outbound = match &result {
+                    Ok(peer::ConnectOutcome::RetryWithSender(expected)) => Some(*expected),
+                    _ => None,
+                };
                 control.update(|status| {
                     status.phase = Phase::Listening;
-                    if let Err(error) = result {
-                        status.notice = error.to_string();
+                    match &result {
+                        Err(error) => status.notice = error.to_string(),
+                        Ok(peer::ConnectOutcome::RetryWithSender(expected)) => {
+                            status.notice = format!(
+                                "Auto-matched outbound seq to {expected}; waiting for peer reconnect."
+                            );
+                        }
+                        Ok(peer::ConnectOutcome::Done) => {}
                     }
                 });
-                while control.commands.try_recv().is_ok() {
-                    control.update(|status| {
-                        status.completed += 1;
-                        status.notice = "Connection closed before the send command ran.".into();
-                        status.send_error = Some(status.notice.clone());
-                    });
-                }
+                drain_pending_commands(control);
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(POLL),
             Err(err) => return Err(err.into()),
         }
     }
     Ok(())
+}
+
+fn drain_pending_commands(control: &Control) {
+    while control.commands.try_recv().is_ok() {
+        control.update(|status| {
+            status.completed += 1;
+            status.notice = "Connection closed before the send command ran.".into();
+            status.send_error = Some(status.notice.clone());
+        });
+    }
 }

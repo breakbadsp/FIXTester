@@ -214,6 +214,19 @@ impl Session {
         self.seq
     }
 
+    /// Overrides the next outbound MsgSeqNum (must be at least 1).
+    pub fn set_next_sender(&mut self, next: u64) {
+        assert!(next >= 1, "MsgSeqNum starts at 1");
+        self.seq.next_sender = next;
+    }
+
+    /// Overrides the next expected inbound MsgSeqNum (must be at least 1).
+    pub fn set_next_target(&mut self, next: u64) {
+        assert!(next >= 1, "MsgSeqNum starts at 1");
+        self.seq.next_target = next;
+        self.gap_until = None;
+    }
+
     /// The number of events dropped because the queue was full. The host
     /// takes the events after each call, so this stays 0.
     pub fn events_lost(&self) -> u64 {
@@ -320,6 +333,43 @@ impl Session {
         }
         let seq = self.seq.next_sender;
         self.write_message(now, msg_type, seq, fill)?;
+        self.seq.next_sender += 1;
+        Ok(seq)
+    }
+
+    /// Sends a manual TestRequest (35=1) to probe peer liveness.
+    pub fn send_test_request(&mut self, now: UtcMillis) -> Result<u64, SendError> {
+        self.send_test_request_at(SessionTime::legacy(now))
+    }
+
+    pub fn send_test_request_at(&mut self, now: SessionTime) -> Result<u64, SendError> {
+        if self.state != State::Active {
+            return Err(SendError::NotActive);
+        }
+        let id = match self.test_request {
+            Some((prev, _)) if now.elapsed_ms <= prev => prev.saturating_add(1),
+            _ => now.elapsed_ms.max(1),
+        };
+        let seq = self.seq.next_sender;
+        self.write_message(now, msg_type::TEST_REQUEST, seq, |body| {
+            body.field_u64(tag::TEST_REQ_ID, id);
+        })?;
+        self.seq.next_sender += 1;
+        self.test_request = Some((id, now.elapsed_ms));
+        Ok(seq)
+    }
+
+    /// Sends an unsolicited Heartbeat (35=0).
+    pub fn send_heartbeat(&mut self, now: UtcMillis) -> Result<u64, SendError> {
+        self.send_heartbeat_at(SessionTime::legacy(now))
+    }
+
+    pub fn send_heartbeat_at(&mut self, now: SessionTime) -> Result<u64, SendError> {
+        if self.state != State::Active {
+            return Err(SendError::NotActive);
+        }
+        let seq = self.seq.next_sender;
+        self.write_message(now, msg_type::HEARTBEAT, seq, |_| {})?;
         self.seq.next_sender += 1;
         Ok(seq)
     }

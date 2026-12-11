@@ -286,6 +286,29 @@ fn accept(listener: &TcpListener) -> std::net::TcpStream {
     }
 }
 
+/// Accepts a connection while pumping workspace UI frames so pending session ops run.
+fn accept_pumping(ui: &mut Driver, listener: &TcpListener) -> std::net::TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let start = Instant::now();
+    loop {
+        ui.frame(Vec::new(), Modifiers::NONE);
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                return stream;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    start.elapsed() < Duration::from_secs(4),
+                    "FIXTester did not reconnect."
+                );
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
 /// The operator chooses after a reset Logon that got no reply.
 #[test]
 fn unconfirmed_reset_blocks_connect_until_the_operator_keeps_the_numbers() {
@@ -294,7 +317,8 @@ fn unconfirmed_reset_blocks_connect_until_the_operator_keeps_the_numbers() {
     let profile = peer.profile.clone();
     drop(peer);
     ui.wait_for_stopped();
-    ui.click("Reset sequences");
+    ui.click("Session ▾");
+    ui.click("Reset sequences (141=Y)");
     ui.click("Reset to 1");
     ui.wait_for_workspace();
     let listener = TcpListener::bind(profile.address).unwrap();
@@ -306,7 +330,7 @@ fn unconfirmed_reset_blocks_connect_until_the_operator_keeps_the_numbers() {
 
     ui.key(Key::F5, Modifiers::NONE);
     ui.wait_for(accesskit::Role::Label, "not confirmed");
-    ui.click("Reset sequences");
+    ui.click("Resolve reset");
     ui.click("Keep reserved numbers");
     ui.wait_for_workspace();
     ui.key(Key::F5, Modifiers::NONE);
@@ -1326,4 +1350,161 @@ fn acceptor_one_click_queue_acknowledges_incoming_order() {
     assert_eq!(fields.get(11), Some(&b"IN-101"[..]));
     assert_eq!(fields.get(150), Some(&b"0"[..]));
     assert_eq!(fields.get(39), Some(&b"0"[..]));
+}
+
+#[test]
+fn session_management_custom_sequences_reset_to_zero_and_clean_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("session-controls.db");
+    let (mut ui, mut peer) = connected_workspace(&db);
+    let profile = peer.profile.clone();
+    let id = ui.workspace.selected.unwrap();
+
+    // Send one order so history and sequences advance.
+    ui.key(Key::N, Modifiers::CTRL);
+    ui.enter("Symbol", "NVDA");
+    ui.enter("Quantity", "10");
+    ui.enter("Limit price", "140.00");
+    ui.click("Send");
+    let _ = peer.receive(b"D", 2);
+    ui.wait_for_workspace();
+    assert!(!ui.workspace.entries.is_empty());
+
+    // Stop and set custom outbound/inbound sequence numbers via Session menu.
+    drop(peer);
+    ui.wait_for_stopped();
+    ui.click("Session ▾");
+    ui.enter("Outbound (TX)", "40");
+    ui.enter("Inbound (RX)", "15");
+    ui.click("Apply Seq");
+    let cp = ui.workspace.store.checkpoint(id).unwrap();
+    assert_eq!((cp.seq.next_sender, cp.seq.next_target), (40, 15));
+
+    // Reconnect and verify wire Logon uses 34=40 and accepts peer 34=15.
+    let listener = TcpListener::bind(profile.address).unwrap();
+    ui.key(Key::F5, Modifiers::NONE);
+    let mut peer = Wire::new(accept(&listener), &profile);
+    peer.receive(b"A", 40);
+    peer.logon(15, false);
+    ui.wait_for(accesskit::Role::Label, "Logon complete.");
+
+    // 1-click Clean Start while active: stops, clears history, resets to 0 (next 1), reconnects.
+    ui.click("Clean Start");
+    peer.receive(b"5", 41);
+    peer.send(b"5", 16, &[]);
+    drop(peer);
+    let mut peer = Wire::new(accept_pumping(&mut ui, &listener), &profile);
+    let logon = peer.receive(b"A", 1);
+    let mut decoder = Decoder::new(64);
+    assert_eq!(
+        decoder.decode(&logon).unwrap().fields().get_bool(141),
+        Some(false)
+    );
+    peer.logon(1, false);
+    ui.wait_for(accesskit::Role::Label, "Logon complete.");
+    let cp = ui.workspace.store.checkpoint(id).unwrap();
+    assert_eq!((cp.seq.next_sender, cp.seq.next_target), (2, 2));
+    // Only the new Logon exchange should be in history (previous NVDA order was cleared).
+    let rows = ui
+        .workspace
+        .store
+        .history(id, &fixtester_desktop::store::Filter::default(), None)
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.kind == "A"));
+
+    // Reset to 0 button when stopped sets TX/RX back to 1/1.
+    drop(peer);
+    ui.wait_for_stopped();
+    ui.click("Session ▾");
+    ui.click("Reset to 0");
+    let cp = ui.workspace.store.checkpoint(id).unwrap();
+    assert_eq!((cp.seq.next_sender, cp.seq.next_target), (1, 1));
+}
+
+#[test]
+fn session_management_match_peer_auto_match_toggle_and_test_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("match-peer.db");
+    let (mut ui, peer) = connected_workspace(&db);
+    let profile = peer.profile.clone();
+    let id = ui.workspace.selected.unwrap();
+    drop(peer);
+    ui.wait_for_stopped();
+
+    // Set mismatched local sequences (TX=1, RX=30), while peer expects TX=25 and sends 34=9.
+    ui.workspace.store.set_sequences(id, 1, 30).unwrap();
+    let listener = TcpListener::bind(profile.address).unwrap();
+
+    // 1-click Match Peer syncs both directions automatically.
+    ui.click("Match Peer");
+    let mut peer1 = Wire::new(accept(&listener), &profile);
+    peer1.receive(b"A", 1);
+    peer1.send(
+        b"5",
+        8,
+        &[(58, b"MsgSeqNum too low, expecting 25 but received 1")],
+    );
+    drop(peer1);
+    let mut peer2 = Wire::new(accept(&listener), &profile);
+    peer2.receive(b"A", 25);
+    peer2.logon(9, false);
+    ui.wait_for(accesskit::Role::Label, "Logon complete.");
+    let cp = ui.workspace.store.checkpoint(id).unwrap();
+    assert_eq!((cp.seq.next_sender, cp.seq.next_target), (26, 10));
+
+    // Send TestRequest and Clear history from Session menu while Active.
+    ui.click("Session ▾");
+    ui.click("Send TestRequest");
+    let tr = peer2.receive(b"1", 26);
+    let mut decoder = Decoder::new(64);
+    let tr_id = decoder
+        .decode(&tr)
+        .unwrap()
+        .fields()
+        .get(112)
+        .unwrap()
+        .to_vec();
+    peer2.send(b"0", 10, &[(112, &tr_id)]);
+    ui.frame(Vec::new(), Modifiers::NONE);
+
+    // Toggle persistent Auto-match checkbox and verify it survives reopening the workspace.
+    ui.click("Session ▾");
+    let checkbox = ui.wait_for(accesskit::Role::CheckBox, "Auto-match peer seq on connect");
+    ui.action(checkbox, accesskit::Action::Click);
+    ui.click("Clear history");
+    ui.wait_for(accesskit::Role::Label, "[AUTO-MATCH]");
+    drop(peer2);
+    ui.wait_for_stopped();
+    drop(ui);
+
+    let mut reopened = Driver::new(&db);
+    reopened.wait_for(accesskit::Role::Label, "[AUTO-MATCH]");
+}
+
+#[test]
+fn theme_picker_defaults_to_matte_emerald_and_persists_selection() {
+    use fixtester_desktop::model::templates::ThemeId;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("theme.db");
+    let (mut ui, peer) = connected_workspace(&db);
+    assert_eq!(ui.workspace.layout.theme, ThemeId::MatteEmerald);
+    assert_eq!(ui.workspace.applied_theme, Some(ThemeId::MatteEmerald));
+    assert!(ui.workspace.motion.tx_flash.is_some());
+
+    let combo = ui.wait_for(accesskit::Role::ComboBox, "Matte Emerald");
+    ui.action(combo, accesskit::Action::Click);
+    ui.click("Matrix Neon");
+    ui.frame(Vec::new(), Modifiers::NONE);
+    assert_eq!(ui.workspace.layout.theme, ThemeId::MatrixNeon);
+    assert_eq!(ui.workspace.applied_theme, Some(ThemeId::MatrixNeon));
+
+    drop(peer);
+    ui.wait_for_stopped();
+    drop(ui);
+
+    let reopened = Driver::new(&db);
+    assert_eq!(reopened.workspace.layout.theme, ThemeId::MatrixNeon);
+    assert_eq!(reopened.workspace.applied_theme, Some(ThemeId::MatrixNeon));
 }

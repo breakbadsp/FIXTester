@@ -12,7 +12,8 @@ use fixtester_desktop::store::{Direction, Entry, escape};
 
 use super::blotter::severity_color;
 use super::dialogs::execution;
-use super::{ACCENT, BUY_GREEN, ERROR_RED, MUTED, SURFACE, WARN_AMBER, Workspace};
+use super::theme::{self, Palette};
+use super::{Workspace, paint_left_accent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) struct InspectorState {
@@ -51,12 +52,17 @@ impl Workspace {
         self.inspector_header(ui, version, selected.as_ref());
         ui.separator();
 
+        let p = self.palette();
         let Some(entry) = selected.as_ref() else {
             ui.add_space(10.0);
-            ui.strong("Message details");
+            ui.label(
+                RichText::new("Message details")
+                    .strong()
+                    .color(p.accent_bright),
+            );
             ui.label(
                 RichText::new("Select a message from the timeline or blotter to inspect fields, diff, or raw bytes.")
-                    .color(MUTED),
+                    .color(p.muted),
             );
             return;
         };
@@ -74,10 +80,11 @@ impl Workspace {
     }
 
     fn inspector_header(&mut self, ui: &mut egui::Ui, version: Version, row: Option<&Entry>) {
+        let p = self.palette();
         ui.horizontal_wrapped(|ui| {
             let drag_resp = ui
                 .add(
-                    egui::Label::new(RichText::new("⋮⋮").color(MUTED).strong())
+                    egui::Label::new(RichText::new("⋮⋮").color(p.muted).strong())
                         .sense(egui::Sense::drag()),
                 )
                 .on_hover_text("Drag to dock Inspector Right or Bottom");
@@ -132,17 +139,7 @@ impl Workspace {
             });
         });
         if let Some(entry) = row {
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(message_name(version, &entry.kind));
-                ui.label(
-                    RichText::new(format!(
-                        "Seq {} · {} · {} B",
-                        entry.seq, entry.status, entry.transferred
-                    ))
-                    .small()
-                    .color(MUTED),
-                );
-            });
+            inspector_entry_meta(ui, version, entry, &p);
         }
     }
 
@@ -154,6 +151,7 @@ impl Workspace {
                 .clicked()
             {
                 ui.ctx().copy_text(format_pipe(&row.raw));
+                self.notice = "Copied pipe-delimited FIX message to clipboard.".into();
             }
             if ui
                 .small_button("Copy raw")
@@ -161,6 +159,7 @@ impl Workspace {
                 .clicked()
             {
                 ui.ctx().copy_text(escape(&row.raw));
+                self.notice = "Copied raw FIX bytes to clipboard.".into();
             }
             if self.active() && Source::identify(version, row).is_some() {
                 let scope = egui::UiBuilder::new()
@@ -190,33 +189,41 @@ impl Workspace {
     }
 
     fn inspector_fields_tab(&mut self, ui: &mut egui::Ui, version: Version, row: &Entry) {
+        let p = self.palette();
         let diagnosis = diagnose(version, row);
         let highlight_tag = diagnosis.as_ref().and_then(|d| d.ref_tag.map(|(t, _)| t));
         if let Some(diag) = diagnosis.as_ref() {
             self.diagnosis_banner(ui, diag, row);
             ui.add_space(6.0);
         }
-        exec_summary_chips(ui, version, row);
+        exec_summary_chips(ui, version, row, &p);
         let Some(nodes) = decode_tree(version, &row.raw, highlight_tag) else {
             ui.label(
                 "These bytes do not decode as a complete FIX message. Open Raw to inspect them.",
             );
             return;
         };
-        render_field_nodes(ui, &nodes, 0, row.id);
+        render_field_nodes(ui, &nodes, 0, row.id, &p);
     }
 
     fn diagnosis_banner(&mut self, ui: &mut egui::Ui, diag: &Diagnosis, row: &Entry) {
-        let color = severity_color(diag.severity);
+        let p = self.palette();
+        let color = severity_color(diag.severity, &p);
         let fill = match diag.severity {
-            Severity::Error => egui::Color32::from_rgb(56, 22, 26),
-            _ => egui::Color32::from_rgb(56, 42, 18),
+            Severity::Error => p.sell_fill,
+            _ => p.warn_fill,
         };
-        egui::Frame::NONE
+        let frame = egui::Frame::NONE
             .fill(fill)
             .stroke(egui::Stroke::new(1.0, color))
-            .corner_radius(6.0)
-            .inner_margin(8.0)
+            .corner_radius(egui::CornerRadius::same(7))
+            .inner_margin(9.0)
+            .shadow(egui::Shadow {
+                offset: [0, 3],
+                blur: 10,
+                spread: 0,
+                color: egui::Color32::from_black_alpha(90),
+            })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new(&diag.title).strong().color(color));
@@ -245,6 +252,7 @@ impl Workspace {
                     }
                 });
             });
+        paint_left_accent(ui, frame.response.rect, color, 3.0);
     }
 
     fn jump_to_seq(&mut self, current: &Entry, seq: &str) {
@@ -263,12 +271,13 @@ impl Workspace {
     }
 
     fn inspector_diff_tab(&mut self, ui: &mut egui::Ui, version: Version, row: &Entry) {
+        let p = self.palette();
         let Some(diff) = diff_against_chain(version, row, &self.entries) else {
             ui.label(
                 RichText::new(
                     "No related order or referenced sequence found in the current timeline window.",
                 )
-                .color(MUTED),
+                .color(p.muted),
             );
             return;
         };
@@ -276,7 +285,7 @@ impl Workspace {
             ui.label(
                 RichText::new(format!("Comparing against {}", diff.base_label))
                     .small()
-                    .color(MUTED),
+                    .color(p.muted),
             );
             if ui.small_button("Jump to base").clicked() {
                 self.selected_row = Some(diff.base_entry_id);
@@ -298,14 +307,14 @@ impl Workspace {
                         continue;
                     }
                     let color = match item.kind {
-                        DiffKind::Same => MUTED,
-                        DiffKind::Changed => WARN_AMBER,
-                        DiffKind::Added => BUY_GREEN,
-                        DiffKind::Removed => ERROR_RED,
+                        DiffKind::Same => p.muted,
+                        DiffKind::Changed => p.warn,
+                        DiffKind::Added => p.buy,
+                        DiffKind::Removed => p.sell_bright,
                     };
                     ui.monospace(RichText::new(item.tag.to_string()).color(color));
                     ui.label(RichText::new(item.name).color(color));
-                    ui.monospace(RichText::new(&item.left).color(MUTED));
+                    ui.monospace(RichText::new(&item.left).color(p.muted));
                     ui.monospace(RichText::new(&item.right).color(color));
                     ui.end_row();
                 }
@@ -313,6 +322,7 @@ impl Workspace {
     }
 
     fn inspector_raw_tab(&mut self, ui: &mut egui::Ui, row: &Entry) {
+        let p = self.palette();
         if row.direction == Direction::Sent && row.status != "Sent" {
             ui.label("The raw view shows the planned frame. Bytes recorded as written are shown in the byte count.");
         }
@@ -323,22 +333,44 @@ impl Workspace {
         ui.label(
             RichText::new("SOH is \\x01. Export keeps the original byte values.")
                 .small()
-                .color(MUTED),
+                .color(p.muted),
         );
         let raw = if self.inspector.raw_pipe {
             format_pipe(&row.raw)
         } else {
             escape(&row.raw)
         };
-        ui.add(
-            egui::TextEdit::multiline(&mut raw.as_str())
-                .font(TextStyle::Monospace)
-                .desired_width(f32::INFINITY),
-        );
+        theme::recessed_frame(&p).show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut raw.as_str())
+                    .font(TextStyle::Monospace)
+                    .frame(egui::Frame::NONE)
+                    .desired_width(f32::INFINITY),
+            );
+        });
     }
 }
 
-fn exec_summary_chips(ui: &mut egui::Ui, version: Version, row: &Entry) {
+fn inspector_entry_meta(ui: &mut egui::Ui, version: Version, entry: &Entry, p: &Palette) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(message_name(version, &entry.kind))
+                .strong()
+                .color(p.accent_bright),
+        );
+        ui.label(
+            RichText::new(format!(
+                "Seq {} · {} · {} B",
+                entry.seq, entry.status, entry.transferred
+            ))
+            .small()
+            .monospace()
+            .color(p.muted),
+        );
+    });
+}
+
+fn exec_summary_chips(ui: &mut egui::Ui, version: Version, row: &Entry, p: &Palette) {
     if row.kind != "8" {
         return;
     }
@@ -357,11 +389,12 @@ fn exec_summary_chips(ui: &mut egui::Ui, version: Version, row: &Entry) {
             (31, "LastPx"),
         ] {
             if let Some(value) = fields.get(tag) {
-                ui.label(
-                    RichText::new(format!("{label}: {}", enum_label(version, tag, value)))
-                        .small()
-                        .color(ACCENT)
-                        .background_color(SURFACE),
+                theme::pill_badge(
+                    ui,
+                    &format!("{label}: {}", enum_label(version, tag, value)),
+                    p.accent_bright,
+                    p.accent_fill,
+                    p.border_strong,
                 );
             }
         }
@@ -373,15 +406,20 @@ fn exec_summary_chips(ui: &mut egui::Ui, version: Version, row: &Entry) {
                 .field(tag)
                 .map_or("Text", |def| def.name);
             ui.label(
-                RichText::new(format!("{name}  {}", enum_label(version, tag, value)))
-                    .color(WARN_AMBER),
+                RichText::new(format!("{name}  {}", enum_label(version, tag, value))).color(p.warn),
             );
         }
     }
     ui.add_space(4.0);
 }
 
-fn render_field_nodes(ui: &mut egui::Ui, nodes: &[FieldNode], depth: usize, row_id: i64) {
+fn render_field_nodes(
+    ui: &mut egui::Ui,
+    nodes: &[FieldNode],
+    depth: usize,
+    row_id: i64,
+    p: &Palette,
+) {
     egui::Grid::new(("fields-tree", row_id, depth))
         .num_columns(3)
         .striped(true)
@@ -401,11 +439,7 @@ fn render_field_nodes(ui: &mut egui::Ui, nodes: &[FieldNode], depth: usize, row_
                         value,
                         highlight,
                     } => {
-                        let color = if *highlight {
-                            ERROR_RED
-                        } else {
-                            ui.visuals().text_color()
-                        };
+                        let color = if *highlight { p.sell_bright } else { p.text };
                         ui.monospace(RichText::new(tag.to_string()).color(color));
                         ui.label(RichText::new(*name).color(color));
                         ui.monospace(RichText::new(value).color(color));
@@ -417,11 +451,11 @@ fn render_field_nodes(ui: &mut egui::Ui, nodes: &[FieldNode], depth: usize, row_
                         count,
                         entries,
                     } => {
-                        ui.monospace(RichText::new(count_tag.to_string()).color(ACCENT));
+                        ui.monospace(RichText::new(count_tag.to_string()).color(p.accent_bright));
                         ui.label(
                             RichText::new(format!("{name} [{count}]"))
                                 .strong()
-                                .color(ACCENT),
+                                .color(p.accent_bright),
                         );
                         ui.vertical(|ui| {
                             egui::CollapsingHeader::new(format!("{} entries", entries.len()))
@@ -432,13 +466,14 @@ fn render_field_nodes(ui: &mut egui::Ui, nodes: &[FieldNode], depth: usize, row_
                                         ui.label(
                                             RichText::new(format!("#{}", entry_idx + 1))
                                                 .small()
-                                                .color(MUTED),
+                                                .color(p.muted),
                                         );
                                         render_field_nodes(
                                             ui,
                                             children,
                                             depth + 1 + entry_idx,
                                             row_id,
+                                            p,
                                         );
                                     }
                                 });

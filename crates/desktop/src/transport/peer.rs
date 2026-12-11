@@ -5,19 +5,36 @@ use std::time::{Duration, Instant};
 use fix_codec::{Decoder, Message, UtcMillis, frame, frame_with_checksum, tag};
 use fix_session::{Config, Disposition, Event, Role, Session, SessionTime, State};
 
-use super::{Control, POLL, Phase, Send, SendRequest};
+use super::sync::{TAG_NEXT_EXPECTED_MSG_SEQ_NUM, parse_expected_seq};
+use super::{Command, Control, POLL, Phase, Send, SendRequest};
 use crate::model::{
-    Application, FIELDS_MAX, MESSAGE_MAX, OrderKind, OrderValues,
+    Application, FIELDS_MAX, MESSAGE_MAX, OrderKind, OrderValues, Profile,
     execution::automation::{Automation, Plan, SKIPPED},
     now,
 };
-use crate::store::{Checkpoint, Direction, Packet, Reset, SavedProfile, Store, Transition};
+use crate::store::{
+    Checkpoint, Direction, Packet, Reset, SEQ_MAX, SavedProfile, Store, Transition,
+};
 use crate::{Error, Result, invalid};
 
 const CHUNK: usize = 8192;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_millis(750);
-const SEQ_MAX: u64 = (i64::MAX - 1) as u64;
+
+pub(super) enum ConnectOutcome {
+    Done,
+    RetryWithSender(u64),
+}
+
+#[derive(Debug, Default)]
+struct AutoMatchState {
+    /// The MsgSeqNum used on our Logon, for loop-safe outbound auto-matching.
+    sent_logon_seq: Option<u64>,
+    /// Outbound sequence requested by peer Logout when auto-match is active.
+    retry_with_sender: Option<u64>,
+    matched_inbound: Option<u64>,
+    matched_outbound: Option<u64>,
+}
 
 struct Peer<'a> {
     stream: TcpStream,
@@ -27,6 +44,7 @@ struct Peer<'a> {
     reset_expected: bool,
     /// The reset state that each commit stores with the sequence numbers.
     reset: Reset,
+    sync: AutoMatchState,
     decoder: Decoder,
     input: Vec<u8>,
     output: Vec<u8>,
@@ -41,28 +59,25 @@ pub(super) fn connect(
     store: &mut Store,
     saved: &SavedProfile,
     control: &Control,
-) -> Result<()> {
+    prior_matched_outbound: Option<u64>,
+) -> Result<ConnectOutcome> {
     stream.set_read_timeout(Some(POLL))?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     stream.set_nodelay(true)?;
     let profile = &saved.profile;
     let checkpoint = store.checkpoint(saved.id)?;
-    if checkpoint.reset == Reset::Unconfirmed {
+    let auto_match = control.auto_matching();
+    if checkpoint.reset == Reset::Unconfirmed && !auto_match {
         return Err(invalid(super::UNCONFIRMED_RESET));
     }
-    let armed = checkpoint.reset == Reset::Armed;
+    let armed = !auto_match && checkpoint.reset == Reset::Armed;
     let sends_reset = armed && profile.role == Role::Initiator;
-    let mut config = Config::new(
-        profile.role,
-        profile.version.begin_string().as_bytes(),
-        profile.sender.as_bytes(),
-        profile.target.as_bytes(),
-    );
-    config.heartbeat_interval_ms = u64::from(profile.heartbeat) * 1000;
-    config.reset_on_logon = sends_reset;
-    config.logout_timeout_ms = 1500;
-    config.message_len_max = MESSAGE_MAX;
-    config.output_len_max = 4 * MESSAGE_MAX;
+    let config = session_config(profile, sends_reset);
+    let sent_logon_seq = (profile.role == Role::Initiator).then_some(if sends_reset {
+        1
+    } else {
+        checkpoint.seq.next_sender
+    });
     let mut peer = Peer {
         stream,
         epoch: Instant::now(),
@@ -72,8 +87,16 @@ pub(super) fn connect(
         // valid reply arrives, the outcome at the peer is not known.
         reset: if sends_reset {
             Reset::Unconfirmed
+        } else if auto_match {
+            Reset::None
         } else {
             checkpoint.reset
+        },
+        sync: AutoMatchState {
+            sent_logon_seq,
+            retry_with_sender: None,
+            matched_inbound: None,
+            matched_outbound: prior_matched_outbound,
         },
         decoder: Decoder::new(FIELDS_MAX),
         input: Vec::with_capacity(MESSAGE_MAX + CHUNK),
@@ -92,7 +115,32 @@ pub(super) fn connect(
         let raw = std::mem::take(&mut peer.input);
         peer.commit(now(), Some((&raw, "Incomplete frame")), None)?;
     }
-    result
+    if let Some(expected) = peer.sync.retry_with_sender {
+        return Ok(ConnectOutcome::RetryWithSender(expected));
+    }
+    result?;
+    if peer.session.state() == State::Active
+        || peer.sync.matched_inbound.is_some()
+        || peer.sync.matched_outbound.is_some()
+    {
+        control.finish_one_shot_match();
+    }
+    Ok(ConnectOutcome::Done)
+}
+
+fn session_config(profile: &Profile, sends_reset: bool) -> Config {
+    let mut config = Config::new(
+        profile.role,
+        profile.version.begin_string().as_bytes(),
+        profile.sender.as_bytes(),
+        profile.target.as_bytes(),
+    );
+    config.heartbeat_interval_ms = u64::from(profile.heartbeat) * 1000;
+    config.reset_on_logon = sends_reset;
+    config.logout_timeout_ms = 1500;
+    config.message_len_max = MESSAGE_MAX;
+    config.output_len_max = 4 * MESSAGE_MAX;
+    config
 }
 
 impl Peer<'_> {
@@ -107,11 +155,18 @@ impl Peer<'_> {
         let mut chunk = [0; CHUNK];
         let mut partial_since = None::<Instant>;
         while !self.session.disconnect_requested() {
+            if self.control.force_stopping() {
+                break;
+            }
             if self.control.stopping() && !self.stop()? {
                 break;
             }
             if let Ok(command) = self.control.commands.try_recv() {
-                self.send(command)?;
+                match command {
+                    Command::App(request) => self.send(*request)?,
+                    Command::TestRequest => self.send_admin_command(true)?,
+                    Command::Heartbeat => self.send_admin_command(false)?,
+                }
             }
             let time = self.time();
             if self
@@ -209,14 +264,35 @@ impl Peer<'_> {
         let Ok(message) = self.decoder.decode(raw) else {
             return self.commit(time.utc, Some((raw, "Invalid fields")), None);
         };
-        if let Err(error) = check_receive(self.session.state(), self.reset_expected, &message) {
+        let auto_match = self.control.auto_matching();
+        if let Err(error) = check_receive(
+            self.session.state(),
+            self.reset_expected,
+            auto_match,
+            &message,
+        ) {
             self.commit(time.utc, Some((raw, "Rejected input")), None)?;
             return Err(error);
         }
+        let expected_sender_override = prepare_auto_match(
+            &mut self.session,
+            &self.saved.profile,
+            auto_match,
+            &message,
+            &mut self.sync,
+        );
         let reset_mode_target = (message.msg_type() == tag::msg_type::SEQUENCE_RESET
             && message.fields().get_bool(tag::GAP_FILL_FLAG) == Some(false))
         .then(|| self.session.sequence_numbers().next_target);
         let disposition = self.session.on_message_at(time, &message);
+        apply_auto_match_after(
+            &mut self.session,
+            self.control,
+            &message,
+            expected_sender_override,
+            &mut self.reset,
+            &mut self.sync,
+        );
         if self.session.state() == State::Active {
             self.reset = Reset::None;
         }
@@ -245,6 +321,38 @@ impl Peer<'_> {
             }
             Ok(None) => Ok(()),
             Err(error) => Err(error),
+        }
+    }
+
+    fn send_admin_command(&mut self, test_request: bool) -> Result<()> {
+        let time = self.time();
+        let result = if test_request {
+            self.session.send_test_request_at(time)
+        } else {
+            self.session.send_heartbeat_at(time)
+        };
+        match result {
+            Ok(_) => {
+                let commit_result = self.commit(time.utc, None, None);
+                let label = if test_request {
+                    "TestRequest sent."
+                } else {
+                    "Heartbeat sent."
+                };
+                self.control.update(|status| {
+                    status.completed += 1;
+                    status.notice = commit_result
+                        .as_ref()
+                        .err()
+                        .map_or_else(|| label.into(), ToString::to_string);
+                    status.send_error = commit_result.as_ref().err().map(ToString::to_string);
+                });
+                commit_result
+            }
+            Err(error) => {
+                self.complete_command(Some(format!("Cannot send admin message: {error:?}")));
+                Ok(())
+            }
         }
     }
 
@@ -421,7 +529,9 @@ impl Peer<'_> {
             {
                 automation.clear_live();
             }
-            if let Some(event_note) = event_note(event) {
+            if let Some(event_note) =
+                event_note(event, self.sync.matched_outbound, self.sync.matched_inbound)
+            {
                 note = Some(event_note);
             }
         }
@@ -450,7 +560,97 @@ fn frames(mut bytes: &[u8]) -> Result<Vec<&[u8]>> {
     Ok(frames)
 }
 
-fn check_receive(state: State, reset_expected: bool, message: &Message<'_>) -> Result<()> {
+fn prepare_auto_match(
+    session: &mut Session,
+    profile: &Profile,
+    auto_match: bool,
+    message: &Message<'_>,
+    sync: &mut AutoMatchState,
+) -> Option<u64> {
+    if !auto_match
+        || message.begin_string() != profile.version.begin_string().as_bytes()
+        || !comp_ids_match(profile, message)
+    {
+        return None;
+    }
+    let fields = message.fields();
+    let kind = message.msg_type();
+    if matches!(session.state(), State::LogonSent | State::AwaitingLogon)
+        && kind == tag::msg_type::LOGON
+    {
+        if let Some(peer_seq) = fields
+            .get_u64(tag::MSG_SEQ_NUM)
+            .filter(|&seq| (1..=SEQ_MAX).contains(&seq))
+            && peer_seq != session.sequence_numbers().next_target
+        {
+            session.set_next_target(peer_seq);
+            sync.matched_inbound = Some(peer_seq);
+        }
+        if session.state() == State::AwaitingLogon {
+            if let Some(expected) = fields
+                .get_u64(TAG_NEXT_EXPECTED_MSG_SEQ_NUM)
+                .filter(|&seq| (1..=SEQ_MAX).contains(&seq))
+                && expected != session.sequence_numbers().next_sender
+            {
+                session.set_next_sender(expected);
+                sync.matched_outbound = Some(expected);
+            }
+            sync.sent_logon_seq = Some(session.sequence_numbers().next_sender);
+        }
+        return None;
+    }
+    if kind == tag::msg_type::LOGOUT
+        && let Some(expected) = parse_expected_seq(message)
+        && sync.sent_logon_seq != Some(expected)
+    {
+        return Some(expected);
+    }
+    None
+}
+
+fn apply_auto_match_after(
+    session: &mut Session,
+    control: &Control,
+    message: &Message<'_>,
+    expected_sender: Option<u64>,
+    reset: &mut Reset,
+    sync: &mut AutoMatchState,
+) {
+    if let Some(expected) = expected_sender {
+        session.set_next_sender(expected);
+        *reset = Reset::None;
+        sync.retry_with_sender = Some(expected);
+        return;
+    }
+    if !control.auto_matching() || session.state() != State::Active {
+        return;
+    }
+    if message.msg_type() == tag::msg_type::LOGON {
+        if let Some(expected) = message
+            .fields()
+            .get_u64(TAG_NEXT_EXPECTED_MSG_SEQ_NUM)
+            .filter(|&seq| seq > session.sequence_numbers().next_sender && seq <= SEQ_MAX)
+        {
+            session.set_next_sender(expected);
+            sync.matched_outbound = Some(expected);
+        }
+    } else {
+        control.finish_one_shot_match();
+    }
+}
+
+fn comp_ids_match(profile: &Profile, message: &Message<'_>) -> bool {
+    let fields = message.fields();
+    fields.get(tag::SENDER_COMP_ID) == Some(profile.target.as_bytes())
+        && fields.get(tag::TARGET_COMP_ID) == Some(profile.sender.as_bytes())
+}
+
+fn check_receive(
+    state: State,
+    reset_expected: bool,
+    auto_match: bool,
+    message: &Message<'_>,
+) -> Result<()> {
     let fields = message.fields();
     for number in [
         tag::MSG_SEQ_NUM,
@@ -470,7 +670,7 @@ fn check_receive(state: State, reset_expected: bool, message: &Message<'_>) -> R
         && matches!(state, State::LogonSent | State::AwaitingLogon)
     {
         let reset = fields.get_bool(tag::RESET_SEQ_NUM_FLAG) == Some(true);
-        if reset && !reset_expected {
+        if reset && !reset_expected && !auto_match {
             return Err(invalid(
                 "The peer requested a reset. Stop the session and confirm a coordinated reset.",
             ));
@@ -515,9 +715,20 @@ fn write_frame(stream: &mut impl Write, raw: &[u8]) -> (usize, std::io::Result<(
     (count, Ok(()))
 }
 
-fn event_note(event: Event) -> Option<String> {
+fn event_note(
+    event: Event,
+    matched_outbound: Option<u64>,
+    matched_inbound: Option<u64>,
+) -> Option<String> {
     match event {
-        Event::LoggedOn => Some("Logon complete.".into()),
+        Event::LoggedOn => Some(match (matched_outbound, matched_inbound) {
+            (Some(tx), Some(rx)) => {
+                format!("Auto-matched sequences (TX {tx}, RX {rx}). Logon complete.")
+            }
+            (Some(tx), None) => format!("Auto-matched outbound seq to {tx}. Logon complete."),
+            (None, Some(rx)) => format!("Auto-matched inbound seq to {rx}. Logon complete."),
+            (None, None) => "Logon complete.".into(),
+        }),
         Event::GapDetected { begin, received } => Some(format!(
             "Sequence gap: expected {begin}, received {received}."
         )),
@@ -596,12 +807,22 @@ mod tests {
             let (_commands, receiver) = mpsc::channel();
             let control = Control {
                 stop: Arc::new(AtomicBool::new(false)),
+                force_stop: Arc::new(AtomicBool::new(false)),
                 status: Arc::new(Mutex::new(super::super::Status::default())),
                 commands: receiver,
                 rules: None,
+                auto_match: AtomicBool::new(false),
+                auto_match_once: false,
             };
-            let error =
-                connect(stream, &mut store, &SavedProfile { id, profile }, &control).unwrap_err();
+            let error = connect(
+                stream,
+                &mut store,
+                &SavedProfile { id, profile },
+                &control,
+                None,
+            )
+            .err()
+            .unwrap();
             assert!(error.to_string().contains("test reservation failure"));
             assert_eq!(other.read(&mut [0]).unwrap(), 0, "Logon reached TCP");
             let after = store.checkpoint(id).unwrap();

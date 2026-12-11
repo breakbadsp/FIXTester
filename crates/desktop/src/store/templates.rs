@@ -16,6 +16,7 @@ use super::Store;
 const KIND_ORDER_TEMPLATE: &str = "order_template";
 const KIND_AUTO_PRESET: &str = "automation_preset";
 const KIND_PROFILE_AUTO: &str = "profile_automation";
+const KIND_PROFILE_AUTO_MATCH: &str = "profile_auto_match";
 const KIND_LAYOUT: &str = "workspace_layout";
 const KIND_UI_STATE: &str = "ui_state";
 
@@ -115,6 +116,33 @@ impl Store {
             encode_automation_rules(&settings.rules)
         );
         self.put_kv(KIND_PROFILE_AUTO, &profile.to_string(), &payload)
+    }
+
+    pub fn load_profile_auto_match(&self) -> Result<BTreeMap<i64, bool>> {
+        let mut query = self
+            .connection
+            .prepare("SELECT name,payload FROM workstation_store WHERE kind=?1")?;
+        let rows = query.query_map([KIND_PROFILE_AUTO_MATCH], |row| {
+            let name: String = row.get(0)?;
+            let payload: String = row.get(1)?;
+            Ok((name, payload))
+        })?;
+        let mut map = BTreeMap::new();
+        for item in rows {
+            let (name, payload) = item?;
+            if let Ok(profile) = name.parse::<i64>() {
+                map.insert(profile, payload.trim() == "1");
+            }
+        }
+        Ok(map)
+    }
+
+    pub fn save_profile_auto_match(&self, profile: i64, enabled: bool) -> Result<()> {
+        self.put_kv(
+            KIND_PROFILE_AUTO_MATCH,
+            &profile.to_string(),
+            if enabled { "1" } else { "0" },
+        )
     }
 
     pub fn automation_presets(&self) -> Result<Vec<AutomationPreset>> {

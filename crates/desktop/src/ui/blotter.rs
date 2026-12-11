@@ -9,7 +9,8 @@ use fixtester_desktop::model::templates::builtin_automation_presets;
 use fixtester_desktop::store::SavedProfile;
 
 use super::dialogs::Dialog;
-use super::{ACCENT, BUY_GREEN, ERROR_RED, MUTED, SELL_RED, WARN_AMBER, Workspace};
+use super::theme::{self, Palette};
+use super::{Workspace, paint_left_accent};
 
 impl Workspace {
     pub(super) fn blotter_section(&mut self, ui: &mut egui::Ui, saved: &SavedProfile) {
@@ -35,22 +36,23 @@ impl Workspace {
         if orders.is_empty() {
             return;
         }
+        let p = self.palette();
         let title = if saved.profile.role == Role::Acceptor {
             format!("Incoming Orders Queue ({})", orders.len())
         } else {
             format!("Live Order Blotter ({})", orders.len())
         };
-        ui.group(|ui| {
+        let card = theme::card_frame(&p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.strong(title);
+                ui.label(RichText::new(title).strong().color(p.accent_bright));
                 if self.chain_filter.is_some() && ui.small_button("Show all orders").clicked() {
                     self.chain_filter = None;
                 }
             });
             egui::ScrollArea::vertical()
                 .id_salt(("blotter-rows", saved.id))
-                .max_height(132.0)
+                .max_height(136.0)
                 .show(ui, |ui| {
                     if saved.profile.role == Role::Acceptor {
                         self.acceptor_queue_table(ui, saved.profile.version, &orders);
@@ -59,30 +61,31 @@ impl Workspace {
                     }
                 });
         });
-        ui.add_space(4.0);
+        paint_left_accent(ui, card.response.rect, p.accent, 2.5);
+        ui.add_space(6.0);
     }
 
     fn acceptor_auto_strip(&mut self, ui: &mut egui::Ui, id: i64) {
+        let p = self.palette();
         let running = self.sessions.is_running(id);
         let settings = self.automation.get(&id).cloned().unwrap_or_default();
         ui.horizontal_wrapped(|ui| {
-            let status_color = if settings.enabled { BUY_GREEN } else { MUTED };
-            ui.label(
-                RichText::new(if settings.enabled {
-                    "AUTO ON:"
-                } else {
-                    "AUTO OFF:"
-                })
-                .strong()
-                .small()
-                .color(status_color),
-            );
+            let (label, fg, fill, border) = if settings.enabled {
+                ("AUTO ON", p.buy, p.buy_fill, p.buy)
+            } else {
+                ("AUTO OFF", p.muted, p.surface_recessed, p.border)
+            };
+            theme::pill_badge(ui, label, fg, fill, border);
             for ((_, name), rule) in REQUESTS.into_iter().zip(&settings.rules) {
                 ui.label(
                     RichText::new(format!("{name}→{}", rule.response.label()))
                         .monospace()
                         .small()
-                        .color(if settings.enabled { ACCENT } else { MUTED }),
+                        .color(if settings.enabled {
+                            p.accent_bright
+                        } else {
+                            p.muted
+                        }),
                 );
             }
             ui.menu_button("Presets", |ui| {
@@ -100,12 +103,13 @@ impl Workspace {
                 }
             });
             if ui.small_button("Rules…").clicked() {
-                self.dialog = Some(Dialog::Automation(id));
+                self.open_dialog(Dialog::Automation(id));
             }
         });
     }
 
     fn initiator_blotter_table(&mut self, ui: &mut egui::Ui, orders: &[BlotterOrder]) {
+        let p = self.palette();
         let active = self.active();
         egui::Grid::new("init-blotter")
             .num_columns(6)
@@ -113,7 +117,7 @@ impl Workspace {
             .spacing([12.0, 4.0])
             .show(ui, |ui| {
                 for heading in ["Symbol / Cust", "Side", "Fill", "Px", "Status", "Actions"] {
-                    ui.label(RichText::new(heading).small().color(MUTED));
+                    ui.label(RichText::new(heading).small().color(p.muted));
                 }
                 ui.end_row();
                 for order in orders.iter().take(24) {
@@ -131,22 +135,36 @@ impl Workspace {
                     {
                         self.selected_row = Some(order.latest_entry_id);
                     }
-                    side_badge(ui, &order.side);
+                    side_badge(ui, &order.side, &p);
                     ui.monospace(format!("{}/{}", order.cum_qty, order.quantity));
                     ui.monospace(&order.price);
-                    status_pill(ui, &order.status_badge, order.severity);
+                    status_pill(ui, &order.status_badge, order.severity, &p);
                     ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(active, egui::Button::new("Rpl").small())
-                            .clicked()
-                        {
+                        let rpl_btn = if active {
+                            theme::tinted_button(
+                                RichText::new("Rpl").small().color(p.warn),
+                                p.warn_fill,
+                                p.warn,
+                            )
+                            .small()
+                        } else {
+                            egui::Button::new("Rpl").small()
+                        };
+                        if ui.add_enabled(active, rpl_btn).clicked() {
                             self.selected_row = Some(order.latest_order_entry_id);
                             self.open_order(OrderKind::Replace, true);
                         }
-                        if ui
-                            .add_enabled(active, egui::Button::new("Cxl").small())
-                            .clicked()
-                        {
+                        let cxl_btn = if active {
+                            theme::tinted_button(
+                                RichText::new("Cxl").small().color(p.sell_bright),
+                                p.sell_fill,
+                                p.sell,
+                            )
+                            .small()
+                        } else {
+                            egui::Button::new("Cxl").small()
+                        };
+                        if ui.add_enabled(active, cxl_btn).clicked() {
                             self.selected_row = Some(order.latest_order_entry_id);
                             self.open_order(OrderKind::Cancel, true);
                         }
@@ -166,6 +184,7 @@ impl Workspace {
         version: Version,
         orders: &[BlotterOrder],
     ) {
+        let p = self.palette();
         let active = self.active();
         let mut trigger: Option<(i64, Action)> = None;
         egui::Grid::new("acc-queue")
@@ -174,7 +193,7 @@ impl Workspace {
             .spacing([12.0, 4.0])
             .show(ui, |ui| {
                 for heading in ["Symbol / ID", "Terms", "Leaves", "Status", "Quick Respond"] {
-                    ui.label(RichText::new(heading).small().color(MUTED));
+                    ui.label(RichText::new(heading).small().color(p.muted));
                 }
                 ui.end_row();
                 for order in orders.iter().take(24) {
@@ -189,21 +208,40 @@ impl Workspace {
                     {
                         self.selected_row = Some(order.latest_entry_id);
                     }
-                    let side = if order.side == "2" { "SELL" } else { "BUY" };
-                    ui.monospace(format!("{side} {} @ {}", order.quantity, order.price));
+                    let is_sell = order.side == "2";
+                    let side = if is_sell { "SELL" } else { "BUY" };
+                    let side_color = if is_sell { p.sell_bright } else { p.buy };
+                    ui.label(
+                        RichText::new(format!("{side} {} @ {}", order.quantity, order.price))
+                            .monospace()
+                            .color(side_color),
+                    );
                     ui.monospace(&order.leaves_qty);
-                    status_pill(ui, &order.status_badge, order.severity);
+                    status_pill(ui, &order.status_badge, order.severity, &p);
                     ui.horizontal(|ui| {
-                        for (label, action) in [
-                            ("Ack", Action::Acknowledge),
-                            ("Part…", Action::PartialFill),
-                            ("Fill", Action::FullFill),
-                            ("Rej", Action::Reject),
+                        for (label, action, fg, fill, border) in [
+                            ("Ack", Action::Acknowledge, p.buy, p.buy_fill, p.buy),
+                            ("Part…", Action::PartialFill, p.rx, p.rx_fill, p.rx),
+                            (
+                                "Fill",
+                                Action::FullFill,
+                                p.accent_bright,
+                                p.accent_fill,
+                                p.accent,
+                            ),
+                            ("Rej", Action::Reject, p.sell_bright, p.sell_fill, p.sell),
                         ] {
-                            if ui
-                                .add_enabled(active, egui::Button::new(label).small())
-                                .clicked()
-                            {
+                            let btn = if active {
+                                theme::tinted_button(
+                                    RichText::new(label).small().strong().color(fg),
+                                    fill,
+                                    border,
+                                )
+                                .small()
+                            } else {
+                                egui::Button::new(label).small()
+                            };
+                            if ui.add_enabled(active, btn).clicked() {
                                 trigger = Some((order.latest_order_entry_id, action));
                             }
                         }
@@ -226,36 +264,30 @@ impl Workspace {
     }
 }
 
-pub(super) fn side_badge(ui: &mut egui::Ui, side: &str) {
-    let (label, color) = match side {
-        "1" => ("BUY", BUY_GREEN),
-        "2" => ("SELL", SELL_RED),
-        _ => (side, MUTED),
+pub(super) fn side_badge(ui: &mut egui::Ui, side: &str, p: &Palette) {
+    let (label, fg, fill, border) = match side {
+        "1" => ("BUY", p.buy, p.buy_fill, p.buy),
+        "2" => ("SELL", p.sell_bright, p.sell_fill, p.sell),
+        _ => (side, p.muted, p.surface_recessed, p.border),
     };
-    ui.label(
-        RichText::new(label)
-            .monospace()
-            .small()
-            .strong()
-            .color(color),
-    );
+    theme::pill_badge(ui, label, fg, fill, border);
 }
 
-pub(super) fn status_pill(ui: &mut egui::Ui, text: &str, severity: Severity) {
-    ui.label(
-        RichText::new(format!("[{text}]"))
-            .monospace()
-            .small()
-            .strong()
-            .color(severity_color(severity)),
-    );
+pub(super) fn status_pill(ui: &mut egui::Ui, text: &str, severity: Severity, p: &Palette) {
+    let (fg, fill, border) = match severity {
+        Severity::Error => (p.sell_bright, p.sell_fill, p.sell),
+        Severity::Warning => (p.warn, p.warn_fill, p.warn),
+        Severity::Success => (p.buy, p.buy_fill, p.buy),
+        Severity::Normal => (p.muted, p.surface_recessed, p.border),
+    };
+    theme::pill_badge(ui, &format!("[{text}]"), fg, fill, border);
 }
 
-pub(super) fn severity_color(severity: Severity) -> egui::Color32 {
+pub(super) fn severity_color(severity: Severity, p: &Palette) -> egui::Color32 {
     match severity {
-        Severity::Error => ERROR_RED,
-        Severity::Warning => WARN_AMBER,
-        Severity::Success => BUY_GREEN,
-        Severity::Normal => MUTED,
+        Severity::Error => p.sell_bright,
+        Severity::Warning => p.warn,
+        Severity::Success => p.buy,
+        Severity::Normal => p.muted,
     }
 }

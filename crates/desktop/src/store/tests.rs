@@ -689,7 +689,7 @@ fn order_templates_persist_and_round_trip_json() {
 #[test]
 fn layouts_and_automation_presets_persist_across_reopen() {
     use crate::model::execution::automation::{Response, Rule, Settings};
-    use crate::model::templates::{InspectorDock, WorkspaceLayout};
+    use crate::model::templates::{InspectorDock, ThemeId, WorkspaceLayout};
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("workstation.db");
@@ -698,6 +698,7 @@ fn layouts_and_automation_presets_persist_across_reopen() {
 
     let layout = WorkspaceLayout {
         name: "QA Split".into(),
+        theme: ThemeId::MatrixNeon,
         inspector_dock: InspectorDock::Bottom,
         hide_heartbeats: true,
         visible_optional_tags: vec![1, 110, 167],
@@ -729,6 +730,7 @@ fn layouts_and_automation_presets_persist_across_reopen() {
     drop(store);
     let reopened = Store::open(&path).unwrap();
     let active = reopened.load_active_layout().unwrap();
+    assert_eq!(active.theme, ThemeId::MatrixNeon);
     assert_eq!(active.inspector_dock, InspectorDock::Bottom);
     assert!(active.hide_heartbeats);
     assert_eq!(active.visible_optional_tags, vec![1, 110, 167]);
@@ -738,4 +740,59 @@ fn layouts_and_automation_presets_persist_across_reopen() {
         Some(&settings)
     );
     assert_eq!(reopened.automation_presets().unwrap().len(), 1);
+}
+
+#[test]
+fn set_sequences_normalizes_zero_clear_history_and_auto_match_persist() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session-mgmt.db");
+    let mut store = Store::open(&path).unwrap();
+    let first = store.save_profile(None, &profile(1)).unwrap();
+    let second = store.save_profile(None, &profile(2)).unwrap();
+
+    // Arm a reset, then override with custom sequences — reset flag must clear.
+    store.arm_reset(first).unwrap();
+    let seq = store.set_sequences(first, 42, 17).unwrap();
+    assert_eq!(
+        seq,
+        SequenceNumbers {
+            next_sender: 42,
+            next_target: 17,
+        }
+    );
+    let cp = store.checkpoint(first).unwrap();
+    assert_eq!(cp.seq, seq);
+    assert_eq!(cp.reset, Reset::None);
+
+    // Entering 0 resets to the start of a FIX session (next MsgSeqNum = 1).
+    let reset_zero = store.set_sequences(first, 0, 0).unwrap();
+    assert_eq!(reset_zero, SequenceNumbers::default());
+    assert_eq!(
+        store.reset_sequences_local(first).unwrap(),
+        SequenceNumbers::default()
+    );
+    assert!(store.set_sequences(first, SEQ_MAX + 1, 1).is_err());
+
+    // Clear history removes only the target profile's unpinned rows and updates quota.
+    append(&mut store, first, now(), b"first-1", 2).unwrap();
+    append(&mut store, first, now(), b"first-2", 3).unwrap();
+    append(&mut store, second, now(), b"second-1", 2).unwrap();
+    let before_bytes = history_bytes(&store.connection).unwrap();
+    assert_eq!(stored_bytes(&store, first).len(), 2);
+    assert_eq!(stored_bytes(&store, second).len(), 1);
+    assert_eq!(store.clear_history(first).unwrap(), 2);
+    assert_eq!(stored_bytes(&store, first).len(), 0);
+    assert_eq!(stored_bytes(&store, second), [b"second-1"]);
+    assert!(history_bytes(&store.connection).unwrap() < before_bytes);
+    // Sequence checkpoints stay intact after clear_history.
+    assert_eq!(store.checkpoint(first).unwrap().seq.next_sender, 3);
+
+    // Auto-match preference persists across reopen.
+    store.save_profile_auto_match(first, true).unwrap();
+    store.save_profile_auto_match(second, false).unwrap();
+    drop(store);
+    let reopened = Store::open(&path).unwrap();
+    let loaded = reopened.load_profile_auto_match().unwrap();
+    assert_eq!(loaded.get(&first), Some(&true));
+    assert_eq!(loaded.get(&second), Some(&false));
 }
