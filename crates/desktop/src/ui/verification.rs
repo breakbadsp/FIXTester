@@ -1508,3 +1508,68 @@ fn theme_picker_defaults_to_matte_emerald_and_persists_selection() {
     assert_eq!(reopened.workspace.layout.theme, ThemeId::MatrixNeon);
     assert_eq!(reopened.workspace.applied_theme, Some(ThemeId::MatrixNeon));
 }
+
+#[test]
+fn workspace_handles_maximize_extreme_resizes_and_hidpi_scales() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("resize.db");
+    let (mut ui, peer) = connected_workspace(&db);
+
+    // Open a floating dialog so panel, central area, inspector, and floating window
+    // layout paths are all exercised together during viewport transitions.
+    ui.key(Key::N, Modifiers::CTRL);
+    ui.wait_for(accesskit::Role::Button, "Send");
+
+    let cases = [
+        (1360.0, 820.0, 1.0, false),
+        (1920.0, 1080.0, 1.0, true),
+        (1920.0, 1048.0, 1.25, true),
+        (1920.0, 1048.0, 1.5, true),
+        (1920.0, 1080.0, 2.0, true),
+        (3840.0, 2160.0, 1.0, true),
+        (3840.0, 2160.0, 2.0, true),
+        (960.0, 600.0, 1.0, false),
+        (480.0, 320.0, 1.0, false),
+        (1.0, 1.0, 1.0, false),
+        (0.0, 0.0, 1.0, false),
+        (1920.0, 1080.0, 1.0, true),
+    ];
+
+    for (width, height, scale, maximized) in cases {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, height),
+            )),
+            ..Default::default()
+        };
+        if let Some(viewport) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
+            viewport.native_pixels_per_point = Some(scale);
+            viewport.maximized = Some(maximized);
+        }
+        let mut result = ui.context.run_ui(input, |ui_ctx| ui.workspace.draw(ui_ctx));
+        result.textures_delta.clear();
+        assert!(result.platform_output.accesskit_update.is_some());
+    }
+
+    // Switch inspector dock to Bottom and repeat maximize/unmaximize transitions.
+    ui.key(Key::Escape, Modifiers::NONE);
+    ui.click("Dock Bottom");
+    for (width, height, maximized) in [(1920.0, 1080.0, true), (1200.0, 760.0, false)] {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, height),
+            )),
+            ..Default::default()
+        };
+        if let Some(viewport) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
+            viewport.maximized = Some(maximized);
+        }
+        let mut result = ui.context.run_ui(input, |ui_ctx| ui.workspace.draw(ui_ctx));
+        result.textures_delta.clear();
+    }
+
+    drop(peer);
+    ui.wait_for_stopped();
+}

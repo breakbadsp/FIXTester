@@ -104,6 +104,37 @@ impl MotionState {
     }
 }
 
+#[derive(Debug)]
+pub struct SmokeConfig {
+    report: Arc<AtomicBool>,
+    exercise_resize: bool,
+    step: usize,
+    frames_in_step: usize,
+    awaiting_screenshot: bool,
+}
+
+impl SmokeConfig {
+    pub fn frame(report: Arc<AtomicBool>) -> Self {
+        Self {
+            report,
+            exercise_resize: false,
+            step: 0,
+            frames_in_step: 0,
+            awaiting_screenshot: false,
+        }
+    }
+
+    pub fn resize(report: Arc<AtomicBool>) -> Self {
+        Self {
+            report,
+            exercise_resize: true,
+            step: 0,
+            frames_in_step: 0,
+            awaiting_screenshot: false,
+        }
+    }
+}
+
 pub struct Workspace {
     store: Store,
     sessions: Sessions,
@@ -134,13 +165,13 @@ pub struct Workspace {
     applied_theme: Option<ThemeId>,
     motion: MotionState,
     next_purge: Instant,
-    smoke: Option<Arc<AtomicBool>>,
+    smoke: Option<SmokeConfig>,
     exporting: Option<Receiver<Result<usize>>>,
     close_started: Option<Instant>,
 }
 
 impl Workspace {
-    pub fn open(path: &Path, smoke: Option<Arc<AtomicBool>>) -> Result<Self> {
+    pub fn open(path: &Path, smoke: Option<SmokeConfig>) -> Result<Self> {
         let store = Store::open(path)?;
         let purged = store.purge()?;
         let profiles = store.profiles()?;
@@ -758,21 +789,53 @@ impl Workspace {
     }
 
     fn smoke_frame(&mut self, ctx: &egui::Context) {
-        if let Some(report) = self.smoke.take() {
+        let Some(smoke) = self.smoke.as_mut() else {
+            return;
+        };
+        if smoke.awaiting_screenshot {
+            return;
+        }
+        if !smoke.exercise_resize {
+            smoke.awaiting_screenshot = true;
+            let report = Arc::clone(&smoke.report);
             let ctx = ctx.clone();
             ctx.clone().request_screenshot(move |image| {
-                let has_content = image.pixels.first().is_some_and(|first| {
-                    image
-                        .pixels
-                        .iter()
-                        .filter(|pixel| *pixel != first)
-                        .take(1024)
-                        .count()
-                        == 1024
-                });
-                report.store(has_content, Ordering::Relaxed);
+                report.store(screenshot_has_content(&image), Ordering::Relaxed);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             });
+            return;
+        }
+        ctx.request_repaint();
+        smoke.frames_in_step += 1;
+        if smoke.frames_in_step < 4 {
+            return;
+        }
+        smoke.frames_in_step = 0;
+        let step = smoke.step;
+        smoke.step += 1;
+        match step {
+            0 => ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true)),
+            1 => ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false)),
+            2 => ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1600.0, 960.0))),
+            3 => ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(960.0, 600.0))),
+            4 => ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(400.0, 300.0))),
+            5 => ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true)),
+            6 => ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false)),
+            7 => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
+            8 => {
+                smoke.awaiting_screenshot = true;
+                let report = Arc::clone(&smoke.report);
+                let ctx = ctx.clone();
+                ctx.clone().request_screenshot(move |image| {
+                    report.store(screenshot_has_content(&image), Ordering::Relaxed);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                });
+            }
+            _ => {}
         }
     }
 
@@ -976,6 +1039,18 @@ impl eframe::App for Workspace {
 
 #[cfg(test)]
 mod verification;
+
+fn screenshot_has_content(image: &egui::ColorImage) -> bool {
+    image.pixels.first().is_some_and(|first| {
+        image
+            .pixels
+            .iter()
+            .filter(|pixel| *pixel != first)
+            .take(1024)
+            .count()
+            == 1024
+    })
+}
 
 fn purge_interval(done: bool) -> Duration {
     if done {

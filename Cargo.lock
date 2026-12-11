@@ -1123,6 +1123,7 @@ dependencies = [
  "rusqlite",
  "tempfile",
  "thiserror 2.0.21",
+ "winit",
 ]
 
 [[package]]

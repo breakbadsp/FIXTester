@@ -24,6 +24,10 @@ rusqlite = { version = "0.37.0", features = ["bundled"] }
 thiserror = "2"
 
 tempfile = "3"
+winit = { version = "0.30.13", default-features = false, features = [
+  "wayland",
+  "x11",
+] }
 
 [dev-dependencies]
 proptest = "1"
