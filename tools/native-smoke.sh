@@ -41,6 +41,7 @@ cargo_cache=${CARGO_HOME:-$HOME/.cargo}
 container=${FIXTESTER_CONTAINER:-podman}
 build_image=localhost/fixtester-smoke-build:8
 display_image=localhost/fixtester-smoke-display:8
+bare_image=localhost/fixtester-smoke-bare:8
 weston_image=localhost/fixtester-smoke-weston:latest
 mkdir -p "$cargo_cache/registry" "$tmp/tests"
 
@@ -65,7 +66,13 @@ if [[ "$mode" == alma ]]; then
         exit 1
     fi
     echo "Maximum glibc symbol version: $max_glibc"
-    objdump -p "$binary" | awk '$1 == "NEEDED" {print $2}'
+    needed=$(objdump -p "$binary" | awk '$1 == "NEEDED" {print $2}')
+    echo "$needed"
+    if echo "$needed" | grep -qiE 'lib(GL|EGL|GLX|vulkan|drm|gbm)'; then
+        echo "Unexpected GPU/OpenGL library in NEEDED: $needed" >&2
+        exit 1
+    fi
+    ls -lh "$binary"
     sha256sum "$binary"
 else
     nightly=${FIXTESTER_NIGHTLY:-$(rustup toolchain list | awk '/^nightly/{print $1; exit}')}
@@ -96,11 +103,7 @@ RUN dnf -y install epel-release && \
         wmctrl \
         xdotool \
         xorg-x11-utils \
-        mesa-libEGL \
-        mesa-libGL \
-        mesa-dri-drivers \
         libwayland-client \
-        libwayland-egl \
         libwayland-cursor \
         libxkbcommon \
         libxkbcommon-x11 \
@@ -108,6 +111,23 @@ RUN dnf -y install epel-release && \
         libXi \
         libXrandr \
         libXinerama \
+        libasan \
+    && dnf clean all
+DOCKERFILE
+
+"$container" build -t "$bare_image" -f - "$tmp" <<'DOCKERFILE'
+FROM docker.io/library/almalinux:8
+RUN dnf -y install \
+        libX11 \
+        libX11-xcb \
+        libXcursor \
+        libXi \
+        libXrandr \
+        libXinerama \
+        libxkbcommon \
+        libxkbcommon-x11 \
+        libwayland-client \
+        libwayland-cursor \
         libasan \
     && dnf clean all
 DOCKERFILE
@@ -129,7 +149,6 @@ echo "=== AlmaLinux 8 X11 + Openbox window lifecycle verification ($mode) ==="
             sleep 0.1
         done
         export DISPLAY=:88
-        export LIBGL_ALWAYS_SOFTWARE=1
 
         openbox &
         ob=$!
@@ -258,11 +277,16 @@ fi
     -e WAYLAND_DISPLAY=wayland-0 \
     -e DISPLAY=:0 \
     -e WSL_DISTRO_NAME=AlmaLinux-8 \
-    -e LIBGL_ALWAYS_SOFTWARE=1 \
     -e ASAN_OPTIONS="detect_leaks=0:abort_on_error=1" \
     -e RUST_BACKTRACE=1 \
-    "$display_image" \
-    timeout 30 /fixtester --smoke-resize --data-dir /smoke/data
+    "$bare_image" \
+    bash -ec 'if ldconfig -p | grep -qiE "lib(EGL|GL|GLX|vulkan)\.so"; then
+            echo "Unexpected OpenGL/EGL/Vulkan library in bare AlmaLinux 8 runtime image!" >&2
+            ldconfig -p | grep -iE "lib(EGL|GL|GLX|vulkan)\.so" >&2
+            exit 1
+        fi
+        echo "Confirmed zero OpenGL/EGL/Vulkan libraries in bare AlmaLinux 8 runtime container."
+        timeout 30 /fixtester --smoke-resize --data-dir /smoke/data'
 
 weston_state=$("$container" inspect "$weston_container" --format '{{.State.Status}}')
 if [[ "$weston_state" != running ]]; then

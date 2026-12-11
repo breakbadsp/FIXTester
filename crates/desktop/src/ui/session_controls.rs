@@ -1,4 +1,4 @@
-use eframe::egui::{self, RichText};
+use egui::{self, RichText};
 use fix_session::Role;
 use fixtester_desktop::store::{Reset, SavedProfile, normalize_sequence};
 use fixtester_desktop::transport::{StartOptions, Status};

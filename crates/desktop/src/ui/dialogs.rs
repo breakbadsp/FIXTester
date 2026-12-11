@@ -8,7 +8,7 @@ mod templates;
 use std::path::PathBuf;
 use std::sync::mpsc::sync_channel;
 
-use eframe::egui::{self, Key, Modifiers, RichText};
+use egui::{self, Key, Modifiers, RichText};
 use fix_codec::Decoder;
 use fix_dict::Version;
 use fix_session::Role;

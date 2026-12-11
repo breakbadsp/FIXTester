@@ -1,4 +1,3 @@
-use eframe::egui;
 use fix_dict::Version;
 use fixtester_desktop::model::OrderValues;
 use fixtester_desktop::model::grouped::{

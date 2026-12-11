@@ -1,3 +1,4 @@
+mod software;
 mod ui;
 
 use std::fs::{File, OpenOptions};
@@ -7,9 +8,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use eframe::egui;
-
 use fixtester_desktop::{Result, invalid};
+use software::{HostOptions, UnixBackend};
 
 fn main() -> std::process::ExitCode {
     if let Err(error) = run() {
@@ -97,12 +97,6 @@ fn lock_database(path: &Path) -> Result<(PathBuf, File)> {
     Ok((database, lock))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UnixBackend {
-    Wayland,
-    X11,
-}
-
 fn is_wsl_osrelease(osrelease: &str) -> bool {
     let lower = osrelease.to_ascii_lowercase();
     lower.contains("microsoft") || lower.contains("wsl")
@@ -147,8 +141,6 @@ fn configured_unix_backend() -> Option<UnixBackend> {
 
 fn run() -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
-    use winit::platform::wayland::EventLoopBuilderExtWayland as _;
-    use winit::platform::x11::EventLoopBuilderExtX11 as _;
 
     let (directory, smoke) = arguments()?;
     std::fs::DirBuilder::new()
@@ -162,36 +154,14 @@ fn run() -> Result<()> {
         SmokeMode::Frame => Some(ui::SmokeConfig::frame(Arc::clone(&rendered))),
         SmokeMode::Resize => Some(ui::SmokeConfig::resize(Arc::clone(&rendered))),
     };
-    let app = ui::Workspace::open(&database, smoke_config)?;
-    let backend = configured_unix_backend();
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1360.0, 820.0])
-            .with_min_inner_size([960.0, 600.0]),
-        renderer: eframe::Renderer::Glow,
-        event_loop_builder: backend.map(|selected| {
-            Box::new(
-                move |builder: &mut eframe::EventLoopBuilder<_>| match selected {
-                    UnixBackend::X11 => {
-                        builder.with_x11();
-                    }
-                    UnixBackend::Wayland => {
-                        builder.with_wayland();
-                    }
-                },
-            ) as eframe::EventLoopBuilderHook
-        }),
-        ..Default::default()
+    let mut app = ui::Workspace::open(&database, smoke_config)?;
+    let options = HostOptions {
+        title: "FIXTester".into(),
+        inner_size: [1360.0, 820.0],
+        min_inner_size: [960.0, 600.0],
+        backend: configured_unix_backend(),
     };
-    eframe::run_native(
-        "FIXTester",
-        options,
-        Box::new(move |context| {
-            ui::style(&context.egui_ctx);
-            Ok(Box::new(app))
-        }),
-    )
-    .map_err(|error| invalid(error.to_string()))?;
+    software::run(options, ui::style, move |ui| app.draw(ui))?;
     if smoke != SmokeMode::None {
         if !rendered.load(Ordering::Relaxed) {
             return Err(invalid("The FIXTester frame was not verified."));

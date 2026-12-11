@@ -9,11 +9,13 @@ publish = false
 workspace = true
 
 [dependencies]
-eframe = { version = "0.37.0", default-features = false, features = [
+egui = { version = "0.37.0", default-features = false, features = [
+  "bytemuck",
+  "default_fonts",
+] }
+egui-winit = { version = "0.37.0", default-features = false, features = [
   "accesskit",
   "clipboard",
-  "default_fonts",
-  "glow",
   "wayland",
   "x11",
 ] }
@@ -21,10 +23,16 @@ fix-codec = { path = "../fix-codec" }
 fix-dict = { path = "../fix-dict" }
 fix-session = { path = "../fix-session" }
 rusqlite = { version = "0.37.0", features = ["bundled"] }
-thiserror = "2"
-
+softbuffer = { version = "0.4.8", default-features = false, features = [
+  "wayland",
+  "wayland-dlopen",
+  "x11",
+  "x11-dlopen",
+] }
 tempfile = "3"
+thiserror = "2"
 winit = { version = "0.30.13", default-features = false, features = [
+  "rwh_06",
   "wayland",
   "x11",
 ] }

@@ -10,7 +10,7 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Event, Key, Modifiers, accesskit};
+use egui::{self, Event, Key, Modifiers, accesskit};
 use fix_codec::Decoder;
 use fix_dict::Version;
 use fix_session::Role;

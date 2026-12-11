@@ -1,4 +1,4 @@
-use eframe::egui::{self, RichText, TextStyle};
+use egui::{self, RichText, TextStyle};
 use fix_codec::Decoder;
 use fix_dict::Version;
 use fixtester_desktop::model::execution::Source;

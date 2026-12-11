@@ -15,7 +15,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, Key, Modifiers, RichText, Stroke};
+use egui::{self, Color32, Key, Modifiers, RichText, Stroke};
 use fix_dict::Version;
 use fix_session::State;
 use fixtester_desktop::Result;
@@ -857,7 +857,7 @@ impl Workspace {
         }
     }
 
-    fn draw(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         if self.applied_theme != Some(self.layout.theme) {
             theme::apply_theme(&ctx, self.layout.theme);
@@ -1028,12 +1028,6 @@ fn notice_style(notice: &str, p: &Palette) -> (&'static str, Color32, Color32) {
         ("✓", p.buy, p.buy_fill)
     } else {
         ("●", p.rx, p.rx_fill)
-    }
-}
-
-impl eframe::App for Workspace {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.draw(ui);
     }
 }
 

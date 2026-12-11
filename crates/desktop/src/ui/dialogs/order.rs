@@ -1,4 +1,4 @@
-use eframe::egui::{self, RichText};
+use egui::{self, RichText};
 use fix_dict::Version;
 use fixtester_desktop::model::templates::{OPTIONAL_ORDER_FIELDS, OrderTemplate};
 use fixtester_desktop::model::{Order, OrderKind, OrderValues};

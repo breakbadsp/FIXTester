@@ -1,4 +1,4 @@
-use eframe::egui::{self, RichText};
+use egui::{self, RichText};
 use fixtester_desktop::model::templates::{
     WorkspaceLayout, export_templates_json, import_templates_json,
 };
