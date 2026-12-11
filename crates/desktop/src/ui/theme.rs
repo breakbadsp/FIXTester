@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Shadow, Stroke, TextStyle};
+use egui::{self, Color32, CornerRadius, Margin, RichText, Shadow, Stroke, TextStyle};
 use fixtester_desktop::model::templates::ThemeId;
 
 #[derive(Debug, Clone, Copy)]

@@ -1,9 +1,42 @@
 # FIXTester
 
-FIXTester is a native application for FIX testing on x86-64 Linux.
-It uses FIX 4.2, 4.3, and 4.4 over plain TCP. It sends orders and displays
-the messages that the peer returns. It keeps session state and message
-history locally with bundled SQLite.
+FIXTester is a fast, single-binary application for FIX testing on x86-64 Linux.
+It uses FIX 4.2, 4.3, and 4.4 over plain TCP, keeps session state and message
+history locally with bundled SQLite, and runs in **three modes from the same
+binary**:
+
+- **Native Desktop GUI (default):** Pure-Rust CPU software renderer (`egui` +
+  `winit` + `softbuffer`) — zero OpenGL, EGL, Mesa, or GPU driver dependencies.
+- **Embedded Web UI (`--web`):** Offline single-page workstation served locally
+  or externally (`--listen 0.0.0.0:8080`) with live Server-Sent Events sync,
+  automatic token authentication on non-loopback binds, and optional pure-Rust
+  HTTPS (`--tls-cert` / `--tls-key` via `rustls`). Runs on stock bare-minimum
+  Linux with **zero GUI or X11/Wayland libraries**.
+- **Terminal UI (`--tui`):** Keyboard-driven `ratatui` workstation over pure SSH
+  with live order blotter, timeline, decoded FIX inspector, and session controls.
+
+## Launch modes
+
+```sh
+# 1. Native CPU-rendered desktop GUI (zero OpenGL/Mesa)
+./fixtester
+
+# 2. Embedded Web UI on localhost (http://127.0.0.1:8080)
+./fixtester --web
+
+# 3. Embedded Web UI exposed externally (auto-generates access token)
+./fixtester --web --listen 0.0.0.0:8080
+
+# 4. External Web UI with explicit token & pure-Rust TLS (HTTPS)
+./fixtester --web --listen 0.0.0.0:8443 --token my-qa-secret \
+    --tls-cert /path/to/cert.pem --tls-key /path/to/key.pem
+
+# 5. Native Terminal UI over SSH (zero X11/Wayland/OpenGL)
+./fixtester --tui
+```
+
+You can also compile a minimal headless binary (Web + TUI only, zero windowing
+crates) with `cargo build --release --no-default-features --features web,tui`.
 
 ## Start a session
 
@@ -307,9 +340,15 @@ fields per message.
 
 The original protocol crates came from FIXSim commit
 `ccf9fc1d997df840ea1f2fe9cc6066a7c6d61690`. The pinned Rust toolchain and
-Cargo lockfile build a single egui/eframe Glow executable. SQLite links
-into the executable. The Linux desktop still supplies OpenGL and its
-Wayland or X11 libraries.
+Cargo lockfile build a single executable containing:
+- a pure-CPU `egui` + `winit` + `softbuffer` desktop renderer (zero OpenGL, EGL,
+  Mesa, or GPU driver dependencies),
+- an embedded offline Web UI (`axum` + SSE + optional `rustls` TLS), and
+- a `ratatui` Terminal UI (`--tui`).
+SQLite, default fonts, FIX dictionaries, and Web UI assets link statically into
+the executable. Headless `--web` and `--tui` modes run on a stock bare-minimum
+Linux container with zero GUI libraries installed; desktop GUI mode only needs
+standard X11 or Wayland client libraries.
 
 ```sh
 cargo fmt --all --check
@@ -339,19 +378,20 @@ boundaries, migration, concurrent writes, and a purge and WAL truncate
 checkpoint during a blocked export write.
 
 The AlmaLinux command builds the release on AlmaLinux 8, runs the
-desktop crate tests there, checks the glibc ceiling of 2.28, exercises
-rendered frames and window lifecycle transitions (maximize, unmaximize,
-fullscreen, rapid toggles, resize, and minimize/restore) under Xvfb with
-Openbox and Mesa software OpenGL, and runs a WSLg simulation against
-headless Weston (Pixman renderer) with XWayland. The `alma-asan` mode
-runs the same AlmaLinux 8 test and display lifecycle suite with an
+desktop crate tests there, checks the glibc ceiling of 2.28 and confirms
+zero OpenGL/EGL/Vulkan dynamic dependencies, exercises rendered frames
+and window lifecycle transitions (maximize, unmaximize, fullscreen,
+rapid toggles, resize, and minimize/restore) under Xvfb with Openbox,
+and runs a WSLg simulation against headless Weston (Pixman renderer)
+with XWayland inside a bare-minimum AlmaLinux 8 container with no Mesa,
+OpenGL, EGL, or Vulkan libraries installed. The `alma-asan` mode runs
+the same AlmaLinux 8 test and display lifecycle suite with an
 AddressSanitizer-instrumented nightly binary. On WSL 2 / WSLg, FIXTester
 automatically selects X11 (XWayland) when `DISPLAY` is available (unless
 overridden via `WINIT_UNIX_BACKEND=wayland`) to avoid Weston's Pixman
 compositor crash on Wayland CSD resize. The optional path keeps that
 binary. The host command verifies a rendered frame and resize lifecycle
 in the current desktop session. With no binary path, it builds a local
-debug binary. The v1 platform checks cover Omarchy Wayland, AlmaLinux 8
-X11 under Xvfb/Openbox, and AlmaLinux 8 WSLg (Weston + XWayland). Full
-installed GNOME and hardware OpenGL on AlmaLinux 8 remain unverified.
-AlmaLinux 9 testing is deferred to v2.
+debug binary. The platform checks cover Omarchy Wayland, AlmaLinux 8 X11
+under Xvfb/Openbox, and bare-minimum AlmaLinux 8 WSLg (Weston +
+XWayland). AlmaLinux 9 testing is deferred to v2.

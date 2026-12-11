@@ -41,6 +41,7 @@ cargo_cache=${CARGO_HOME:-$HOME/.cargo}
 container=${FIXTESTER_CONTAINER:-podman}
 build_image=localhost/fixtester-smoke-build:8
 display_image=localhost/fixtester-smoke-display:8
+bare_image=localhost/fixtester-smoke-bare:8
 weston_image=localhost/fixtester-smoke-weston:latest
 mkdir -p "$cargo_cache/registry" "$tmp/tests"
 
@@ -65,7 +66,13 @@ if [[ "$mode" == alma ]]; then
         exit 1
     fi
     echo "Maximum glibc symbol version: $max_glibc"
-    objdump -p "$binary" | awk '$1 == "NEEDED" {print $2}'
+    needed=$(objdump -p "$binary" | awk '$1 == "NEEDED" {print $2}')
+    echo "$needed"
+    if echo "$needed" | grep -qiE 'lib(GL|EGL|GLX|vulkan|drm|gbm)'; then
+        echo "Unexpected GPU/OpenGL library in NEEDED: $needed" >&2
+        exit 1
+    fi
+    ls -lh "$binary"
     sha256sum "$binary"
 else
     nightly=${FIXTESTER_NIGHTLY:-$(rustup toolchain list | awk '/^nightly/{print $1; exit}')}
@@ -96,11 +103,7 @@ RUN dnf -y install epel-release && \
         wmctrl \
         xdotool \
         xorg-x11-utils \
-        mesa-libEGL \
-        mesa-libGL \
-        mesa-dri-drivers \
         libwayland-client \
-        libwayland-egl \
         libwayland-cursor \
         libxkbcommon \
         libxkbcommon-x11 \
@@ -108,6 +111,23 @@ RUN dnf -y install epel-release && \
         libXi \
         libXrandr \
         libXinerama \
+        libasan \
+    && dnf clean all
+DOCKERFILE
+
+"$container" build -t "$bare_image" -f - "$tmp" <<'DOCKERFILE'
+FROM docker.io/library/almalinux:8
+RUN dnf -y install \
+        libX11 \
+        libX11-xcb \
+        libXcursor \
+        libXi \
+        libXrandr \
+        libXinerama \
+        libxkbcommon \
+        libxkbcommon-x11 \
+        libwayland-client \
+        libwayland-cursor \
         libasan \
     && dnf clean all
 DOCKERFILE
@@ -129,7 +149,6 @@ echo "=== AlmaLinux 8 X11 + Openbox window lifecycle verification ($mode) ==="
             sleep 0.1
         done
         export DISPLAY=:88
-        export LIBGL_ALWAYS_SOFTWARE=1
 
         openbox &
         ob=$!
@@ -258,11 +277,16 @@ fi
     -e WAYLAND_DISPLAY=wayland-0 \
     -e DISPLAY=:0 \
     -e WSL_DISTRO_NAME=AlmaLinux-8 \
-    -e LIBGL_ALWAYS_SOFTWARE=1 \
     -e ASAN_OPTIONS="detect_leaks=0:abort_on_error=1" \
     -e RUST_BACKTRACE=1 \
-    "$display_image" \
-    timeout 30 /fixtester --smoke-resize --data-dir /smoke/data
+    "$bare_image" \
+    bash -ec 'if ldconfig -p | grep -qiE "lib(EGL|GL|GLX|vulkan)\.so"; then
+            echo "Unexpected OpenGL/EGL/Vulkan library in bare AlmaLinux 8 runtime image!" >&2
+            ldconfig -p | grep -iE "lib(EGL|GL|GLX|vulkan)\.so" >&2
+            exit 1
+        fi
+        echo "Confirmed zero OpenGL/EGL/Vulkan libraries in bare AlmaLinux 8 runtime container."
+        timeout 30 /fixtester --smoke-resize --data-dir /smoke/data'
 
 weston_state=$("$container" inspect "$weston_container" --format '{{.State.Status}}')
 if [[ "$weston_state" != running ]]; then
@@ -271,6 +295,67 @@ if [[ "$weston_state" != running ]]; then
     exit 1
 fi
 echo "Verified AlmaLinux 8 WSLg (Weston Pixman + XWayland) maximize/resize lifecycle."
+
+echo "=== Stock bare-minimum AlmaLinux 8 headless --web verification ($mode) ==="
+mkdir -p "$tmp/web-data"
+"$container" run --rm \
+    -v "$binary:/fixtester:ro" \
+    -v "$tmp/web-data:/smoke/web" \
+    -e ASAN_OPTIONS="detect_leaks=0:abort_on_error=1" \
+    -e RUST_BACKTRACE=1 \
+    "$( [[ "$mode" == alma-asan ]] && echo "$bare_image" || echo "docker.io/library/almalinux:8" )" \
+    bash -ec 'if [[ -z "${ASAN_OPTIONS:-}" ]] || [[ "$(rpm -q libX11 2>/dev/null || true)" == *"not installed"* ]]; then
+            echo "Running --web on stock AlmaLinux 8 with ZERO X11, ZERO Wayland, ZERO Mesa, ZERO OpenGL!"
+        fi
+        /fixtester --web --listen 0.0.0.0:18080 --token smoke-token --data-dir /smoke/web &
+        web_pid=$!
+        trap "kill \$web_pid 2>/dev/null || true; wait \$web_pid 2>/dev/null || true" EXIT
+        for ((retry = 0; retry < 50; retry++)); do
+            curl -fsS http://127.0.0.1:18080/api/health >/dev/null 2>&1 && break
+            sleep 0.1
+        done
+        curl -fsS http://127.0.0.1:18080/ | grep -q "FIXTester Web Workstation"
+        code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/api/snapshot)
+        if [[ "$code" != "401" ]]; then
+            echo "Expected 401 without token, got $code" >&2
+            exit 1
+        fi
+        H="Authorization: Bearer smoke-token"
+        curl -fsS -H "$H" -H "Content-Type: application/json" \
+            -d "{\"id\":null,\"name\":\"Broker\",\"version\":\"FIX.4.4\",\"sender\":\"BRK\",\"target\":\"CLI\",\"role\":\"acceptor\",\"address\":\"127.0.0.1:19876\",\"heartbeat\":30}" \
+            http://127.0.0.1:18080/api/profiles >/dev/null
+        curl -fsS -H "$H" -H "Content-Type: application/json" \
+            -d "{\"id\":null,\"name\":\"Client\",\"version\":\"FIX.4.4\",\"sender\":\"CLI\",\"target\":\"BRK\",\"role\":\"initiator\",\"address\":\"127.0.0.1:19876\",\"heartbeat\":30}" \
+            http://127.0.0.1:18080/api/profiles >/dev/null
+        curl -fsS -H "$H" -H "Content-Type: application/json" \
+            -d "{\"enabled\":true,\"new_rule\":{\"response\":\"full_fill\",\"quantity\":\"\",\"price\":\"\",\"text\":\"\"},\"replace_rule\":{\"response\":\"manual\",\"quantity\":\"\",\"price\":\"\",\"text\":\"\"},\"cancel_rule\":{\"response\":\"manual\",\"quantity\":\"\",\"price\":\"\",\"text\":\"\"}}" \
+            http://127.0.0.1:18080/api/sessions/1/automation >/dev/null
+        curl -fsS -X POST -H "$H" http://127.0.0.1:18080/api/sessions/1/start >/dev/null
+        for ((retry = 0; retry < 50; retry++)); do
+            curl -fsS -H "$H" "http://127.0.0.1:18080/api/snapshot?profile=1" | grep -q "\"phase\":\"Listening\"" && break
+            sleep 0.1
+        done
+        curl -fsS -X POST -H "$H" http://127.0.0.1:18080/api/sessions/2/start >/dev/null
+        for ((retry = 0; retry < 50; retry++)); do
+            curl -fsS -H "$H" "http://127.0.0.1:18080/api/snapshot?profile=2" | grep -q "\"active\":true" && break
+            sleep 0.1
+        done
+        curl -fsS -H "$H" -H "Content-Type: application/json" \
+            -d "{\"kind\":\"new\",\"symbol\":\"AAPL\",\"side\":\"1\",\"order_type\":\"2\",\"quantity\":\"100\",\"price\":\"195.25\"}" \
+            http://127.0.0.1:18080/api/sessions/2/order >/dev/null
+        filled=0
+        for ((retry = 0; retry < 50; retry++)); do
+            if curl -fsS -H "$H" "http://127.0.0.1:18080/api/snapshot?profile=2" | grep -q "\"cum_qty\":\"100\""; then
+                filled=1
+                break
+            fi
+            sleep 0.1
+        done
+        if [[ "$filled" != "1" ]]; then
+            echo "Expected automated full fill via --web API!" >&2
+            exit 1
+        fi
+        echo "Verified FIXTester --web end-to-end FIX loopback + auth on bare AlmaLinux 8."'
 
 if [[ "$mode" == alma && -n "${2:-}" ]]; then
     install -m 0755 "$binary" "$2"

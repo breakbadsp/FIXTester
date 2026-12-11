@@ -1,4 +1,3 @@
-use eframe::egui;
 use fixtester_desktop::model::{
     OrderKind,
     execution::automation::{REQUESTS, Response, Rule},

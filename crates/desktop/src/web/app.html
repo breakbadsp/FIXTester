@@ -1,0 +1,975 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FIXTester Web Workstation</title>
+<style>
+:root{
+  --bg:#0b0d0e;--surface:#111517;--recessed:#080a0b;--border:#202a2e;
+  --text:#e4ece8;--muted:#7f948e;--accent:#10b981;--accent-hi:#34d399;--accent-bg:#0a261d;
+  --buy:#10b981;--buy-bg:#09261c;--sell:#f87171;--sell-bg:#2d1215;
+  --rx:#38bdf8;--rx-bg:#0b2330;--warn:#fbbf24;--warn-bg:#2c220a;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono",monospace;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+}
+[data-theme="matrix"]{--bg:#050806;--surface:#0a110c;--recessed:#030504;--border:#16301e;--accent:#22c55e;--accent-hi:#4ade80;--accent-bg:#072310;--buy:#22c55e;}
+[data-theme="bloomberg"]{--bg:#0d0e11;--surface:#15171c;--recessed:#090a0c;--border:#282c36;--accent:#f59e0b;--accent-hi:#fbbf24;--accent-bg:#2c1f08;--buy:#22c55e;}
+[data-theme="tokyo"]{--bg:#0f111a;--surface:#171a26;--recessed:#0b0d14;--border:#262b3f;--accent:#60a5fa;--accent-hi:#93c5fd;--accent-bg:#10203b;--buy:#34d399;}
+[data-theme="crimson"]{--bg:#100b0c;--surface:#191113;--recessed:#0b0708;--border:#342024;--accent:#fb7185;--accent-hi:#fda4af;--accent-bg:#331218;--buy:#34d399;}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:13px/1.45 var(--sans);overflow:hidden}
+button,input,select,textarea{font:inherit;color:var(--text);background:var(--recessed);border:1px solid var(--border);border-radius:5px;padding:4px 8px}
+button{cursor:pointer;background:var(--surface);transition:border-color .12s,background .12s}
+button:hover:not(:disabled){border-color:var(--accent);background:var(--accent-bg)}
+button:disabled{opacity:.45;cursor:not-allowed}
+button.primary{background:var(--accent-bg);border-color:var(--accent);color:var(--accent-hi);font-weight:600}
+button.danger{background:var(--sell-bg);border-color:var(--sell);color:var(--sell);font-weight:600}
+button.warn{background:var(--warn-bg);border-color:var(--warn);color:var(--warn);font-weight:600}
+button.rx{background:var(--rx-bg);border-color:var(--rx);color:var(--rx);font-weight:600}
+button.sm{padding:2px 7px;font-size:12px}
+input:focus,select:focus,textarea:focus{outline:1px solid var(--accent);border-color:var(--accent)}
+.mono{font-family:var(--mono)}
+.muted{color:var(--muted)}
+.app{display:grid;grid-template-rows:42px 1fr;height:100vh}
+.topbar{display:flex;align-items:center;gap:10px;padding:0 12px;background:var(--surface);border-bottom:1px solid var(--border)}
+.brand{font-weight:700;letter-spacing:.4px;color:var(--accent-hi);display:flex;align-items:center;gap:7px}
+.dot{width:8px;height:8px;border-radius:50%;display:inline-block;background:var(--muted)}
+.dot.ok{background:var(--buy);box-shadow:0 0 8px var(--buy)}
+.dot.warn{background:var(--warn)}
+.dot.err{background:var(--sell)}
+.dot.rx{background:var(--rx)}
+.spacer{flex:1}
+.pill{display:inline-flex;align-items:center;gap:5px;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid var(--border);background:var(--recessed);font-family:var(--mono)}
+.pill.buy,.pill.success{color:var(--buy);background:var(--buy-bg);border-color:var(--buy)}
+.pill.sell,.pill.error{color:var(--sell);background:var(--sell-bg);border-color:var(--sell)}
+.pill.rx{color:var(--rx);background:var(--rx-bg);border-color:var(--rx)}
+.pill.warn,.pill.warning{color:var(--warn);background:var(--warn-bg);border-color:var(--warn)}
+.main{display:grid;grid-template-columns:250px 1fr 370px;min-height:0;overflow:hidden}
+@media(max-width:1100px){.main{grid-template-columns:210px 1fr 310px}}
+@media(max-width:860px){.main{grid-template-columns:1fr;grid-template-rows:auto 1fr auto;overflow:auto}}
+.rail{background:var(--surface);border-right:1px solid var(--border);display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.inspector{background:var(--surface);border-left:1px solid var(--border);display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.center{display:flex;flex-direction:column;min-height:0;overflow:hidden;padding:10px;gap:8px}
+.tabs{display:flex;border-bottom:1px solid var(--border);background:var(--recessed)}
+.tab{flex:1;border:0;border-radius:0;border-bottom:2px solid transparent;padding:7px 8px;background:transparent;font-size:12px;color:var(--muted)}
+.tab.active{color:var(--accent-hi);border-bottom-color:var(--accent);font-weight:600}
+.scroll{overflow:auto;min-height:0;flex:1}
+.pad{padding:8px}
+.profile-card{padding:8px;border:1px solid var(--border);border-radius:6px;margin-bottom:6px;background:var(--recessed);cursor:pointer}
+.profile-card.selected{border-color:var(--accent);background:var(--accent-bg)}
+.profile-row{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.card{background:var(--surface);border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:6px;padding:8px 10px}
+.row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.notice{padding:5px 9px;border-radius:5px;font-size:12px;border:1px solid var(--border);background:var(--recessed)}
+.notice.err{border-color:var(--sell);background:var(--sell-bg);color:var(--sell)}
+.notice.ok{border-color:var(--buy);background:var(--buy-bg);color:var(--buy)}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th,td{text-align:left;padding:4px 6px;border-bottom:1px solid var(--border);vertical-align:middle}
+th{color:var(--muted);font-weight:600;position:sticky;top:0;background:var(--surface);z-index:1}
+tr.clickable{cursor:pointer}
+tr.clickable:hover{background:rgba(255,255,255,.04)}
+tr.selected{background:var(--accent-bg)!important}
+tr.sev-error td{color:var(--sell)}
+tr.sev-warning td{color:var(--warn)}
+tr.sev-success td:first-child{border-left:2px solid var(--buy)}
+.blotter-box{max-height:170px;overflow:auto}
+.codebox{font-family:var(--mono);font-size:11.5px;background:var(--recessed);border:1px solid var(--border);border-radius:5px;padding:8px;white-space:pre-wrap;word-break:break-all;user-select:all}
+.diag{padding:8px;border-radius:6px;margin-bottom:8px;border:1px solid var(--sell);background:var(--sell-bg)}
+.diag.warning{border-color:var(--warn);background:var(--warn-bg)}
+.hl{background:var(--warn-bg);color:var(--warn);font-weight:600}
+.diff-changed{background:var(--warn-bg);color:var(--warn)}
+.diff-added{background:var(--buy-bg);color:var(--buy)}
+.diff-removed{background:var(--sell-bg);color:var(--sell)}
+.modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.72);display:none;align-items:center;justify-content:center;z-index:50;padding:14px}
+.modal-bg.open{display:flex}
+.modal{background:var(--surface);border:1px solid var(--accent);border-radius:8px;width:min(540px,100%);max-height:90vh;overflow:auto;padding:14px;display:flex;flex-direction:column;gap:10px}
+.form-grid{display:grid;grid-template-columns:130px 1fr;gap:7px 10px;align-items:center}
+.form-grid label{color:var(--muted);font-size:12px}
+.modal-foot{display:flex;justify-content:flex-end;gap:8px;padding-top:6px;border-top:1px solid var(--border)}
+.toast{position:fixed;right:14px;bottom:14px;z-index:80;max-width:420px;padding:8px 12px;border-radius:6px;border:1px solid var(--accent);background:var(--surface);box-shadow:0 8px 24px rgba(0,0,0,.5);display:none}
+.toast.show{display:block}
+.toast.err{border-color:var(--sell);background:var(--sell-bg);color:var(--sell)}
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand"><span id="sse-dot" class="dot"></span> FIXTester <span class="pill">WEB</span></div>
+    <span id="conn-label" class="muted mono" style="font-size:11px">Connecting…</span>
+    <div class="spacer"></div>
+    <label class="muted" style="font-size:12px">Theme
+      <select id="theme-sel">
+        <option value="emerald">Matte Emerald</option>
+        <option value="matrix">Matrix Neon</option>
+        <option value="bloomberg">Bloomberg Carbon</option>
+        <option value="tokyo">Tokyo Midnight</option>
+        <option value="crimson">Crimson Tape</option>
+      </select>
+    </label>
+    <button id="btn-logout" class="sm" style="display:none">Lock</button>
+  </header>
+
+  <div class="main">
+    <aside class="rail">
+      <div class="tabs">
+        <button class="tab active" data-rail="sessions">Sessions</button>
+        <button class="tab" data-rail="templates">Templates</button>
+      </div>
+      <div id="rail-sessions" class="scroll pad">
+        <div class="row" style="margin-bottom:8px">
+          <button id="btn-add-profile" class="primary sm" style="flex:1">+ Add Profile</button>
+        </div>
+        <div id="profile-list"></div>
+      </div>
+      <div id="rail-templates" class="scroll pad" style="display:none">
+        <div id="template-list"></div>
+      </div>
+    </aside>
+
+    <main class="center">
+      <div id="session-bar" class="card">
+        <div class="muted">Select or add a FIX profile on the left to begin.</div>
+      </div>
+      <div id="auto-strip" class="card" style="display:none"></div>
+      <div id="blotter-card" class="card" style="display:none">
+        <div class="row" style="margin-bottom:4px">
+          <strong id="blotter-title" style="color:var(--accent-hi)">Live Order Blotter</strong>
+        </div>
+        <div class="blotter-box"><table id="blotter-table"></table></div>
+      </div>
+      <div class="card" style="flex:1;display:flex;flex-direction:column;min-height:0">
+        <div class="row" style="margin-bottom:6px">
+          <input id="f-q" placeholder="Search tags, values, ClOrdID, summary… (/)" style="flex:1;min-width:160px">
+          <select id="f-dir"><option value="">All Dir</option><option value="tx">TX Only</option><option value="rx">RX Only</option></select>
+          <label><input type="checkbox" id="f-app"> App</label>
+          <label><input type="checkbox" id="f-hb" checked> Hide HB</label>
+          <label><input type="checkbox" id="f-err"> Errors</label>
+        </div>
+        <div class="scroll">
+          <table>
+            <thead><tr><th>Time</th><th>Dir</th><th>35</th><th>Seq</th><th>Tag</th><th>Summary</th><th>Status</th></tr></thead>
+            <tbody id="timeline-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </main>
+
+    <aside class="inspector">
+      <div class="tabs">
+        <button class="tab active" data-insp="fields">Fields</button>
+        <button class="tab" data-insp="diff">Diff</button>
+        <button class="tab" data-insp="pipe">Pipe</button>
+        <button class="tab" data-insp="raw">Raw</button>
+      </div>
+      <div id="insp-body" class="scroll pad">
+        <div class="muted">Click any message in the timeline or blotter to inspect its decoded FIX fields, diagnosis, and wire bytes.</div>
+      </div>
+    </aside>
+  </div>
+</div>
+
+<!-- Auth Modal -->
+<div id="auth-modal" class="modal-bg">
+  <div class="modal">
+    <h3 style="margin:0;color:var(--accent-hi)">FIXTester Authentication</h3>
+    <p class="muted" style="margin:0">Enter the access token printed by the FIXTester server.</p>
+    <input id="auth-token-input" type="password" placeholder="Access token" autocomplete="off">
+    <div id="auth-err" class="notice err" style="display:none"></div>
+    <div class="modal-foot"><button id="auth-submit" class="primary">Unlock</button></div>
+  </div>
+</div>
+
+<!-- Dynamic Action Modal -->
+<div id="modal-bg" class="modal-bg">
+  <div class="modal">
+    <div class="row" style="justify-content:space-between">
+      <strong id="modal-title" style="color:var(--accent-hi);font-size:15px"></strong>
+      <button id="modal-close" class="sm">✕</button>
+    </div>
+    <div id="modal-content"></div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const S = {
+  snap: null,
+  selectedProfile: Number(localStorage.getItem('ft_profile')) || null,
+  selectedEntry: null,
+  inspection: null,
+  inspTab: 'fields',
+  railTab: 'sessions',
+  authRequired: false,
+  sse: null,
+  refreshTimer: null,
+};
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+function toast(msg, err = false) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.className = 'toast show' + (err ? ' err' : '');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => el.classList.remove('show'), 3600);
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    ...opts,
+  });
+  if (res.status === 401) {
+    showAuthModal();
+    throw new Error('Authentication required');
+  }
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = { error: text }; }
+  if (!res.ok) throw new Error((data && data.error) || `HTTP ${res.status}`);
+  return data;
+}
+
+function showAuthModal() {
+  $('auth-modal').classList.add('open');
+  setTimeout(() => $('auth-token-input').focus(), 40);
+}
+
+function closeModal() { $('modal-bg').classList.remove('open'); }
+function openModal(title, html) {
+  $('modal-title').textContent = title;
+  $('modal-content').innerHTML = html;
+  $('modal-bg').classList.add('open');
+}
+
+function filterParams() {
+  const p = new URLSearchParams();
+  if (S.selectedProfile) p.set('profile', S.selectedProfile);
+  const q = $('f-q').value.trim();
+  if (q) p.set('q', q);
+  if ($('f-dir').value) p.set('dir', $('f-dir').value);
+  if ($('f-app').checked) p.set('app_only', 'true');
+  if ($('f-hb').checked) p.set('hide_hb', 'true');
+  if ($('f-err').checked) p.set('errors_only', 'true');
+  return p.toString();
+}
+
+async function refresh() {
+  try {
+    const snap = await api('/api/snapshot?' + filterParams());
+    S.snap = snap;
+    if (snap.selected_profile && (!S.selectedProfile || !snap.profiles.some((p) => p.id === S.selectedProfile))) {
+      S.selectedProfile = snap.selected_profile;
+      localStorage.setItem('ft_profile', S.selectedProfile);
+    }
+    render();
+    if (S.selectedEntry && S.selectedProfile) {
+      loadInspection(S.selectedEntry, true);
+    }
+  } catch (e) {
+    if (e.message !== 'Authentication required') toast(e.message, true);
+  }
+}
+
+function scheduleRefresh() {
+  clearTimeout(S.refreshTimer);
+  S.refreshTimer = setTimeout(refresh, 60);
+}
+
+function connectSSE() {
+  if (S.sse) S.sse.close();
+  const es = new EventSource('/api/events', { withCredentials: true });
+  S.sse = es;
+  es.onopen = () => {
+    $('sse-dot').className = 'dot ok';
+    $('conn-label').textContent = 'Live SSE';
+  };
+  es.addEventListener('sync', () => scheduleRefresh());
+  es.onerror = () => {
+    $('sse-dot').className = 'dot warn';
+    $('conn-label').textContent = 'Reconnecting…';
+  };
+}
+
+function currentProfile() {
+  if (!S.snap) return null;
+  return S.snap.profiles.find((p) => p.id === S.selectedProfile) || S.snap.profiles[0] || null;
+}
+
+function phaseDot(p) {
+  if (p.active) return 'ok';
+  if (p.phase === 'Listening') return 'rx';
+  if (p.running) return 'warn';
+  return 'err';
+}
+
+function fmtTime(ms) {
+  const d = new Date(ms);
+  return d.toISOString().slice(11, 23);
+}
+
+function render() {
+  if (!S.snap) return;
+  renderProfiles();
+  renderTemplates();
+  const prof = currentProfile();
+  renderSessionBar(prof);
+  renderAutomation(prof);
+  renderBlotter(prof);
+  renderTimeline();
+}
+
+function renderProfiles() {
+  const el = $('profile-list');
+  if (!S.snap.profiles.length) {
+    el.innerHTML = '<div class="muted">No saved profiles yet.</div>';
+    return;
+  }
+  el.innerHTML = S.snap.profiles.map((p) => `
+    <div class="profile-card ${p.id === S.selectedProfile ? 'selected' : ''}" data-pid="${p.id}">
+      <div class="profile-row">
+        <strong><span class="dot ${phaseDot(p)}"></span> ${esc(p.name)}</strong>
+        <span class="pill ${p.role === 'acceptor' ? 'rx' : 'buy'}">${p.role === 'acceptor' ? 'ACC' : 'INIT'}</span>
+      </div>
+      <div class="muted mono" style="font-size:11px;margin-top:3px">${esc(p.version)} · ${esc(p.sender)}→${esc(p.target)}</div>
+      <div class="profile-row mono" style="font-size:11px;margin-top:3px">
+        <span class="muted">${esc(p.phase)}</span>
+        <span>TX ${p.next_sender} / RX ${p.next_target}</span>
+      </div>
+    </div>
+  `).join('');
+  el.querySelectorAll('.profile-card').forEach((card) => {
+    card.onclick = () => {
+      S.selectedProfile = Number(card.dataset.pid);
+      localStorage.setItem('ft_profile', S.selectedProfile);
+      S.selectedEntry = null;
+      S.inspection = null;
+      $('insp-body').innerHTML = '<div class="muted">Select a timeline message to inspect.</div>';
+      refresh();
+    };
+  });
+}
+
+function renderTemplates() {
+  const el = $('template-list');
+  const list = S.snap.templates || [];
+  if (!list.length) {
+    el.innerHTML = '<div class="muted">No saved order templates yet. Save one from the New Order dialog.</div>';
+    return;
+  }
+  el.innerHTML = list.map((t, i) => `
+    <div class="profile-card">
+      <div class="profile-row">
+        <strong>${esc(t.name)}</strong>
+        <div class="row">
+          <button class="sm primary" data-tpl-use="${i}">Use</button>
+          <button class="sm danger" data-tpl-del="${i}">✕</button>
+        </div>
+      </div>
+      <div class="muted mono" style="font-size:11px">${t.side === '2' ? 'SELL' : 'BUY'} ${esc(t.quantity)} ${esc(t.symbol)} @ ${esc(t.price || 'MKT')}</div>
+    </div>
+  `).join('');
+  el.querySelectorAll('[data-tpl-use]').forEach((btn) => {
+    btn.onclick = () => openOrderModal(list[Number(btn.dataset.tplUse)]);
+  });
+  el.querySelectorAll('[data-tpl-del]').forEach((btn) => {
+    btn.onclick = () => {
+      const tpl = list[Number(btn.dataset.tplDel)];
+      if (tpl) delTemplate(tpl.name);
+    };
+  });
+}
+
+function renderSessionBar(p) {
+  const el = $('session-bar');
+  if (!p) {
+    el.innerHTML = '<div class="muted">Add a FIX profile on the left to get started.</div>';
+    return;
+  }
+  const startLabel = p.running ? 'Stop' : (p.role === 'acceptor' ? 'Listen' : 'Connect');
+  const startCls = p.running ? 'danger' : 'primary';
+  el.innerHTML = `
+    <div class="row" style="justify-content:space-between;margin-bottom:6px">
+      <div class="row">
+        <span class="dot ${phaseDot(p)}"></span>
+        <strong style="font-size:14px">${esc(p.name)}</strong>
+        <span class="pill ${p.active ? 'buy' : (p.running ? 'warn' : '')}">${esc(p.phase)}</span>
+        <span class="mono muted" style="font-size:12px">${esc(p.version)} · ${esc(p.sender)} → ${esc(p.target)} · ${esc(p.address)}</span>
+      </div>
+      <div class="row">
+        <span class="pill">TX ${p.next_sender} / RX ${p.next_target}</span>
+        ${p.reset_state !== 'none' ? `<span class="pill warn">RESET ${esc(p.reset_state.toUpperCase())}</span>` : ''}
+      </div>
+    </div>
+    <div class="row">
+      <button class="${startCls} sm" onclick="toggleSession(${p.id}, ${p.running})">${startLabel}</button>
+      <button class="sm primary" ${p.active ? '' : 'disabled'} onclick="openOrderModal()">+ New Order</button>
+      <button class="sm" ${p.active ? '' : 'disabled'} onclick="openTagsModal()">Raw Tags</button>
+      <button class="sm warn" onclick="sessionPost(${p.id}, 'clean-start')">Clean Start</button>
+      <button class="sm rx" ${p.running ? 'disabled' : ''} onclick="sessionPost(${p.id}, 'start', {auto_match_once:true})">Match Peer</button>
+      <label style="font-size:12px"><input type="checkbox" ${p.auto_match ? 'checked' : ''} onchange="sessionPost(${p.id}, 'auto-match', {enabled:this.checked})"> Auto-Match</label>
+      <button class="sm" onclick="openSeqModal()">Sequences…</button>
+      <button class="sm" ${p.active ? '' : 'disabled'} onclick="sessionPost(${p.id}, 'test-request')">TestReq</button>
+      <button class="sm" ${p.active ? '' : 'disabled'} onclick="sessionPost(${p.id}, 'heartbeat')">HB</button>
+      <button class="sm" ${p.running ? '' : 'disabled'} onclick="sessionPost(${p.id}, 'force-stop')">Force Drop</button>
+      <button class="sm" onclick="sessionPost(${p.id}, 'clear-history')">Clear History</button>
+      <button class="sm" onclick="exportFix(${p.id})">Export .fix</button>
+      <button class="sm" ${p.running ? 'disabled' : ''} onclick="openProfileModal(true)">Edit</button>
+    </div>
+    ${p.notice ? `<div class="notice ${p.send_error ? 'err' : ''}" style="margin-top:6px">${esc(p.notice)}</div>` : ''}
+  `;
+}
+
+function renderAutomation(p) {
+  const el = $('auto-strip');
+  if (!p || p.role !== 'acceptor') { el.style.display = 'none'; return; }
+  el.style.display = 'block';
+  const a = p.automation;
+  const presets = (S.snap.automation_presets || []).map((pr, idx) =>
+    `<option value="${idx}">${esc(pr.name)}</option>`).join('');
+  el.innerHTML = `
+    <div class="row">
+      <span class="pill ${a.enabled ? 'buy' : ''}">${a.enabled ? 'AUTO ON' : 'AUTO OFF'}</span>
+      <span class="mono muted" style="font-size:12px">New→${esc(a.new_rule.response)} · Replace→${esc(a.replace_rule.response)} · Cancel→${esc(a.cancel_rule.response)}</span>
+      <div class="spacer"></div>
+      <select id="auto-preset-sel" ${p.running ? 'disabled' : ''}>
+        <option value="">Apply preset…</option>${presets}
+      </select>
+      <button class="sm" ${p.running ? 'disabled' : ''} onclick="openAutomationModal()">Rules…</button>
+    </div>
+  `;
+  const sel = $('auto-preset-sel');
+  if (sel) sel.onchange = async () => {
+    if (sel.value === '') return;
+    const preset = S.snap.automation_presets[Number(sel.value)];
+    await sessionPost(p.id, 'automation', preset.settings);
+  };
+}
+
+function renderBlotter(p) {
+  const card = $('blotter-card');
+  if (!p) { card.style.display = 'none'; return; }
+  const isAcc = p.role === 'acceptor';
+  const rows = (S.snap.blotter || []).filter((o) => isAcc ? o.incoming : !o.incoming);
+  if (!rows.length) { card.style.display = 'none'; return; }
+  card.style.display = 'block';
+  $('blotter-title').textContent = isAcc ? `Incoming Orders Queue (${rows.length})` : `Live Order Blotter (${rows.length})`;
+  const visible = rows.slice(0, 30);
+  $('blotter-table').innerHTML = `
+    <thead><tr><th>Symbol / ClOrdID</th><th>Side</th><th>Qty / Fill</th><th>Px</th><th>Status</th><th>Actions</th></tr></thead>
+    <tbody>${visible.map((o, idx) => `
+      <tr class="clickable ${S.selectedEntry === o.latest_entry_id ? 'selected' : ''}" data-blotter-row="${idx}">
+        <td class="mono"><strong>${esc(o.symbol)}</strong> <span class="muted">${esc(o.latest_cl_ord_id)}</span></td>
+        <td><span class="pill ${o.side === '2' ? 'sell' : 'buy'}">${o.side === '2' ? 'SELL' : 'BUY'}</span></td>
+        <td class="mono">${esc(o.cum_qty)}/${esc(o.quantity)} <span class="muted">(lv ${esc(o.leaves_qty)})</span></td>
+        <td class="mono">${esc(o.price)}</td>
+        <td><span class="pill ${esc(o.severity)}">${esc(o.status_badge)}</span></td>
+        <td class="row">
+          ${isAcc ? `
+            <button class="sm primary" ${p.active ? '' : 'disabled'} data-blotter-act="ack" data-idx="${idx}">Ack</button>
+            <button class="sm rx" ${p.active ? '' : 'disabled'} data-blotter-act="part" data-idx="${idx}">Part…</button>
+            <button class="sm primary" ${p.active ? '' : 'disabled'} data-blotter-act="fill" data-idx="${idx}">Fill</button>
+            <button class="sm danger" ${p.active ? '' : 'disabled'} data-blotter-act="reject" data-idx="${idx}">Rej</button>
+          ` : `
+            <button class="sm rx" ${p.active ? '' : 'disabled'} data-blotter-act="replace" data-idx="${idx}">Replace</button>
+            <button class="sm danger" ${p.active ? '' : 'disabled'} data-blotter-act="cancel" data-idx="${idx}">Cancel</button>
+          `}
+        </td>
+      </tr>
+    `).join('')}</tbody>
+  `;
+  const tbl = $('blotter-table');
+  tbl.querySelectorAll('[data-blotter-row]').forEach((tr) => {
+    tr.onclick = () => {
+      const o = visible[Number(tr.dataset.blotterRow)];
+      if (o) selectEntry(o.latest_entry_id);
+    };
+  });
+  tbl.querySelectorAll('[data-blotter-act]').forEach((btn) => {
+    btn.onclick = (ev) => {
+      ev.stopPropagation();
+      const o = visible[Number(btn.dataset.idx)];
+      if (!o) return;
+      const act = btn.dataset.blotterAct;
+      const px = o.price === 'MKT' ? '' : o.price;
+      if (act === 'ack' || act === 'reject') quickExec(p.id, o.latest_order_entry_id, act);
+      else if (act === 'fill') quickExec(p.id, o.latest_order_entry_id, 'fill', '', px);
+      else if (act === 'part') openPartModal(p.id, o.latest_order_entry_id, o.leaves_qty, o.price);
+      else if (act === 'replace') openReplaceModal(p.id, o.latest_order_entry_id, o.quantity, o.price);
+      else if (act === 'cancel') orderAction(p.id, o.latest_order_entry_id, 'cancel');
+    };
+  });
+}
+
+function renderTimeline() {
+  const body = $('timeline-body');
+  const rows = S.snap.entries || [];
+  if (!rows.length) {
+    body.innerHTML = '<tr><td colspan="7" class="muted">No messages match the current filter.</td></tr>';
+    return;
+  }
+  body.innerHTML = rows.map((r) => `
+    <tr class="clickable sev-${esc(r.severity)} ${S.selectedEntry === r.id ? 'selected' : ''}" onclick="selectEntry(${r.id})">
+      <td class="mono muted">${fmtTime(r.time_ms)}</td>
+      <td><span class="pill ${r.direction === 'TX' ? 'buy' : 'rx'}">${esc(r.direction)}</span></td>
+      <td class="mono"><strong>${esc(r.kind)}</strong></td>
+      <td class="mono muted">${esc(r.seq)}</td>
+      <td>${r.badge ? `<span class="pill ${esc(r.severity)}">${esc(r.badge)}</span>` : ''}</td>
+      <td class="mono">${esc(r.summary)}</td>
+      <td class="muted">${esc(r.status)}</td>
+    </tr>
+  `).join('');
+}
+
+async function selectEntry(entryId) {
+  S.selectedEntry = entryId;
+  renderTimeline();
+  await loadInspection(entryId, false);
+}
+
+async function loadInspection(entryId, silent) {
+  const p = currentProfile();
+  if (!p) return;
+  try {
+    S.inspection = await api(`/api/sessions/${p.id}/entries/${entryId}`);
+    renderInspector();
+  } catch (e) {
+    if (!silent) toast(e.message, true);
+  }
+}
+
+function renderFieldNodes(nodes, depth = 0) {
+  return nodes.map((n) => {
+    if (n.type === 'scalar') {
+      return `<tr class="${n.highlight ? 'hl' : ''}"><td class="mono" style="padding-left:${6 + depth * 14}px">${n.tag}</td><td>${esc(n.name)}</td><td class="mono">${esc(n.value)}</td></tr>`;
+    }
+    const inner = n.entries.map((ent, idx) =>
+      `<tr><td colspan="3" class="muted mono" style="padding-left:${10 + depth * 14}px">Group #${idx + 1}</td></tr>` + renderFieldNodes(ent, depth + 1)
+    ).join('');
+    return `<tr><td class="mono" style="padding-left:${6 + depth * 14}px"><strong>${n.count_tag}</strong></td><td><strong>${esc(n.name)}</strong></td><td class="mono">${esc(n.count)}</td></tr>${inner}`;
+  }).join('');
+}
+
+function renderInspector() {
+  const el = $('insp-body');
+  const ins = S.inspection;
+  if (!ins) return;
+  let diag = '';
+  if (ins.diagnosis) {
+    const d = ins.diagnosis;
+    diag = `<div class="diag ${d.severity === 'warning' ? 'warning' : ''}">
+      <strong>${esc(d.title)}</strong>
+      <div class="mono" style="font-size:11.5px;margin-top:4px">
+        ${d.ref_seq ? `RefSeq: ${esc(d.ref_seq)}<br>` : ''}
+        ${d.ref_tag ? `RefTag: ${esc(d.ref_tag)}<br>` : ''}
+        ${d.reason ? `Reason: ${esc(d.reason)}<br>` : ''}
+        ${d.text ? `Text: ${esc(d.text)}` : ''}
+      </div>
+    </div>`;
+  }
+  if (S.inspTab === 'fields') {
+    el.innerHTML = diag + `<table><thead><tr><th>Tag</th><th>Field</th><th>Value</th></tr></thead><tbody>${renderFieldNodes(ins.fields)}</tbody></table>`;
+  } else if (S.inspTab === 'diff') {
+    if (!ins.diff_rows.length) {
+      el.innerHTML = diag + '<div class="muted">No earlier message in this order chain to diff against.</div>';
+    } else {
+      el.innerHTML = diag + `<div class="muted" style="margin-bottom:6px">Compared against ${esc(ins.diff_base_label)}</div>
+        <table><thead><tr><th>Tag</th><th>Field</th><th>Prev</th><th>Now</th></tr></thead><tbody>
+        ${ins.diff_rows.map((r) => `<tr class="diff-${esc(r.kind)}"><td class="mono">${r.tag}</td><td>${esc(r.name)}</td><td class="mono">${esc(r.left)}</td><td class="mono">${esc(r.right)}</td></tr>`).join('')}
+        </tbody></table>`;
+    }
+  } else if (S.inspTab === 'pipe') {
+    el.innerHTML = diag + `<div class="row" style="margin-bottom:6px"><button id="btn-copy-pipe" class="sm primary">Copy Pipe FIX</button></div><div class="codebox">${esc(ins.pipe_text)}</div>`;
+    const copyBtn = $('btn-copy-pipe');
+    if (copyBtn) copyBtn.onclick = () => copyText(ins.pipe_text);
+  } else {
+    el.innerHTML = diag + `<div class="codebox">${esc(ins.raw_escaped)}</div>`;
+  }
+}
+
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    }
+    toast('Copied pipe FIX');
+  } catch {
+    toast('Copy unavailable on this origin; select text manually.', true);
+  }
+}
+
+async function sessionPost(id, action, body = undefined) {
+  try {
+    const res = await api(`/api/sessions/${id}/${action}`, {
+      method: 'POST',
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    if (res && res.message) toast(res.message);
+    await refresh();
+  } catch (e) { toast(e.message, true); }
+}
+
+function toggleSession(id, running) {
+  sessionPost(id, running ? 'stop' : 'start', running ? undefined : { auto_match_once: false });
+}
+
+async function exportFix(id) {
+  try {
+    const res = await fetch(`/api/sessions/${id}/export?` + filterParams(), { credentials: 'same-origin' });
+    if (res.status === 401) { showAuthModal(); return; }
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+      throw new Error(err.error || `HTTP ${res.status}`);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `fixtester-profile-${id}.fix`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function quickExec(id, entryId, action, qty = '', px = '') {
+  if (action === 'fill' && !px) {
+    px = prompt('Fill price (required for Market orders):', '') || '';
+    if (!px) return;
+  }
+  await sessionPost(id, 'execute', {
+    entry_id: entryId,
+    action,
+    quantity: qty || null,
+    price: px || null,
+  });
+}
+
+function openPartModal(id, entryId, leaves, px) {
+  openModal('Partial Fill', `
+    <div class="form-grid">
+      <label>Fill Qty</label><input id="pf-qty" value="10" placeholder="Less than ${esc(leaves)}">
+      <label>Fill Price</label><input id="pf-px" value="${esc(px === 'MKT' ? '' : px)}" placeholder="Override price">
+    </div>
+    <div class="modal-foot">
+      <button onclick="closeModal()">Cancel</button>
+      <button class="primary" onclick="submitPart(${id},${entryId})">Send Partial Fill</button>
+    </div>
+  `);
+}
+async function submitPart(id, entryId) {
+  await quickExec(id, entryId, 'partial', $('pf-qty').value, $('pf-px').value);
+  closeModal();
+}
+
+function openReplaceModal(id, entryId, qty, px) {
+  openModal('Replace Order (35=G)', `
+    <div class="form-grid">
+      <label>New Qty</label><input id="rp-qty" value="${esc(qty)}">
+      <label>New Price</label><input id="rp-px" value="${esc(px === 'MKT' ? '' : px)}">
+      <label>Extra Tags</label><input id="rp-add" placeholder="58=Amended;">
+    </div>
+    <div class="modal-foot">
+      <button onclick="closeModal()">Cancel</button>
+      <button class="primary" onclick="submitReplace(${id},${entryId})">Send Replace</button>
+    </div>
+  `);
+}
+async function submitReplace(id, entryId) {
+  await sessionPost(id, 'order-action', {
+    entry_id: entryId, kind: 'replace',
+    quantity: $('rp-qty').value, price: $('rp-px').value, additional: $('rp-add').value,
+  });
+  closeModal();
+}
+async function orderAction(id, entryId, kind) {
+  await sessionPost(id, 'order-action', { entry_id: entryId, kind });
+}
+
+function openProfileModal(edit = false) {
+  const p = edit ? currentProfile() : null;
+  openModal(edit ? 'Edit FIX Profile' : 'Add FIX Profile', `
+    <div class="form-grid">
+      <label>Name</label><input id="p-name" value="${esc(p ? p.name : 'QA Session')}">
+      <label>FIX Version</label>
+      <select id="p-ver" ${edit ? 'disabled' : ''}>
+        <option ${p && p.version === 'FIX.4.2' ? 'selected' : ''}>FIX.4.2</option>
+        <option ${p && p.version === 'FIX.4.3' ? 'selected' : ''}>FIX.4.3</option>
+        <option ${!p || p.version === 'FIX.4.4' ? 'selected' : ''}>FIX.4.4</option>
+      </select>
+      <label>SenderCompID</label><input id="p-snd" value="${esc(p ? p.sender : 'CLIENT')}" ${edit ? 'disabled' : ''}>
+      <label>TargetCompID</label><input id="p-tgt" value="${esc(p ? p.target : 'BROKER')}" ${edit ? 'disabled' : ''}>
+      <label>Role</label>
+      <select id="p-role">
+        <option value="initiator" ${!p || p.role === 'initiator' ? 'selected' : ''}>Initiator (Client)</option>
+        <option value="acceptor" ${p && p.role === 'acceptor' ? 'selected' : ''}>Acceptor (Broker)</option>
+      </select>
+      <label>TCP Address</label><input id="p-addr" value="${esc(p ? p.address : '127.0.0.1:9876')}">
+      <label>Heartbeat (s)</label><input id="p-hb" type="number" value="${p ? p.heartbeat : 30}">
+    </div>
+    <div class="modal-foot">
+      <button onclick="closeModal()">Cancel</button>
+      <button class="primary" onclick="submitProfile(${p ? p.id : 'null'})">Save Profile</button>
+    </div>
+  `);
+}
+async function submitProfile(id) {
+  try {
+    const res = await api('/api/profiles', {
+      method: 'POST',
+      body: JSON.stringify({
+        id,
+        name: $('p-name').value,
+        version: $('p-ver').value,
+        sender: $('p-snd').value,
+        target: $('p-tgt').value,
+        role: $('p-role').value,
+        address: $('p-addr').value,
+        heartbeat: Number($('p-hb').value) || 30,
+      }),
+    });
+    S.selectedProfile = res.id;
+    localStorage.setItem('ft_profile', res.id);
+    closeModal();
+    toast('Profile saved.');
+    await refresh();
+  } catch (e) { toast(e.message, true); }
+}
+
+function openOrderModal(tpl = null) {
+  const p = currentProfile();
+  if (!p) return;
+  openModal('New Order Single (35=D)', `
+    <div class="form-grid">
+      <label>Side</label>
+      <select id="o-side">
+        <option value="1" ${!tpl || tpl.side === '1' ? 'selected' : ''}>Buy (1)</option>
+        <option value="2" ${tpl && tpl.side === '2' ? 'selected' : ''}>Sell (2)</option>
+      </select>
+      <label>Order Type</label>
+      <select id="o-type">
+        <option value="2" ${!tpl || tpl.order_type === '2' ? 'selected' : ''}>Limit (2)</option>
+        <option value="1" ${tpl && tpl.order_type === '1' ? 'selected' : ''}>Market (1)</option>
+        <option value="3" ${tpl && tpl.order_type === '3' ? 'selected' : ''}>Stop (3)</option>
+        <option value="4" ${tpl && tpl.order_type === '4' ? 'selected' : ''}>Stop-Limit (4)</option>
+      </select>
+      <label>Symbol (55)</label><input id="o-sym" value="${esc(tpl ? tpl.symbol : 'AAPL')}">
+      <label>Quantity (38)</label><input id="o-qty" value="${esc(tpl ? tpl.quantity : '100')}">
+      <label>Price (44)</label><input id="o-px" value="${esc(tpl ? tpl.price : '190.50')}">
+      <label>Stop Price (99)</label><input id="o-stop" value="${esc(tpl ? tpl.stop_price : '')}">
+      <label>Time In Force (59)</label>
+      <select id="o-tif">
+        <option value="">Auto</option>
+        <option value="0" ${tpl && tpl.time_in_force === '0' ? 'selected' : ''}>DAY (0)</option>
+        <option value="1" ${tpl && tpl.time_in_force === '1' ? 'selected' : ''}>GTC (1)</option>
+        <option value="3" ${tpl && tpl.time_in_force === '3' ? 'selected' : ''}>IOC (3)</option>
+        <option value="4" ${tpl && tpl.time_in_force === '4' ? 'selected' : ''}>FOK (4)</option>
+        <option value="6" ${tpl && tpl.time_in_force === '6' ? 'selected' : ''}>GTD (6)</option>
+      </select>
+      <label>Customer</label><input id="o-cust" value="${esc(tpl ? tpl.customer : '')}" placeholder="Tag 109 / Parties">
+      <label>Extra Tags</label><input id="o-add" value="${esc(tpl ? tpl.additional : '')}" placeholder="1=ACCT;58=Note;">
+      <label>Save as Template</label><input id="o-tpl" placeholder="Optional template name">
+    </div>
+    <div class="modal-foot">
+      <button onclick="saveOrderTpl()">Save Template</button>
+      <button onclick="closeModal()">Cancel</button>
+      <button class="primary" onclick="submitOrder(${p.id})">Send Order</button>
+    </div>
+  `);
+}
+function readOrderForm() {
+  return {
+    kind: 'new',
+    side: $('o-side').value,
+    order_type: $('o-type').value,
+    symbol: $('o-sym').value,
+    quantity: $('o-qty').value,
+    price: $('o-px').value,
+    stop_price: $('o-stop').value,
+    time_in_force: $('o-tif').value,
+    customer: $('o-cust').value,
+    additional: $('o-add').value,
+  };
+}
+async function submitOrder(id) {
+  await sessionPost(id, 'order', readOrderForm());
+  closeModal();
+}
+async function saveOrderTpl() {
+  const name = $('o-tpl').value.trim();
+  if (!name) return toast('Enter a template name first.', true);
+  try {
+    await api('/api/templates', { method: 'POST', body: JSON.stringify({ name, ...readOrderForm() }) });
+    toast('Template saved.');
+    await refresh();
+  } catch (e) { toast(e.message, true); }
+}
+async function delTemplate(name) {
+  try {
+    await api('/api/templates/' + encodeURIComponent(name), { method: 'DELETE' });
+    toast('Template deleted.');
+    await refresh();
+  } catch (e) { toast(e.message, true); }
+}
+
+function openTagsModal() {
+  const p = currentProfile();
+  if (!p) return;
+  openModal('Raw FIX Tag Editor', `
+    <div class="form-grid">
+      <label>MsgType (35)</label><input id="t-kind" value="8" placeholder="D, 8, G, F…">
+      <label>Fields (Tag=Val)</label><textarea id="t-tags" rows="8" class="mono" placeholder="37=ORD-1&#10;17=EX-1&#10;11=CL-1&#10;150=0&#10;39=0"></textarea>
+    </div>
+    <div class="modal-foot">
+      <button onclick="closeModal()">Cancel</button>
+      <button class="primary" onclick="submitTags(${p.id})">Send Message</button>
+    </div>
+  `);
+}
+async function submitTags(id) {
+  await sessionPost(id, 'tags', { kind: $('t-kind').value, tags: $('t-tags').value });
+  closeModal();
+}
+
+function openSeqModal() {
+  const p = currentProfile();
+  if (!p) return;
+  openModal('Sequence Management', `
+    <div class="form-grid">
+      <label>Next Outbound (TX)</label><input id="s-out" type="number" value="${p.next_sender}">
+      <label>Next Inbound (RX)</label><input id="s-in" type="number" value="${p.next_target}">
+    </div>
+    <div class="row" style="margin-top:6px">
+      <button class="sm" ${p.running ? 'disabled' : ''} onclick="sessionPost(${p.id},'reset-local').then(closeModal)">Reset to 0 (next=1)</button>
+      <button class="sm warn" ${p.running ? 'disabled' : ''} onclick="sessionPost(${p.id},'arm-reset').then(closeModal)">Arm 141=Y Reset</button>
+      ${p.reset_state === 'unconfirmed' ? `<button class="sm rx" ${p.running ? 'disabled' : ''} onclick="sessionPost(${p.id},'keep-reset').then(closeModal)">Keep Reserved</button>` : ''}
+    </div>
+    <div class="modal-foot">
+      <button onclick="closeModal()">Cancel</button>
+      <button class="primary" ${p.running ? 'disabled' : ''} onclick="submitSeq(${p.id})">Apply Sequences</button>
+    </div>
+  `);
+}
+async function submitSeq(id) {
+  await sessionPost(id, 'sequences', { outbound: Number($('s-out').value) || 0, inbound: Number($('s-in').value) || 0 });
+  closeModal();
+}
+
+function ruleSelect(id, val) {
+  const opts = [['manual','Manual'],['acknowledge','Acknowledge'],['partial_fill','Partial Fill'],['full_fill','Full Fill'],['reject','Reject']];
+  return `<select id="${id}">${opts.map(([v,l]) => `<option value="${v}" ${val === v ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
+}
+function openAutomationModal() {
+  const p = currentProfile();
+  if (!p) return;
+  const a = p.automation;
+  openModal('Acceptor Automation Rules', `
+    <label><input type="checkbox" id="a-en" ${a.enabled ? 'checked' : ''}> <strong>Enable automation when listening</strong></label>
+    <div class="form-grid">
+      <label>New (35=D)</label>${ruleSelect('a-new', a.new_rule.response)}
+      <label>New Part Qty / Px</label><div class="row"><input id="a-new-q" value="${esc(a.new_rule.quantity)}" placeholder="Qty" style="width:90px"><input id="a-new-p" value="${esc(a.new_rule.price)}" placeholder="Px override" style="flex:1"></div>
+      <label>Replace (35=G)</label>${ruleSelect('a-rep', a.replace_rule.response)}
+      <label>Cancel (35=F)</label>${ruleSelect('a-cxl', a.cancel_rule.response)}
+    </div>
+    <div class="modal-foot">
+      <button onclick="closeModal()">Cancel</button>
+      <button class="primary" onclick="submitAuto(${p.id})">Save Rules</button>
+    </div>
+  `);
+}
+async function submitAuto(id) {
+  const cur = currentProfile();
+  const prev = (cur && cur.automation) || {
+    new_rule: { text: '' },
+    replace_rule: { quantity: '', price: '', text: '' },
+    cancel_rule: { quantity: '', price: '', text: '' },
+  };
+  await sessionPost(id, 'automation', {
+    enabled: $('a-en').checked,
+    new_rule: { response: $('a-new').value, quantity: $('a-new-q').value, price: $('a-new-p').value, text: prev.new_rule.text || '' },
+    replace_rule: { response: $('a-rep').value, quantity: prev.replace_rule.quantity || '', price: prev.replace_rule.price || '', text: prev.replace_rule.text || '' },
+    cancel_rule: { response: $('a-cxl').value, quantity: prev.cancel_rule.quantity || '', price: prev.cancel_rule.price || '', text: prev.cancel_rule.text || '' },
+  });
+  closeModal();
+}
+
+// Event wiring
+$('btn-add-profile').onclick = () => openProfileModal(false);
+$('modal-close').onclick = closeModal;
+$('modal-bg').onclick = (e) => { if (e.target === $('modal-bg')) closeModal(); };
+['f-q','f-dir','f-app','f-hb','f-err'].forEach((id) => $(id).addEventListener('input', scheduleRefresh));
+document.querySelectorAll('[data-rail]').forEach((b) => b.onclick = () => {
+  S.railTab = b.dataset.rail;
+  document.querySelectorAll('[data-rail]').forEach((x) => x.classList.toggle('active', x === b));
+  $('rail-sessions').style.display = S.railTab === 'sessions' ? '' : 'none';
+  $('rail-templates').style.display = S.railTab === 'templates' ? '' : 'none';
+});
+document.querySelectorAll('[data-insp]').forEach((b) => b.onclick = () => {
+  S.inspTab = b.dataset.insp;
+  document.querySelectorAll('[data-insp]').forEach((x) => x.classList.toggle('active', x === b));
+  renderInspector();
+});
+const savedTheme = localStorage.getItem('ft_theme') || 'emerald';
+document.documentElement.dataset.theme = savedTheme;
+$('theme-sel').value = savedTheme;
+$('theme-sel').onchange = (e) => {
+  document.documentElement.dataset.theme = e.target.value;
+  localStorage.setItem('ft_theme', e.target.value);
+};
+$('auth-submit').onclick = async () => {
+  $('auth-err').style.display = 'none';
+  try {
+    await api('/api/auth/login', { method: 'POST', body: JSON.stringify({ token: $('auth-token-input').value }) });
+    $('auth-modal').classList.remove('open');
+    $('auth-token-input').value = '';
+    $('btn-logout').style.display = '';
+    connectSSE();
+    refresh();
+  } catch (e) {
+    $('auth-err').textContent = e.message;
+    $('auth-err').style.display = 'block';
+  }
+};
+$('auth-token-input').onkeydown = (e) => { if (e.key === 'Enter') $('auth-submit').click(); };
+$('btn-logout').onclick = async () => {
+  await api('/api/auth/logout', { method: 'POST' });
+  if (S.sse) S.sse.close();
+  showAuthModal();
+};
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeModal();
+  if (e.key === '/' && document.activeElement.tagName !== 'INPUT' && document.activeElement.tagName !== 'TEXTAREA') {
+    e.preventDefault(); $('f-q').focus();
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') { e.preventDefault(); openOrderModal(); }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 't') { e.preventDefault(); openTagsModal(); }
+});
+
+(async () => {
+  const st = await api('/api/auth/status');
+  S.authRequired = st.auth_required;
+  if (st.auth_required) $('btn-logout').style.display = '';
+  if (st.auth_required && !st.authenticated) {
+    showAuthModal();
+  } else {
+    connectSSE();
+    refresh();
+  }
+})();
+</script>
+</body>
+</html>

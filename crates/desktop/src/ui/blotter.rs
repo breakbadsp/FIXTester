@@ -1,4 +1,4 @@
-use eframe::egui::{self, RichText};
+use egui::{self, RichText};
 use fix_dict::Version;
 use fix_session::Role;
 use fixtester_desktop::model::OrderKind;

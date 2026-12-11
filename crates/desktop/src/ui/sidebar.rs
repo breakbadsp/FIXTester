@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 
-use eframe::egui::{self, Color32, RichText, Stroke};
+use egui::{self, Color32, RichText, Stroke};
 use fix_session::Role;
 use fixtester_desktop::model::SESSIONS_MAX;
 use fixtester_desktop::model::templates::{LeftTab, builtin_automation_presets};

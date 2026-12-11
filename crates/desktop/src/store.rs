@@ -711,6 +711,30 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn entry_by_id(&self, profile_id: i64, entry_id: i64) -> Result<Option<Entry>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT id,time_ms,direction,kind,seq,summary,status,transferred,raw
+                 FROM history WHERE profile=?1 AND id=?2",
+                params![profile_id, entry_id],
+                read_entry,
+            )
+            .optional()?)
+    }
+
+    pub fn export_bytes(&self, id: i64, filter: &Filter) -> Result<(usize, Vec<u8>)> {
+        let (count, chunks) = self.capture_export(id, filter)?;
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        let mut out = Vec::new();
+        out.try_reserve_exact(total)
+            .map_err(|err| invalid(format!("Cannot allocate export buffer: {err}")))?;
+        for chunk in chunks {
+            out.extend_from_slice(&chunk);
+        }
+        Ok((count, out))
+    }
+
     pub fn export(&self, id: i64, filter: &Filter, path: &Path) -> Result<usize> {
         let parent = path
             .parent()

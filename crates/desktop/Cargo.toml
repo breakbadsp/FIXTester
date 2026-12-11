@@ -8,23 +8,86 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+default = ["gui", "web", "tui"]
+gui = ["dep:egui", "dep:egui-winit", "dep:softbuffer", "dep:winit"]
+web = [
+  "dep:axum",
+  "dep:futures-util",
+  "dep:getrandom",
+  "dep:hyper-util",
+  "dep:rustls",
+  "dep:rustls-pemfile",
+  "dep:tokio",
+  "dep:tokio-rustls",
+]
+tui = ["dep:crossterm", "dep:ratatui"]
+
 [dependencies]
-eframe = { version = "0.37.0", default-features = false, features = [
+axum = { version = "0.8", optional = true, default-features = false, features = [
+  "http1",
+  "json",
+  "query",
+  "tokio",
+] }
+crossterm = { version = "0.28", optional = true }
+egui = { version = "0.37.0", optional = true, default-features = false, features = [
+  "bytemuck",
+  "default_fonts",
+] }
+egui-winit = { version = "0.37.0", optional = true, default-features = false, features = [
   "accesskit",
   "clipboard",
-  "default_fonts",
-  "glow",
   "wayland",
   "x11",
 ] }
 fix-codec = { path = "../fix-codec" }
 fix-dict = { path = "../fix-dict" }
 fix-session = { path = "../fix-session" }
+futures-util = { version = "0.3", optional = true, default-features = false, features = [
+  "std",
+] }
+getrandom = { version = "0.3", optional = true }
+hyper-util = { version = "0.1", optional = true, default-features = false, features = [
+  "http1",
+  "server-auto",
+  "service",
+  "tokio",
+] }
+ratatui = { version = "0.29", optional = true, default-features = false, features = [
+  "crossterm",
+] }
 rusqlite = { version = "0.37.0", features = ["bundled"] }
-thiserror = "2"
-
+rustls = { version = "0.23", optional = true, default-features = false, features = [
+  "ring",
+  "std",
+  "tls12",
+] }
+rustls-pemfile = { version = "2", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+softbuffer = { version = "0.4.8", optional = true, default-features = false, features = [
+  "wayland",
+  "wayland-dlopen",
+  "x11",
+  "x11-dlopen",
+] }
 tempfile = "3"
-winit = { version = "0.30.13", default-features = false, features = [
+thiserror = "2"
+tokio = { version = "1", optional = true, default-features = false, features = [
+  "macros",
+  "net",
+  "rt-multi-thread",
+  "signal",
+  "sync",
+  "time",
+] }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = [
+  "ring",
+  "tls12",
+] }
+winit = { version = "0.30.13", optional = true, default-features = false, features = [
+  "rwh_06",
   "wayland",
   "x11",
 ] }
@@ -33,6 +96,7 @@ winit = { version = "0.30.13", default-features = false, features = [
 proptest = "1"
 # The pin publication test runs a purge from the SQLite WAL hook.
 rusqlite = { version = "0.37.0", features = ["bundled", "hooks"] }
+tower = { version = "0.5", features = ["util"] }
 
 [[bin]]
 name = "fixtester"

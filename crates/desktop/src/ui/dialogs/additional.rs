@@ -1,4 +1,3 @@
-use eframe::egui;
 use fixtester_desktop::model::{ADDITIONAL_TAGS_ERROR_PREFIX, MESSAGE_MAX};
 
 pub(super) fn error(notice: &str) -> Option<&str> {

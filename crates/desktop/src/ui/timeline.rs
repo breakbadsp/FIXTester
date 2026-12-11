@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use eframe::egui::{self, Color32, RichText};
+use egui::{self, Color32, RichText};
 use fix_codec::write_utc_timestamp;
 use fix_dict::Version;
 use fixtester_desktop::model::execution::Source;
