@@ -20,7 +20,8 @@ use fixtester_desktop::store::{Direction, Reset, SavedProfile};
 use fixtester_desktop::transport::Send;
 use fixtester_desktop::{Result, invalid};
 
-use super::{ACCENT, MUTED, Workspace};
+use super::Workspace;
+use super::theme::{self, Palette};
 
 pub(super) enum Dialog {
     Profile(ProfileDraft),
@@ -135,7 +136,7 @@ impl Workspace {
                 Err(error) => self.notice = error.to_string(),
             }
         }
-        self.dialog = Some(Dialog::Order(Box::new(OrderDraft {
+        self.open_dialog(Dialog::Order(Box::new(OrderDraft {
             id,
             version,
             recalled_symbol: order.values.symbol.clone(),
@@ -159,7 +160,7 @@ impl Workspace {
         let version = saved.profile.version;
         self.notice.clear();
         let order = Order::new(OrderKind::New, tpl.values.clone(), String::new());
-        self.dialog = Some(Dialog::Order(Box::new(OrderDraft {
+        self.open_dialog(Dialog::Order(Box::new(OrderDraft {
             id,
             version,
             recalled_symbol: order.values.symbol.clone(),
@@ -200,7 +201,7 @@ impl Workspace {
 
     pub(super) fn open_tags(&mut self) {
         if let Some(saved) = self.selected() {
-            self.dialog = Some(Dialog::Tags(TagDraft {
+            self.open_dialog(Dialog::Tags(TagDraft {
                 id: saved.id,
                 version: saved.profile.version,
                 kind: String::new(),
@@ -222,13 +223,21 @@ impl Workspace {
                 return;
             }
         }
+        let p = self.palette();
         let pending = is_pending(&dialog);
         let title = dialog_title(&dialog);
         let width = dialog_width(&dialog);
+        let glow_t = theme::flash_factor(self.motion.dialog_opened_at, 240.0);
+        let border = theme::lerp_color(p.border_strong, p.accent, glow_t * 0.85);
+        let frame = egui::Frame::window(&ctx.global_style())
+            .fill(p.surface)
+            .stroke(egui::Stroke::new(1.0 + glow_t * 0.6, border))
+            .corner_radius(egui::CornerRadius::same(10));
         let mut window_open = true;
         let mut body_open = true;
         egui::Window::new(title)
             .id(egui::Id::unique("floating-dialog"))
+            .frame(frame)
             .open(&mut window_open)
             .collapsible(false)
             .resizable(true)
@@ -243,7 +252,7 @@ impl Workspace {
                 }
                 body_open = self.render_dialog_body(ui, &mut dialog);
                 if !self.notice.is_empty() && additional::error(&self.notice).is_none() {
-                    ui.label(RichText::new(&self.notice).color(ui.visuals().warn_fg_color));
+                    ui.label(RichText::new(&self.notice).color(p.sell_bright));
                 }
             });
         let open = window_open && body_open;
@@ -300,12 +309,13 @@ impl Workspace {
     }
 
     fn tags_dialog(&mut self, ui: &mut egui::Ui, draft: &mut TagDraft) -> bool {
+        let p = self.palette();
         egui::Grid::new("tag-header").show(ui, |ui| {
             field(ui, "MsgType", &mut draft.kind, 16);
         });
         let tag_label = ui.label(
             RichText::new("One Tag=Value pair per line. FIXTester adds the header and checksum.")
-                .color(MUTED),
+                .color(p.muted),
         );
         ui.add(
             egui::TextEdit::multiline(&mut draft.text)
@@ -590,10 +600,22 @@ fn text(ui: &mut egui::Ui, value: &mut String, limit: usize) -> egui::Response {
 }
 
 fn submit(ui: &mut egui::Ui, label: &str) -> Option<bool> {
+    let p = Palette::for_theme(fixtester_desktop::model::templates::ThemeId::default());
+    let accent = ui.visuals().selection.stroke.color;
+    let fill = ui.visuals().selection.bg_fill;
+    let fg = if accent == p.accent {
+        p.accent_bright
+    } else {
+        accent
+    };
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         if ui
-            .button(RichText::new(label).strong().color(ACCENT))
+            .add(theme::tinted_button(
+                RichText::new(label).strong().color(fg),
+                fill,
+                accent,
+            ))
             .clicked()
         {
             return Some(true);

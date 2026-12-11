@@ -33,15 +33,32 @@ select **Connect** again. Select **Stop** to send Logout and stop the
 connection or listener.
 
 The FIX version and CompID pair identify a saved session. To use a
-different identity, add a profile. To reset a session, stop it, select
-**Reset sequences…**, and confirm **Reset to 1**. Arrange for the peer
-to send or echo `141=Y` and `34=1` in the next Logon. The initiator
-reserves its reset Logon before it tries to write it. If no valid reply
-arrives, the profile shows that the reset is not confirmed, and
-**Connect** stays blocked: the peer may or may not have reset. Ask the
-peer for its next numbers. Open **Reset sequences…** and select **Keep
-reserved numbers** if the peer applied the reset, or **Reset to 1** to
-send a new reset Logon. A reset keeps the old message history.
+different identity, add a profile. Open **Session ▾** (or click the
+**Next TX / Next RX** counter) for quick session and sequence management:
+
+- **Set custom Outbound (TX) / Inbound (RX) sequence numbers** or select
+  **Reset to 0** to reset locally to the start of a session (`next = 1`)
+  without requiring `141=Y`.
+- **Match Peer** (one-click on the session bar) or **Auto-match peer seq on
+  connect** (persisted per profile) automatically matches inbound `34` on
+  Logon and outbound `34` from `NextExpectedMsgSeqNum (789)` or peer Logout
+  `Text (58)` messages when testing an OMS that restarts frequently.
+- **Clean Start** (`Shift+F5`) stops the session if running, clears its
+  timeline and blotter history, resets TX/RX to 0 (`next = 1`), and
+  reconnects fresh.
+- **Reconnect**, **Send TestRequest (`35=1`)**, **Send Heartbeat (`35=0`)**,
+  **Force Disconnect** (drop TCP without waiting for Logout), and **Clear
+  history** (keeps sequence numbers) are available in two clicks.
+
+For a coordinated FIX sequence reset, stop the session, open **Session ▾ →
+Reset sequences (141=Y)…**, and confirm **Reset to 1**. Arrange for the peer
+to send or echo `141=Y` and `34=1` in the next Logon. The initiator reserves
+its reset Logon before it tries to write it. If no valid reply arrives, the
+profile shows that the reset is not confirmed, and **Connect** stays blocked:
+the peer may or may not have reset. Ask the peer for its next numbers. Select
+**Resolve reset…** and choose **Keep reserved numbers** if the peer applied
+the reset, or **Reset to 1** to send a new reset Logon. A coordinated reset
+keeps the old message history.
 
 Use a test peer on a trusted network. The application does not require
 a FIXSim process, a database server, or an Internet connection.
@@ -95,6 +112,7 @@ this occurs.
 | Key | Action |
 |---|---|
 | F5 | Connect, listen, or stop the selected session. |
+| Shift+F5 | Clean start (clear history, reset TX/RX to 0, reconnect). |
 | Ctrl+N | Open New limit order. |
 | Ctrl+R | Open Replace. |
 | Ctrl+K | Open Cancel order. |
@@ -102,14 +120,19 @@ this occurs.
 | Ctrl+F | Focus timeline search. |
 | Escape | Close the current dialog. |
 
-The workspace uses a **3-column dockable layout** focused on one active
-session at a time: **Sessions & Templates** on the left, **Live Order
-Blotter / Incoming Queue + severity-coded Timeline** in the center, and a
-**Docked Inspector** on the right (drag its `⋮⋮` handle or click **Dock
-Bottom** / **Dock Right** to reposition, and save custom arrangements via
-**Save layout**). Order, Tag Editor, Execution, and Automation dialogs
-open as **non-blocking draggable floating windows** so the live timeline
-and inspector stay visible underneath.
+The workspace uses a **Matte Emerald** (matte black & green) dark theme by
+default, with 4 additional selectable themes (**Matrix Neon**, **Bloomberg
+Carbon**, **Tokyo Midnight**, and **Crimson Tape**) persisted via the
+**Theme** picker, live pulsing status beacons, sequence-increment flashes,
+timeline arrival highlights, and semantic Buy/Connected (green) and
+Sell/Disconnected (red) visual cues. It uses a **3-column dockable layout**
+focused on one active session at a time: **Sessions & Templates** on the
+left, **Live Order Blotter / Incoming Queue + severity-coded Timeline** in
+the center, and a **Docked Inspector** on the right (drag its `⋮⋮` handle or
+click **Dock Bottom** / **Dock Right** to reposition, and save custom
+arrangements via **Save layout**). Order, Tag Editor, Execution, and
+Automation dialogs open as **non-blocking draggable floating windows** so the
+live timeline and inspector stay visible underneath.
 
 In **New order (`35=D`)**, select **Buy** or **Sell**, **Order type**
 (`Limit`, `Market`, `Stop`, `Stop-Lim`), **Time in force** (`Auto`, `DAY`,

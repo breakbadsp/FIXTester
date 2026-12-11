@@ -3,7 +3,7 @@ use fixtester_desktop::model::templates::{
     WorkspaceLayout, export_templates_json, import_templates_json,
 };
 
-use super::{MUTED, Workspace, submit};
+use super::{Workspace, submit};
 
 impl Workspace {
     pub(super) fn save_layout_dialog(&mut self, ui: &mut egui::Ui, name: &mut String) -> bool {
@@ -74,11 +74,12 @@ impl Workspace {
     }
 
     pub(super) fn import_templates_dialog(&mut self, ui: &mut egui::Ui, path: &mut String) -> bool {
+        let p = self.palette();
         ui.label("Import order templates from a FIXTester templates JSON file.");
         ui.label(
             RichText::new("Existing templates with the same name are updated.")
                 .small()
-                .color(MUTED),
+                .color(p.muted),
         );
         ui.add(
             egui::TextEdit::singleline(path)

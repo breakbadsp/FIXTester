@@ -126,10 +126,61 @@ pub enum LeftTab {
     Templates,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeId {
+    #[default]
+    MatteEmerald,
+    MatrixNeon,
+    BloombergCarbon,
+    TokyoMidnight,
+    CrimsonTape,
+}
+
+impl ThemeId {
+    pub const ALL: [Self; 5] = [
+        Self::MatteEmerald,
+        Self::MatrixNeon,
+        Self::BloombergCarbon,
+        Self::TokyoMidnight,
+        Self::CrimsonTape,
+    ];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::MatteEmerald => "matte_emerald",
+            Self::MatrixNeon => "matrix_neon",
+            Self::BloombergCarbon => "bloomberg_carbon",
+            Self::TokyoMidnight => "tokyo_midnight",
+            Self::CrimsonTape => "crimson_tape",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::MatteEmerald => "Matte Emerald",
+            Self::MatrixNeon => "Matrix Neon",
+            Self::BloombergCarbon => "Bloomberg Carbon",
+            Self::TokyoMidnight => "Tokyo Midnight",
+            Self::CrimsonTape => "Crimson Tape",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Self {
+        match key.trim() {
+            "matrix_neon" => Self::MatrixNeon,
+            "bloomberg_carbon" => Self::BloombergCarbon,
+            "tokyo_midnight" => Self::TokyoMidnight,
+            "crimson_tape" => Self::CrimsonTape,
+            _ => Self::MatteEmerald,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkspaceLayout {
     pub id: Option<i64>,
     pub name: String,
+    pub theme: ThemeId,
     pub inspector_dock: InspectorDock,
     pub left_width: f32,
     pub right_width: f32,
@@ -145,10 +196,11 @@ impl Default for WorkspaceLayout {
         Self {
             id: None,
             name: "3-Col QA Default".into(),
+            theme: ThemeId::default(),
             inspector_dock: InspectorDock::Right,
-            left_width: 210.0,
-            right_width: 340.0,
-            bottom_height: 230.0,
+            left_width: 224.0,
+            right_width: 350.0,
+            bottom_height: 235.0,
             show_blotter: true,
             left_tab: LeftTab::Sessions,
             hide_heartbeats: false,
@@ -246,12 +298,13 @@ pub fn encode_layout(layout: &WorkspaceLayout) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "dock={dock}\nleft={:.1}\nright={:.1}\nbottom={:.1}\nblotter={}\ntab={tab}\nhide_hb={}\ntags={tags}",
+        "dock={dock}\nleft={:.1}\nright={:.1}\nbottom={:.1}\nblotter={}\ntab={tab}\nhide_hb={}\ntags={tags}\ntheme={}",
         layout.left_width,
         layout.right_width,
         layout.bottom_height,
         u8::from(layout.show_blotter),
         u8::from(layout.hide_heartbeats),
+        layout.theme.key(),
     )
 }
 
@@ -303,6 +356,7 @@ pub fn decode_layout(id: Option<i64>, name: String, raw: &str) -> WorkspaceLayou
                     .filter_map(|item| item.trim().parse::<u32>().ok())
                     .collect();
             }
+            "theme" => layout.theme = ThemeId::from_key(value),
             _ => {}
         }
     }

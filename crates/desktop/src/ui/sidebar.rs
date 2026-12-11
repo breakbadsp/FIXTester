@@ -1,29 +1,39 @@
 use std::fmt::Write as _;
 
-use eframe::egui::{self, Color32, RichText};
-use fix_session::{Role, State};
+use eframe::egui::{self, Color32, RichText, Stroke};
+use fix_session::Role;
 use fixtester_desktop::model::SESSIONS_MAX;
 use fixtester_desktop::model::templates::{LeftTab, builtin_automation_presets};
 use fixtester_desktop::store::Reset;
 use fixtester_desktop::transport::Phase;
 
 use super::dialogs::{Dialog, ProfileDraft};
-use super::{ACCENT, BUY_GREEN, ERROR_RED, MUTED, WARN_AMBER, Workspace};
+use super::theme::{self, Palette};
+use super::{Workspace, paint_left_accent, phase_visuals};
 
 impl Workspace {
     pub(super) fn sidebar(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette();
+        let active_count = self.sessions.count();
         ui.horizontal(|ui| {
-            ui.heading(RichText::new("FIXTester").size(20.0).strong());
+            theme::status_beacon(ui, p.accent, active_count > 0, 4.0);
+            ui.heading(RichText::new("FIXTester").size(19.0).strong().color(p.text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("{} / {SESSIONS_MAX}", self.sessions.count()))
-                        .color(MUTED)
-                        .monospace()
-                        .small(),
+                let (fg, fill, border) = if active_count > 0 {
+                    (p.buy, p.buy_fill, p.buy)
+                } else {
+                    (p.muted, p.surface_recessed, p.border)
+                };
+                theme::pill_badge(
+                    ui,
+                    &format!("{active_count}/{SESSIONS_MAX}"),
+                    fg,
+                    fill,
+                    border,
                 );
             });
         });
-        ui.add_space(4.0);
+        ui.add_space(6.0);
         let prev_tab = self.layout.left_tab;
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.layout.left_tab, LeftTab::Sessions, "Sessions");
@@ -40,14 +50,19 @@ impl Workspace {
     }
 
     fn sidebar_sessions(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette();
         if ui
             .add_sized(
-                [ui.available_width(), 28.0],
-                egui::Button::new("+  Add profile"),
+                [ui.available_width(), 29.0],
+                theme::tinted_button(
+                    RichText::new("+  Add profile").strong().color(p.buy),
+                    p.buy_fill,
+                    p.buy,
+                ),
             )
             .clicked()
         {
-            self.dialog = Some(Dialog::Profile(ProfileDraft::default()));
+            self.open_dialog(Dialog::Profile(ProfileDraft::default()));
         }
         ui.add_space(6.0);
         egui::ScrollArea::vertical()
@@ -59,24 +74,26 @@ impl Workspace {
                         .sessions
                         .status(saved.id)
                         .map_or(Phase::Stopped, |status| status.phase);
-                    let unconfirmed = self
+                    let reset = self
                         .store
                         .checkpoint(saved.id)
-                        .is_ok_and(|cp| cp.reset == Reset::Unconfirmed);
+                        .map_or(Reset::None, |cp| cp.reset);
                     let auto_on = saved.profile.role == Role::Acceptor
                         && self.automation.get(&saved.id).is_some_and(|s| s.enabled);
+                    let sync_on = self.is_auto_match(saved.id);
                     let errors = self.error_counts.get(&saved.id).copied().unwrap_or(0);
-                    if session_card(
-                        ui,
-                        saved,
+                    let card = SessionCardState {
                         phase,
-                        self.selected == Some(saved.id),
-                        unconfirmed,
+                        reset,
+                        selected: self.selected == Some(saved.id),
                         auto_on,
+                        sync_on,
                         errors,
-                    ) {
+                    };
+                    if session_card(ui, saved, card, &p) {
                         next = Some(saved.id);
                     }
+                    ui.add_space(4.0);
                 }
                 if let Some(id) = next {
                     self.select(id);
@@ -99,21 +116,26 @@ impl Workspace {
     }
 
     fn sidebar_order_templates(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette();
         ui.horizontal(|ui| {
-            ui.strong("Order templates");
+            ui.label(
+                RichText::new("Order templates")
+                    .strong()
+                    .color(p.accent_bright),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("Import").clicked() {
-                    self.dialog = Some(Dialog::ImportTemplates(String::new()));
+                    self.open_dialog(Dialog::ImportTemplates(String::new()));
                 }
                 if ui.small_button("Export").clicked() {
-                    self.dialog = Some(Dialog::ExportTemplates(String::new()));
+                    self.open_dialog(Dialog::ExportTemplates(String::new()));
                 }
             });
         });
         if self.order_templates.is_empty() {
             ui.label(
                 RichText::new("No saved templates yet. Save one from New Order.")
-                    .color(MUTED)
+                    .color(p.muted)
                     .small(),
             );
             return;
@@ -121,7 +143,9 @@ impl Workspace {
         let active = self.active();
         let templates = self.order_templates.clone();
         for tpl in &templates {
-            ui.group(|ui| {
+            let is_sell = tpl.values.side == "2";
+            let side_color = if is_sell { p.sell_bright } else { p.buy };
+            let frame = theme::card_frame(&p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.strong(&tpl.name);
@@ -142,26 +166,34 @@ impl Workspace {
                         }
                     });
                 });
-                let side = if tpl.values.side == "2" {
-                    "SELL"
-                } else {
-                    "BUY"
-                };
+                let side = if is_sell { "SELL" } else { "BUY" };
                 let meta = format!(
                     "{side} {} {} {}",
                     tpl.values.quantity, tpl.values.symbol, tpl.values.price
                 );
-                ui.label(RichText::new(meta.trim()).monospace().small().color(MUTED));
+                ui.label(
+                    RichText::new(meta.trim())
+                        .monospace()
+                        .small()
+                        .color(side_color),
+                );
             });
+            paint_left_accent(ui, frame.response.rect, side_color, 2.5);
+            ui.add_space(4.0);
         }
     }
 
     fn sidebar_automation_presets(&mut self, ui: &mut egui::Ui) {
-        ui.strong("Acceptor presets");
+        let p = self.palette();
+        ui.label(
+            RichText::new("Acceptor presets")
+                .strong()
+                .color(p.accent_bright),
+        );
         let Some(saved) = self.selected().cloned() else {
             ui.label(
                 RichText::new("Select an acceptor session.")
-                    .color(MUTED)
+                    .color(p.muted)
                     .small(),
             );
             return;
@@ -169,7 +201,7 @@ impl Workspace {
         if saved.profile.role != Role::Acceptor {
             ui.label(
                 RichText::new("Switch to an Acceptor profile to apply presets.")
-                    .color(MUTED)
+                    .color(p.muted)
                     .small(),
             );
             return;
@@ -199,11 +231,16 @@ impl Workspace {
     }
 
     fn sidebar_saved_layouts(&mut self, ui: &mut egui::Ui) {
-        ui.strong("Saved layouts");
+        let p = self.palette();
+        ui.label(
+            RichText::new("Saved layouts")
+                .strong()
+                .color(p.accent_bright),
+        );
         if self.saved_layouts.is_empty() {
             ui.label(
                 RichText::new("Use 'Save layout' in the top bar to save custom arrangements.")
-                    .color(MUTED)
+                    .color(p.muted)
                     .small(),
             );
             return;
@@ -227,25 +264,36 @@ impl Workspace {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SessionCardState {
+    phase: Phase,
+    reset: Reset,
+    selected: bool,
+    auto_on: bool,
+    sync_on: bool,
+    errors: usize,
+}
+
 fn session_card(
     ui: &mut egui::Ui,
     saved: &fixtester_desktop::store::SavedProfile,
-    phase: Phase,
-    selected: bool,
-    unconfirmed: bool,
-    auto_on: bool,
-    errors: usize,
+    state: SessionCardState,
+    p: &Palette,
 ) -> bool {
-    let dot_color = if unconfirmed {
-        ERROR_RED
-    } else if phase == Phase::Link(State::Active) {
-        BUY_GREEN
-    } else if phase == Phase::Listening {
-        ACCENT
-    } else if phase != Phase::Stopped {
-        WARN_AMBER
+    let SessionCardState {
+        phase,
+        reset,
+        selected,
+        auto_on,
+        sync_on,
+        errors,
+    } = state;
+    let unconfirmed = reset == Reset::Unconfirmed;
+    let (phase_color, _, pulsing) = phase_visuals(phase, p);
+    let accent = if unconfirmed {
+        p.sell_bright
     } else {
-        MUTED
+        phase_color
     };
     let role = if saved.profile.role == Role::Acceptor {
         "Listen"
@@ -256,6 +304,9 @@ fn session_card(
     if auto_on {
         badges.push_str("  [AUTO]");
     }
+    if sync_on {
+        badges.push_str("  [SYNC]");
+    }
     if unconfirmed {
         badges.push_str("  [RST?]");
     }
@@ -263,19 +314,48 @@ fn session_card(
         let _ = write!(badges, "  [{errors}!]");
     }
     let label = format!(
-        "● {}{badges}\n{} · {role} · {}",
+        "   {}{badges}\n   {} · {role} · {}",
         saved.profile.name,
         saved.profile.version.begin_string(),
         phase.label()
     );
     let text_color = if selected {
         Color32::WHITE
-    } else if phase == Phase::Link(State::Active) {
-        ACCENT
+    } else if pulsing {
+        p.text
     } else {
-        dot_color
+        p.muted
     };
+    let anim_id = egui::Id::unique(("session-card-hover", saved.id));
+    let hovered_t = ui.ctx().animate_bool(anim_id, selected);
+    let base_fill = if selected {
+        theme::lerp_color(p.surface_elevated, accent, 0.14)
+    } else {
+        p.surface_recessed
+    };
+    let border_color = theme::lerp_color(p.border, accent, 0.25 + hovered_t * 0.65);
     let button = egui::Button::selectable(selected, RichText::new(label).color(text_color))
-        .min_size(egui::vec2(ui.available_width(), 46.0));
-    ui.add(button).clicked()
+        .fill(base_fill)
+        .stroke(Stroke::new(1.0, border_color))
+        .corner_radius(egui::CornerRadius::same(7))
+        .min_size(egui::vec2(ui.available_width(), 48.0));
+    let response = ui.add(button);
+    paint_left_accent(ui, response.rect, accent, if selected { 3.5 } else { 2.5 });
+    paint_card_dot(ui, response.rect, accent, pulsing);
+    response.clicked()
+}
+
+fn paint_card_dot(ui: &egui::Ui, rect: egui::Rect, color: Color32, pulsing: bool) {
+    let dot_center = egui::pos2(rect.left() + 12.0, rect.top() + 15.0);
+    if pulsing {
+        let time = ui.ctx().input(|i| i.time);
+        #[allow(clippy::cast_possible_truncation)]
+        let wave = ((time * 1.45).rem_euclid(1.0)) as f32;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let alpha = ((1.0 - wave) * 125.0).clamp(0.0, 255.0) as u8;
+        let ring = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha);
+        ui.painter()
+            .circle_stroke(dot_center, 3.5 + wave * 4.5, Stroke::new(1.3, ring));
+    }
+    ui.painter().circle_filled(dot_center, 3.5, color);
 }

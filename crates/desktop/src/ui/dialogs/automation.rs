@@ -5,7 +5,7 @@ use fixtester_desktop::model::{
     templates::builtin_automation_presets,
 };
 
-use super::{MUTED, Workspace, field};
+use super::{Workspace, field};
 
 impl Workspace {
     pub(super) fn automation_dialog(&mut self, ui: &mut egui::Ui, id: i64) -> bool {
@@ -67,15 +67,16 @@ impl Workspace {
         if changed {
             self.persist_automation(id);
         }
+        let p = self.palette();
         if any_fill {
-            ui.label(egui::RichText::new("Leave the fill price blank to use the limit price. Market orders need an override.").color(MUTED));
+            ui.label(egui::RichText::new("Leave the fill price blank to use the limit price. Market orders need an override.").color(p.muted));
         }
         ui.separator();
         ui.label(
             egui::RichText::new(
                 "Only single orders on this connection. Use manual actions when a rule cannot run.",
             )
-            .color(MUTED),
+            .color(p.muted),
         );
         !ui.button("Done").clicked()
     }
