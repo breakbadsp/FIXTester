@@ -122,7 +122,12 @@ impl CpuTexture {
 
     #[inline]
     fn sample(&self, u: f32, v: f32) -> Color32 {
-        if self.width == 0 || self.height == 0 || self.pixels.is_empty() {
+        if self.width == 0
+            || self.height == 0
+            || self.pixels.is_empty()
+            || !u.is_finite()
+            || !v.is_finite()
+        {
             return Color32::WHITE;
         }
         #[allow(clippy::cast_precision_loss)]
@@ -142,6 +147,9 @@ impl CpuTexture {
         let fy = v * hf - 0.5;
         let x0f = fx.floor();
         let y0f = fy.floor();
+        if !x0f.is_finite() || !y0f.is_finite() {
+            return Color32::WHITE;
+        }
         let tx = fx - x0f;
         let ty = fy - y0f;
         #[allow(clippy::cast_possible_truncation)]
@@ -154,10 +162,12 @@ impl CpuTexture {
             return self.texel(x0, y0);
         }
 
+        let x1 = x0.saturating_add(1);
+        let y1 = y0.saturating_add(1);
         let c00 = self.texel(x0, y0);
-        let c10 = self.texel(x0 + 1, y0);
-        let c01 = self.texel(x0, y0 + 1);
-        let c11 = self.texel(x0 + 1, y0 + 1);
+        let c10 = self.texel(x1, y0);
+        let c01 = self.texel(x0, y1);
+        let c11 = self.texel(x1, y1);
 
         if c00 == c10 && c00 == c01 && c00 == c11 {
             return c00;
@@ -384,7 +394,15 @@ fn detect_axis_aligned_quad(vertices: &[Vertex], idx: &[u32]) -> Option<AxisQuad
     }
     let mut pts = [Vertex::default(); 6];
     for (slot, &i) in pts.iter_mut().zip(idx.iter()) {
-        *slot = *vertices.get(i as usize)?;
+        let v = *vertices.get(i as usize)?;
+        if !v.pos.x.is_finite()
+            || !v.pos.y.is_finite()
+            || !v.uv.x.is_finite()
+            || !v.uv.y.is_finite()
+        {
+            return None;
+        }
+        *slot = v;
     }
 
     let color = pts[0].color;
@@ -397,10 +415,10 @@ fn detect_axis_aligned_quad(vertices: &[Vertex], idx: &[u32]) -> Option<AxisQuad
         quad_corner_uvs(&pts, min_x, min_y, max_x, max_y)?;
 
     // Check axis-aligned UVs: u depends only on x, v depends only on y.
-    if (top_left_uv.x - bot_left_uv.x).abs() > 1e-5
-        || (top_right_uv.x - bot_right_uv.x).abs() > 1e-5
-        || (top_left_uv.y - top_right_uv.y).abs() > 1e-5
-        || (bot_left_uv.y - bot_right_uv.y).abs() > 1e-5
+    if !((top_left_uv.x - bot_left_uv.x).abs() <= 1e-5
+        && (top_right_uv.x - bot_right_uv.x).abs() <= 1e-5
+        && (top_left_uv.y - top_right_uv.y).abs() <= 1e-5
+        && (bot_left_uv.y - bot_right_uv.y).abs() <= 1e-5)
     {
         return None;
     }
@@ -619,14 +637,22 @@ fn try_blit_aligned_glyph(
     #[allow(clippy::cast_precision_loss)]
     let atlas_h = tex.height as f32;
     if tex.options.wrap_mode != TextureWrapMode::ClampToEdge
-        || (du * atlas_w - 1.0).abs() >= 1e-3
-        || (dv * atlas_h - 1.0).abs() >= 1e-3
+        || tex.pixels.len() < tex.width.saturating_mul(tex.height)
+        || !u_start.is_finite()
+        || !v_start.is_finite()
+        || !du.is_finite()
+        || !dv.is_finite()
+        || !((du * atlas_w - 1.0).abs() < 1e-3 && (dv * atlas_h - 1.0).abs() < 1e-3)
     {
         return false;
     }
     let tex_col = u_start * atlas_w - 0.5;
     let tex_row = v_start * atlas_h - 0.5;
-    if (tex_col - tex_col.round()).abs() >= 1e-2 || (tex_row - tex_row.round()).abs() >= 1e-2 {
+    if !(tex_col.is_finite()
+        && tex_row.is_finite()
+        && (tex_col - tex_col.round()).abs() < 1e-2
+        && (tex_row - tex_row.round()).abs() < 1e-2)
+    {
         return false;
     }
     #[allow(clippy::cast_possible_truncation)]
@@ -638,7 +664,7 @@ fn try_blit_aligned_glyph(
     let (Ok(src_x), Ok(src_y)) = (usize::try_from(tx0), usize::try_from(ty0)) else {
         return false;
     };
-    if src_x + span_x > tex.width || src_y + span_y > tex.height {
+    if src_x.saturating_add(span_x) > tex.width || src_y.saturating_add(span_y) > tex.height {
         return false;
     }
     for dy in 0..span_y {
@@ -688,9 +714,18 @@ fn draw_triangle(
     let mut y1 = v1.pos.y * ppp;
     let mut x2 = v2.pos.x * ppp;
     let mut y2 = v2.pos.y * ppp;
+    if !(x0.is_finite()
+        && y0.is_finite()
+        && x1.is_finite()
+        && y1.is_finite()
+        && x2.is_finite()
+        && y2.is_finite())
+    {
+        return;
+    }
 
     let mut area = edge_fn(x0, y0, x1, y1, x2, y2);
-    if area.abs() < 1e-6 {
+    if !area.is_finite() || area.abs() < 1e-6 {
         return;
     }
     if area < 0.0 {
@@ -1072,5 +1107,58 @@ mod tests {
                 assert_eq!(img.size, [w, h]);
             }
         }
+    }
+
+    #[test]
+    fn non_finite_and_extreme_coordinates_never_panic() {
+        let raster = solid_white_atlas();
+        let mut mesh = Mesh::default();
+        let color = Color32::WHITE;
+        mesh.vertices = vec![
+            Vertex {
+                pos: pos2(f32::NAN, 1.0),
+                uv: pos2(f32::INFINITY, f32::NEG_INFINITY),
+                color,
+            },
+            Vertex {
+                pos: pos2(10.0, f32::INFINITY),
+                uv: pos2(1e30, 1e30),
+                color,
+            },
+            Vertex {
+                pos: pos2(2.0, 10.0),
+                uv: pos2(f32::NAN, 0.5),
+                color,
+            },
+            Vertex {
+                pos: pos2(1.0, 1.0),
+                uv: pos2(1e30, 1e30),
+                color,
+            },
+            Vertex {
+                pos: pos2(12.0, 1.0),
+                uv: pos2(1e30, 1e30),
+                color,
+            },
+            Vertex {
+                pos: pos2(6.0, 12.0),
+                uv: pos2(1e30, 1e30),
+                color,
+            },
+        ];
+        mesh.indices = vec![0, 1, 2, 3, 4, 5];
+
+        let mut buf = vec![0u32; 16 * 16];
+        raster.paint(
+            &mut buf,
+            16,
+            16,
+            1.0,
+            Color32::BLACK,
+            &[ClippedPrimitive {
+                clip_rect: Rect::from_min_max(Pos2::ZERO, pos2(16.0, 16.0)),
+                primitive: Primitive::Mesh(mesh),
+            }],
+        );
     }
 }

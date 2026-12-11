@@ -262,8 +262,9 @@ async function refresh() {
   try {
     const snap = await api('/api/snapshot?' + filterParams());
     S.snap = snap;
-    if (snap.selected_profile && !S.selectedProfile) {
+    if (snap.selected_profile && (!S.selectedProfile || !snap.profiles.some((p) => p.id === S.selectedProfile))) {
       S.selectedProfile = snap.selected_profile;
+      localStorage.setItem('ft_profile', S.selectedProfile);
     }
     render();
     if (S.selectedEntry && S.selectedProfile) {
@@ -365,13 +366,22 @@ function renderTemplates() {
       <div class="profile-row">
         <strong>${esc(t.name)}</strong>
         <div class="row">
-          <button class="sm primary" onclick="openOrderModal(S.snap.templates[${i}])">Use</button>
-          <button class="sm danger" onclick="delTemplate(${JSON.stringify(t.name)})">✕</button>
+          <button class="sm primary" data-tpl-use="${i}">Use</button>
+          <button class="sm danger" data-tpl-del="${i}">✕</button>
         </div>
       </div>
       <div class="muted mono" style="font-size:11px">${t.side === '2' ? 'SELL' : 'BUY'} ${esc(t.quantity)} ${esc(t.symbol)} @ ${esc(t.price || 'MKT')}</div>
     </div>
   `).join('');
+  el.querySelectorAll('[data-tpl-use]').forEach((btn) => {
+    btn.onclick = () => openOrderModal(list[Number(btn.dataset.tplUse)]);
+  });
+  el.querySelectorAll('[data-tpl-del]').forEach((btn) => {
+    btn.onclick = () => {
+      const tpl = list[Number(btn.dataset.tplDel)];
+      if (tpl) delTemplate(tpl.name);
+    };
+  });
 }
 
 function renderSessionBar(p) {
@@ -448,29 +458,51 @@ function renderBlotter(p) {
   if (!rows.length) { card.style.display = 'none'; return; }
   card.style.display = 'block';
   $('blotter-title').textContent = isAcc ? `Incoming Orders Queue (${rows.length})` : `Live Order Blotter (${rows.length})`;
+  const visible = rows.slice(0, 30);
   $('blotter-table').innerHTML = `
     <thead><tr><th>Symbol / ClOrdID</th><th>Side</th><th>Qty / Fill</th><th>Px</th><th>Status</th><th>Actions</th></tr></thead>
-    <tbody>${rows.slice(0, 30).map((o) => `
-      <tr class="clickable ${S.selectedEntry === o.latest_entry_id ? 'selected' : ''}" onclick="selectEntry(${o.latest_entry_id})">
+    <tbody>${visible.map((o, idx) => `
+      <tr class="clickable ${S.selectedEntry === o.latest_entry_id ? 'selected' : ''}" data-blotter-row="${idx}">
         <td class="mono"><strong>${esc(o.symbol)}</strong> <span class="muted">${esc(o.latest_cl_ord_id)}</span></td>
         <td><span class="pill ${o.side === '2' ? 'sell' : 'buy'}">${o.side === '2' ? 'SELL' : 'BUY'}</span></td>
         <td class="mono">${esc(o.cum_qty)}/${esc(o.quantity)} <span class="muted">(lv ${esc(o.leaves_qty)})</span></td>
         <td class="mono">${esc(o.price)}</td>
         <td><span class="pill ${esc(o.severity)}">${esc(o.status_badge)}</span></td>
-        <td class="row" onclick="event.stopPropagation()">
+        <td class="row">
           ${isAcc ? `
-            <button class="sm primary" ${p.active ? '' : 'disabled'} onclick="quickExec(${p.id},${o.latest_order_entry_id},'ack')">Ack</button>
-            <button class="sm rx" ${p.active ? '' : 'disabled'} onclick="openPartModal(${p.id},${o.latest_order_entry_id},${JSON.stringify(o.leaves_qty)},${JSON.stringify(o.price)})">Part…</button>
-            <button class="sm primary" ${p.active ? '' : 'disabled'} onclick="quickExec(${p.id},${o.latest_order_entry_id},'fill','',${JSON.stringify(o.price === 'MKT' ? '' : o.price)})">Fill</button>
-            <button class="sm danger" ${p.active ? '' : 'disabled'} onclick="quickExec(${p.id},${o.latest_order_entry_id},'reject')">Rej</button>
+            <button class="sm primary" ${p.active ? '' : 'disabled'} data-blotter-act="ack" data-idx="${idx}">Ack</button>
+            <button class="sm rx" ${p.active ? '' : 'disabled'} data-blotter-act="part" data-idx="${idx}">Part…</button>
+            <button class="sm primary" ${p.active ? '' : 'disabled'} data-blotter-act="fill" data-idx="${idx}">Fill</button>
+            <button class="sm danger" ${p.active ? '' : 'disabled'} data-blotter-act="reject" data-idx="${idx}">Rej</button>
           ` : `
-            <button class="sm rx" ${p.active ? '' : 'disabled'} onclick="openReplaceModal(${p.id},${o.latest_order_entry_id},${JSON.stringify(o.quantity)},${JSON.stringify(o.price)})">Replace</button>
-            <button class="sm danger" ${p.active ? '' : 'disabled'} onclick="orderAction(${p.id},${o.latest_order_entry_id},'cancel')">Cancel</button>
+            <button class="sm rx" ${p.active ? '' : 'disabled'} data-blotter-act="replace" data-idx="${idx}">Replace</button>
+            <button class="sm danger" ${p.active ? '' : 'disabled'} data-blotter-act="cancel" data-idx="${idx}">Cancel</button>
           `}
         </td>
       </tr>
     `).join('')}</tbody>
   `;
+  const tbl = $('blotter-table');
+  tbl.querySelectorAll('[data-blotter-row]').forEach((tr) => {
+    tr.onclick = () => {
+      const o = visible[Number(tr.dataset.blotterRow)];
+      if (o) selectEntry(o.latest_entry_id);
+    };
+  });
+  tbl.querySelectorAll('[data-blotter-act]').forEach((btn) => {
+    btn.onclick = (ev) => {
+      ev.stopPropagation();
+      const o = visible[Number(btn.dataset.idx)];
+      if (!o) return;
+      const act = btn.dataset.blotterAct;
+      const px = o.price === 'MKT' ? '' : o.price;
+      if (act === 'ack' || act === 'reject') quickExec(p.id, o.latest_order_entry_id, act);
+      else if (act === 'fill') quickExec(p.id, o.latest_order_entry_id, 'fill', '', px);
+      else if (act === 'part') openPartModal(p.id, o.latest_order_entry_id, o.leaves_qty, o.price);
+      else if (act === 'replace') openReplaceModal(p.id, o.latest_order_entry_id, o.quantity, o.price);
+      else if (act === 'cancel') orderAction(p.id, o.latest_order_entry_id, 'cancel');
+    };
+  });
 }
 
 function renderTimeline() {
@@ -551,9 +583,31 @@ function renderInspector() {
         </tbody></table>`;
     }
   } else if (S.inspTab === 'pipe') {
-    el.innerHTML = diag + `<div class="row" style="margin-bottom:6px"><button class="sm primary" onclick="navigator.clipboard.writeText(S.inspection.pipe_text);toast('Copied pipe FIX')">Copy Pipe FIX</button></div><div class="codebox">${esc(ins.pipe_text)}</div>`;
+    el.innerHTML = diag + `<div class="row" style="margin-bottom:6px"><button id="btn-copy-pipe" class="sm primary">Copy Pipe FIX</button></div><div class="codebox">${esc(ins.pipe_text)}</div>`;
+    const copyBtn = $('btn-copy-pipe');
+    if (copyBtn) copyBtn.onclick = () => copyText(ins.pipe_text);
   } else {
     el.innerHTML = diag + `<div class="codebox">${esc(ins.raw_escaped)}</div>`;
+  }
+}
+
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    }
+    toast('Copied pipe FIX');
+  } catch {
+    toast('Copy unavailable on this origin; select text manually.', true);
   }
 }
 
@@ -572,8 +626,24 @@ function toggleSession(id, running) {
   sessionPost(id, running ? 'stop' : 'start', running ? undefined : { auto_match_once: false });
 }
 
-function exportFix(id) {
-  window.location.href = `/api/sessions/${id}/export?` + filterParams();
+async function exportFix(id) {
+  try {
+    const res = await fetch(`/api/sessions/${id}/export?` + filterParams(), { credentials: 'same-origin' });
+    if (res.status === 401) { showAuthModal(); return; }
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+      throw new Error(err.error || `HTTP ${res.status}`);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `fixtester-profile-${id}.fix`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (e) { toast(e.message, true); }
 }
 
 async function quickExec(id, entryId, action, qty = '', px = '') {
@@ -822,11 +892,17 @@ function openAutomationModal() {
   `);
 }
 async function submitAuto(id) {
+  const cur = currentProfile();
+  const prev = (cur && cur.automation) || {
+    new_rule: { text: '' },
+    replace_rule: { quantity: '', price: '', text: '' },
+    cancel_rule: { quantity: '', price: '', text: '' },
+  };
   await sessionPost(id, 'automation', {
     enabled: $('a-en').checked,
-    new_rule: { response: $('a-new').value, quantity: $('a-new-q').value, price: $('a-new-p').value, text: '' },
-    replace_rule: { response: $('a-rep').value, quantity: '', price: '', text: '' },
-    cancel_rule: { response: $('a-cxl').value, quantity: '', price: '', text: '' },
+    new_rule: { response: $('a-new').value, quantity: $('a-new-q').value, price: $('a-new-p').value, text: prev.new_rule.text || '' },
+    replace_rule: { response: $('a-rep').value, quantity: prev.replace_rule.quantity || '', price: prev.replace_rule.price || '', text: prev.replace_rule.text || '' },
+    cancel_rule: { response: $('a-cxl').value, quantity: prev.cancel_rule.quantity || '', price: prev.cancel_rule.price || '', text: prev.cancel_rule.text || '' },
   });
   closeModal();
 }

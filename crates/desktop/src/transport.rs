@@ -145,6 +145,41 @@ impl Sessions {
             .is_some_and(|worker| !worker.thread.is_finished())
     }
 
+    /// Lightweight in-memory fingerprint of all worker states (no SQLite I/O).
+    pub fn status_fingerprint(&self) -> u64 {
+        let mut fp = 0u64;
+        for (&id, worker) in &self.workers {
+            let st = worker.status();
+            let phase_bits = match st.phase {
+                Phase::Stopped => 0u64,
+                Phase::Starting => 1,
+                Phase::Listening => 2,
+                Phase::Link(State::AwaitingLogon | State::LogonSent) => 3,
+                Phase::Link(State::Active) => 4,
+                Phase::Link(State::LogoutSent | State::Disconnecting) => 5,
+                Phase::Link(State::Disconnected) => 6,
+            };
+            fp = fp
+                .wrapping_mul(31)
+                .wrapping_add(id.cast_unsigned())
+                .wrapping_add(st.revision)
+                .wrapping_add(st.completed)
+                .wrapping_add(phase_bits)
+                .wrapping_add(st.notice.len() as u64)
+                .wrapping_add(u64::from(st.send_error.is_some()))
+                .wrapping_add(u64::from(worker.thread.is_finished()));
+        }
+        fp
+    }
+
+    /// Returns profile IDs whose worker thread has exited.
+    pub fn finished_ids(&self) -> Vec<i64> {
+        self.workers
+            .iter()
+            .filter_map(|(&id, worker)| worker.thread.is_finished().then_some(id))
+            .collect()
+    }
+
     pub fn start(&mut self, store: &Store, saved: SavedProfile) -> Result<()> {
         self.start_with_options(store, saved, &StartOptions::default())
     }

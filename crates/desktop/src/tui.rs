@@ -133,12 +133,14 @@ impl TuiApp {
             .collect()
     }
 
-    pub(crate) fn poll(&mut self) {
+    pub(crate) fn poll(&mut self) -> bool {
         let fp = self.engine.state_fingerprint();
         if fp != self.last_fp {
             self.last_fp = fp;
             let _ = self.reload();
+            return true;
         }
+        false
     }
 
     fn reload(&mut self) -> Result<()> {
@@ -230,10 +232,12 @@ impl TuiApp {
             KeyCode::Char('t') => self.open_raw_tags_modal(),
             KeyCode::Char('/') => self.open_search_modal(),
             KeyCode::Char('?') => self.open_help_modal(),
-            KeyCode::Char('a') => self.quick_blotter_action("ack"),
-            KeyCode::Char('f') => self.quick_blotter_action("fill"),
-            KeyCode::Char('x') => self.quick_blotter_action("reject"),
-            KeyCode::Char('c') => self.cancel_selected_order(),
+            KeyCode::Char('a') if self.focus == Focus::Blotter => self.quick_blotter_action("ack"),
+            KeyCode::Char('f') if self.focus == Focus::Blotter => self.quick_blotter_action("fill"),
+            KeyCode::Char('x') if self.focus == Focus::Blotter => {
+                self.quick_blotter_action("reject");
+            }
+            KeyCode::Char('c') if self.focus == Focus::Blotter => self.cancel_selected_order(),
             _ => {}
         }
     }
@@ -549,7 +553,11 @@ impl TuiApp {
                     val.pop();
                 }
             }
-            KeyCode::Char(ch) => {
+            KeyCode::Char(ch)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 if let Some((_, val)) = modal.fields.get_mut(modal.active) {
                     val.push(ch);
                 }
@@ -659,33 +667,76 @@ fn step_index(current: usize, len: usize, delta: isize) -> usize {
     }
 }
 
+struct TerminalGuard {
+    terminal: Terminal<CrosstermBackend<io::Stdout>>,
+    engine: Engine,
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
+        let _ = self.terminal.show_cursor();
+        self.engine.shutdown();
+    }
+}
+
 /// Runs the interactive Terminal UI until `q` or `Ctrl+C`.
 pub fn run(engine: &Engine) -> Result<()> {
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = disable_raw_mode();
+        let mut out = io::stdout();
+        let _ = execute!(out, LeaveAlternateScreen);
+        prev_hook(info);
+    }));
+
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    if let Err(err) = execute!(stdout, EnterAlternateScreen) {
+        let _ = disable_raw_mode();
+        return Err(err.into());
+    }
     let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-
-    let run_result = run_loop(&mut terminal, engine.clone());
-
-    let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
-    let _ = terminal.show_cursor();
-    engine.shutdown();
-    run_result
+    let terminal = match Terminal::new(backend) {
+        Ok(term) => term,
+        Err(err) => {
+            let _ = disable_raw_mode();
+            let mut out = io::stdout();
+            let _ = execute!(out, LeaveAlternateScreen);
+            return Err(err.into());
+        }
+    };
+    let mut guard = TerminalGuard {
+        terminal,
+        engine: engine.clone(),
+    };
+    run_loop(&mut guard.terminal, engine.clone())
 }
 
 fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, engine: Engine) -> Result<()> {
     let mut app = TuiApp::new(engine)?;
     let mut last_purge = Instant::now();
+    let mut dirty = true;
     while !app.quit {
-        app.poll();
-        terminal.draw(|frame| render::draw(frame, &app))?;
-        if event::poll(Duration::from_millis(80))?
-            && let Event::Key(key) = event::read()?
-        {
-            app.handle_key(key);
+        if app.poll() {
+            dirty = true;
+        }
+        if dirty {
+            terminal.draw(|frame| render::draw(frame, &app))?;
+            dirty = false;
+        }
+        if event::poll(Duration::from_millis(80))? {
+            match event::read()? {
+                Event::Key(key) => {
+                    app.handle_key(key);
+                    dirty = true;
+                }
+                Event::Resize(_, _) => {
+                    dirty = true;
+                }
+                _ => {}
+            }
         }
         if last_purge.elapsed() >= Duration::from_secs(30) {
             let _ = app.engine.purge_tick();
@@ -736,11 +787,15 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.modal.is_none());
 
-        // Open Help modal, verify rendering, then quit.
+        // Open Help modal in both normal and very short terminals (< 18 rows) without panicking.
         app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
         terminal.draw(|f| render::draw(f, &app)).unwrap();
         let help_text = buffer_to_string(terminal.backend().buffer());
         assert!(help_text.contains("Shortcuts"));
+
+        let mut short_term = Terminal::new(TestBackend::new(60, 10)).unwrap();
+        short_term.draw(|f| render::draw(f, &app)).unwrap();
+
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
         assert!(app.quit);

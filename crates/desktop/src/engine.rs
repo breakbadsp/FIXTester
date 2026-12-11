@@ -83,25 +83,16 @@ impl Engine {
     }
 
     /// Monotonic revision fingerprint combining local mutations and active session updates.
+    /// Operates purely in memory (zero SQLite I/O).
     pub fn state_fingerprint(&self) -> u64 {
-        let mut fp = self.revision.load(Ordering::Relaxed);
-        let guard = self.lock();
-        if let Ok(profiles) = guard.store.profiles() {
-            for saved in profiles {
-                if let Some(st) = guard.sessions.status(saved.id) {
-                    fp = fp
-                        .wrapping_mul(31)
-                        .wrapping_add(st.revision)
-                        .wrapping_add(st.completed)
-                        .wrapping_add(u64::from(phase_code(st.phase)));
-                }
-            }
-        }
-        fp
+        let rev = self.revision.load(Ordering::Relaxed);
+        let worker_fp = self.lock().sessions.status_fingerprint();
+        rev.wrapping_mul(31).wrapping_add(worker_fp)
     }
 
     pub fn profiles(&self) -> Result<Vec<ProfileSnapshot>> {
-        let guard = self.lock();
+        let mut guard = self.lock();
+        disarm_finished_sessions(&mut guard);
         build_profile_snapshots(&guard)
     }
 
@@ -120,18 +111,8 @@ impl Engine {
 
     pub fn start_session(&self, id: i64, auto_match_once: bool) -> Result<()> {
         let mut guard = self.lock();
-        let saved = find_profile(&guard.store, id)?;
-        let automation = guard.automation.get(&id).cloned().unwrap_or_default();
-        let auto_match = guard.auto_match.get(&id).copied().unwrap_or(false);
-        let options = StartOptions {
-            automation,
-            auto_match,
-            auto_match_once,
-        };
-        let EngineState {
-            store, sessions, ..
-        } = &mut *guard;
-        sessions.start_with_options(store, saved, &options)?;
+        disarm_finished_sessions(&mut guard);
+        start_locked(&mut guard, id, auto_match_once)?;
         drop(guard);
         self.bump();
         Ok(())
@@ -185,17 +166,24 @@ impl Engine {
         }
         if self.lock().sessions.is_running(id) {
             self.force_stop_session(id);
-            std::thread::sleep(Duration::from_millis(80));
+            let force_deadline = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < force_deadline && self.lock().sessions.is_running(id) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
         {
             let mut guard = self.lock();
+            disarm_finished_sessions(&mut guard);
+            guard.sessions.require_stopped(id)?;
             let EngineState {
                 store, sessions, ..
             } = &mut *guard;
             sessions.clear_history(store, id)?;
             sessions.reset_local(store, id)?;
+            start_locked(&mut guard, id, false)?;
         }
-        self.start_session(id, false)
+        self.bump();
+        Ok(())
     }
 
     pub fn set_sequences(&self, id: i64, outbound: u64, inbound: u64) -> Result<SequenceNumbers> {
@@ -371,7 +359,12 @@ impl Engine {
             let guard = self.lock();
             let saved = find_profile(&guard.store, id)?;
             let row = find_entry(&guard.store, id, req.entry_id)?;
-            build_quick_report(saved.profile.version, &row, action, req)?
+            let recent = guard.store.history(id, &Filter::default(), None)?;
+            let blotter = build_blotter(saved.profile.version, &recent);
+            let chain = blotter
+                .iter()
+                .find(|o| o.latest_order_entry_id == row.id || o.chain_entry_ids.contains(&row.id));
+            build_quick_report(saved.profile.version, &row, chain, action, req)?
         };
         self.lock().sessions.send(id, WireSend::Execution(report))?;
         self.bump();
@@ -416,7 +409,8 @@ impl Engine {
         selected_profile: Option<i64>,
         filter: &Filter,
     ) -> Result<EngineSnapshot> {
-        let guard = self.lock();
+        let mut guard = self.lock();
+        disarm_finished_sessions(&mut guard);
         let profiles = build_profile_snapshots(&guard)?;
         let selected_id = selected_profile
             .filter(|id| profiles.iter().any(|p| p.id == *id))
@@ -471,20 +465,23 @@ impl Engine {
         let guard = self.lock();
         let saved = find_profile(&guard.store, profile_id)?;
         let rows = guard.store.history(profile_id, &Filter::default(), None)?;
-        let row = rows
-            .iter()
-            .find(|e| e.id == entry_id)
-            .ok_or_else(|| invalid("Selected message was not found in recent history."))?;
+        let row = match rows.iter().find(|e| e.id == entry_id).cloned() {
+            Some(found) => found,
+            None => guard
+                .store
+                .entry_by_id(profile_id, entry_id)?
+                .ok_or_else(|| invalid("Selected message was not found."))?,
+        };
 
         let version = saved.profile.version;
-        let diagnosis = diagnose(version, row);
+        let diagnosis = diagnose(version, &row);
         let highlight_tag = diagnosis.as_ref().and_then(|d| d.ref_tag.map(|(t, _)| t));
         let fields = decode_tree(version, &row.raw, highlight_tag)
             .unwrap_or_default()
             .into_iter()
             .map(FieldNodeDto::from_node)
             .collect();
-        let diff = diff_against_chain(version, row, &rows).map(|d| {
+        let diff = diff_against_chain(version, &row, &rows).map(|d| {
             (
                 d.base_entry_id,
                 d.base_label,
@@ -497,7 +494,7 @@ impl Engine {
         };
 
         Ok(EntryInspection {
-            entry: TimelineEntryDto::from_entry(row),
+            entry: TimelineEntryDto::from_entry(&row),
             pipe_text: format_pipe(&row.raw),
             raw_escaped: escape(&row.raw),
             diagnosis: diagnosis.map(DiagnosisDto::from),
@@ -509,12 +506,7 @@ impl Engine {
     }
 
     pub fn export_history_bytes(&self, id: i64, filter: &Filter) -> Result<(usize, Vec<u8>)> {
-        let tmp = tempfile::NamedTempFile::new()?;
-        let path = tmp.path().with_extension("fix");
-        let count = self.lock().store.export(id, filter, &path)?;
-        let bytes = std::fs::read(&path)?;
-        let _ = std::fs::remove_file(&path);
-        Ok((count, bytes))
+        self.lock().store.export_bytes(id, filter)
     }
 
     pub fn purge_tick(&self) -> Result<bool> {
@@ -532,6 +524,36 @@ impl Engine {
     }
 }
 
+fn start_locked(guard: &mut EngineState, id: i64, auto_match_once: bool) -> Result<()> {
+    let saved = find_profile(&guard.store, id)?;
+    let automation = guard.automation.get(&id).cloned().unwrap_or_default();
+    let auto_match = guard.auto_match.get(&id).copied().unwrap_or(false);
+    let options = StartOptions {
+        automation,
+        auto_match,
+        auto_match_once,
+    };
+    let EngineState {
+        store, sessions, ..
+    } = guard;
+    sessions.start_with_options(store, saved, &options)
+}
+
+fn disarm_finished_sessions(guard: &mut EngineState) {
+    let finished = guard.sessions.finished_ids();
+    let EngineState {
+        store, automation, ..
+    } = guard;
+    for id in finished {
+        if let Some(settings) = automation.get_mut(&id)
+            && settings.enabled
+        {
+            settings.enabled = false;
+            let _ = store.save_profile_automation(id, settings);
+        }
+    }
+}
+
 fn find_profile(store: &Store, id: i64) -> Result<SavedProfile> {
     store
         .profiles()?
@@ -542,9 +564,7 @@ fn find_profile(store: &Store, id: i64) -> Result<SavedProfile> {
 
 fn find_entry(store: &Store, profile_id: i64, entry_id: i64) -> Result<Entry> {
     store
-        .history(profile_id, &Filter::default(), None)?
-        .into_iter()
-        .find(|e| e.id == entry_id)
+        .entry_by_id(profile_id, entry_id)?
         .ok_or_else(|| invalid("Message entry not found."))
 }
 
@@ -597,12 +617,17 @@ fn build_profile_snapshots(guard: &EngineState) -> Result<Vec<ProfileSnapshot>> 
 fn build_quick_report(
     version: Version,
     row: &Entry,
+    chain: Option<&crate::model::inspect::BlotterOrder>,
     action: Action,
     req: &QuickExecutionRequest,
 ) -> Result<Report> {
     let ctx = Context::read(version, row)?;
     let mut report = Report::draft(&ctx, None, action)?;
-    let order_qty = report_field(&mut report, 38).to_owned();
+    let order_qty_str = chain.map_or_else(
+        || report_field(&mut report, 38).to_owned(),
+        |c| c.quantity.clone(),
+    );
+    let prior_cum_str = chain.map_or_else(|| "0".to_owned(), |c| c.cum_qty.clone());
     let order_px = report_field(&mut report, 44).to_owned();
     let fill_px = req
         .price
@@ -612,33 +637,30 @@ fn build_quick_report(
         .unwrap_or(&order_px)
         .to_owned();
 
+    let total_scaled = parse_scaled_decimal(&order_qty_str)?;
+    let prior_cum = parse_scaled_decimal(&prior_cum_str).unwrap_or(0);
+    let remaining = total_scaled.saturating_sub(prior_cum);
+
     match action {
-        Action::FullFill => {
-            if fill_px.is_empty() {
-                return Err(invalid("Enter a fill price for a Market order."));
-            }
-            set_report_field(&mut report, 32, &order_qty);
-            set_report_field(&mut report, 31, &fill_px);
-            set_report_field(&mut report, 14, &order_qty);
+        Action::FullFill | Action::PartialFill => apply_quick_fill(
+            &mut report,
+            action,
+            total_scaled,
+            prior_cum,
+            remaining,
+            &fill_px,
+            req.quantity.as_deref(),
+        )?,
+        Action::Cancel => {
+            let cum_str = format_scaled_decimal(prior_cum);
+            let avg_px = if prior_cum == 0 || fill_px.is_empty() {
+                "0"
+            } else {
+                &fill_px
+            };
+            set_report_field(&mut report, 14, &cum_str);
             set_report_field(&mut report, 151, "0");
-            set_report_field(&mut report, 6, &fill_px);
-        }
-        Action::PartialFill => {
-            let fill_qty = req
-                .quantity
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| invalid("Enter a partial fill quantity."))?;
-            if fill_px.is_empty() {
-                return Err(invalid("Enter a fill price for a Market order."));
-            }
-            let leaves = subtract_decimal(&order_qty, fill_qty)?;
-            set_report_field(&mut report, 32, fill_qty);
-            set_report_field(&mut report, 31, &fill_px);
-            set_report_field(&mut report, 14, fill_qty);
-            set_report_field(&mut report, 151, &leaves);
-            set_report_field(&mut report, 6, &fill_px);
+            set_report_field(&mut report, 6, avg_px);
         }
         Action::Reject => {
             if let Some(text) = req.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -647,7 +669,100 @@ fn build_quick_report(
         }
         _ => {}
     }
+    report.validate()?;
     Ok(report)
+}
+
+fn apply_quick_fill(
+    report: &mut Report,
+    action: Action,
+    total_scaled: u128,
+    prior_cum: u128,
+    remaining: u128,
+    fill_px: &str,
+    partial_qty: Option<&str>,
+) -> Result<()> {
+    if fill_px.is_empty() {
+        return Err(invalid("Enter a fill price for a Market order."));
+    }
+    if action == Action::FullFill {
+        if remaining == 0 {
+            return Err(invalid("Order is already fully filled."));
+        }
+        let last_qty = format_scaled_decimal(remaining);
+        let total_qty = format_scaled_decimal(total_scaled);
+        set_report_field(report, 32, &last_qty);
+        set_report_field(report, 31, fill_px);
+        set_report_field(report, 14, &total_qty);
+        set_report_field(report, 151, "0");
+        set_report_field(report, 6, fill_px);
+        return Ok(());
+    }
+    let fill_qty_raw = partial_qty
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| invalid("Enter a partial fill quantity."))?;
+    let fill_scaled = parse_scaled_decimal(fill_qty_raw)?;
+    if fill_scaled == 0 || fill_scaled >= remaining {
+        return Err(invalid(
+            "Partial fill quantity must be greater than 0 and less than remaining quantity.",
+        ));
+    }
+    let new_cum = format_scaled_decimal(prior_cum + fill_scaled);
+    let new_leaves = format_scaled_decimal(remaining - fill_scaled);
+    set_report_field(report, 32, fill_qty_raw);
+    set_report_field(report, 31, fill_px);
+    set_report_field(report, 14, &new_cum);
+    set_report_field(report, 151, &new_leaves);
+    set_report_field(report, 6, fill_px);
+    Ok(())
+}
+
+const DEC_SCALE: u128 = 1_000_000;
+
+fn parse_scaled_decimal(text: &str) -> Result<u128> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(invalid("Enter a positive decimal quantity."));
+    }
+    let (whole_s, frac_s) = trimmed.split_once('.').unwrap_or((trimmed, ""));
+    if (whole_s.is_empty() && frac_s.is_empty())
+        || !whole_s.bytes().all(|b| b.is_ascii_digit())
+        || !frac_s.bytes().all(|b| b.is_ascii_digit())
+        || frac_s.len() > 6
+    {
+        return Err(invalid(
+            "Enter a non-negative decimal with up to 6 decimal places.",
+        ));
+    }
+    let whole: u128 = if whole_s.is_empty() {
+        0
+    } else {
+        whole_s
+            .parse()
+            .map_err(|_| invalid("Decimal value is too large."))?
+    };
+    let mut frac: u128 = 0;
+    for b in frac_s.bytes() {
+        frac = frac * 10 + u128::from(b - b'0');
+    }
+    for _ in frac_s.len()..6 {
+        frac *= 10;
+    }
+    whole
+        .checked_mul(DEC_SCALE)
+        .and_then(|v| v.checked_add(frac))
+        .ok_or_else(|| invalid("Decimal value overflows."))
+}
+
+fn format_scaled_decimal(value: u128) -> String {
+    let whole = value / DEC_SCALE;
+    let frac = value % DEC_SCALE;
+    if frac == 0 {
+        return whole.to_string();
+    }
+    let frac_str = format!("{frac:06}");
+    format!("{whole}.{}", frac_str.trim_end_matches('0'))
 }
 
 fn report_field(report: &mut Report, tag: u32) -> &str {
@@ -661,44 +776,6 @@ fn report_field(report: &mut Report, tag: u32) -> &str {
 fn set_report_field(report: &mut Report, tag: u32, value: &str) {
     if let Some(field) = report.fields_mut().iter_mut().find(|f| f.tag == tag) {
         value.clone_into(&mut field.value);
-    }
-}
-
-fn subtract_decimal(total: &str, part: &str) -> Result<String> {
-    let t: f64 = total
-        .trim()
-        .parse()
-        .map_err(|_| invalid("Order quantity is not numeric."))?;
-    let p: f64 = part
-        .trim()
-        .parse()
-        .map_err(|_| invalid("Partial fill quantity must be a positive number."))?;
-    if !p.is_finite() || p <= 0.0 || p >= t {
-        return Err(invalid(
-            "Partial fill quantity must be greater than 0 and less than order quantity.",
-        ));
-    }
-    let rem = t - p;
-    if (rem - rem.round()).abs() < 1e-9 {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        return Ok(format!("{}", rem.round() as u64));
-    }
-    let formatted = format!("{rem:.6}");
-    Ok(formatted
-        .trim_end_matches('0')
-        .trim_end_matches('.')
-        .to_owned())
-}
-
-fn phase_code(phase: Phase) -> u8 {
-    match phase {
-        Phase::Stopped => 0,
-        Phase::Starting => 1,
-        Phase::Listening => 2,
-        Phase::Link(fix_session::State::AwaitingLogon | fix_session::State::LogonSent) => 3,
-        Phase::Link(fix_session::State::Active) => 4,
-        Phase::Link(fix_session::State::LogoutSent | fix_session::State::Disconnecting) => 5,
-        Phase::Link(fix_session::State::Disconnected) => 6,
     }
 }
 
@@ -767,6 +844,16 @@ mod tests {
             .unwrap();
 
         engine.start_session(acc, false).unwrap();
+        let listen_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < listen_deadline
+            && !engine
+                .profiles()
+                .unwrap()
+                .iter()
+                .any(|p| p.id == acc && p.phase == "Listening")
+        {
+            std::thread::sleep(Duration::from_millis(15));
+        }
         engine.start_session(init, false).unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(5);

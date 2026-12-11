@@ -1,4 +1,7 @@
 //! REST JSON API handlers for the embedded FIXTester Web UI.
+//!
+//! Every blocking `Engine` / SQLite call is offloaded via `tokio::task::spawn_blocking`
+//! so async Tokio workers stay non-blocking for SSE streams, health checks, and TLS handshakes.
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -7,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{
-    AutomationSettingsDto, EngineSnapshot, EntryInspection, OrderRequest, ProfileInput,
+    AutomationSettingsDto, Engine, EngineSnapshot, EntryInspection, OrderRequest, ProfileInput,
     QuickExecutionRequest, TemplateInput,
 };
 use crate::model::OrderKind;
@@ -16,23 +19,50 @@ use crate::{Error, invalid};
 
 use super::WebState;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct ApiError {
-    pub error: String,
+    status: StatusCode,
+    message: String,
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (StatusCode::BAD_REQUEST, Json(self)).into_response()
+        (
+            self.status,
+            Json(serde_json::json!({ "error": self.message })),
+        )
+            .into_response()
     }
 }
 
 impl From<Error> for ApiError {
     fn from(err: Error) -> Self {
-        Self {
-            error: err.to_string(),
+        match err {
+            Error::Invalid(message) => Self {
+                status: StatusCode::BAD_REQUEST,
+                message,
+            },
+            Error::Io(_) | Error::Database(_) => Self {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: err.to_string(),
+            },
         }
     }
+}
+
+async fn run_blocking<T, F>(engine: &Engine, f: F) -> std::result::Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Engine) -> crate::Result<T> + Send + 'static,
+{
+    let engine = engine.clone();
+    tokio::task::spawn_blocking(move || f(&engine))
+        .await
+        .map_err(|err| ApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: format!("Worker task failed: {err}"),
+        })?
+        .map_err(ApiError::from)
 }
 
 #[derive(Debug, Serialize)]
@@ -87,11 +117,9 @@ pub async fn get_snapshot(
 ) -> std::result::Result<Json<EngineSnapshot>, ApiError> {
     let selected = query.profile;
     let filter = query.into_filter();
-    state
-        .engine
-        .snapshot(selected, &filter)
+    run_blocking(&state.engine, move |e| e.snapshot(selected, &filter))
+        .await
         .map(Json)
-        .map_err(ApiError::from)
 }
 
 #[derive(Debug, Serialize)]
@@ -103,7 +131,7 @@ pub async fn save_profile(
     State(state): State<WebState>,
     Json(input): Json<ProfileInput>,
 ) -> std::result::Result<Json<SaveProfileResponse>, ApiError> {
-    let id = state.engine.save_profile(&input).map_err(ApiError::from)?;
+    let id = run_blocking(&state.engine, move |e| e.save_profile(&input)).await?;
     Ok(Json(SaveProfileResponse { id }))
 }
 
@@ -119,35 +147,39 @@ pub async fn start_session(
     body: Option<Json<StartBody>>,
 ) -> std::result::Result<Json<OkResponse>, ApiError> {
     let auto_match_once = body.is_some_and(|b| b.0.auto_match_once);
-    state
-        .engine
-        .start_session(id, auto_match_once)
-        .map_err(ApiError::from)?;
+    run_blocking(&state.engine, move |e| e.start_session(id, auto_match_once)).await?;
     Ok(ok_msg("Session started."))
 }
 
-pub async fn stop_session(State(state): State<WebState>, Path(id): Path<i64>) -> Json<OkResponse> {
-    state.engine.stop_session(id);
-    ok_msg("Stop requested.")
+pub async fn stop_session(
+    State(state): State<WebState>,
+    Path(id): Path<i64>,
+) -> std::result::Result<Json<OkResponse>, ApiError> {
+    run_blocking(&state.engine, move |e| {
+        e.stop_session(id);
+        Ok(())
+    })
+    .await?;
+    Ok(ok_msg("Stop requested."))
 }
 
 pub async fn force_stop_session(
     State(state): State<WebState>,
     Path(id): Path<i64>,
-) -> Json<OkResponse> {
-    state.engine.force_stop_session(id);
-    ok_msg("Force disconnect requested.")
+) -> std::result::Result<Json<OkResponse>, ApiError> {
+    run_blocking(&state.engine, move |e| {
+        e.force_stop_session(id);
+        Ok(())
+    })
+    .await?;
+    Ok(ok_msg("Force disconnect requested."))
 }
 
 pub async fn clean_start_session(
     State(state): State<WebState>,
     Path(id): Path<i64>,
 ) -> std::result::Result<Json<OkResponse>, ApiError> {
-    let engine = state.engine.clone();
-    tokio::task::spawn_blocking(move || engine.clean_start_session(id))
-        .await
-        .map_err(|err| ApiError::from(invalid(format!("Task failed: {err}"))))?
-        .map_err(ApiError::from)?;
+    run_blocking(&state.engine, move |e| e.clean_start_session(id)).await?;
     Ok(ok_msg("Clean start complete."))
 }
 
@@ -162,10 +194,10 @@ pub async fn set_sequences(
     Path(id): Path<i64>,
     Json(body): Json<SequencesBody>,
 ) -> std::result::Result<Json<OkResponse>, ApiError> {
-    let seq = state
-        .engine
-        .set_sequences(id, body.outbound, body.inbound)
-        .map_err(ApiError::from)?;
+    let seq = run_blocking(&state.engine, move |e| {
+        e.set_sequences(id, body.outbound, body.inbound)
+    })
+    .await?;
     Ok(ok_msg(format!(
         "Sequences set to TX {} / RX {}.",
         seq.next_sender, seq.next_target
@@ -176,7 +208,7 @@ pub async fn reset_local(
     State(state): State<WebState>,
     Path(id): Path<i64>,
 ) -> std::result::Result<Json<OkResponse>, ApiError> {
-    let seq = state.engine.reset_local(id).map_err(ApiError::from)?;
+    let seq = run_blocking(&state.engine, move |e| e.reset_local(id)).await?;
     Ok(ok_msg(format!(
         "Reset locally to TX {} / RX {}.",
         seq.next_sender, seq.next_target
@@ -187,7 +219,7 @@ pub async fn arm_reset(
     State(state): State<WebState>,
     Path(id): Path<i64>,
 ) -> std::result::Result<Json<OkResponse>, ApiError> {
-    state.engine.arm_reset(id).map_err(ApiError::from)?;
+    run_blocking(&state.engine, move |e| e.arm_reset(id)).await?;
     Ok(ok_msg("Coordinated 141=Y reset armed."))
 }
 
@@ -195,10 +227,7 @@ pub async fn keep_reset(
     State(state): State<WebState>,
     Path(id): Path<i64>,
 ) -> std::result::Result<Json<OkResponse>, ApiError> {
-    state
-        .engine
-        .keep_reset_numbers(id)
-        .map_err(ApiError::from)?;
+    run_blocking(&state.engine, move |e| e.keep_reset_numbers(id)).await?;
     Ok(ok_msg("Kept reserved reset sequence numbers."))
 }
 
@@ -206,7 +235,7 @@ pub async fn clear_history(
     State(state): State<WebState>,
     Path(id): Path<i64>,
 ) -> std::result::Result<Json<OkResponse>, ApiError> {
-    let removed = state.engine.clear_history(id).map_err(ApiError::from)?;
+    let removed = run_blocking(&state.engine, move |e| e.clear_history(id)).await?;
     Ok(ok_msg(format!("Cleared {removed} history rows.")))
 }
 
@@ -220,10 +249,7 @@ pub async fn set_auto_match(
     Path(id): Path<i64>,
     Json(body): Json<AutoMatchBody>,
 ) -> std::result::Result<Json<OkResponse>, ApiError> {
-    state
-        .engine
-        .set_auto_match(id, body.enabled)
-        .map_err(ApiError::from)?;
+    run_blocking(&state.engine, move |e| e.set_auto_match(id, body.enabled)).await?;
     Ok(ok_msg(if body.enabled {
         "Auto-match enabled."
     } else {
@@ -237,10 +263,7 @@ pub async fn set_automation(
     Json(body): Json<AutomationSettingsDto>,
 ) -> std::result::Result<Json<OkResponse>, ApiError> {
     let settings = body.to_settings().map_err(ApiError::from)?;
-    state
-        .engine
-        .set_automation(id, settings)
-        .map_err(ApiError::from)?;
+    run_blocking(&state.engine, move |e| e.set_automation(id, settings)).await?;
     Ok(ok_msg("Automation settings updated."))
 }
 
@@ -248,7 +271,7 @@ pub async fn send_test_request(
     State(state): State<WebState>,
     Path(id): Path<i64>,
 ) -> std::result::Result<Json<OkResponse>, ApiError> {
-    state.engine.send_test_request(id).map_err(ApiError::from)?;
+    run_blocking(&state.engine, move |e| e.send_test_request(id)).await?;
     Ok(ok_msg("TestRequest (35=1) sent."))
 }
 
@@ -256,7 +279,7 @@ pub async fn send_heartbeat(
     State(state): State<WebState>,
     Path(id): Path<i64>,
 ) -> std::result::Result<Json<OkResponse>, ApiError> {
-    state.engine.send_heartbeat(id).map_err(ApiError::from)?;
+    run_blocking(&state.engine, move |e| e.send_heartbeat(id)).await?;
     Ok(ok_msg("Heartbeat (35=0) sent."))
 }
 
@@ -265,7 +288,7 @@ pub async fn send_order(
     Path(id): Path<i64>,
     Json(body): Json<OrderRequest>,
 ) -> std::result::Result<Json<OkResponse>, ApiError> {
-    state.engine.send_order(id, body).map_err(ApiError::from)?;
+    run_blocking(&state.engine, move |e| e.send_order(id, body)).await?;
     Ok(ok_msg("Order sent."))
 }
 
@@ -295,9 +318,8 @@ pub async fn send_order_action(
             )));
         }
     };
-    state
-        .engine
-        .send_order_action_from_entry(
+    run_blocking(&state.engine, move |e| {
+        e.send_order_action_from_entry(
             id,
             body.entry_id,
             kind,
@@ -305,7 +327,8 @@ pub async fn send_order_action(
             body.price,
             &body.additional,
         )
-        .map_err(ApiError::from)?;
+    })
+    .await?;
     Ok(ok_msg(format!("{kind:?} sent.")))
 }
 
@@ -320,10 +343,10 @@ pub async fn send_tags(
     Path(id): Path<i64>,
     Json(body): Json<TagsBody>,
 ) -> std::result::Result<Json<OkResponse>, ApiError> {
-    state
-        .engine
-        .send_tags(id, &body.kind, &body.tags)
-        .map_err(ApiError::from)?;
+    run_blocking(&state.engine, move |e| {
+        e.send_tags(id, &body.kind, &body.tags)
+    })
+    .await?;
     Ok(ok_msg("Raw FIX message sent."))
 }
 
@@ -332,10 +355,7 @@ pub async fn send_quick_execution(
     Path(id): Path<i64>,
     Json(body): Json<QuickExecutionRequest>,
 ) -> std::result::Result<Json<OkResponse>, ApiError> {
-    state
-        .engine
-        .send_quick_execution(id, &body)
-        .map_err(ApiError::from)?;
+    run_blocking(&state.engine, move |e| e.send_quick_execution(id, &body)).await?;
     Ok(ok_msg("Execution report sent."))
 }
 
@@ -343,11 +363,9 @@ pub async fn inspect_entry(
     State(state): State<WebState>,
     Path((id, entry_id)): Path<(i64, i64)>,
 ) -> std::result::Result<Json<EntryInspection>, ApiError> {
-    state
-        .engine
-        .inspect_entry(id, entry_id)
+    run_blocking(&state.engine, move |e| e.inspect_entry(id, entry_id))
+        .await
         .map(Json)
-        .map_err(ApiError::from)
 }
 
 pub async fn export_history(
@@ -356,10 +374,8 @@ pub async fn export_history(
     Query(query): Query<SnapshotQuery>,
 ) -> std::result::Result<Response, ApiError> {
     let filter = query.into_filter();
-    let (_, bytes) = state
-        .engine
-        .export_history_bytes(id, &filter)
-        .map_err(ApiError::from)?;
+    let (_, bytes) =
+        run_blocking(&state.engine, move |e| e.export_history_bytes(id, &filter)).await?;
     let mut resp = Response::new(axum::body::Body::from(bytes));
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -377,7 +393,7 @@ pub async fn save_template(
     State(state): State<WebState>,
     Json(body): Json<TemplateInput>,
 ) -> std::result::Result<Json<OkResponse>, ApiError> {
-    state.engine.save_template(body).map_err(ApiError::from)?;
+    run_blocking(&state.engine, move |e| e.save_template(body)).await?;
     Ok(ok_msg("Template saved."))
 }
 
@@ -385,9 +401,6 @@ pub async fn delete_template(
     State(state): State<WebState>,
     Path(name): Path<String>,
 ) -> std::result::Result<Json<OkResponse>, ApiError> {
-    state
-        .engine
-        .delete_template(&name)
-        .map_err(ApiError::from)?;
+    run_blocking(&state.engine, move |e| e.delete_template(&name)).await?;
     Ok(ok_msg("Template deleted."))
 }

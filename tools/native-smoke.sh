@@ -331,6 +331,10 @@ mkdir -p "$tmp/web-data"
             -d "{\"enabled\":true,\"new_rule\":{\"response\":\"full_fill\",\"quantity\":\"\",\"price\":\"\",\"text\":\"\"},\"replace_rule\":{\"response\":\"manual\",\"quantity\":\"\",\"price\":\"\",\"text\":\"\"},\"cancel_rule\":{\"response\":\"manual\",\"quantity\":\"\",\"price\":\"\",\"text\":\"\"}}" \
             http://127.0.0.1:18080/api/sessions/1/automation >/dev/null
         curl -fsS -X POST -H "$H" http://127.0.0.1:18080/api/sessions/1/start >/dev/null
+        for ((retry = 0; retry < 50; retry++)); do
+            curl -fsS -H "$H" "http://127.0.0.1:18080/api/snapshot?profile=1" | grep -q "\"phase\":\"Listening\"" && break
+            sleep 0.1
+        done
         curl -fsS -X POST -H "$H" http://127.0.0.1:18080/api/sessions/2/start >/dev/null
         for ((retry = 0; retry < 50; retry++)); do
             curl -fsS -H "$H" "http://127.0.0.1:18080/api/snapshot?profile=2" | grep -q "\"active\":true" && break

@@ -1,4 +1,4 @@
-//! Embedded local & remote Web UI server (Axum + SSE + token auth + optional rustls TLS).
+//! Embedded local & remote Web UI server (Axum + SSE + token auth + CSRF/DNS-rebinding defense + optional rustls TLS).
 //!
 //! Zero external runtime dependencies: static HTML/CSS/JS is compiled directly into
 //! the binary via `include_str!`, and optional HTTPS uses pure-Rust `rustls` (`ring`).
@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Query, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -29,6 +29,7 @@ use crate::{Result, invalid};
 
 const APP_HTML: &str = include_str!("web/app.html");
 const COOKIE_NAME: &str = "fixtester_token";
+const CSP_HEADER: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'";
 
 #[derive(Debug, Clone)]
 pub struct WebConfig {
@@ -49,7 +50,11 @@ impl WebConfig {
         let mut generated = false;
         if self.no_auth {
             self.auth_token = None;
-        } else if self.auth_token.is_none() && !self.listen.ip().is_loopback() {
+        } else if let Some(ref mut tok) = self.auth_token {
+            let trimmed = tok.trim().to_owned();
+            validate_token(&trimmed)?;
+            *tok = trimmed;
+        } else if !self.listen.ip().is_loopback() {
             self.auth_token = Some(generate_token()?);
             generated = true;
         }
@@ -65,22 +70,42 @@ impl WebConfig {
     }
 }
 
+fn validate_token(token: &str) -> Result<()> {
+    if token.is_empty()
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b';' | b',' | b'"' | b'\\'))
+    {
+        return Err(invalid(
+            "Access token must contain visible ASCII characters without whitespace, ';', ',', '\"', or '\\'.",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct WebState {
     pub(crate) engine: Engine,
     auth_token: Option<Arc<String>>,
     events: broadcast::Sender<u64>,
     tls: bool,
+    loopback_only: bool,
 }
 
 impl WebState {
-    pub(crate) fn new(engine: Engine, auth_token: Option<String>, tls: bool) -> Self {
+    pub(crate) fn new(
+        engine: Engine,
+        auth_token: Option<String>,
+        tls: bool,
+        loopback_only: bool,
+    ) -> Self {
         let (events, _) = broadcast::channel(64);
         Self {
             engine,
             auth_token: auth_token.map(Arc::new),
             events,
             tls,
+            loopback_only,
         }
     }
 }
@@ -105,6 +130,7 @@ pub fn run(engine: Engine, config: WebConfig) -> Result<()> {
             engine.clone(),
             config.auth_token.clone(),
             tls_acceptor.is_some(),
+            bound.ip().is_loopback(),
         );
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         spawn_background_tasks(engine.clone(), state.events.clone(), shutdown_rx.clone());
@@ -147,15 +173,12 @@ fn print_startup_banner(config: &WebConfig, bound: SocketAddr, generated: bool) 
     println!("FIXTester Web UI listening on {scheme}://{bound}");
     if let Some(token) = &config.auth_token {
         if generated {
-            println!("External bind detected — generated one-time access token:");
+            println!("External bind detected — generated access token:");
         } else {
             println!("Access token authentication enabled:");
         }
         println!("  Token: {token}");
-        println!(
-            "  URL:   {scheme}://{display_host}:{}/?token={token}",
-            bound.port()
-        );
+        println!("  URL:   {scheme}://{display_host}:{}/", bound.port());
     } else {
         println!("  URL:   {scheme}://{display_host}:{}/", bound.port());
     }
@@ -207,7 +230,8 @@ fn spawn_background_tasks(
                     }
                     purge_ticks = purge_ticks.wrapping_add(1);
                     if purge_ticks.is_multiple_of(250) {
-                        let _ = engine.purge_tick();
+                        let eng = engine.clone();
+                        let _ = tokio::task::spawn_blocking(move || eng.purge_tick()).await;
                     }
                 }
             }
@@ -271,7 +295,100 @@ pub(crate) fn build_router(state: WebState) -> Router {
         .route("/api/auth/login", post(auth_login))
         .route("/api/auth/logout", post(auth_logout))
         .merge(protected)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_and_csrf_middleware,
+        ))
         .with_state(state)
+}
+
+async fn security_and_csrf_middleware(
+    State(state): State<WebState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if state.loopback_only
+        && let Some(host) = request
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+        && !is_loopback_host(host)
+    {
+        return forbidden("Host header is not permitted for loopback binding.");
+    }
+
+    if is_mutating_method(request.method()) && is_cross_site_request(request.headers()) {
+        return forbidden("Cross-site state-changing request rejected.");
+    }
+
+    let mut resp = next.run(request).await;
+    apply_security_headers(resp.headers_mut());
+    resp
+}
+
+fn forbidden(msg: &str) -> Response {
+    let mut resp = (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({ "error": msg })),
+    )
+        .into_response();
+    apply_security_headers(resp.headers_mut());
+    resp
+}
+
+fn apply_security_headers(headers: &mut HeaderMap) {
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CSP_HEADER),
+    );
+}
+
+fn is_mutating_method(method: &Method) -> bool {
+    matches!(
+        *method,
+        Method::POST | Method::PUT | Method::DELETE | Method::PATCH
+    )
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim();
+    let bare = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host.split(':').next().unwrap_or("")
+    };
+    bare.eq_ignore_ascii_case("localhost") || bare == "127.0.0.1" || bare == "::1"
+}
+
+fn is_cross_site_request(headers: &HeaderMap) -> bool {
+    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
+        && site.trim().eq_ignore_ascii_case("cross-site")
+    {
+        return true;
+    }
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let origin_host = origin
+            .trim()
+            .strip_prefix("http://")
+            .or_else(|| origin.trim().strip_prefix("https://"))
+            .map(|rest| rest.split('/').next().unwrap_or(""));
+        let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+        match (origin_host, host) {
+            (Some(oh), Some(h)) if oh.eq_ignore_ascii_case(h.trim()) => {}
+            _ => return true,
+        }
+    }
+    false
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -319,6 +436,7 @@ async fn auth_login(State(state): State<WebState>, Json(body): Json<LoginBody>) 
         return Json(serde_json::json!({ "ok": true })).into_response();
     };
     if !constant_time_eq(expected.as_bytes(), body.token.trim().as_bytes()) {
+        tokio::time::sleep(Duration::from_millis(250)).await;
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "Invalid access token." })),
@@ -443,7 +561,7 @@ mod tests {
     use tower::ServiceExt;
 
     #[test]
-    fn external_bind_auto_generates_auth_token_unless_no_auth() {
+    fn external_bind_auto_generates_auth_token_and_validates_cookie_chars() {
         let cfg = WebConfig {
             listen: "0.0.0.0:8080".parse().unwrap(),
             auth_token: None,
@@ -455,26 +573,77 @@ mod tests {
         assert!(generated);
         assert_eq!(resolved.auth_token.as_ref().unwrap().len(), 32);
 
-        let local = WebConfig {
+        let bad = WebConfig {
             listen: "127.0.0.1:8080".parse().unwrap(),
-            auth_token: None,
+            auth_token: Some("bad;token".into()),
             no_auth: false,
             tls_cert: None,
             tls_key: None,
         };
-        let (resolved_local, gen_local) = local.resolve().unwrap();
-        assert!(!gen_local);
-        assert!(resolved_local.auth_token.is_none());
+        assert!(bad.resolve().is_err());
+    }
+
+    #[tokio::test]
+    async fn web_api_blocks_csrf_and_dns_rebinding_and_sets_security_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("csrf.sqlite3")).unwrap();
+        let state = WebState::new(engine.clone(), None, false, true);
+        let app = build_router(state);
+
+        // DNS rebinding Host must be rejected on loopback bind.
+        let rebind = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/snapshot")
+                    .header(header::HOST, "evil.example:8080")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rebind.status(), StatusCode::FORBIDDEN);
+
+        // Cross-origin POST must be rejected even with no auth token.
+        let csrf = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/sessions/1/stop")
+                    .header(header::HOST, "127.0.0.1:8080")
+                    .header(header::ORIGIN, "https://attacker.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(csrf.status(), StatusCode::FORBIDDEN);
+
+        // Same-origin response carries hardening headers.
+        let ok = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/")
+                    .header(header::HOST, "127.0.0.1:8080")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(ok.headers().get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
+        assert!(ok.headers().get(header::CONTENT_SECURITY_POLICY).is_some());
+        engine.shutdown();
     }
 
     #[tokio::test]
     async fn web_api_enforces_auth_and_drives_live_sessions() {
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::open(&dir.path().join("web.sqlite3")).unwrap();
-        let state = WebState::new(engine.clone(), Some("secret-qa-token".into()), false);
+        let state = WebState::new(engine.clone(), Some("secret-qa-token".into()), false, false);
         let app = build_router(state);
 
-        // Unauthenticated request to protected endpoint must fail with 401.
         let unauth = app
             .clone()
             .oneshot(
@@ -487,7 +656,6 @@ mod tests {
             .unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
-        // Login with valid token sets HttpOnly cookie.
         let login = app
             .clone()
             .oneshot(
@@ -510,7 +678,6 @@ mod tests {
             .to_owned();
         assert!(cookie.contains("fixtester_token=secret-qa-token"));
 
-        // Create a profile with Bearer auth and fetch snapshot with cookie auth.
         let create = app
             .clone()
             .oneshot(
@@ -529,7 +696,6 @@ mod tests {
         assert_eq!(create.status(), StatusCode::OK);
 
         let snap = app
-            .clone()
             .oneshot(
                 HttpRequest::builder()
                     .uri("/api/snapshot")
@@ -540,13 +706,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(snap.status(), StatusCode::OK);
-
-        // Root page serves embedded offline HTML.
-        let html = app
-            .oneshot(HttpRequest::builder().uri("/").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(html.status(), StatusCode::OK);
         engine.shutdown();
     }
 }

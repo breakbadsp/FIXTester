@@ -111,7 +111,6 @@ impl<F: FnMut(&mut egui::Ui)> SoftwareRunner<F> {
         };
 
         let size = host.window.inner_size();
-        let pixels_per_point = egui_winit::pixels_per_point(&self.egui_ctx, &host.window);
         egui_winit::update_viewport_info(
             &mut host.viewport_info,
             &self.egui_ctx,
@@ -148,7 +147,6 @@ impl<F: FnMut(&mut egui::Ui)> SoftwareRunner<F> {
             &self.egui_ctx,
             &self.raster,
             size,
-            pixels_per_point,
             full_output.shapes,
             full_output.pixels_per_point,
             screenshots,
@@ -251,9 +249,8 @@ fn present_frame(
     egui_ctx: &egui::Context,
     raster: &CpuRasterizer,
     size: winit::dpi::PhysicalSize<u32>,
-    pixels_per_point: f32,
     shapes: Vec<egui::epaint::ClippedShape>,
-    tessellate_ppp: f32,
+    pixels_per_point: f32,
     screenshots: Vec<egui::ScreenshotCallback>,
     repaint_delay: &mut Duration,
 ) -> Result<()> {
@@ -272,7 +269,7 @@ fn present_frame(
         host.surface_size = (size.width, size.height);
     }
 
-    let clipped_primitives = egui_ctx.tessellate(shapes, tessellate_ppp);
+    let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
     let clear_color = egui_ctx.global_style().visuals.panel_fill;
 
     let mut buffer = host

@@ -4,7 +4,9 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Row, Table, Wrap};
+use ratatui::widgets::{
+    Block, Borders, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap,
+};
 
 use crate::engine::FieldNodeDto;
 
@@ -155,13 +157,19 @@ fn draw_profiles(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
             ListItem::new(line)
         })
         .collect();
-    let list = List::new(items).block(
-        Block::default()
-            .title(" Profiles (p:Add s:Start) ")
-            .borders(Borders::ALL)
-            .border_style(border_style(app.focus == Focus::Profiles)),
-    );
-    frame.render_widget(list, area);
+    let selected_idx = app
+        .selected_profile
+        .and_then(|id| app.snap.profiles.iter().position(|p| p.id == id));
+    let mut state = ListState::default().with_selected(selected_idx);
+    let list = List::new(items)
+        .highlight_style(Style::default().bg(Color::Rgb(14, 42, 33)))
+        .block(
+            Block::default()
+                .title(" Profiles (p:Add s:Start) ")
+                .borders(Borders::ALL)
+                .border_style(border_style(app.focus == Focus::Profiles)),
+        );
+    frame.render_stateful_widget(list, area, &mut state);
 }
 
 fn draw_center(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
@@ -203,6 +211,8 @@ fn draw_blotter(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
         })
         .collect();
 
+    let mut state =
+        TableState::default().with_selected((!orders.is_empty()).then_some(app.blotter_idx));
     let table = Table::new(
         table_rows,
         [
@@ -223,7 +233,7 @@ fn draw_blotter(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
             .borders(Borders::ALL)
             .border_style(border_style(app.focus == Focus::Blotter)),
     );
-    frame.render_widget(table, area);
+    frame.render_stateful_widget(table, area, &mut state);
 }
 
 fn draw_timeline(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
@@ -269,6 +279,8 @@ fn draw_timeline(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
         })
         .collect();
 
+    let mut state = TableState::default()
+        .with_selected((!app.snap.entries.is_empty()).then_some(app.timeline_idx));
     let table = Table::new(
         rows,
         [
@@ -289,7 +301,7 @@ fn draw_timeline(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
             .borders(Borders::ALL)
             .border_style(border_style(app.focus == Focus::Timeline)),
     );
-    frame.render_widget(table, area);
+    frame.render_stateful_widget(table, area, &mut state);
 }
 
 fn draw_inspector(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
@@ -391,7 +403,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
 fn draw_modal(frame: &mut Frame<'_>, modal: &FormModal, area: Rect) {
     let width = area.width.saturating_sub(8).min(70);
     let height = if modal.kind == ModalKind::Help {
-        18
+        18u16.min(area.height)
     } else {
         u16::try_from(modal.fields.len() + 5)
             .unwrap_or(14)
@@ -402,7 +414,11 @@ fn draw_modal(frame: &mut Frame<'_>, modal: &FormModal, area: Rect) {
         y: area.y + (area.height.saturating_sub(height)) / 2,
         width,
         height,
-    };
+    }
+    .intersection(area);
+    if rect.width == 0 || rect.height == 0 {
+        return;
+    }
     frame.render_widget(Clear, rect);
     let mut lines = Vec::new();
     if modal.kind == ModalKind::Help {

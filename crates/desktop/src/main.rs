@@ -29,7 +29,7 @@ Modes:
   --smoke-resize        Verify desktop resize/maximize lifecycle and exit
 
 Web options (with --web):
-  --listen HOST:PORT    Bind address (default: 127.0.0.1:8080; use 0.0.0.0:8080 for LAN)
+  --listen IP:PORT      Bind address (default: 127.0.0.1:8080; use 0.0.0.0:8080 for LAN)
   --token SECRET        Access token (or FIXTESTER_WEB_TOKEN env; auto-generated on non-loopback)
   --no-auth             Disable token auth on non-loopback binds
   --tls-cert PATH       PEM certificate chain for pure-Rust HTTPS (rustls)
@@ -82,19 +82,38 @@ fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<CliArgs> 
             .map_err(|_| invalid("Invalid default listen address."))?,
         token: std::env::var("FIXTESTER_WEB_TOKEN")
             .ok()
-            .filter(|v| !v.trim().is_empty()),
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty()),
         no_auth: false,
         tls_cert: None,
         tls_key: None,
         show_help: false,
     };
 
+    let mut requested_mode: Option<AppMode> = None;
     while let Some(arg) = iter.next() {
-        apply_flag(&arg, &mut iter, &mut cli, &mut directory)?;
+        apply_flag(
+            &arg,
+            &mut iter,
+            &mut cli,
+            &mut directory,
+            &mut requested_mode,
+        )?;
     }
 
-    if cli.smoke != SmokeMode::None && directory.is_none() {
-        return Err(invalid("--smoke requires a separate --data-dir."));
+    if cli.smoke != SmokeMode::None {
+        if cli.mode != AppMode::Gui {
+            return Err(invalid("--smoke cannot be combined with --web or --tui."));
+        }
+        if directory.is_none() {
+            return Err(invalid("--smoke requires a separate --data-dir."));
+        }
+    }
+    if cli.mode != AppMode::Web && (cli.no_auth || cli.tls_cert.is_some() || cli.tls_key.is_some())
+    {
+        return Err(invalid(
+            "--no-auth, --tls-cert, and --tls-key require --web.",
+        ));
     }
     if !cli.show_help {
         cli.directory = directory
@@ -109,15 +128,16 @@ fn apply_flag(
     iter: &mut impl Iterator<Item = OsString>,
     cli: &mut CliArgs,
     directory: &mut Option<PathBuf>,
+    requested_mode: &mut Option<AppMode>,
 ) -> Result<()> {
     if arg == "--help" || arg == "-h" {
         cli.show_help = true;
     } else if arg == "--data-dir" {
         *directory = Some(PathBuf::from(next_arg(iter, "--data-dir")?));
     } else if arg == "--web" {
-        cli.mode = AppMode::Web;
+        set_mode(cli, requested_mode, AppMode::Web)?;
     } else if arg == "--tui" {
-        cli.mode = AppMode::Tui;
+        set_mode(cli, requested_mode, AppMode::Tui)?;
     } else if arg == "--listen" {
         let raw = next_arg(iter, "--listen")?;
         let text = raw
@@ -126,7 +146,7 @@ fn apply_flag(
         cli.listen = text
             .parse()
             .map_err(|_| invalid("Invalid --listen address (use IP:PORT, e.g. 0.0.0.0:8080)."))?;
-        cli.mode = AppMode::Web;
+        set_mode(cli, requested_mode, AppMode::Web)?;
     } else if arg == "--token" {
         let raw = next_arg(iter, "--token")?;
         let text = raw
@@ -151,6 +171,17 @@ fn apply_flag(
     } else {
         return Err(invalid(USAGE));
     }
+    Ok(())
+}
+
+fn set_mode(cli: &mut CliArgs, requested: &mut Option<AppMode>, mode: AppMode) -> Result<()> {
+    if let Some(prev) = *requested
+        && prev != mode
+    {
+        return Err(invalid("Cannot combine --web and --tui modes."));
+    }
+    *requested = Some(mode);
+    cli.mode = mode;
     Ok(())
 }
 
