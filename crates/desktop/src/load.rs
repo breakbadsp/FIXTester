@@ -394,8 +394,8 @@ fn execute_coordinated_run(
     let mut broker_handles = Vec::with_capacity(acc_pairs.len());
     let mut broker_ready = Vec::with_capacity(acc_pairs.len());
     for (saved, seq) in acc_pairs {
-        let ready = Arc::new(AtomicBool::new(false));
-        broker_ready.push(Arc::clone(&ready));
+        let (ready, receiver) = std::sync::mpsc::channel();
+        broker_ready.push(receiver);
         let b_cfg = config.broker.clone();
         let batch = config.batching.clone();
         let live_c = Arc::clone(live);
@@ -416,10 +416,14 @@ fn execute_coordinated_run(
     }
 
     let ready_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < ready_deadline && !broker_ready.iter().all(|r| r.load(Ordering::Acquire))
-    {
-        thread::sleep(Duration::from_millis(5));
-    }
+    let listeners: Vec<_> = broker_ready
+        .into_iter()
+        .filter_map(|receiver| {
+            receiver
+                .recv_timeout(ready_deadline.saturating_duration_since(Instant::now()))
+                .ok()
+        })
+        .collect();
 
     // 2. Spawn all Initiator load workers.
     let mut init_handles = Vec::with_capacity(init_pairs.len());
@@ -443,6 +447,9 @@ fn execute_coordinated_run(
 
     // Signal brokers to drain and exit once initiators finish.
     broker_stop.store(true, Ordering::Relaxed);
+    for listener in listeners {
+        let _ = listener.wake();
+    }
     let mut broker_outcomes = Vec::with_capacity(broker_handles.len());
     for h in broker_handles {
         if let Ok(outcome) = h.join() {
@@ -671,6 +678,34 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
+    fn quick_smoke_completes_without_rejects_and_keeps_seconds_separate() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("smoke.sqlite3")).unwrap();
+        let pair = store.create_loopback_pair().unwrap();
+        let mut config = builtin_load_presets().remove(0).config;
+        config.initiator_profile_ids = vec![pair.initiator_id];
+        config.acceptor_profile_ids = vec![pair.acceptor_id];
+        let mut coord = LoadCoordinator::default();
+        coord.start(&store, config).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while coord.is_running() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let report = coord.status().latest_report.unwrap();
+        assert_eq!(report.funnel.acked, 1000);
+        assert_eq!(report.funnel.rejected, 0);
+        assert_eq!(report.funnel.unacked_or_orphan, 0);
+        assert_eq!(report.time_series[0].second, 0);
+        assert_eq!(report.time_series[1].second, 1);
+        assert_eq!(
+            report.time_series.iter().map(|p| p.tx_orders).sum::<u64>(),
+            1000
+        );
+        assert!(report.peak_orders_per_sec < 1000);
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn high_speed_loopback_load_benchmark_produces_hdr_histograms_and_reports() {
         let dir = tempfile::tempdir().unwrap();
@@ -719,6 +754,7 @@ mod tests {
             drain_timeout_secs: 5.0,
             batching: BatchingConfig {
                 batch_size: 32,
+                busy_poll: false,
                 flush_interval_us: 200,
                 tcp_nodelay: true,
                 socket_buf_kb: 256,

@@ -313,11 +313,11 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
           <div class="lt-grid">
             <div class="lt-field">
               <label>Batch Size (frames)</label>
-              <input id="lt-batch-size" type="number" min="1" max="4096" value="16">
+              <input id="lt-batch-size" type="number" min="1" max="2048" value="16">
             </div>
             <div class="lt-field">
               <label>Flush Interval (µs)</label>
-              <input id="lt-flush-us" type="number" min="0" value="200">
+              <input id="lt-flush-us" type="number" min="0" value="0">
             </div>
             <div class="lt-field">
               <label>Socket Buffer (KB)</label>
@@ -331,6 +331,7 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
               </select>
             </div>
           </div>
+          <label class="lt-chk"><input type="checkbox" id="lt-busy-poll" checked> Busy poll (up to one CPU core per active session)</label>
           <label class="lt-chk" style="margin-top:4px"><input type="checkbox" id="lt-nodelay" checked> TCP_NODELAY (disable Nagle)</label>
         </div>
 
@@ -365,7 +366,7 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
               <select id="lt-tif"><option value="0">Day (0)</option><option value="3">IOC (3)</option><option value="1">GTC (1)</option><option value="4">FOK (4)</option></select>
             </div>
             <div class="lt-field"><label>Account / Customer (1)</label><input id="lt-account" value="LOADQA"></div>
-            <div class="lt-field"><label>Replace % (0-100)</label><input id="lt-rep-pct" type="number" min="0" max="100" value="15"></div>
+            <div class="lt-field"><label>Replace % (0-100)</label><input id="lt-rep-pct" type="number" min="0" max="100" value="0"></div>
             <div class="lt-field">
               <label>Replace Trigger</label>
               <select id="lt-rep-trig"><option value="on_ack">Immediately On Ack</option><option value="after_delay_ms">After Delay (ms)</option></select>
@@ -373,7 +374,7 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
             <div class="lt-field"><label>Replace Qty Delta</label><input id="lt-rep-qty" type="number" value="50"></div>
             <div class="lt-field"><label>Replace Px Delta (bps)</label><input id="lt-rep-px" type="number" value="10"></div>
             <div class="lt-field"><label>Replace Delay (ms)</label><input id="lt-rep-ms" type="number" min="0" value="10"></div>
-            <div class="lt-field"><label>Cancel % (0-100)</label><input id="lt-cxl-pct" type="number" min="0" max="100" value="10"></div>
+            <div class="lt-field"><label>Cancel % (0-100)</label><input id="lt-cxl-pct" type="number" min="0" max="100" value="0"></div>
             <div class="lt-field">
               <label>Cancel Trigger</label>
               <select id="lt-cxl-trig"><option value="on_ack">Immediately On Ack</option><option value="after_first_partial">After 1st Partial Fill</option><option value="after_delay_ms">After Delay (ms)</option></select>
@@ -1491,6 +1492,7 @@ function readLoadConfig() {
     batching: {
       batch_size: Math.max(1, Number($('lt-batch-size').value) || 1),
       flush_interval_us: Math.max(0, Number($('lt-flush-us').value) || 0),
+      busy_poll: $('lt-busy-poll').checked,
       tcp_nodelay: $('lt-nodelay').checked,
       socket_buf_kb: Math.max(0, Number($('lt-sock-kb').value) || 0),
       capture_mode,
@@ -1556,7 +1558,8 @@ function applyLoadConfig(c) {
   $('lt-drain').value = c.drain_timeout_secs ?? 5;
   if (c.batching) {
     $('lt-batch-size').value = c.batching.batch_size ?? 16;
-    $('lt-flush-us').value = c.batching.flush_interval_us ?? 250;
+    $('lt-flush-us').value = c.batching.flush_interval_us ?? 0;
+    $('lt-busy-poll').checked = !!c.batching.busy_poll;
     $('lt-nodelay').checked = c.batching.tcp_nodelay !== false;
     $('lt-sock-kb').value = c.batching.socket_buf_kb ?? 256;
     $('lt-capture').value = c.batching.capture_mode === 'turbo' ? 'turbo' : 'sampled';

@@ -8,6 +8,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+use fix_codec::Body;
 use fix_dict::Version;
 use fix_session::SequenceNumbers;
 
@@ -19,10 +20,7 @@ use super::config::{InjectionMode, LifecycleTrigger, LoadConfig, ScheduleKind, S
 use super::metrics::{
     SessionStats, StepSummary, TimeSeriesPoint, WorkerHistograms, new_hist, record_us,
 };
-use super::wire::{
-    FastLink, FastRng, connect_nonblocking, extract_tag_bytes, extract_tag_str, format_price_2dp,
-    push_tag_bytes, push_tag_str, push_tag_u64,
-};
+use super::wire::{FastLink, FastRng, Receiver, connect_nonblocking, tag_str};
 
 /// Lock-free live counters updated by workers for real-time UI dashboards.
 #[derive(Debug, Default)]
@@ -99,9 +97,9 @@ struct SchedulePlan {
     cur_step: usize,
     step_start: Instant,
     sent_in_step: u64,
-    total_sent: u64,
     finished: bool,
     is_burst: bool,
+    count_interval: Option<f64>,
 }
 
 struct RateStep {
@@ -201,9 +199,15 @@ impl SchedulePlan {
             cur_step: 0,
             step_start: start,
             sent_in_step: 0,
-            total_sent: 0,
             finished: false,
             is_burst,
+            count_interval: match kind {
+                ScheduleKind::CountInDuration {
+                    count,
+                    duration_secs,
+                } => Some(*duration_secs / *count as f64),
+                _ => None,
+            },
         })
     }
 
@@ -211,33 +215,35 @@ impl SchedulePlan {
         self.steps.get(self.cur_step).map_or(0, |s| s.rate_per_sec)
     }
 
-    /// Returns `Some((scheduled_time, step_idx))` if the next order is due now.
+    #[allow(clippy::cast_precision_loss)]
+    fn next_deadline(&self, step: &RateStep) -> Instant {
+        let interval = self
+            .count_interval
+            .unwrap_or_else(|| 1.0 / step.rate_per_sec as f64);
+        self.step_start + Duration::from_secs_f64(self.sent_in_step as f64 * interval)
+    }
+
     fn next_due(&mut self, now: Instant) -> Option<(Instant, usize)> {
-        if self.finished {
-            return None;
-        }
-        let multi_step = self.steps.len() > 1;
-        while self.cur_step < self.steps.len() {
+        while let Some(step) = self.steps.get(self.cur_step) {
             let elapsed = now.saturating_duration_since(self.step_start).as_secs_f64();
-            let step = &mut self.steps[self.cur_step];
-            let time_expired = multi_step && step.step_secs > 0.0 && elapsed >= step.step_secs;
-            if self.sent_in_step >= step.target_orders || time_expired {
-                step.actual_elapsed_secs = elapsed.max(0.001);
+            let ladder = self.steps.len() > 1;
+            if ladder && elapsed >= step.step_secs {
+                self.step_start += Duration::from_secs_f64(step.step_secs);
+                self.steps[self.cur_step].actual_elapsed_secs = step.step_secs;
                 self.cur_step += 1;
                 self.sent_in_step = 0;
-                self.step_start = now;
                 continue;
             }
-            if self.is_burst || step.rate_per_sec == 0 {
-                return Some((now, self.cur_step));
+            if self.sent_in_step >= step.target_orders {
+                self.finished = !ladder;
+                return None;
             }
-            #[allow(clippy::cast_precision_loss)]
-            let offset_secs = (self.sent_in_step as f64) / (step.rate_per_sec as f64);
-            let scheduled = self.step_start + Duration::from_secs_f64(offset_secs);
-            if now >= scheduled {
-                return Some((scheduled, self.cur_step));
-            }
-            return None;
+            let scheduled = if self.is_burst {
+                now
+            } else {
+                self.next_deadline(step)
+            };
+            return (now >= scheduled).then_some((scheduled, self.cur_step));
         }
         self.finished = true;
         None
@@ -255,28 +261,27 @@ impl SchedulePlan {
     }
 
     fn time_until_next(&self, now: Instant) -> Duration {
-        if self.finished || self.is_burst {
-            return Duration::from_millis(2);
-        }
-        let Some(step) = self.steps.get(self.cur_step) else {
-            return Duration::from_millis(5);
-        };
-        if step.rate_per_sec == 0 || self.sent_in_step >= step.target_orders {
+        if self.is_burst {
             return Duration::ZERO;
         }
-        #[allow(clippy::cast_precision_loss)]
-        let offset_secs = (self.sent_in_step as f64) / (step.rate_per_sec as f64);
-        let scheduled = self.step_start + Duration::from_secs_f64(offset_secs);
-        scheduled
+        let Some(step) = self.steps.get(self.cur_step) else {
+            return Duration::ZERO;
+        };
+        let deadline = if self.sent_in_step >= step.target_orders {
+            self.step_start + Duration::from_secs_f64(step.step_secs)
+        } else {
+            self.next_deadline(step)
+        };
+        deadline
             .saturating_duration_since(now)
             .min(Duration::from_millis(5))
     }
 
     fn record_sent(&mut self, step_idx: usize) {
         self.sent_in_step += 1;
-        self.total_sent += 1;
         if let Some(step) = self.steps.get_mut(step_idx) {
             step.actual_sent += 1;
+            self.finished = self.sent_in_step == step.target_orders && self.steps.len() == 1;
         }
     }
 }
@@ -295,7 +300,6 @@ struct InitiatorState {
     sec_hist: hdrhistogram::Histogram<u64>,
     time_series: Vec<TimeSeriesPoint>,
     cur_sec_point: TimeSeriesPoint,
-    last_sec_tick: Instant,
     run_start: Instant,
     warmup_end: Instant,
     steady_start: Option<Instant>,
@@ -356,6 +360,7 @@ fn run_initiator_inner(
     let stream = connect_nonblocking(saved.profile.address, Duration::from_secs(5))?;
     let mut link = FastLink::new(stream, &saved.profile, *seq, config.batching.clone())?;
 
+    let mut receiver = Receiver::new();
     // Wait up to 5 seconds for FIX Logon -> Active.
     let logon_deadline = Instant::now() + Duration::from_secs(5);
     while !link.is_active() && !link.is_disconnected() && !abort.load(Ordering::Relaxed) {
@@ -364,7 +369,7 @@ fn run_initiator_inner(
             return Err(invalid("Timed out waiting for FIX Logon Active."));
         }
         link.poll_once(Duration::from_millis(10))?;
-        if link.read_and_process(|_, _, _| {})? {
+        if receiver.read_and_process(&mut link, |_, _, _| Ok(()))? {
             *seq = link.session.sequence_numbers();
             return Err(invalid("Peer closed connection during Logon."));
         }
@@ -375,9 +380,14 @@ fn run_initiator_inner(
         return Err(invalid("FIX session did not reach Active state."));
     }
 
+    let orders = HashMap::with_capacity(16_384);
+    let orig_to_root = HashMap::with_capacity(8_192);
+    let hists = WorkerHistograms::new()?;
+    let sec_hist = new_hist()?;
+    let mut plan = SchedulePlan::from_kind(&config.schedule, Instant::now())?;
     let run_start = Instant::now();
+    plan.step_start = run_start;
     let warmup_end = run_start + Duration::from_secs_f64(config.warmup_secs.max(0.0));
-    let mut plan = SchedulePlan::from_kind(&config.schedule, run_start)?;
     let seed = now().0 ^ saved.id.cast_unsigned().wrapping_mul(0x517c_c1b7);
     let mut st = InitiatorState {
         stats: SessionStats {
@@ -392,14 +402,13 @@ fn run_initiator_inner(
         extra_tags,
         rng: FastRng::new(seed),
         live,
-        orders: HashMap::with_capacity(16_384),
-        orig_to_root: HashMap::with_capacity(8_192),
+        orders,
+        orig_to_root,
         delayed: BinaryHeap::new(),
-        hists: WorkerHistograms::new()?,
-        sec_hist: new_hist()?,
+        hists,
+        sec_hist,
         time_series: Vec::new(),
         cur_sec_point: TimeSeriesPoint::default(),
-        last_sec_tick: run_start,
         run_start,
         warmup_end,
         steady_start: None,
@@ -411,12 +420,12 @@ fn run_initiator_inner(
         open_count: 0,
     };
 
-    let run_res = run_active_and_drain(&mut link, &mut st, &mut plan, stop, abort);
+    let run_res = run_active_and_drain(&mut receiver, &mut link, &mut st, &mut plan, stop, abort);
     plan.finalize_current_step(Instant::now());
     link.send_logout_and_flush();
     *seq = link.session.sequence_numbers();
     run_res?;
-    st.flush_second_bucket(plan.current_target_rate(), true);
+    st.flush_second_bucket(plan.current_target_rate());
     st.stats.tx_msgs = link.tx_msgs;
     st.stats.rx_msgs = link.rx_msgs;
     st.stats.backpressure_events = link.backpressure_events;
@@ -442,6 +451,7 @@ fn run_initiator_inner(
 }
 
 fn run_active_and_drain(
+    receiver: &mut Receiver,
     link: &mut FastLink,
     st: &mut InitiatorState,
     plan: &mut SchedulePlan,
@@ -450,9 +460,13 @@ fn run_active_and_drain(
 ) -> Result<()> {
     let mut drain_deadline: Option<Instant> = None;
     while !abort.load(Ordering::Relaxed) && !link.is_disconnected() {
-        let now_inst = Instant::now();
-        let closed = link.read_and_process(|msg_type, raw, link_ref| {
-            st.on_inbound(msg_type, raw, link_ref, plan);
+        let second = st.run_start.elapsed().as_secs();
+        if second != st.cur_sec_point.second {
+            st.flush_second_bucket(plan.current_target_rate());
+            st.cur_sec_point.second = second;
+        }
+        let closed = receiver.read_and_process(link, |msg_type, fields, link_ref| {
+            st.on_inbound(msg_type, fields, link_ref, plan)
         })?;
         if closed {
             st.stats.disconnects += 1;
@@ -460,7 +474,9 @@ fn run_active_and_drain(
         }
 
         // Fire any delayed Replace/Cancel timers.
-        st.fire_delayed_actions(link, now_inst)?;
+        if !st.delayed.is_empty() {
+            st.fire_delayed_actions(link, Instant::now())?;
+        }
 
         // Inject scheduled New orders unless stopped or finished.
         if !stop.load(Ordering::Relaxed) && !plan.finished {
@@ -484,10 +500,6 @@ fn run_active_and_drain(
             link.flush_tx()?;
         }
 
-        if st.last_sec_tick.elapsed() >= Duration::from_secs(1) {
-            st.flush_second_bucket(plan.current_target_rate(), false);
-        }
-
         // Check transition into Drain phase.
         if (stop.load(Ordering::Relaxed) || plan.finished) && drain_deadline.is_none() {
             link.flush_tx()?;
@@ -501,11 +513,21 @@ fn run_active_and_drain(
             break;
         }
 
-        let wait = if drain_deadline.is_some() {
+        let now = Instant::now();
+        let mut wait = if let Some(deadline) = drain_deadline {
+            deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(5))
+        } else if matches!(st.config.injection, InjectionMode::ClosedLoop { max_inflight }
+            if st.open_count >= max_inflight as u64)
+        {
             Duration::from_millis(5)
         } else {
-            plan.time_until_next(Instant::now())
+            plan.time_until_next(now)
         };
+        if let Some(Reverse((due, _))) = st.delayed.peek() {
+            wait = wait.min(due.saturating_duration_since(now));
+        }
         link.poll_once(wait)?;
     }
     Ok(())
@@ -566,23 +588,20 @@ impl InitiatorState {
             .range_u64(min_cents.max(1), max_cents.max(min_cents.max(1)));
         let cl_ord_id = self.next_cl_ord_id("N");
 
-        let mut body = std::mem::take(&mut link.body_scratch);
-        body.clear();
-        encode_new_order_body(
-            &mut body,
-            self.saved.profile.version,
-            &cl_ord_id,
-            &symbol,
-            side,
-            qty,
-            price_cents,
-            &self.config.orders,
-            &self.extra_tags,
-            link.ts_cache.format(now()),
-        );
-        let res = link.queue_app_frame(b"D", &body);
-        link.body_scratch = body;
-        res?;
+        link.queue_app_frame(b"D", |body, ts| {
+            encode_new_order_body(
+                body,
+                self.saved.profile.version,
+                &cl_ord_id,
+                &symbol,
+                side,
+                qty,
+                price_cents,
+                &self.config.orders,
+                &self.extra_tags,
+                ts,
+            );
+        })?;
 
         let want_replace = self.rng.pct_hit(self.config.orders.replace_pct);
         let want_cancel = self.rng.pct_hit(self.config.orders.cancel_pct);
@@ -689,22 +708,19 @@ impl InitiatorState {
         }
         self.orig_to_root.insert(rep_id.clone(), root_id.to_owned());
 
-        let mut body = std::mem::take(&mut link.body_scratch);
-        body.clear();
-        encode_replace_body(
-            &mut body,
-            &rep_id,
-            &orig_cl_id,
-            &symbol,
-            side,
-            new_qty,
-            new_px,
-            &self.config.orders.order_type,
-            link.ts_cache.format(now()),
-        );
-        let res = link.queue_app_frame(b"G", &body);
-        link.body_scratch = body;
-        res?;
+        link.queue_app_frame(b"G", |body, ts| {
+            encode_replace_body(
+                body,
+                &rep_id,
+                &orig_cl_id,
+                &symbol,
+                side,
+                new_qty,
+                new_px,
+                &self.config.orders.order_type,
+                ts,
+            );
+        })?;
         self.stats.replaces += 1;
         self.cur_sec_point.tx_replaces += 1;
         self.live.replaces_sent.fetch_add(1, Ordering::Relaxed);
@@ -731,20 +747,9 @@ impl InitiatorState {
         }
         self.orig_to_root.insert(cxl_id.clone(), root_id.to_owned());
 
-        let mut body = std::mem::take(&mut link.body_scratch);
-        body.clear();
-        encode_cancel_body(
-            &mut body,
-            &cxl_id,
-            &orig_cl_id,
-            &symbol,
-            side,
-            qty,
-            link.ts_cache.format(now()),
-        );
-        let res = link.queue_app_frame(b"F", &body);
-        link.body_scratch = body;
-        res?;
+        link.queue_app_frame(b"F", |body, ts| {
+            encode_cancel_body(body, &cxl_id, &orig_cl_id, &symbol, side, qty, ts);
+        })?;
         self.stats.cancels += 1;
         self.cur_sec_point.tx_cancels += 1;
         self.live.cancels_sent.fetch_add(1, Ordering::Relaxed);
@@ -754,53 +759,56 @@ impl InitiatorState {
     fn on_inbound(
         &mut self,
         msg_type: &[u8],
-        raw: &[u8],
+        fields: fix_codec::Fields<'_>,
         link: &mut FastLink,
         plan: &mut SchedulePlan,
-    ) {
+    ) -> Result<()> {
         let recv_at = Instant::now();
         if msg_type == b"8" {
-            self.on_exec_report(raw, recv_at, link, plan);
+            self.on_exec_report(fields, recv_at, link, plan)?;
         } else if msg_type == b"9" || msg_type == b"j" || msg_type == b"3" {
             self.stats.rejects += 1;
             self.cur_sec_point.rx_rejects += 1;
             self.live.rejected.fetch_add(1, Ordering::Relaxed);
-            let reason = extract_tag_str(raw, 58)
+            let reason = tag_str(fields, 58)
                 .unwrap_or("Session/Business/Cancel Reject")
                 .to_owned();
             *self.reject_reasons.entry(reason).or_insert(0) += 1;
         }
+        Ok(())
     }
 
     #[allow(clippy::too_many_lines)]
     fn on_exec_report(
         &mut self,
-        raw: &[u8],
+        fields: fix_codec::Fields<'_>,
         recv_at: Instant,
         link: &mut FastLink,
         plan: &mut SchedulePlan,
-    ) {
-        let cl_id = extract_tag_str(raw, 11).unwrap_or_default();
-        let orig_id = extract_tag_str(raw, 41).unwrap_or_default();
+    ) -> Result<()> {
+        let cl_id = tag_str(fields, 11).unwrap_or_default();
         let root_key = if self.orders.contains_key(cl_id) {
-            cl_id.to_owned()
+            std::borrow::Cow::Borrowed(cl_id)
         } else if let Some(r) = self.orig_to_root.get(cl_id) {
-            r.clone()
-        } else if self.orders.contains_key(orig_id) {
-            orig_id.to_owned()
-        } else if let Some(r) = self.orig_to_root.get(orig_id) {
-            r.clone()
+            std::borrow::Cow::Owned(r.clone())
         } else {
-            return;
+            let Some(orig_id) = tag_str(fields, 41) else {
+                return Ok(());
+            };
+            if let Some(root) = self.orig_to_root.get(orig_id) {
+                std::borrow::Cow::Owned(root.clone())
+            } else {
+                std::borrow::Cow::Borrowed(orig_id)
+            }
         };
 
-        let exec_type = extract_tag_bytes(raw, 150).unwrap_or_default();
-        let ord_status = extract_tag_bytes(raw, 39).unwrap_or_default();
+        let exec_type = fields.get(150).unwrap_or_default();
+        let ord_status = fields.get(39).unwrap_or_default();
         let mut trigger_replace = false;
         let mut trigger_cancel = false;
         let mut became_terminal = false;
 
-        if let Some(order) = self.orders.get_mut(&root_key) {
+        if let Some(order) = self.orders.get_mut(root_key.as_ref()) {
             let svc_us =
                 u64::try_from(recv_at.saturating_duration_since(order.sent_at).as_micros())
                     .unwrap_or(u64::MAX);
@@ -875,7 +883,7 @@ impl InitiatorState {
                 if let Some(step) = plan.steps.get_mut(order.step_idx) {
                     step.actual_rejects += 1;
                 }
-                let reason = extract_tag_str(raw, 58)
+                let reason = tag_str(fields, 58)
                     .unwrap_or("Order Rejected (39=8)")
                     .to_owned();
                 *self.reject_reasons.entry(reason).or_insert(0) += 1;
@@ -912,7 +920,7 @@ impl InitiatorState {
         }
 
         if became_terminal {
-            if let Some(evicted) = self.orders.remove(&root_key) {
+            if let Some(evicted) = self.orders.remove(root_key.as_ref()) {
                 if let Some(rep_id) = evicted.replace_cl_ord_id {
                     self.orig_to_root.remove(&rep_id);
                 }
@@ -920,24 +928,20 @@ impl InitiatorState {
                     self.orig_to_root.remove(&cxl_id);
                 }
             }
-            return;
+            return Ok(());
         }
 
         if trigger_replace {
-            let _ = self.try_send_replace(link, &root_key);
+            self.try_send_replace(link, &root_key)?;
         }
         if trigger_cancel {
-            let _ = self.try_send_cancel(link, &root_key);
+            self.try_send_cancel(link, &root_key)?;
         }
+        Ok(())
     }
 
-    fn flush_second_bucket(&mut self, target_rate: u64, force: bool) {
-        if !force && self.last_sec_tick.elapsed() < Duration::from_secs(1) {
-            return;
-        }
-        let sec = self.run_start.elapsed().as_secs();
+    fn flush_second_bucket(&mut self, target_rate: u64) {
         let mut pt = std::mem::take(&mut self.cur_sec_point);
-        pt.second = sec;
         pt.inflight = self.open_count;
         pt.target_rate = target_rate;
         if !self.sec_hist.is_empty() {
@@ -952,7 +956,6 @@ impl InitiatorState {
             self.sec_hist.reset();
         }
         self.time_series.push(pt);
-        self.last_sec_tick = Instant::now();
     }
 }
 
@@ -1013,9 +1016,21 @@ fn build_step_summaries(plan: &SchedulePlan) -> Vec<StepSummary> {
         .collect()
 }
 
+fn write_price(body: &mut Body<'_>, cents: u64) {
+    let mut digits = itoa::Buffer::new();
+    let whole = digits.format(cents / 100).as_bytes();
+    let mut price = [0; 23];
+    let n = whole.len();
+    price[..n].copy_from_slice(whole);
+    price[n] = b'.';
+    price[n + 1] = b'0' + ((cents / 10) % 10) as u8;
+    price[n + 2] = b'0' + (cents % 10) as u8;
+    body.field(44, &price[..n + 3]);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_new_order_body(
-    buf: &mut Vec<u8>,
+    buf: &mut Body<'_>,
     version: Version,
     cl_ord_id: &str,
     symbol: &str,
@@ -1026,46 +1041,44 @@ fn encode_new_order_body(
     extra_tags: &[(u32, String)],
     ts: &[u8],
 ) {
-    push_tag_str(buf, 11, cl_ord_id);
+    buf.field(11, cl_ord_id.as_bytes());
     if version == Version::Fix42 {
-        push_tag_str(buf, 21, "1");
+        buf.field(21, b"1");
     }
-    push_tag_str(buf, 55, symbol);
-    push_tag_bytes(buf, 54, &[side]);
-    push_tag_bytes(buf, 60, ts);
-    push_tag_u64(buf, 38, qty);
+    buf.field(55, symbol.as_bytes());
+    buf.field(54, &[side]);
+    buf.field(60, ts);
+    buf.field_u64(38, qty);
     let ord_type = if orders.order_type.trim() == "1" {
         "1"
     } else {
         "2"
     };
-    push_tag_str(buf, 40, ord_type);
+    buf.field(40, ord_type.as_bytes());
     if ord_type != "1" {
-        buf.extend_from_slice(b"44=");
-        format_price_2dp(buf, price_cents);
-        buf.push(1);
+        write_price(buf, price_cents);
     }
     if !orders.time_in_force.trim().is_empty() {
-        push_tag_str(buf, 59, orders.time_in_force.trim());
+        buf.field(59, orders.time_in_force.trim().as_bytes());
     }
     if !orders.customer.trim().is_empty() {
         if version == Version::Fix42 {
-            push_tag_str(buf, 109, orders.customer.trim());
+            buf.field(109, orders.customer.trim().as_bytes());
         } else {
-            push_tag_str(buf, 453, "1");
-            push_tag_str(buf, 448, orders.customer.trim());
-            push_tag_str(buf, 447, "D");
-            push_tag_str(buf, 452, "3");
+            buf.field(453, b"1");
+            buf.field(448, orders.customer.trim().as_bytes());
+            buf.field(447, b"D");
+            buf.field(452, b"3");
         }
     }
     for (tag, val) in extra_tags {
-        push_tag_str(buf, *tag, val);
+        buf.field(*tag, val.as_bytes());
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn encode_replace_body(
-    buf: &mut Vec<u8>,
+    buf: &mut Body<'_>,
     cl_ord_id: &str,
     orig_cl_ord_id: &str,
     symbol: &str,
@@ -1075,23 +1088,21 @@ fn encode_replace_body(
     order_type: &str,
     ts: &[u8],
 ) {
-    push_tag_str(buf, 11, cl_ord_id);
-    push_tag_str(buf, 41, orig_cl_ord_id);
-    push_tag_str(buf, 55, symbol);
-    push_tag_bytes(buf, 54, &[side]);
-    push_tag_bytes(buf, 60, ts);
-    push_tag_u64(buf, 38, qty);
+    buf.field(11, cl_ord_id.as_bytes());
+    buf.field(41, orig_cl_ord_id.as_bytes());
+    buf.field(55, symbol.as_bytes());
+    buf.field(54, &[side]);
+    buf.field(60, ts);
+    buf.field_u64(38, qty);
     let ot = if order_type.trim() == "1" { "1" } else { "2" };
-    push_tag_str(buf, 40, ot);
+    buf.field(40, ot.as_bytes());
     if ot != "1" {
-        buf.extend_from_slice(b"44=");
-        format_price_2dp(buf, price_cents);
-        buf.push(1);
+        write_price(buf, price_cents);
     }
 }
 
 fn encode_cancel_body(
-    buf: &mut Vec<u8>,
+    buf: &mut Body<'_>,
     cl_ord_id: &str,
     orig_cl_ord_id: &str,
     symbol: &str,
@@ -1099,10 +1110,75 @@ fn encode_cancel_body(
     qty: u64,
     ts: &[u8],
 ) {
-    push_tag_str(buf, 11, cl_ord_id);
-    push_tag_str(buf, 41, orig_cl_ord_id);
-    push_tag_str(buf, 55, symbol);
-    push_tag_bytes(buf, 54, &[side]);
-    push_tag_bytes(buf, 60, ts);
-    push_tag_u64(buf, 38, qty);
+    buf.field(11, cl_ord_id.as_bytes());
+    buf.field(41, orig_cl_ord_id.as_bytes());
+    buf.field(55, symbol.as_bytes());
+    buf.field(54, &[side]);
+    buf.field(60, ts);
+    buf.field_u64(38, qty);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn burst_never_waits_between_ready_batches() -> Result<()> {
+        let now = Instant::now();
+        let mut plan = SchedulePlan::from_kind(&ScheduleKind::MaxBurst { count: 100 }, now)?;
+        plan.record_sent(0);
+        assert_eq!(plan.time_until_next(now), Duration::ZERO);
+        Ok(())
+    }
+
+    #[test]
+    fn last_order_starts_drain_even_when_the_inflight_limit_is_full() -> Result<()> {
+        let mut plan =
+            SchedulePlan::from_kind(&ScheduleKind::MaxBurst { count: 1 }, Instant::now())?;
+        plan.record_sent(0);
+        assert!(plan.finished);
+        Ok(())
+    }
+
+    #[test]
+    fn fractional_order_rate_keeps_the_requested_duration() -> Result<()> {
+        let start = Instant::now();
+        let mut plan = SchedulePlan::from_kind(
+            &ScheduleKind::CountInDuration {
+                count: 3,
+                duration_secs: 2.0,
+            },
+            start,
+        )?;
+        plan.record_sent(0);
+        let half = start + Duration::from_millis(500);
+        assert!(plan.next_due(half).is_none());
+        assert!(plan.next_due(start + Duration::from_millis(667)).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn ladder_waits_for_the_next_step_boundary() -> Result<()> {
+        let start = Instant::now();
+        let mut plan = SchedulePlan::from_kind(
+            &ScheduleKind::StepLadder {
+                start_rate: 2,
+                end_rate: 4,
+                step_rate: 2,
+                step_secs: 1.0,
+            },
+            start,
+        )?;
+        plan.record_sent(0);
+        plan.record_sent(0);
+        let half = start + Duration::from_millis(500);
+        assert!(plan.next_due(half).is_none());
+        assert!(plan.time_until_next(half) > Duration::ZERO);
+        let due = start + Duration::from_secs(1);
+        assert_eq!(
+            plan.next_due(due + Duration::from_micros(50)),
+            Some((due, 1))
+        );
+        Ok(())
+    }
 }

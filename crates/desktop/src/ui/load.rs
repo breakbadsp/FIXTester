@@ -601,11 +601,14 @@ impl LoadPanelState {
             let b: &mut BatchingConfig = &mut self.config.batching;
             ui.horizontal(|ui| {
                 ui.label("Batch size:");
-                ui.add(egui::DragValue::new(&mut b.batch_size).range(1..=4096));
+                ui.add(egui::DragValue::new(&mut b.batch_size).range(1..=2048));
                 ui.label("Flush µs:");
                 ui.add(egui::DragValue::new(&mut b.flush_interval_us).range(0..=100_000));
             });
             ui.horizontal(|ui| {
+                ui.checkbox(&mut b.busy_poll, "Busy poll").on_hover_text(
+                    "Reduce wakeup latency. Active sessions can use one CPU core each.",
+                );
                 ui.checkbox(&mut b.tcp_nodelay, "TCP_NODELAY");
                 let mut sampled = matches!(b.capture_mode, CaptureMode::Sampled { .. });
                 if ui.checkbox(&mut sampled, "Sampled (1/100)").changed() {

@@ -741,6 +741,14 @@ impl TuiApp {
                     "Additional FIX Tags",
                     self.load_config.orders.additional_tags.clone(),
                 ),
+                (
+                    "Flush µs",
+                    self.load_config.batching.flush_interval_us.to_string(),
+                ),
+                (
+                    "Busy poll (1/0)",
+                    u8::from(self.load_config.batching.busy_poll).to_string(),
+                ),
             ],
             active: 0,
         });
@@ -769,7 +777,7 @@ impl TuiApp {
             .trim()
             .parse::<usize>()
             .unwrap_or(16)
-            .clamp(1, 4096);
+            .clamp(1, 2048);
         self.load_config.orders.replace_pct = modal_field(modal, 3)
             .trim()
             .parse::<u8>()
@@ -793,6 +801,16 @@ impl TuiApp {
             self.load_config.orders.symbols = syms;
         }
         self.load_config.orders.additional_tags = modal_field(modal, 8);
+        let batching = &mut self.load_config.batching;
+        batching.flush_interval_us = modal_field(modal, 9)
+            .trim()
+            .parse()
+            .unwrap_or(batching.flush_interval_us);
+        batching.busy_poll = match modal_field(modal, 10).trim() {
+            "1" => true,
+            "0" => false,
+            _ => batching.busy_poll,
+        };
         self.set_ok("Load configuration updated. Press 's' or Enter to start.");
     }
 

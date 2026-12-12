@@ -56,6 +56,9 @@ jobs:
         env:
           FIXTESTER_CONTAINER: docker
         run: tools/native-smoke.sh alma "$RUNNER_TEMP/fixtester"
+      - name: Check paced and burst loopback reports
+        timeout-minutes: 2
+        run: python3 tools/benchmark-loopback.py "$RUNNER_TEMP/fixtester" --rates 5000 0 --seconds 3 --repeat 1
       - name: Check web controls, reports, and Linux package shutdown
         timeout-minutes: 3
         run: |

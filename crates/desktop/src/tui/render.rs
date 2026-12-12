@@ -505,8 +505,11 @@ fn draw_load_config_pane(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
         Line::from(vec![
             Span::styled("Batching: ", Style::default().fg(MUTED)),
             Span::raw(format!(
-                "batch={} flush={}µs nodelay={}",
-                cfg.batching.batch_size, cfg.batching.flush_interval_us, cfg.batching.tcp_nodelay
+                "batch={} flush={}µs nodelay={} busy_poll={}",
+                cfg.batching.batch_size,
+                cfg.batching.flush_interval_us,
+                cfg.batching.tcp_nodelay,
+                cfg.batching.busy_poll
             )),
         ]),
         Line::from(vec![
