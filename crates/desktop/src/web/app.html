@@ -132,7 +132,7 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
 <body>
 <div class="app">
   <header class="topbar">
-    <div class="brand"><span id="sse-dot" class="dot"></span> FIXTester <span class="pill">WEB</span></div>
+    <div class="brand"><span id="sse-dot" class="dot"></span> <!--VERSION--> <span class="pill">WEB</span></div>
     <nav class="view-nav">
       <button id="nav-workstation" class="view-btn active" data-view="workstation">Workstation</button>
       <button id="nav-load" class="view-btn" data-view="load">⚡ Load &amp; Benchmark <span id="nav-load-badge" class="pill buy" style="display:none;margin-left:4px">RUN</span></button>
@@ -740,6 +740,7 @@ function renderSessionBar(p) {
       <button class="sm" onclick="sessionPost(${p.id}, 'clear-history')">Clear History</button>
       <button class="sm" onclick="exportFix(${p.id})">Export .fix</button>
       <button class="sm" ${p.running ? 'disabled' : ''} onclick="openProfileModal(true)">Edit</button>
+      <button class="sm danger" ${p.running || S.loadStatus?.active_profile_ids.includes(p.id) ? 'disabled' : ''} onclick="deleteSession(${p.id})">Delete session</button>
     </div>
     ${p.notice ? `<div class="notice ${p.send_error ? 'err' : ''}" style="margin-top:6px">${esc(p.notice)}</div>` : ''}
   `;
@@ -940,6 +941,21 @@ async function sessionPost(id, action, body = undefined) {
     });
     if (res && res.message) toast(res.message);
     await refresh();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function deleteSession(id) {
+  const profile = S.snap.profiles.find(p => p.id === id);
+  if (!profile || !confirm(`Delete ${profile.name}, its history, and sequence numbers?`)) return;
+  try {
+    await api(`/api/profiles/${id}`, { method: 'DELETE' });
+    if (id === S.selectedProfile) {
+      S.selectedProfile = S.selectedEntry = S.inspection = null;
+      localStorage.removeItem('ft_profile');
+      $('insp-body').textContent = '';
+    }
+    await refresh();
+    toast('Session deleted.');
   } catch (e) { toast(e.message, true); }
 }
 
@@ -1397,10 +1413,13 @@ function renderLoadSessionPickers() {
     el.innerHTML = profiles.map((p) => `
       <label class="lt-chk">
         <input type="checkbox" data-lt-prof="${p.id}" ${checked.has(p.id) ? 'checked' : ''} ${running ? 'disabled' : ''}>
-        <span style="overflow-wrap:anywhere">${esc(p.name)}${p.running ? ' (interactive session running)' : ''}
+        <span style="overflow-wrap:anywhere">${esc(p.name)}${p.running ? ' (Workstation: ' + esc(p.phase) + ')' : ''}
           <br><span class="muted mono">Local ${esc(p.sender)} · Peer ${esc(p.target)} · ${esc(p.address)}</span>
         </span>
       </label>
+      ${p.phase === 'Stopping' ? `<button class="sm danger" onclick="sessionPost(${p.id}, 'force-stop')">Force disconnect</button>`
+        : p.running ? `<button class="sm warn" onclick="sessionPost(${p.id}, 'stop')">Stop in Workstation</button>`
+        : `<button class="sm danger" ${active.has(p.id) ? 'disabled' : ''} onclick="deleteSession(${p.id})">Delete session</button>`}
     `).join('');
     el.querySelectorAll('input').forEach((cb) => {
       cb.onchange = () => {
@@ -1415,10 +1434,11 @@ function renderLoadSessionPickers() {
     const profiles = S.snap.profiles.filter((p) => selected.has(p.id));
     const names = (role) => profiles.filter((p) => p.role === role).map((p) => esc(p.name)).join(', ') || 'None';
     $('lt-session-summary').innerHTML = `<b>Send orders:</b> ${names('initiator')}<br><b>Receive orders:</b> ${names('acceptor')}`;
-    const busy = profiles.some((p) => p.running);
-    $('lt-session-hint').textContent = busy ? 'Stop the selected interactive sessions first.'
-      : profiles.length ? '' : 'Select at least one FIX session below.';
-    $('lt-start').disabled = S.creatingPair || busy || !profiles.length;
+    const busy = profiles.filter(p => p.running && p.phase !== 'Stopping').map(p => p.name).join(', ');
+    const stopping = profiles.filter(p => p.phase === 'Stopping').map(p => p.name).join(', ');
+    $('lt-session-hint').textContent = busy ? `Stop ${busy} in Workstation or deselect below.`
+      : stopping ? `Waiting for ${stopping} to stop.` : profiles.length ? '' : 'Select at least one FIX session below.';
+    $('lt-start').disabled = S.creatingPair || !!busy || !!stopping || !profiles.length;
     $('lt-loopback').disabled = S.creatingPair || !!running;
   }
   renderList('lt-init-list', 'initiator', S.selectedInitIds);
@@ -1669,6 +1689,19 @@ function deltaBadge(curr, base, lowerIsBetter) {
   return `<div class="kd" style="color:${good ? 'var(--buy)' : 'var(--sell)'}">${sign}${pct.toFixed(1)}% vs base</div>`;
 }
 
+function yAxis(max, unit, top, bottom, right = false, color = 'var(--muted)') {
+  const x = right ? 490 : 18, dx = right ? 5 : -5;
+  const ticks = [0, 0.5, 1].map((fraction) => {
+    const value = max * fraction;
+    if (unit === 'Samples' && !Number.isInteger(value)) return '';
+    const y = bottom - fraction * (bottom - top);
+    const label = value.toLocaleString('en', {notation:'compact', maximumSignificantDigits:4});
+    return `<path stroke="${color}" d="M${x} ${y}h${dx}"/><text x="${x + 2*dx}" y="${y + 3}">${label}</text>`;
+  }).join('');
+  return `<g font-size="10" fill="${color}" text-anchor="${right ? 'start' : 'end'}">
+    <path stroke="${color}" d="M${x} ${top}V${bottom}"/><text x="${x + 2*dx}" y="11">${unit}</text>${ticks}</g>`;
+}
+
 function svgHistChart(buckets) {
   if (!buckets || !buckets.length) return '<div class="muted">No histogram samples.</div>';
   const w = 520, h = 190, maxC = Math.max(1, ...buckets.map((b) => b.count));
@@ -1681,7 +1714,7 @@ function svgHistChart(buckets) {
     bars += `<text x="${(x + bw / 2).toFixed(1)}" y="170" fill="var(--muted)" font-size="9" text-anchor="middle">${esc(b.label)}</text>`;
     if (b.pct >= 0.5) bars += `<text x="${(x + bw / 2).toFixed(1)}" y="${Math.max(10, y - 3)}" fill="var(--text)" font-size="9" text-anchor="middle">${b.pct.toFixed(1)}%</text>`;
   });
-  return `<svg viewBox="0 0 ${w} ${h}" width="100%" style="max-height:200px">${bars}</svg>`;
+  return `<svg viewBox="-55 0 ${w + 100} ${h}" width="100%" style="max-height:200px">${yAxis(maxC, 'Samples', 22, 152)}${bars}</svg>`;
 }
 
 function svgTailChart(pts) {
@@ -1698,7 +1731,8 @@ function svgTailChart(pts) {
     cor += `${x.toFixed(1)},${yc.toFixed(1)} `;
     lbl += `<text x="${x.toFixed(1)}" y="172" fill="var(--muted)" font-size="9" text-anchor="middle">${esc(p.label)}</text>`;
   });
-  return `<svg viewBox="0 0 ${w} ${h}" width="100%" style="max-height:200px">
+  return `<svg viewBox="-55 0 ${w + 100} ${h}" width="100%" style="max-height:200px">
+    ${yAxis(maxV, 'µs', 27, 152)}
     <polyline fill="none" stroke="var(--warn)" stroke-width="2" stroke-dasharray="5,3" points="${cor}"/>
     <polyline fill="none" stroke="var(--accent)" stroke-width="2.5" points="${svc}"/>
     ${lbl}
@@ -1721,7 +1755,9 @@ function svgTimeSeriesChart(series) {
     txPts += `${x.toFixed(1)},${yt.toFixed(1)} `;
     p99Pts += `${x.toFixed(1)},${yp.toFixed(1)} `;
   });
-  return `<svg viewBox="0 0 ${w} ${h}" width="100%" style="max-height:200px">
+  return `<svg viewBox="-55 0 ${w + 100} ${h}" width="100%" style="max-height:200px">
+    ${yAxis(maxTx, 'ord/s', 30, 155, false, 'var(--rx)')}
+    ${yAxis(maxP99, 'µs', 30, 155, true, 'var(--sell)')}
     <polyline fill="none" stroke="var(--rx)" stroke-width="2" points="${txPts}"/>
     <polyline fill="none" stroke="var(--sell)" stroke-width="2" points="${p99Pts}"/>
     <text x="35" y="14" fill="var(--rx)" font-size="10">— TX ord/s (peak ${maxTx.toLocaleString()})</text>
@@ -1746,7 +1782,8 @@ function svgLadderChart(steps) {
     lbl += `<text x="${x.toFixed(1)}" y="172" fill="var(--muted)" font-size="9" text-anchor="middle">${s.target_rate}/s</text>`;
   });
   return `<div class="chart-box"><h4>Capacity Ladder — Hockey-Stick Curve (Rate vs p50 / p99)</h4>
-    <svg viewBox="0 0 ${w} ${h}" width="100%" style="max-height:200px">
+    <svg viewBox="-55 0 ${w + 100} ${h}" width="100%" style="max-height:200px">
+      ${yAxis(maxLat, 'µs', 27, 152)}
       <polyline fill="none" stroke="var(--accent)" stroke-width="2" points="${p50}"/>
       <polyline fill="none" stroke="var(--sell)" stroke-width="2.5" points="${p99}"/>
       ${lbl}
@@ -1931,7 +1968,7 @@ $('lt-start').onclick = async () => {
     S.loadWasRunning = true;
     toast('Load benchmark started!');
     await refreshLoadStatus();
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { toast(e.message, true); await refresh(); }
 };
 $('lt-stop').onclick = async () => {
   try { await api('/api/load/stop', { method: 'POST', body: JSON.stringify({ abort: false }) }); toast('Draining in-flight orders…'); } catch (e) { toast(e.message, true); }

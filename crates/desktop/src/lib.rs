@@ -1,3 +1,13 @@
+pub const VERSION: &str = concat!("FIXTester ", env!("CARGO_PKG_VERSION"));
+
+pub(crate) fn log_event(message: std::fmt::Arguments<'_>) {
+    use std::io::{IsTerminal, Write};
+    let stderr = std::io::stderr();
+    if !stderr.is_terminal() {
+        let _ = writeln!(stderr.lock(), "{message}");
+    }
+}
+
 pub mod engine;
 pub mod load;
 pub mod model;

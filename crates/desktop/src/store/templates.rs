@@ -23,6 +23,32 @@ const KIND_UI_STATE: &str = "ui_state";
 const KIND_EXEC_DEFAULTS: &str = "execution_defaults";
 
 impl Store {
+    pub(crate) fn delete_profile(&self, id: i64) -> Result<()> {
+        let tx = self.write_transaction()?;
+        tx.execute("DELETE FROM history WHERE profile=?1", [id])?;
+        tx.execute("DELETE FROM order_values WHERE profile=?1", [id])?;
+        tx.execute(
+            "DELETE FROM workstation_store WHERE name=?1 AND kind IN (?2,?3,?4)",
+            params![
+                id.to_string(),
+                KIND_PROFILE_AUTO,
+                KIND_PROFILE_AUTO_MATCH,
+                KIND_EXEC_DEFAULTS
+            ],
+        )?;
+        if tx.execute("DELETE FROM profile WHERE id=?1", [id])? != 1 {
+            return Err(invalid("Profile not found."));
+        }
+        // Saved load presets and open clients can still reference deleted IDs.
+        tx.execute(
+            "INSERT INTO workstation_store VALUES('profile_ids','deleted',?1)
+            ON CONFLICT(kind,name) DO UPDATE SET payload=max(CAST(payload AS INTEGER),?1)",
+            [id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn order_templates(&self) -> Result<Vec<OrderTemplate>> {
         let mut query = self
             .connection

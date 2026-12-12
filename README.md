@@ -21,8 +21,9 @@ binary**:
 # 1. Native CPU-rendered desktop GUI (zero OpenGL/Mesa)
 ./fixtester
 
-# 2. Embedded Web UI on localhost (http://127.0.0.1:8080)
+# 2. Embedded Web UI on localhost (http://127.0.0.1:18444)
 ./fixtester --web
+# Local access needs no token unless you set --token or FIXTESTER_WEB_TOKEN.
 
 # 3. Embedded Web UI exposed externally (auto-generates access token)
 ./fixtester --web --listen 0.0.0.0:8080
@@ -76,7 +77,15 @@ a run:
 In the extracted Linux package, run `./start.sh` to launch FIXTester in
 the background. The launcher prints the process ID and log path. Each
 launch writes stdout and stderr to `logs/fixtester-<UTC timestamp>-<PID>.log`
-beside the executable. Run `./fixtester` to keep it in the foreground.
+beside the executable. Use `./fixtester --version` to check the version.
+Run `./fixtester` to keep it in the foreground. To stop a packaged Linux
+instance, run `./kill.sh PID` with the process ID from the launcher.
+The script checks the executable and sends SIGTERM. After five seconds,
+it forces the process to exit. This can interrupt a report or sequence update.
+
+In Workstation or Load Test, select a stopped session under Sessions and
+choose **Delete session**. This removes its history, sequence numbers,
+and saved session settings. Saved reports remain available.
 
 1. Run `fixtester`. Select **Add profile**.
 2. Enter the local SenderCompID, the peer TargetCompID, the FIX version,

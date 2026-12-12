@@ -145,6 +145,12 @@ impl Sessions {
             .is_some_and(|worker| !worker.thread.is_finished())
     }
 
+    pub fn is_stopping(&self, id: i64) -> bool {
+        self.workers.get(&id).is_some_and(|worker| {
+            worker.stop.load(Ordering::Relaxed) && !worker.thread.is_finished()
+        })
+    }
+
     /// Lightweight in-memory fingerprint of all worker states (no SQLite I/O).
     pub fn status_fingerprint(&self) -> u64 {
         let mut fp = 0u64;
@@ -247,11 +253,18 @@ impl Sessions {
         let thread = thread::Builder::new()
             .name(format!("fix-session-{id}"))
             .spawn(move || {
+                crate::log_event(format_args!(
+                    "Session {id} starting ({:?})",
+                    saved.profile.role
+                ));
                 let result = open().and_then(|mut store| run(&mut store, &saved, &control));
                 control.update(|status| {
                     status.phase = Phase::Stopped;
                     if let Err(error) = result {
+                        crate::log_event(format_args!("Session {id} failed: {error}"));
                         status.notice = error.to_string();
+                    } else {
+                        crate::log_event(format_args!("Session {id} stopped"));
                     }
                 });
             })?;
@@ -280,6 +293,13 @@ impl Sessions {
             worker.force_stop.store(true, Ordering::Relaxed);
             worker.stop.store(true, Ordering::Relaxed);
         }
+    }
+
+    pub fn delete_profile(&mut self, store: &Store, id: i64) -> Result<()> {
+        self.require_stopped(id)?;
+        store.delete_profile(id)?;
+        self.workers.remove(&id);
+        Ok(())
     }
 
     pub fn reset(&mut self, store: &Store, id: i64) -> Result<()> {

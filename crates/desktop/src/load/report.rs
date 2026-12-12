@@ -339,6 +339,23 @@ fn append_svg_charts(h: &mut String, r: &BenchmarkReport) {
     }
 }
 
+fn y_axis(max: u64, top: usize, unit: &str) -> String {
+    let mut axis = format!(
+        r##"<g fill="#7f948e" font-size="11" text-anchor="end"><path stroke="#7f948e" d="M20 {top}V165"/><text x="12" y="11">{unit}</text>"##
+    );
+    for (y, value) in [(165, 0), (usize::midpoint(top, 165), max / 2), (top, max)] {
+        if y != 165 && y != top && !max.is_multiple_of(2) {
+            continue;
+        }
+        let _ = write!(
+            axis,
+            r##"<path stroke="#7f948e" d="M15 {y}h5"/><text x="12" y="{y}" dy="4">{value}</text>"##
+        );
+    }
+    axis.push_str("</g>");
+    axis
+}
+
 fn svg_histogram(report: &BenchmarkReport) -> String {
     let width = 920usize;
     let height = 210usize;
@@ -352,7 +369,8 @@ fn svg_histogram(report: &BenchmarkReport) -> String {
     let bucket_count = report.ack_histogram.len().max(1);
     let bar_width = (width - 60) / bucket_count;
     let mut svg =
-        format!("<svg viewBox=\"0 0 {width} {height}\" width=\"100%\" style=\"max-height:220px\">");
+        format!("<svg viewBox=\"-90 0 1010 {height}\" width=\"100%\" style=\"max-height:220px\">");
+    svg.push_str(&y_axis(max_count, 20, "Samples"));
     for (idx, bucket) in report.ack_histogram.iter().enumerate() {
         #[allow(
             clippy::cast_precision_loss,
@@ -417,14 +435,16 @@ fn svg_tail_curve(report: &BenchmarkReport) -> String {
         );
     }
     format!(
-        "<svg viewBox=\"0 0 {width} {height}\" width=\"100%\" style=\"max-height:220px\">\
+        "<svg viewBox=\"-90 0 1010 {height}\" width=\"100%\" style=\"max-height:220px\">\
+        {axis}\
         <polyline fill=\"none\" stroke=\"#fbbf24\" stroke-width=\"2\" stroke-dasharray=\"5,4\" points=\"{cor_pts}\"/>\
         <polyline fill=\"none\" stroke=\"#10b981\" stroke-width=\"2.5\" points=\"{svc_pts}\"/>\
         {labels}\
         <text x=\"50\" y=\"16\" fill=\"#10b981\" font-size=\"11\">— Service Latency</text>\
         <text x=\"185\" y=\"16\" fill=\"#fbbf24\" font-size=\"11\">-- Open-Loop Corrected (max {})</text>\
         </svg>",
-        fmt_us(max_val)
+        fmt_us(max_val),
+        axis = y_axis(max_val, 25, "µs")
     )
 }
 

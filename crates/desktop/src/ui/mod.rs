@@ -927,6 +927,11 @@ impl Workspace {
                 if self.load_mode {
                     self.load_panel
                         .show(ui, &self.store, &self.sessions, &mut self.profiles, &p);
+                    if self.selected.is_none()
+                        && let Some(first) = self.profiles.first()
+                    {
+                        self.select(first.id);
+                    }
                 } else if let Some(saved) = selected {
                     self.session_bar(ui, &saved);
                     self.timeline(ui, &saved);

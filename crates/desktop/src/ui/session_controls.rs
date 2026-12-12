@@ -84,6 +84,14 @@ impl Workspace {
             {
                 self.start_stop();
             }
+            if running
+                && ui
+                    .button(RichText::new("Abort session").color(p.sell_bright))
+                    .on_hover_text("Disconnect immediately without waiting for Logout.")
+                    .clicked()
+            {
+                self.force_disconnect(saved.id);
+            }
             self.quick_session_buttons(ui, saved.id, &p);
             self.session_menu_button(ui, saved, status, running, active);
             if unconfirmed

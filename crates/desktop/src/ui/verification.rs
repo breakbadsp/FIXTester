@@ -1782,3 +1782,42 @@ fn workspace_handles_maximize_extreme_resizes_and_hidpi_scales() {
     drop(peer);
     ui.wait_for_stopped();
 }
+
+#[test]
+fn abort_load_from_workstation_and_delete_stopped_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ui = Driver::new(&dir.path().join("test.db"));
+    ui.workspace.load_mode = true;
+    ui.click("Create Loopback Pair");
+    ui.click("Start Load Test");
+    ui.workspace.load_mode = false;
+    ui.click("Abort load");
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while ui.workspace.load_panel.coordinator.is_running() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    ui.workspace.load_mode = true;
+    ui.click("Delete session");
+    ui.click("Delete permanently");
+    assert_eq!(ui.workspace.store.profiles().unwrap().len(), 1);
+}
+
+#[test]
+fn workstation_abort_and_confirmed_deletion_survive_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workstation.db");
+    let (mut ui, _peer) = connected_workspace(&path);
+    ui.wait_for(accesskit::Role::Label, fixtester_desktop::VERSION);
+    ui.click("Abort session");
+    ui.wait_for_stopped();
+    ui.click("Delete session");
+    ui.wait_for(accesskit::Role::Button, "Delete permanently");
+    ui.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(ui.workspace.store.profiles().unwrap().len(), 1);
+    ui.click("Delete session");
+    ui.click("Delete permanently");
+    drop(ui);
+    let reopened = Driver::new(&path);
+    assert!(reopened.workspace.store.profiles().unwrap().is_empty());
+}

@@ -14,25 +14,7 @@ use super::{Workspace, paint_left_accent, phase_visuals};
 impl Workspace {
     pub(super) fn sidebar(&mut self, ui: &mut egui::Ui) {
         let p = self.palette();
-        let active_count = self.sessions.count();
-        ui.horizontal(|ui| {
-            theme::status_beacon(ui, p.accent, active_count > 0, 4.0);
-            ui.heading(RichText::new("FIXTester").size(19.0).strong().color(p.text));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (fg, fill, border) = if active_count > 0 {
-                    (p.buy, p.buy_fill, p.buy)
-                } else {
-                    (p.muted, p.surface_recessed, p.border)
-                };
-                theme::pill_badge(
-                    ui,
-                    &format!("{active_count}/{SESSIONS_MAX}"),
-                    fg,
-                    fill,
-                    border,
-                );
-            });
-        });
+        self.sidebar_heading(ui);
         ui.add_space(6.0);
         let load_running = self.load_panel.coordinator.is_running();
         let load_label = if load_running {
@@ -53,6 +35,24 @@ impl Workspace {
             }
         });
         ui.add_space(4.0);
+        if ui
+            .add_enabled(
+                load_running,
+                theme::tinted_button(
+                    RichText::new("Abort load test")
+                        .strong()
+                        .color(p.sell_bright),
+                    p.sell_fill,
+                    p.sell,
+                ),
+            )
+            .on_hover_text("Stop the load test without waiting for replies.")
+            .clicked()
+        {
+            self.load_panel.coordinator.stop(true);
+            self.load_panel.notice = "Aborting load test…".into();
+            self.load_panel.notice_error = false;
+        }
         let prev_tab = self.layout.left_tab;
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.layout.left_tab, LeftTab::Sessions, "Sessions");
@@ -66,6 +66,34 @@ impl Workspace {
             LeftTab::Sessions => self.sidebar_sessions(ui),
             LeftTab::Templates => self.sidebar_templates(ui),
         }
+    }
+
+    fn sidebar_heading(&self, ui: &mut egui::Ui) {
+        let p = self.palette();
+        let active_count = self.sessions.count();
+        ui.horizontal(|ui| {
+            theme::status_beacon(ui, p.accent, active_count > 0, 4.0);
+            ui.heading(
+                RichText::new(fixtester_desktop::VERSION)
+                    .size(16.0)
+                    .strong()
+                    .color(p.text),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (fg, fill, border) = if active_count > 0 {
+                    (p.buy, p.buy_fill, p.buy)
+                } else {
+                    (p.muted, p.surface_recessed, p.border)
+                };
+                theme::pill_badge(
+                    ui,
+                    &format!("{active_count}/{SESSIONS_MAX}"),
+                    fg,
+                    fill,
+                    border,
+                );
+            });
+        });
     }
 
     fn sidebar_sessions(&mut self, ui: &mut egui::Ui) {
@@ -82,6 +110,22 @@ impl Workspace {
             .clicked()
         {
             self.open_dialog(Dialog::Profile(ProfileDraft::default()));
+        }
+        if let Some(saved) = self.selected() {
+            let id = saved.id;
+            let idle = !self.sessions.is_running(id)
+                && !self.load_panel.coordinator.uses_profile(id)
+                && !self.pending_ops.contains_key(&id);
+            let name = saved.profile.name.clone();
+            ui.add_enabled_ui(idle, |ui| {
+                ui.menu_button("Delete session…", |ui| {
+                    ui.label(format!("Delete {name}, its history, and sequence numbers?"));
+                    if ui.button("Delete permanently").clicked() {
+                        self.delete_session(id);
+                        ui.close();
+                    }
+                });
+            });
         }
         ui.add_space(6.0);
         egui::ScrollArea::vertical()
@@ -118,6 +162,24 @@ impl Workspace {
                     self.select(id);
                 }
             });
+    }
+
+    fn delete_session(&mut self, id: i64) {
+        if let Err(err) = self.sessions.delete_profile(&self.store, id) {
+            self.notice = err.to_string();
+            return;
+        }
+        self.profiles.retain(|saved| saved.id != id);
+        self.automation.remove(&id);
+        self.auto_match.remove(&id);
+        self.execution_defaults.remove(&id);
+        self.error_counts.remove(&id);
+        self.selected = self.profiles.first().map(|saved| saved.id);
+        self.entries.clear();
+        self.blotter.clear();
+        self.chain_filter = None;
+        self.reset_page();
+        self.notice = "Session deleted.".into();
     }
 
     fn sidebar_templates(&mut self, ui: &mut egui::Ui) {
