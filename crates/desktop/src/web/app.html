@@ -120,6 +120,13 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
 .warn-box{padding:8px 10px;border-radius:6px;margin-bottom:6px;border-left:3px solid var(--warn);background:var(--warn-bg);font-size:12px}
 .warn-box.critical{border-color:var(--sell);background:var(--sell-bg);color:var(--sell)}
 .warn-box.info{border-color:var(--rx);background:var(--rx-bg);color:var(--rx)}
+#lt-guide{width:min(600px,94vw);color:var(--text);background:var(--surface);border:1px solid var(--accent);border-radius:8px;padding:16px}
+#lt-guide::backdrop{background:rgba(0,0,0,.72)}
+#lt-guide h2,#lt-guide h3{color:var(--accent-hi);margin:0;font-size:15px}
+#lt-guide h3{font-size:14px;margin-top:14px}
+#lt-guide p{margin:6px 0 10px}
+#lt-guide-search{width:100%;margin:12px 0 4px}
+#lt-guide-body{height:60vh;overflow:auto;padding-right:10px}
 </style>
 </head>
 <body>
@@ -132,6 +139,7 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
     </nav>
     <span id="conn-label" class="muted mono" style="font-size:11px">Connecting…</span>
     <div class="spacer"></div>
+    <button id="lt-guide-open" hidden>Guide</button>
     <label class="muted" style="font-size:12px">Theme
       <select id="theme-sel">
         <option value="emerald">Matte Emerald</option>
@@ -452,6 +460,15 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
   </div>
 </div>
 
+<dialog id="lt-guide" aria-labelledby="lt-guide-title">
+  <div class="row">
+    <h2 id="lt-guide-title">Load Testing Guide</h2>
+    <div class="spacer"></div>
+    <button id="lt-guide-close" class="sm">Close</button>
+  </div>
+  <input id="lt-guide-search" type="text" placeholder="Search guide" aria-label="Search guide" autofocus>
+  <div id="lt-guide-body" tabindex="0"><!--LOAD_GUIDE--></div>
+</dialog>
 <!-- Auth Modal -->
 <div id="auth-modal" class="modal-bg">
   <div class="modal">
@@ -1293,6 +1310,7 @@ $('btn-logout').onclick = async () => {
   showAuthModal();
 };
 document.addEventListener('keydown', (e) => {
+  if ($('lt-guide').open) return;
   if (e.key === 'Escape') closeModal();
   if (e.key === '/' && document.activeElement.tagName !== 'INPUT' && document.activeElement.tagName !== 'TEXTAREA') {
     e.preventDefault(); $('f-q').focus();
@@ -1309,7 +1327,32 @@ function fmtUs(us) {
   return `${(us / 1000000).toFixed(2)} s`;
 }
 
+const guideSections = $('lt-guide-body').textContent.trim().split(/\r?\n\r?\n/);
+function filterGuide() {
+  const query = $('lt-guide-search').value.trim().toLowerCase();
+  const body = $('lt-guide-body');
+  body.replaceChildren();
+  for (const section of guideSections) {
+    if (!section.toLowerCase().includes(query)) continue;
+    section.split(/\r?\n/).forEach((line, index) => {
+      const el = document.createElement(index ? 'p' : 'h3');
+      el.textContent = line;
+      body.append(el);
+    });
+  }
+  if (!body.childElementCount) body.textContent = 'No matching sections. Try another term.';
+  body.scrollTop = 0;
+}
+$('lt-guide-search').oninput = filterGuide;
+$('lt-guide-open').onclick = () => {
+  $('lt-guide-search').value = '';
+  filterGuide();
+  $('lt-guide').showModal();
+};
+$('lt-guide-close').onclick = () => $('lt-guide').close();
+
 function setView(v) {
+  $('lt-guide-open').hidden = v !== 'load';
   S.view = v;
   document.querySelector('.main').style.display = v === 'workstation' ? '' : 'none';
   $('load-view').style.display = v === 'load' ? '' : 'none';
