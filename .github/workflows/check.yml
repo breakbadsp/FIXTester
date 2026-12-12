@@ -55,7 +55,13 @@ jobs:
       - name: Run AlmaLinux 8 display and WSLg lifecycle smoke suite
         env:
           FIXTESTER_CONTAINER: docker
-        run: tools/native-smoke.sh alma
+        run: tools/native-smoke.sh alma "$RUNNER_TEMP/fixtester"
+      - name: Check web controls, reports, and Linux package shutdown
+        timeout-minutes: 3
+        run: |
+          python3 -m venv "$RUNNER_TEMP/web-tests"
+          "$RUNNER_TEMP/web-tests/bin/pip" install playwright==1.55.0
+          "$RUNNER_TEMP/web-tests/bin/python" tools/web-lifecycle.py "$RUNNER_TEMP/fixtester"
 
   alma-asan:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

@@ -142,20 +142,31 @@ pub fn run(engine: Engine, config: WebConfig) -> Result<()> {
             let _ = signal_tx.send(true);
         });
 
-        let result = if let Some(acceptor) = tls_acceptor {
-            tls::serve_tls(listener, acceptor, app, shutdown_rx).await
-        } else {
-            let mut rx = shutdown_rx;
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    while !*rx.borrow() {
-                        if rx.changed().await.is_err() {
-                            break;
+        let mut deadline = shutdown_rx.clone();
+        let serve = async {
+            if let Some(acceptor) = tls_acceptor {
+                tls::serve_tls(listener, acceptor, app, shutdown_rx).await
+            } else {
+                let mut rx = shutdown_rx;
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        while !*rx.borrow() {
+                            if rx.changed().await.is_err() {
+                                break;
+                            }
                         }
-                    }
-                })
-                .await
-                .map_err(Into::into)
+                    })
+                    .await
+                    .map_err(Into::into)
+            }
+        };
+        // Open event streams can keep HTTP graceful shutdown pending indefinitely.
+        let result = tokio::select! {
+            result = serve => result,
+            () = async {
+                let _ = deadline.changed().await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            } => Ok(()),
         };
         let _ = shutdown_tx.send(true);
         engine.shutdown();
@@ -173,14 +184,13 @@ fn print_startup_banner(config: &WebConfig, bound: SocketAddr, generated: bool) 
     println!("FIXTester Web UI listening on {scheme}://{bound}");
     if let Some(token) = &config.auth_token {
         if generated {
-            println!("External bind detected — generated access token:");
+            println!("Generated access token: {token}");
         } else {
-            println!("Access token authentication enabled:");
+            println!("Access token authentication enabled.");
         }
-        println!("  Token: {token}");
-        println!("  URL:   {scheme}://{display_host}:{}/", bound.port());
-    } else {
-        println!("  URL:   {scheme}://{display_host}:{}/", bound.port());
+    }
+    if bound.ip().is_unspecified() {
+        println!("Local URL: {scheme}://{display_host}:{}/", bound.port());
     }
 }
 
@@ -245,6 +255,7 @@ pub(crate) fn build_router(state: WebState) -> Router {
         .route("/api/events", get(sse_events))
         .route("/api/snapshot", get(api::get_snapshot))
         .route("/api/profiles", post(api::save_profile))
+        .route("/api/profiles/{id}", delete(api::delete_profile))
         .route("/api/sessions/{id}/start", post(api::start_session))
         .route("/api/sessions/{id}/stop", post(api::stop_session))
         .route(
@@ -424,7 +435,12 @@ async fn index_handler(State(state): State<WebState>, Query(query): Query<IndexQ
         return resp;
     }
     let guide = crate::load::report::html_esc(include_str!("load/guide.txt"));
-    Html(APP_HTML.replace("<!--LOAD_GUIDE-->", &guide)).into_response()
+    Html(
+        APP_HTML
+            .replace("<!--VERSION-->", crate::VERSION)
+            .replace("<!--LOAD_GUIDE-->", &guide),
+    )
+    .into_response()
 }
 
 async fn health_handler() -> Json<serde_json::Value> {

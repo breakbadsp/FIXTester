@@ -206,6 +206,11 @@ impl LoadCoordinator {
         let handle = thread::Builder::new()
             .name("fix-load-coord".into())
             .spawn(move || {
+                crate::log_event(format_args!(
+                    "Load test starting ({} initiators, {} acceptors)",
+                    init_pairs.len(),
+                    acc_pairs.len()
+                ));
                 let outcome = execute_coordinated_run(
                     connector, &config, init_pairs, acc_pairs, &live_c, &stop_c, &abort_c,
                 );
@@ -214,10 +219,17 @@ impl LoadCoordinator {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 match outcome {
                     Ok(report) => {
+                        let state = if abort_c.load(Ordering::Relaxed) {
+                            "aborted"
+                        } else {
+                            "finished"
+                        };
+                        crate::log_event(format_args!("Load test {state}"));
                         res.latest_report = Some(report);
                         res.last_error = None;
                     }
                     Err(err) => {
+                        crate::log_event(format_args!("Load test failed: {err}"));
                         res.last_error = Some(err.to_string());
                     }
                 }
@@ -746,6 +758,7 @@ mod tests {
         assert!(!rep.tail_curve.is_empty());
 
         let html = report::render_html_report(&rep);
+        assert!(html.contains(">Samples</text>") && html.contains(">µs</text>"));
         assert!(html.contains("FIXTester Benchmark Report"));
         assert!(html.contains("<svg"));
         let csv = report::render_csv_report(&rep);

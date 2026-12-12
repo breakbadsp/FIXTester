@@ -152,6 +152,14 @@ pub async fn start_session(
     Ok(ok_msg("Session started."))
 }
 
+pub async fn delete_profile(
+    State(state): State<WebState>,
+    Path(id): Path<i64>,
+) -> std::result::Result<Json<OkResponse>, ApiError> {
+    run_blocking(&state.engine, move |e| e.delete_profile(id)).await?;
+    Ok(ok_msg("Session deleted."))
+}
+
 pub async fn stop_session(
     State(state): State<WebState>,
     Path(id): Path<i64>,

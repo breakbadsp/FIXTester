@@ -442,6 +442,11 @@ impl<F: FnMut(&mut egui::Ui)> ApplicationHandler<UserEvent> for SoftwareRunner<F
         self.apply_control_flow(event_loop);
     }
 
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        // Join the clipboard worker while the event loop still owns the Wayland display.
+        self.host = None;
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.apply_control_flow(event_loop);
     }

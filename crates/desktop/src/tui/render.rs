@@ -63,7 +63,7 @@ fn draw_header(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
         };
         Line::from(vec![
             Span::styled(
-                " FIXTester TUI ",
+                concat!(" FIXTester TUI ", env!("CARGO_PKG_VERSION"), " "),
                 Style::default()
                     .fg(Color::Black)
                     .bg(ACCENT)
@@ -94,7 +94,7 @@ fn draw_header(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
     } else {
         Line::from(vec![
             Span::styled(
-                " FIXTester TUI ",
+                concat!(" FIXTester TUI ", env!("CARGO_PKG_VERSION"), " "),
                 Style::default()
                     .fg(Color::Black)
                     .bg(ACCENT)

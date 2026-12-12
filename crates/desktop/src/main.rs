@@ -19,7 +19,11 @@ use std::sync::{
 #[cfg(feature = "gui")]
 use software::{HostOptions, UnixBackend};
 
+const LOCAL_WEB: &str = "127.0.0.1:18444";
+
 const USAGE: &str = "Usage: fixtester [--data-dir PATH] [MODE] [OPTIONS]
+
+  --version, -V         Print the version and exit
 
 Modes:
   (default)             Native CPU-rendered desktop GUI (zero OpenGL/Mesa)
@@ -33,7 +37,7 @@ Load options (with --load-config):
   --load-report-out PATH  Write standalone report (.html, .json, or .csv)
 
 Web options (with --web):
-  --listen IP:PORT      Bind address (default: 127.0.0.1:8080; use 0.0.0.0:8080 for LAN)
+  --listen IP:PORT      Bind address (default: 127.0.0.1:18444; use 0.0.0.0:8080 for LAN)
   --token SECRET        Access token (or FIXTESTER_WEB_TOKEN env; auto-generated on non-loopback)
   --no-auth             Disable token auth on non-loopback binds
   --tls-cert PATH       PEM certificate chain for pure-Rust HTTPS (rustls)
@@ -84,7 +88,7 @@ fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<CliArgs> 
         directory: PathBuf::new(),
         mode: AppMode::Gui,
         smoke: SmokeMode::None,
-        listen: "127.0.0.1:8080"
+        listen: LOCAL_WEB
             .parse()
             .map_err(|_| invalid("Invalid default listen address."))?,
         token: std::env::var("FIXTESTER_WEB_TOKEN")
@@ -152,7 +156,16 @@ fn apply_flag(
         let text = raw
             .to_str()
             .ok_or_else(|| invalid("--listen must be valid UTF-8."))?;
-        cli.listen = text
+        let local;
+        let address = if let Some(port) = text.strip_prefix("localhost:") {
+            local = format!("127.0.0.1:{port}");
+            &local
+        } else if text == "localhost" {
+            LOCAL_WEB
+        } else {
+            text
+        };
+        cli.listen = address
             .parse()
             .map_err(|_| invalid("Invalid --listen address (use IP:PORT, e.g. 0.0.0.0:8080)."))?;
         set_mode(cli, requested_mode, AppMode::Web)?;
@@ -292,7 +305,15 @@ fn configured_unix_backend() -> Option<UnixBackend> {
 fn run() -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
 
-    let cli = parse_arguments(std::env::args_os().skip(1))?;
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args
+        .peek()
+        .is_some_and(|a| a == "--version" || a == "-V" || a == "version")
+    {
+        println!("{}", fixtester_desktop::VERSION);
+        return Ok(());
+    }
+    let cli = parse_arguments(args)?;
     if cli.show_help {
         println!("{USAGE}");
         return Ok(());
@@ -303,12 +324,20 @@ fn run() -> Result<()> {
         .create(&cli.directory)?;
     let (database, _lock) = lock_database(&cli.directory.join("fixtester.sqlite3"))?;
 
-    match cli.mode {
+    eprintln!(
+        "{} starting {:?} (PID {})",
+        fixtester_desktop::VERSION,
+        cli.mode,
+        std::process::id()
+    );
+    let result = match cli.mode {
         AppMode::Gui => run_gui(&database, cli.smoke),
         AppMode::Web => run_web(&database, cli),
         AppMode::Tui => run_tui(&database),
         AppMode::Load => run_headless_load(&database, &cli),
-    }
+    };
+    eprintln!("FIXTester stopped");
+    result
 }
 
 fn run_headless_load(database: &Path, cli: &CliArgs) -> Result<()> {
@@ -441,6 +470,16 @@ fn run_tui(_database: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn localhost_accepts_the_default_port_or_an_explicit_port() -> Result<()> {
+        for (address, port) in [("localhost", 18444), ("localhost:9876", 9876)] {
+            let cli = parse_arguments(["--listen", address].map(OsString::from))?;
+            assert!(cli.listen.ip().is_loopback());
+            assert_eq!(cli.listen.port(), port);
+        }
+        Ok(())
+    }
 
     #[test]
     fn aliases_share_the_database_lock_and_preserve_path_bytes() -> Result<()> {

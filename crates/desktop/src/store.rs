@@ -449,8 +449,10 @@ impl Store {
             return Err(invalid("The database can hold at most 128 profiles."));
         }
         let added = tx.execute(
-            "INSERT INTO profile(name,version,sender,target,role,address,heartbeat)
-             VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(version,sender,target) DO NOTHING",
+            "INSERT INTO profile(id,name,version,sender,target,role,address,heartbeat)
+             VALUES(max(coalesce((SELECT max(id) FROM profile),0),
+                        coalesce((SELECT CAST(payload AS INTEGER) FROM workstation_store
+                                  WHERE kind='profile_ids' AND name='deleted'),0))+1,?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(version,sender,target) DO NOTHING",
             params![
                 profile.name,
                 profile.version.begin_string(),

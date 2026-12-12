@@ -235,7 +235,7 @@ impl LoadPanelState {
         sessions: &Sessions,
         p: &Palette,
     ) -> bool {
-        let mut busy = false;
+        let mut busy = Vec::new();
         let mut selected = false;
         egui::ScrollArea::vertical()
             .id_salt("load_selected")
@@ -264,7 +264,12 @@ impl LoadPanelState {
                         .map(|pr| pr.profile.name.as_str())
                         .collect::<Vec<_>>();
                     selected |= !ids.is_empty();
-                    busy |= ids.iter().any(|id| sessions.is_running(*id));
+                    busy.extend(
+                        profiles
+                            .iter()
+                            .filter(|pr| ids.contains(&pr.id) && sessions.is_running(pr.id))
+                            .map(|pr| pr.profile.name.as_str()),
+                    );
                     let summary = if names.is_empty() {
                         "None".into()
                     } else {
@@ -273,12 +278,15 @@ impl LoadPanelState {
                     ui.label(format!("{label}: {summary}"));
                 }
             });
-        if busy {
-            ui.colored_label(p.warn, "Stop the selected interactive sessions first.");
+        if !busy.is_empty() {
+            ui.colored_label(
+                p.warn,
+                format!("Stop {} in Workstation or deselect below.", busy.join(", ")),
+            );
         } else if !selected {
             ui.label("Select at least one FIX session below.");
         }
-        selected && !busy
+        selected && busy.is_empty()
     }
 
     #[allow(clippy::too_many_lines)]
@@ -342,17 +350,6 @@ impl LoadPanelState {
                 {
                     self.coordinator.stop(false);
                     self.set_ok("Draining in-flight orders…".into());
-                }
-                if ui
-                    .add(theme::tinted_button(
-                        RichText::new("⏹ Abort").strong().color(p.sell_bright),
-                        p.sell_fill,
-                        p.sell,
-                    ))
-                    .clicked()
-                {
-                    self.coordinator.stop(true);
-                    self.set_ok("Load test aborted.".into());
                 }
             } else if ui
                 .add_enabled_ui(ready, |ui| {
@@ -440,8 +437,10 @@ impl LoadPanelState {
                     let profile = &saved.profile;
                     let mut checked = ids.contains(&saved.id);
                     let busy = sessions.is_running(saved.id);
-                    let suffix = if busy {
-                        " (interactive session running)"
+                    let suffix = if sessions.is_stopping(saved.id) {
+                        " (stopping in Workstation)"
+                    } else if busy {
+                        " (running in Workstation)"
                     } else {
                         ""
                     };
@@ -1283,10 +1282,47 @@ fn pct_delta_u64(curr: u64, base: u64) -> String {
     pct_delta(curr as f64, base as f64)
 }
 
+fn paint_y_axis(
+    painter: &egui::Painter,
+    plot: Rect,
+    maximum: f32,
+    unit: &str,
+    color: Color32,
+    right: bool,
+) {
+    let (x, dx, align) = if right {
+        (plot.right(), 4.0, egui::Align2::LEFT_CENTER)
+    } else {
+        (plot.left(), -4.0, egui::Align2::RIGHT_CENTER)
+    };
+    let stroke = Stroke::new(1.0, color);
+    painter.vline(x, plot.y_range(), stroke);
+    for fraction in [0.0, 0.5, 1.0] {
+        let value = maximum * fraction;
+        if unit == "Samples" && value.fract() != 0.0 {
+            continue;
+        }
+        let y = plot.bottom() - fraction * plot.height();
+        painter.line_segment([Pos2::new(x, y), Pos2::new(x + dx, y)], stroke);
+        let label = if value >= 1_000_000.0 {
+            format!("{value:.1e}")
+        } else {
+            value.to_string()
+        };
+        painter.text(
+            Pos2::new(x + dx * 1.5, y),
+            align,
+            label,
+            egui::FontId::monospace(9.0),
+            color,
+        );
+    }
+}
+
 #[allow(clippy::cast_precision_loss)]
 fn paint_histogram_chart(ui: &mut egui::Ui, report: &BenchmarkReport, p: &Palette) {
     ui.label(
-        RichText::new("Ack Latency Distribution (Log Buckets)")
+        RichText::new("Ack Latency Distribution (Y = Samples)")
             .strong()
             .small()
             .color(p.accent),
@@ -1309,11 +1345,15 @@ fn paint_histogram_chart(ui: &mut egui::Ui, report: &BenchmarkReport, p: &Palett
         .unwrap_or(1)
         .max(1) as f32;
     let count = report.ack_histogram.len().max(1) as f32;
-    let pad = 10.0;
-    let bar_w = (rect.width() - pad * 2.0) / count;
-    let plot_h = rect.height() - 28.0;
+    let pad = 52.0;
+    let plot = Rect::from_min_max(
+        rect.left_top() + Vec2::new(pad, 18.0),
+        rect.right_bottom() - Vec2::new(8.0, 18.0),
+    );
+    paint_y_axis(painter, plot, max_c, "Samples", p.muted, false);
+    let bar_w = plot.width() / count;
     for (idx, bucket) in report.ack_histogram.iter().enumerate() {
-        let h = (bucket.count as f32 / max_c) * (plot_h - 8.0);
+        let h = (bucket.count as f32 / max_c) * plot.height();
         let x0 = rect.left() + pad + idx as f32 * bar_w + 2.0;
         let x1 = (x0 + bar_w - 4.0).max(x0 + 2.0);
         let y1 = rect.bottom() - 18.0;
@@ -1336,10 +1376,12 @@ fn paint_histogram_chart(ui: &mut egui::Ui, report: &BenchmarkReport, p: &Palett
 #[allow(clippy::cast_precision_loss)]
 fn paint_tail_chart(ui: &mut egui::Ui, report: &BenchmarkReport, p: &Palette) {
     ui.label(
-        RichText::new("Gil Tene Tail Latency Curve (Green = Service, Amber = Open-Loop Corrected)")
-            .strong()
-            .small()
-            .color(p.accent),
+        RichText::new(
+            "Gil Tene Tail Latency Curve (µs, Green = Service, Amber = Open-Loop Corrected)",
+        )
+        .strong()
+        .small()
+        .color(p.accent),
     );
     let desired = Vec2::new(ui.available_width().max(260.0), 130.0);
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
@@ -1362,13 +1404,18 @@ fn paint_tail_chart(ui: &mut egui::Ui, report: &BenchmarkReport, p: &Palette) {
         .unwrap_or(1)
         .max(1);
     let max_v = max_v_u64 as f32;
+    let plot = Rect::from_min_max(
+        rect.left_top() + Vec2::new(52.0, 16.0),
+        rect.right_bottom() - Vec2::new(18.0, 20.0),
+    );
+    paint_y_axis(painter, plot, max_v, "µs", p.muted, false);
     let n = (report.tail_curve.len() - 1) as f32;
     let mut svc_pts = Vec::with_capacity(report.tail_curve.len());
     let mut cor_pts = Vec::with_capacity(report.tail_curve.len());
     for (idx, pt) in report.tail_curve.iter().enumerate() {
-        let x = rect.left() + 18.0 + (idx as f32 / n) * (rect.width() - 36.0);
-        let y_s = rect.bottom() - 20.0 - (pt.service_us as f32 / max_v) * (rect.height() - 36.0);
-        let y_c = rect.bottom() - 20.0 - (pt.corrected_us as f32 / max_v) * (rect.height() - 36.0);
+        let x = plot.left() + (idx as f32 / n) * plot.width();
+        let y_s = plot.bottom() - (pt.service_us as f32 / max_v) * plot.height();
+        let y_c = plot.bottom() - (pt.corrected_us as f32 / max_v) * plot.height();
         svc_pts.push(Pos2::new(x, y_s));
         cor_pts.push(Pos2::new(x, y_c));
         painter.text(
@@ -1393,7 +1440,7 @@ fn paint_tail_chart(ui: &mut egui::Ui, report: &BenchmarkReport, p: &Palette) {
 #[allow(clippy::cast_precision_loss)]
 fn paint_timeseries_chart(ui: &mut egui::Ui, report: &BenchmarkReport, p: &Palette) {
     ui.label(
-        RichText::new("1-Second Time-Series (Blue = TX ord/s, Red = p99 Ack)")
+        RichText::new("1-Second Time-Series (Blue = TX ord/s, Red = p99 Ack µs)")
             .strong()
             .small()
             .color(p.accent),
@@ -1427,13 +1474,16 @@ fn paint_timeseries_chart(ui: &mut egui::Ui, report: &BenchmarkReport, p: &Palet
         .max(1);
     let max_tx = max_tx_u64 as f32;
     let max_p99 = max_p99_u64 as f32;
+    let plot = rect.shrink2(Vec2::new(52.0, 20.0));
+    paint_y_axis(painter, plot, max_tx, "ord/s", p.rx, false);
+    paint_y_axis(painter, plot, max_p99, "µs", p.sell_bright, true);
     let n = (report.time_series.len() - 1) as f32;
     let mut tx_pts = Vec::with_capacity(report.time_series.len());
     let mut p99_pts = Vec::with_capacity(report.time_series.len());
     for (idx, pt) in report.time_series.iter().enumerate() {
-        let x = rect.left() + 12.0 + (idx as f32 / n) * (rect.width() - 24.0);
-        let yt = rect.bottom() - 14.0 - (pt.tx_orders as f32 / max_tx) * (rect.height() - 28.0);
-        let yp = rect.bottom() - 14.0 - (pt.p99_us as f32 / max_p99) * (rect.height() - 28.0);
+        let x = plot.left() + (idx as f32 / n) * plot.width();
+        let yt = plot.bottom() - (pt.tx_orders as f32 / max_tx) * plot.height();
+        let yp = plot.bottom() - (pt.p99_us as f32 / max_p99) * plot.height();
         tx_pts.push(Pos2::new(x, yt));
         p99_pts.push(Pos2::new(x, yp));
     }

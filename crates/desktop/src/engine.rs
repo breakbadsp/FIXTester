@@ -120,6 +120,20 @@ impl Engine {
         Ok(id)
     }
 
+    pub fn delete_profile(&self, id: i64) -> Result<()> {
+        let mut guard = self.lock();
+        require_not_in_load(&guard, id)?;
+        let EngineState {
+            sessions, store, ..
+        } = &mut *guard;
+        sessions.delete_profile(store, id)?;
+        guard.automation.remove(&id);
+        guard.auto_match.remove(&id);
+        drop(guard);
+        self.bump();
+        Ok(())
+    }
+
     pub fn start_session(&self, id: i64, auto_match_once: bool) -> Result<()> {
         let mut guard = self.lock();
         require_not_in_load(&guard, id)?;
@@ -147,6 +161,14 @@ impl Engine {
             }
         }
         self.bump();
+        self.wait_for_stop(id, Duration::from_millis(500));
+    }
+
+    fn wait_for_stop(&self, id: i64, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline && self.lock().sessions.is_stopping(id) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     pub fn force_stop_session(&self, id: i64) {
@@ -170,19 +192,10 @@ impl Engine {
     pub fn clean_start_session(&self, id: i64) -> Result<()> {
         require_not_in_load(&self.lock(), id)?;
         self.stop_session(id);
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            if !self.lock().sessions.is_running(id) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        if self.lock().sessions.is_running(id) {
+        self.wait_for_stop(id, Duration::from_millis(2500));
+        if self.lock().sessions.is_stopping(id) {
             self.force_stop_session(id);
-            let force_deadline = Instant::now() + Duration::from_secs(1);
-            while Instant::now() < force_deadline && self.lock().sessions.is_running(id) {
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            self.wait_for_stop(id, Duration::from_secs(1));
         }
         {
             let mut guard = self.lock();
@@ -557,8 +570,16 @@ impl Engine {
                 .chain(config.acceptor_profile_ids.iter())
             {
                 if guard.sessions.is_running(id) {
+                    let profile = find_profile(&guard.store, id)?.profile;
+                    if guard.sessions.is_stopping(id) {
+                        return Err(invalid(format!(
+                            "Workstation is stopping {}. Wait for it to stop or force a disconnect.",
+                            profile.name
+                        )));
+                    }
                     return Err(invalid(format!(
-                        "Profile {id} is currently running as an interactive session. Stop it before starting a load test."
+                        "Workstation is using {} ({}). Stop it in Workstation or deselect it in Load Test.",
+                        profile.name, profile.address
                     )));
                 }
             }
@@ -740,7 +761,12 @@ fn build_profile_snapshots(guard: &EngineState) -> Result<Vec<ProfileSnapshot>> 
             address: saved.profile.address.to_string(),
             heartbeat: saved.profile.heartbeat,
             running,
-            phase: phase.label().to_owned(),
+            phase: if guard.sessions.is_stopping(saved.id) {
+                "Stopping"
+            } else {
+                phase.label()
+            }
+            .to_owned(),
             active: phase == Phase::Link(fix_session::State::Active),
             next_sender: seq.next_sender,
             next_target: seq.next_target,
@@ -853,6 +879,45 @@ mod tests {
             })
             .unwrap();
         (acc, init)
+    }
+
+    #[test]
+    fn deletion_requires_a_stopped_session_and_never_reuses_its_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("engine.sqlite3")).unwrap();
+        let pair = engine.create_loopback_pair().unwrap();
+        let id = pair.acceptor_id;
+        engine.start_session(id, false).unwrap();
+        assert!(engine.delete_profile(id).is_err());
+        engine.stop_session(id);
+        engine.delete_profile(id).unwrap();
+        assert_eq!(engine.profiles().unwrap().len(), 1);
+        let next = engine.create_loopback_pair().unwrap();
+        assert!(next.initiator_id > id);
+        assert!(engine.start_session(id, false).is_err());
+    }
+
+    #[test]
+    fn workstation_conflict_names_the_session_and_stop_releases_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("engine.sqlite3")).unwrap();
+        let (acc, _) = setup_pair(&engine);
+        engine.start_session(acc, false).unwrap();
+        let config = LoadConfig {
+            acceptor_profile_ids: vec![acc],
+            ..LoadConfig::default()
+        };
+        let error = engine
+            .start_load_test(config.clone())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Broker") && error.contains("Workstation"),
+            "{error}"
+        );
+        engine.stop_session(acc);
+        engine.start_load_test(config).unwrap();
+        engine.shutdown();
     }
 
     #[test]

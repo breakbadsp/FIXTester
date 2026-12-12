@@ -286,6 +286,7 @@ fi
             exit 1
         fi
         echo "Confirmed zero OpenGL/EGL/Vulkan libraries in bare AlmaLinux 8 runtime container."
+        WINIT_UNIX_BACKEND=wayland timeout 20 /fixtester --smoke --data-dir /smoke/data/wayland
         timeout 30 /fixtester --smoke-resize --data-dir /smoke/data'
 
 weston_state=$("$container" inspect "$weston_container" --format '{{.State.Status}}')
@@ -314,7 +315,8 @@ mkdir -p "$tmp/web-data"
             curl -fsS http://127.0.0.1:18080/api/health >/dev/null 2>&1 && break
             sleep 0.1
         done
-        curl -fsS http://127.0.0.1:18080/ | grep -q "FIXTester Web Workstation"
+        curl -fsS http://127.0.0.1:18080/ -o /tmp/workstation.html
+        grep -q "FIXTester Web Workstation" /tmp/workstation.html
         code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/api/snapshot)
         if [[ "$code" != "401" ]]; then
             echo "Expected 401 without token, got $code" >&2

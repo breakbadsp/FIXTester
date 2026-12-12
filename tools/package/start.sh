@@ -17,7 +17,6 @@ nohup sh -c '
     binary=$2
     shift 2
     exec >"$prefix-$$.log" 2>&1
-    printf "FIXTester PID %s\n" "$$"
     exec "$binary" "$@"
 ' start "$prefix" "$binary" "$@" </dev/null >/dev/null &
 pid=$!
