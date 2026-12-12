@@ -593,6 +593,8 @@ impl LoadPanelState {
                         .range(0.0..=120.0),
                 );
             });
+            ui.checkbox(&mut self.config.dma, "DMA timing (one sender and one acceptor)")
+                .on_hover_text("Measures order forwarding and Ack/fill returns. Preserve ClOrdID and ExecID; set Replace % and Cancel % to 0.");
         });
     }
 
@@ -1185,7 +1187,14 @@ fn draw_report_body(
                 ("New→Full Fill", &report.full_fill),
                 ("Replace→Ack", &report.replace_ack),
                 ("Cancel→Ack", &report.cancel_ack),
-            ] {
+            ]
+            .into_iter()
+            .chain(
+                report
+                    .dma
+                    .iter()
+                    .flat_map(fixtester_desktop::load::DmaReport::latencies),
+            ) {
                 ui.label(lbl);
                 ui.monospace(q.count.to_string());
                 ui.monospace(fmt_us(q.min_us));
@@ -1205,6 +1214,22 @@ fn draw_report_body(
                 ui.end_row();
             }
         });
+
+    if let Some(dma) = &report.dma {
+        ui.label(format!(
+            "DMA correlation: {}",
+            if dma.diagnostics.has_errors() {
+                "incomplete"
+            } else {
+                "complete"
+            }
+        ));
+        ui.label(
+            RichText::new(dma.diagnostics.summary())
+                .small()
+                .color(p.muted),
+        );
+    }
 
     // 5. Painter Charts
     ui.add_space(8.0);

@@ -502,6 +502,10 @@ fn draw_load_config_pane(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
             Span::styled("Schedule: ", Style::default().fg(MUTED)),
             Span::styled(cfg.schedule.label(), Style::default().fg(ACCENT_HI)),
         ]),
+        Line::raw(format!(
+            "DMA timing: {}",
+            if cfg.dma { "on (preserved IDs)" } else { "off" }
+        )),
         Line::from(vec![
             Span::styled("Batching: ", Style::default().fg(MUTED)),
             Span::raw(format!(
@@ -675,7 +679,10 @@ fn draw_load_quantiles_and_warnings(
         ("New->Full Fill", &rep.full_fill),
         ("Replace->Ack  ", &rep.replace_ack),
         ("Cancel->Ack   ", &rep.cancel_ack),
-    ] {
+    ]
+    .into_iter()
+    .chain(rep.dma.iter().flat_map(crate::load::DmaReport::latencies))
+    {
         lines.push(Line::raw(format!(
             " {lbl:<16} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9}",
             q.count,
@@ -685,6 +692,9 @@ fn draw_load_quantiles_and_warnings(
             fmt_us(q.p99_9_us),
             fmt_us(q.max_us),
         )));
+    }
+    if let Some(dma) = &rep.dma {
+        lines.push(Line::raw(dma.diagnostics.summary()));
     }
     let widget = Paragraph::new(lines).block(
         Block::default()

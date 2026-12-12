@@ -17,6 +17,7 @@ use crate::store::SavedProfile;
 use crate::{Result, invalid};
 
 use super::config::{InjectionMode, LifecycleTrigger, LoadConfig, ScheduleKind, SideMix};
+use super::dma::{DmaTracker, ReplyKind};
 use super::metrics::{
     SessionStats, StepSummary, TimeSeriesPoint, WorkerHistograms, new_hist, record_us,
 };
@@ -25,6 +26,7 @@ use super::wire::{FastLink, FastRng, Receiver, connect_nonblocking, tag_str};
 /// Lock-free live counters updated by workers for real-time UI dashboards.
 #[derive(Debug, Default)]
 pub struct LiveCounters {
+    pub(super) dma: Option<std::sync::Mutex<DmaTracker>>,
     pub orders_sent: AtomicU64,
     pub warmup_orders: AtomicU64,
     pub replaces_sent: AtomicU64,
@@ -588,6 +590,12 @@ impl InitiatorState {
             .range_u64(min_cents.max(1), max_cents.max(min_cents.max(1)));
         let cl_ord_id = self.next_cl_ord_id("N");
 
+        if let Some(dma) = &self.live.dma {
+            dma.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .order_sent(&cl_ord_id, sent_at, warmup);
+        }
+
         link.queue_app_frame(b"D", |body, ts| {
             encode_new_order_body(
                 body,
@@ -787,6 +795,17 @@ impl InitiatorState {
         plan: &mut SchedulePlan,
     ) -> Result<()> {
         let cl_id = tag_str(fields, 11).unwrap_or_default();
+        if let Some(dma) = &self.live.dma {
+            dma.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .response_received(
+                    cl_id,
+                    tag_str(fields, 17).unwrap_or_default(),
+                    ReplyKind::from_exec_type(fields.get(150).unwrap_or_default()),
+                    recv_at,
+                    matches!(fields.get(39).unwrap_or_default(), b"2" | b"4" | b"8"),
+                );
+        }
         let root_key = if self.orders.contains_key(cl_id) {
             std::borrow::Cow::Borrowed(cl_id)
         } else if let Some(r) = self.orig_to_root.get(cl_id) {

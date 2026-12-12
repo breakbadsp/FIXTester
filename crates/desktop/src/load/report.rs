@@ -95,30 +95,12 @@ pub fn render_csv_report(report: &BenchmarkReport) -> String {
         report.funnel.rejected,
         report.funnel.unacked_or_orphan,
     );
-    out.push_str("\n# Latency Quantiles (microseconds)\n");
-    out.push_str("metric,count,min_us,mean_us,stddev_us,p50_us,p90_us,p95_us,p99_us,p99_9_us,p99_99_us,max_us\n");
-    for (label, q) in [
-        ("new_to_ack_service", &report.ack_service),
-        ("new_to_ack_corrected", &report.ack_corrected),
-        ("new_to_first_fill", &report.first_fill),
-        ("new_to_full_fill", &report.full_fill),
-        ("replace_to_ack", &report.replace_ack),
-        ("cancel_to_ack", &report.cancel_ack),
-    ] {
+    append_csv_quantiles(&mut out, report);
+    if let Some(dma) = &report.dma {
         let _ = writeln!(
             out,
-            "{label},{},{},{:.2},{:.2},{},{},{},{},{},{},{}",
-            q.count,
-            q.min_us,
-            q.mean_us,
-            q.stddev_us,
-            q.p50_us,
-            q.p90_us,
-            q.p95_us,
-            q.p99_us,
-            q.p99_9_us,
-            q.p99_99_us,
-            q.max_us,
+            "\n# DMA correlation,{}",
+            csv_esc(&dma.diagnostics.summary())
         );
     }
     out.push_str("\n# Time Series (1-second buckets)\n");
@@ -142,6 +124,43 @@ pub fn render_csv_report(report: &BenchmarkReport) -> String {
         );
     }
     out
+}
+
+fn append_csv_quantiles(out: &mut String, report: &BenchmarkReport) {
+    out.push_str("\n# Latency Quantiles (microseconds)\n");
+    out.push_str("metric,count,min_us,mean_us,stddev_us,p50_us,p90_us,p95_us,p99_us,p99_9_us,p99_99_us,max_us\n");
+    for (label, q) in [
+        ("new_to_ack_service", &report.ack_service),
+        ("new_to_ack_corrected", &report.ack_corrected),
+        ("new_to_first_fill", &report.first_fill),
+        ("new_to_full_fill", &report.full_fill),
+        ("replace_to_ack", &report.replace_ack),
+        ("cancel_to_ack", &report.cancel_ack),
+    ]
+    .into_iter()
+    .chain(report.dma.iter().flat_map(|dma| {
+        [
+            ("dma_order_forward", &dma.order_forward),
+            ("dma_ack_return", &dma.ack_return),
+            ("dma_fill_return", &dma.fill_return),
+        ]
+    })) {
+        let _ = writeln!(
+            out,
+            "{label},{},{},{:.2},{:.2},{},{},{},{},{},{},{}",
+            q.count,
+            q.min_us,
+            q.mean_us,
+            q.stddev_us,
+            q.p50_us,
+            q.p90_us,
+            q.p95_us,
+            q.p99_us,
+            q.p99_9_us,
+            q.p99_99_us,
+            q.max_us,
+        );
+    }
 }
 
 fn csv_esc(s: &str) -> String {
@@ -296,10 +315,25 @@ fn append_quantile_table(h: &mut String, r: &BenchmarkReport) {
         ("New → Full Fill", &r.full_fill),
         ("Replace → Ack", &r.replace_ack),
         ("Cancel → Ack", &r.cancel_ack),
-    ] {
+    ]
+    .into_iter()
+    .chain(r.dma.iter().flat_map(super::DmaReport::latencies))
+    {
         append_quantile_row(h, name, q);
     }
     h.push_str("</tbody></table>");
+    if let Some(dma) = &r.dma {
+        let _ = write!(
+            h,
+            "<h2>DMA correlation: {}</h2><p>{}</p>",
+            if dma.diagnostics.has_errors() {
+                "incomplete"
+            } else {
+                "complete"
+            },
+            html_esc(&dma.diagnostics.summary())
+        );
+    }
 }
 
 fn append_quantile_row(h: &mut String, name: &str, q: &Quantiles) {

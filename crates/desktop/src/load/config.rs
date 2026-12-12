@@ -291,6 +291,8 @@ pub struct SlaTargets {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LoadConfig {
     pub name: String,
+    #[serde(default)]
+    pub dma: bool,
     pub initiator_profile_ids: Vec<i64>,
     pub acceptor_profile_ids: Vec<i64>,
     pub schedule: ScheduleKind,
@@ -310,6 +312,7 @@ impl Default for LoadConfig {
     fn default() -> Self {
         Self {
             name: "OMS Throughput & Tail-Latency Run".into(),
+            dma: false,
             initiator_profile_ids: Vec::new(),
             acceptor_profile_ids: Vec::new(),
             schedule: ScheduleKind::default(),
@@ -351,6 +354,18 @@ impl LoadConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.dma {
+            if self.initiator_profile_ids.len() != 1 || self.acceptor_profile_ids.len() != 1 {
+                return Err(invalid(
+                    "DMA timing requires one Initiator and one Fast-Broker Acceptor in this run.",
+                ));
+            }
+            if self.orders.replace_pct != 0 || self.orders.cancel_pct != 0 {
+                return Err(invalid(
+                    "DMA timing supports new orders only. Set Replace % and Cancel % to 0.",
+                ));
+            }
+        }
         if self.initiator_profile_ids.is_empty() && self.acceptor_profile_ids.is_empty() {
             return Err(invalid(
                 "Select at least one Initiator or Fast-Broker Acceptor session.",

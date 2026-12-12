@@ -386,6 +386,9 @@ fn run_headless_load(database: &Path, cli: &CliArgs) -> Result<()> {
         fixtester_desktop::load::fmt_us(report.ack_service.p99_9_us),
         fixtester_desktop::load::fmt_us(report.ack_service.max_us),
     );
+    if let Some(dma) = &report.dma {
+        print_dma_summary(dma);
+    }
     for w in &report.warnings {
         println!("  [WARN {:?}] {}: {}", w.severity, w.title, w.detail);
     }
@@ -403,6 +406,16 @@ fn run_headless_load(database: &Path, cli: &CliArgs) -> Result<()> {
         return Err(invalid(format!("Benchmark status: {}", report.status)));
     }
     Ok(())
+}
+
+fn print_dma_summary(dma: &fixtester_desktop::load::DmaReport) {
+    for (name, q) in dma.latencies() {
+        println!(
+            "  {name}: count={} p50={} µs p99={} µs max={} µs",
+            q.count, q.p50_us, q.p99_us, q.max_us
+        );
+    }
+    println!("  DMA correlation: {}", dma.diagnostics.summary());
 }
 
 #[cfg(feature = "gui")]

@@ -2,6 +2,7 @@
 
 pub mod broker;
 pub mod config;
+mod dma;
 pub mod initiator;
 pub mod metrics;
 pub mod report;
@@ -27,6 +28,7 @@ pub use config::{
     InjectionMode, LifecycleTrigger, LoadConfig, LoadPreset, OrderMixConfig, PartialSplit,
     ScheduleKind, SideMix, SlaTargets, builtin_load_presets,
 };
+pub use dma::{DmaDiagnostics, DmaReport};
 pub use metrics::{
     BenchmarkReport, BenchmarkWarning, HistogramBucket, OrderFunnel, Quantiles, SessionStats,
     SlaCheck, StepSummary, TailPoint, TimeSeriesPoint, WarningSeverity, fmt_us,
@@ -185,7 +187,14 @@ impl LoadCoordinator {
             .planned_orders_per_initiator()
             .saturating_mul(init_pairs.len() as u64);
         let warmup_secs = config.warmup_secs;
-        let live = Arc::new(LiveCounters::default());
+        let live = Arc::new(LiveCounters {
+            dma: if config.dma {
+                Some(Mutex::new(dma::DmaTracker::new(dma::DMA_CAPACITY)?))
+            } else {
+                None
+            },
+            ..LiveCounters::default()
+        });
         let stop = Arc::new(AtomicBool::new(false));
         let abort = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
@@ -458,13 +467,32 @@ fn execute_coordinated_run(
     }
 
     let duration_secs = wall_start.elapsed().as_secs_f64().max(0.001);
-    let report = assemble_report(
+    let mut report = assemble_report(
         started_ms,
         duration_secs,
         config,
         &init_outcomes,
         &broker_outcomes,
     )?;
+    if let Some(dma) = &live.dma {
+        let timing = dma
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .report();
+        if timing.diagnostics.has_errors() {
+            report.warnings.push(BenchmarkWarning {
+                severity: WarningSeverity::Critical,
+                code: "dma_correlation".into(),
+                title: "DMA correlation is incomplete".into(),
+                detail: format!(
+                    "{} Only matched events contribute to DMA latency.",
+                    timing.diagnostics.summary()
+                ),
+            });
+            report.status = "Failed".into();
+        }
+        report.dma = Some(timing);
+    }
 
     // Checkpoint final sequence numbers & persist benchmark report in SQLite.
     if let Ok(store) = open_store() {
@@ -648,6 +676,7 @@ fn assemble_report(
         sessions,
         reject_reasons,
         warnings,
+        dma: None,
     })
 }
 
@@ -746,6 +775,7 @@ mod tests {
 
         let cfg = LoadConfig {
             name: "Loopback 500-order Turbo Test".into(),
+            dma: false,
             initiator_profile_ids: vec![init],
             acceptor_profile_ids: vec![acc],
             schedule: ScheduleKind::MaxBurst { count: 500 },
@@ -834,6 +864,119 @@ mod tests {
 
         let mut rng = wire::FastRng::new(42);
         let _ = rng.range_u64(0, u64::MAX);
+    }
+
+    #[test]
+    fn dma_requires_one_pair_and_new_orders_and_keeps_legacy_json_valid() {
+        let mut config = LoadConfig {
+            dma: true,
+            initiator_profile_ids: vec![1],
+            acceptor_profile_ids: vec![2],
+            ..LoadConfig::default()
+        };
+        assert!(config.validate().is_ok());
+        config.acceptor_profile_ids.clear();
+        assert!(config.validate().is_err());
+        config.acceptor_profile_ids = vec![2, 3];
+        assert!(config.validate().is_err());
+        config.acceptor_profile_ids = vec![2];
+        config.orders.replace_pct = 1;
+        assert!(config.validate().is_err());
+        config.orders.replace_pct = 0;
+        config.orders.cancel_pct = 1;
+        assert!(config.validate().is_err());
+        let mut legacy = serde_json::to_value(config).unwrap();
+        legacy.as_object_mut().unwrap().remove("dma");
+        let legacy: LoadConfig = serde_json::from_value(legacy).unwrap();
+        assert!(!legacy.dma);
+        assert!(legacy.validate().is_ok());
+    }
+
+    #[test]
+    fn dma_loopback_records_ack_and_each_fill_and_exports_the_results() {
+        for version in [Version::Fix42, Version::Fix43, Version::Fix44] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(&dir.path().join("dma.sqlite3")).unwrap();
+            let address = TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            let client = Profile {
+                name: "DMA client".into(),
+                version,
+                sender: "DMA_C".into(),
+                target: "DMA_B".into(),
+                role: Role::Initiator,
+                address,
+                heartbeat: 30,
+            };
+            let initiator_id = store.save_profile(None, &client).unwrap();
+            let acceptor_id = store
+                .save_profile(
+                    None,
+                    &Profile {
+                        name: "DMA broker".into(),
+                        sender: "DMA_B".into(),
+                        target: "DMA_C".into(),
+                        role: Role::Acceptor,
+                        ..client
+                    },
+                )
+                .unwrap();
+            let mut config = LoadConfig {
+                dma: true,
+                initiator_profile_ids: vec![initiator_id],
+                acceptor_profile_ids: vec![acceptor_id],
+                schedule: ScheduleKind::MaxBurst { count: 30 },
+                warmup_secs: 0.0,
+                sla: SlaTargets::default(),
+                ..LoadConfig::default()
+            };
+            config.broker.partial_fills = 2;
+            let mut coord = LoadCoordinator::default();
+            coord.start(&store, config).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while coord.is_running() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            }
+            let rep = coord.status().latest_report.unwrap();
+            assert_eq!(rep.funnel.acked, 30);
+            assert_eq!(rep.funnel.full_fills, 30);
+            let dma = rep.dma.as_ref().unwrap();
+            assert_eq!(dma.order_forward.count, 30);
+            assert_eq!(dma.ack_return.count, 30);
+            assert_eq!(dma.fill_return.count, 90);
+            assert!(
+                !dma.diagnostics.has_errors(),
+                "{}",
+                dma.diagnostics.summary()
+            );
+            assert_dma_exports(&rep);
+            let saved = report::list_reports(&store).unwrap();
+            assert_eq!(saved[0].dma.as_ref().unwrap().fill_return.count, 90);
+        }
+    }
+
+    fn assert_dma_exports(rep: &BenchmarkReport) {
+        let dma = rep.dma.as_ref().unwrap();
+        let csv = report::render_csv_report(rep);
+        assert!(csv.contains("dma_order_forward,30,"));
+        assert!(csv.contains("dma_ack_return,30,"));
+        assert!(csv.contains("dma_fill_return,90,"));
+        let html = report::render_html_report(rep);
+        for (name, _) in dma.latencies() {
+            assert!(html.contains(name));
+        }
+        assert!(html.contains("DMA correlation: complete"));
+        let mut legacy = serde_json::to_value(rep).unwrap();
+        legacy.as_object_mut().unwrap().remove("dma");
+        assert!(
+            serde_json::from_value::<BenchmarkReport>(legacy)
+                .unwrap()
+                .dma
+                .is_none()
+        );
     }
 
     #[test]

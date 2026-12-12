@@ -25,6 +25,7 @@ use crate::store::SavedProfile;
 use super::config::{
     BatchingConfig, BrokerCancelPolicy, BrokerReplacePolicy, FastBrokerConfig, PartialSplit,
 };
+use super::dma::ReplyKind;
 use super::initiator::LiveCounters;
 use super::metrics::SessionStats;
 use super::wire::{FastLink, FastRng, Receiver, tag_str};
@@ -229,6 +230,14 @@ impl BrokerEngine {
         fields: fix_codec::Fields<'_>,
         link: &mut FastLink,
     ) -> Result<()> {
+        if msg_type == b"D"
+            && let Some(dma) = &self.output.live.dma
+        {
+            let received = Instant::now();
+            dma.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .order_received(tag_str(fields, 11).unwrap_or_default(), received);
+        }
         match msg_type {
             b"D" => self.handle_new(fields, link),
             b"G" => self.handle_replace(fields, link),
@@ -569,18 +578,32 @@ impl BrokerOutput {
     ) -> Result<()> {
         self.exec_seq += 1;
         let version = link.version;
+        let mut ex_buf = itoa::Buffer::new();
+        let mut exec_id = [0; 23];
+        exec_id[..3].copy_from_slice(b"EX-");
+        let seq = ex_buf.format(self.exec_seq).as_bytes();
+        exec_id[3..3 + seq.len()].copy_from_slice(seq);
+        let exec_id = &exec_id[..3 + seq.len()];
+        if let Some(dma) = &self.live.dma
+            && let Some(kind) = ReplyKind::from_exec_type(exec_type.as_bytes())
+        {
+            let submitted = Instant::now();
+            dma.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .response_sent(
+                    &order.cl_ord_id,
+                    std::str::from_utf8(exec_id).unwrap_or_default(),
+                    kind,
+                    submitted,
+                );
+        }
         link.queue_app_frame(b"8", |body, _| {
             body.field(37, order.order_id.as_bytes());
             body.field(11, order.cl_ord_id.as_bytes());
             if let Some(orig) = orig_cl_ord_id {
                 body.field(41, orig.as_bytes());
             }
-            let mut ex_buf = itoa::Buffer::new();
-            let mut exec_id = [0; 23];
-            exec_id[..3].copy_from_slice(b"EX-");
-            let seq = ex_buf.format(self.exec_seq).as_bytes();
-            exec_id[3..3 + seq.len()].copy_from_slice(seq);
-            body.field(17, &exec_id[..3 + seq.len()]);
+            body.field(17, exec_id);
             if version == Version::Fix42 {
                 body.field(20, b"0");
             }
