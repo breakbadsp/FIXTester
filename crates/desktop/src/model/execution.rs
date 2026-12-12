@@ -1,9 +1,13 @@
 mod action;
 pub mod automation;
 mod context;
+mod defaults;
 
 pub use action::Action;
 pub use context::{Context, Source};
+pub use defaults::{
+    ExecutionActionDefaults, ExecutionDefaults, OrderCalculationBase, PopulatedReport,
+};
 
 use fix_codec::UtcMillis;
 use fix_dict::Version;
@@ -201,7 +205,7 @@ impl Report {
         }
     }
 
-    fn value(&self, tag: u32) -> &str {
+    pub fn value(&self, tag: u32) -> &str {
         self.fields
             .iter()
             .find(|field| field.tag == tag)

@@ -426,3 +426,404 @@ fn cancel_reject_can_take_a_manual_list_id() {
     let app = report.application(UtcMillis(0), String::new()).unwrap();
     assert!(app.fields.contains(&(66, "LIST-MANUAL".into())));
 }
+
+fn entry(
+    id: i64,
+    direction: Direction,
+    version: Version,
+    kind: &str,
+    body: &[(u32, &str)],
+) -> Entry {
+    let raw = test_frame(version, kind, body);
+    Entry {
+        id,
+        time: UtcMillis(0),
+        direction,
+        kind: kind.into(),
+        seq: id.to_string(),
+        summary: String::new(),
+        status: match direction {
+            Direction::Received => "Received".into(),
+            Direction::Sent => "Sent".into(),
+        },
+        transferred: raw.len(),
+        raw,
+    }
+}
+
+fn aapl_exec(id: i64, exec_id: &str, extra: &[(u32, &str)]) -> Entry {
+    let mut fields = vec![
+        (37, "BROKER-99"),
+        (17, exec_id),
+        (11, "ORD-1"),
+        (55, "AAPL"),
+        (54, "1"),
+        (38, "100"),
+    ];
+    fields.extend_from_slice(extra);
+    entry(id, Direction::Sent, Version::Fix44, "8", &fields)
+}
+
+fn sample_aapl_chain() -> (Entry, Entry, Entry, Entry) {
+    let d = entry(
+        1,
+        Direction::Received,
+        Version::Fix44,
+        "D",
+        &[
+            (11, "ORD-1"),
+            (55, "AAPL"),
+            (54, "1"),
+            (38, "100"),
+            (40, "2"),
+            (44, "150.00"),
+        ],
+    );
+    let ack = aapl_exec(
+        2,
+        "EX-1",
+        &[(150, "0"), (39, "0"), (14, "0"), (151, "100"), (6, "0")],
+    );
+    let fill1 = aapl_exec(
+        3,
+        "EX-2",
+        &[
+            (150, "F"),
+            (39, "1"),
+            (32, "25"),
+            (31, "149.80"),
+            (14, "25"),
+            (151, "75"),
+            (6, "149.8"),
+        ],
+    );
+    let fill2 = aapl_exec(
+        4,
+        "EX-3",
+        &[
+            (150, "F"),
+            (39, "1"),
+            (32, "25"),
+            (31, "150.00"),
+            (14, "50"),
+            (151, "50"),
+            (6, "149.9"),
+        ],
+    );
+    (d, ack, fill1, fill2)
+}
+
+#[test]
+fn populated_partial_fills_calculate_weighted_avg_and_reuse_order_id() {
+    let (d, ack, fill1, _) = sample_aapl_chain();
+    let ctx = Context::read(Version::Fix44, &d).unwrap();
+    let mut defaults = ExecutionDefaults::default();
+
+    let pop1 = Report::draft_populated(
+        &ctx,
+        None,
+        Action::PartialFill,
+        &[ack.clone(), d.clone()],
+        &defaults,
+    )
+    .unwrap();
+    assert_eq!(pop1.report.value(37), "BROKER-99");
+    assert_eq!(pop1.report.value(32), "50");
+    assert_eq!(pop1.report.value(31), "150.00");
+    assert_eq!(pop1.report.value(14), "50");
+    assert_eq!(pop1.report.value(151), "50");
+    assert_eq!(pop1.report.value(6), "150");
+    assert!(pop1.report.validate().is_ok());
+
+    let mut r1 = pop1.report;
+    let edited = std::collections::BTreeSet::from([32, 31]);
+    set_field(&mut r1, 32, "25");
+    set_field(&mut r1, 31, "149.80");
+    r1.recalculate(&pop1.calc_base, &edited);
+    assert_eq!(
+        (r1.value(14), r1.value(151), r1.value(6)),
+        ("25", "75", "149.8")
+    );
+    defaults.record_sent(&r1, "30=XNAS", "AAPL");
+
+    let pop2 =
+        Report::draft_populated(&ctx, None, Action::PartialFill, &[fill1, ack, d], &defaults)
+            .unwrap();
+    assert_eq!(pop2.report.value(37), "BROKER-99");
+    assert_eq!(
+        (pop2.report.value(32), pop2.report.value(31)),
+        ("25", "150.00")
+    );
+    assert_eq!(
+        (
+            pop2.report.value(14),
+            pop2.report.value(151),
+            pop2.report.value(6),
+        ),
+        ("50", "50", "149.9")
+    );
+    assert_eq!(pop2.additional, "30=XNAS");
+    assert!(pop2.report.validate().is_ok());
+}
+
+#[test]
+fn populated_full_fill_and_bust_compute_exact_weighted_totals() {
+    let (d, ack, fill1, fill2) = sample_aapl_chain();
+    let history = [fill2.clone(), fill1, ack, d.clone()];
+    let defaults = ExecutionDefaults::default();
+
+    let ctx = Context::read(Version::Fix44, &d).unwrap();
+    let pop_full =
+        Report::draft_populated(&ctx, None, Action::FullFill, &history, &defaults).unwrap();
+    assert_eq!(pop_full.report.value(37), "BROKER-99");
+    assert_eq!(
+        (
+            pop_full.report.value(32),
+            pop_full.report.value(14),
+            pop_full.report.value(151),
+            pop_full.report.value(6),
+        ),
+        ("50", "100", "0", "149.95")
+    );
+    assert!(pop_full.report.validate().is_ok());
+
+    let bust_ctx = Context::read(Version::Fix44, &fill2).unwrap();
+    let pop_bust =
+        Report::draft_populated(&bust_ctx, None, Action::Bust, &history, &defaults).unwrap();
+    assert_eq!(pop_bust.report.value(19), "EX-3");
+    assert_eq!(
+        (
+            pop_bust.report.value(39),
+            pop_bust.report.value(14),
+            pop_bust.report.value(151),
+            pop_bust.report.value(6),
+        ),
+        ("1", "25", "75", "149.8")
+    );
+    assert!(pop_bust.report.validate().is_ok());
+}
+
+fn sample_msft_chain() -> (Entry, Entry, Entry, Entry) {
+    let v = Version::Fix44;
+    let d = entry(
+        1,
+        Direction::Received,
+        v,
+        "D",
+        &[
+            (11, "MKT-1"),
+            (55, "MSFT"),
+            (54, "2"),
+            (38, "20"),
+            (40, "1"),
+            (1, "ACCT-7"),
+        ],
+    );
+    let fill = entry(
+        2,
+        Direction::Sent,
+        v,
+        "8",
+        &[
+            (37, "OID-7"),
+            (17, "EX-7"),
+            (11, "MKT-1"),
+            (150, "F"),
+            (39, "1"),
+            (55, "MSFT"),
+            (54, "2"),
+            (38, "20"),
+            (32, "8"),
+            (31, "410.50"),
+            (14, "8"),
+            (151, "12"),
+            (6, "410.5"),
+        ],
+    );
+    let cancel_req = entry(
+        3,
+        Direction::Received,
+        v,
+        "F",
+        &[(11, "CXL-1"), (41, "MKT-1"), (55, "MSFT"), (54, "2")],
+    );
+    let replace_req = entry(
+        4,
+        Direction::Received,
+        v,
+        "G",
+        &[
+            (11, "RPL-1"),
+            (41, "MKT-1"),
+            (55, "MSFT"),
+            (54, "2"),
+            (38, "30"),
+            (40, "2"),
+            (44, "412.00"),
+        ],
+    );
+    (d, fill, cancel_req, replace_req)
+}
+
+#[test]
+fn populated_cancel_replace_and_restate_inherit_existing_order_state() {
+    let (d, fill, cancel_req, replace_req) = sample_msft_chain();
+    let history = [replace_req.clone(), cancel_req.clone(), fill, d.clone()];
+    let defaults = ExecutionDefaults::default();
+
+    let cxl_ctx = Context::read(Version::Fix44, &cancel_req).unwrap();
+    let cxl = Report::draft_populated(&cxl_ctx, None, Action::Cancel, &history, &defaults).unwrap();
+    assert_eq!(
+        (
+            cxl.report.value(37),
+            cxl.report.value(38),
+            cxl.report.value(1),
+            cxl.report.value(14),
+            cxl.report.value(151),
+            cxl.report.value(6),
+        ),
+        ("OID-7", "20", "ACCT-7", "8", "0", "410.5")
+    );
+    assert!(cxl.report.validate().is_ok());
+
+    let rej_cxl =
+        Report::draft_populated(&cxl_ctx, None, Action::RejectCancel, &history, &defaults).unwrap();
+    assert_eq!(
+        (rej_cxl.report.value(37), rej_cxl.report.value(39)),
+        ("OID-7", "1")
+    );
+    assert!(rej_cxl.report.validate().is_ok());
+
+    let rpl_ctx = Context::read(Version::Fix44, &replace_req).unwrap();
+    let pend = Report::draft_populated(&rpl_ctx, None, Action::PendingReplace, &history, &defaults)
+        .unwrap();
+    assert_eq!(
+        (
+            pend.report.value(37),
+            pend.report.value(38),
+            pend.report.value(14),
+            pend.report.value(151),
+        ),
+        ("OID-7", "20", "8", "12")
+    );
+    assert!(pend.report.validate().is_ok());
+
+    let rpl =
+        Report::draft_populated(&rpl_ctx, None, Action::Replace, &history, &defaults).unwrap();
+    assert_eq!(
+        (
+            rpl.report.value(37),
+            rpl.report.value(39),
+            rpl.report.value(38),
+            rpl.report.value(14),
+            rpl.report.value(151),
+        ),
+        ("OID-7", "1", "30", "8", "22")
+    );
+    assert!(rpl.report.validate().is_ok());
+
+    let d_ctx = Context::read(Version::Fix44, &d).unwrap();
+    let restate =
+        Report::draft_populated(&d_ctx, None, Action::Restate, &history, &defaults).unwrap();
+    assert_eq!(
+        (
+            restate.report.value(39),
+            restate.report.value(378),
+            restate.report.value(14),
+            restate.report.value(151),
+        ),
+        ("1", "4", "8", "12")
+    );
+    assert!(restate.report.validate().is_ok());
+}
+
+#[test]
+fn market_order_full_fill_uses_persisted_symbol_price() {
+    let mkt = entry(
+        10,
+        Direction::Received,
+        Version::Fix44,
+        "D",
+        &[
+            (11, "MKT-2"),
+            (55, "MSFT"),
+            (54, "1"),
+            (38, "10"),
+            (40, "1"),
+        ],
+    );
+    let mut defaults = ExecutionDefaults::default();
+    defaults
+        .symbol_prices
+        .insert("MSFT".into(), "411.00".into());
+
+    let ctx = Context::read(Version::Fix44, &mkt).unwrap();
+    let fill = Report::draft_populated(&ctx, None, Action::FullFill, &[mkt], &defaults).unwrap();
+    assert_eq!(
+        (
+            fill.report.value(31),
+            fill.report.value(32),
+            fill.report.value(14),
+            fill.report.value(151),
+            fill.report.value(6),
+        ),
+        ("411.00", "10", "10", "0", "411")
+    );
+    assert!(fill.report.validate().is_ok());
+}
+
+#[test]
+fn recalculate_respects_manually_edited_fields_and_persisted_partial_clamps_to_remaining() {
+    let version = Version::Fix44;
+    let d = entry(
+        1,
+        Direction::Received,
+        version,
+        "D",
+        &[
+            (11, "SMALL"),
+            (55, "SPREAD"),
+            (54, "1"),
+            (38, "5"),
+            (40, "2"),
+            (44, "-0.25"),
+        ],
+    );
+    let ctx = Context::read(version, &d).unwrap();
+    let mut defaults = ExecutionDefaults::default();
+    defaults.actions.insert(
+        Action::PartialFill.key().into(),
+        ExecutionActionDefaults {
+            last_qty: "10".into(),
+            ..ExecutionActionDefaults::default()
+        },
+    );
+    // Persisted qty 10 >= remaining 5, so it falls back to clean half (2) instead of invalid 10.
+    let mut pop =
+        Report::draft_populated(&ctx, None, Action::PartialFill, &[d], &defaults).unwrap();
+    assert_eq!(pop.report.value(32), "2");
+    assert_eq!(pop.report.value(14), "2");
+    assert_eq!(pop.report.value(151), "3");
+    assert_eq!(pop.report.value(6), "-0.25");
+    assert!(pop.report.validate().is_ok());
+
+    // Manually editing CumQty prevents LastQty changes from clobbering CumQty.
+    let mut edited = std::collections::BTreeSet::new();
+    set_field(&mut pop.report, 14, "4");
+    edited.insert(14);
+    set_field(&mut pop.report, 32, "3");
+    edited.insert(32);
+    pop.report.recalculate(&pop.calc_base, &edited);
+    assert_eq!(pop.report.value(14), "4");
+    assert_eq!(pop.report.value(151), "2");
+
+    // record_edits returns false when nothing edited, true when a preference tag changed.
+    let empty = std::collections::BTreeSet::new();
+    assert!(!defaults.record_edits(&pop.report, "", "SPREAD", &empty, false));
+    assert!(defaults.record_edits(&pop.report, "9001=ok", "SPREAD", &edited, true));
+    assert_eq!(defaults.for_action(Action::PartialFill).last_qty, "3");
+    assert_eq!(
+        defaults.for_action(Action::PartialFill).additional,
+        "9001=ok"
+    );
+}

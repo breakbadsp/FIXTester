@@ -113,7 +113,7 @@ impl Workspace {
             return;
         }
         let active = self.active();
-        let mut execution_draft = None;
+        let mut execution_selection = None;
         egui::ScrollArea::vertical()
             .id_salt(("messages", self.selected, self.pages.len()))
             .max_height(ui.available_height())
@@ -132,14 +132,14 @@ impl Workspace {
                     }
                     if can_report {
                         response.context_menu(|ui| {
-                            if let Some(draft) = execution::menu(ui, version, row) {
-                                execution_draft = Some(draft);
+                            if let Some(selection) = execution::menu(ui, version, row) {
+                                execution_selection = Some(selection);
                             }
                         });
                     }
                 }
             });
-        self.open_execution(execution_draft);
+        self.open_execution_for(version, execution_selection);
     }
 
     fn timeline_pagination(&mut self, ui: &mut egui::Ui) {

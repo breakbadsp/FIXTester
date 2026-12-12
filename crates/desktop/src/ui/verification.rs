@@ -591,6 +591,7 @@ fn execution_context_menu_sends_reports_and_uses_sent_trade_reference() {
 
     ui.click("Execution actions");
     ui.click("Partial fill");
+    ui.enter("CumQty", "");
     ui.click("Send");
     ui.wait_for(accesskit::Role::Label, "Enter CumQty");
     ui.enter("CumQty", "2");
@@ -1350,6 +1351,147 @@ fn acceptor_one_click_queue_acknowledges_incoming_order() {
     assert_eq!(fields.get(11), Some(&b"IN-101"[..]));
     assert_eq!(fields.get(150), Some(&b"0"[..]));
     assert_eq!(fields.get(39), Some(&b"0"[..]));
+}
+
+#[test]
+fn acceptor_quick_actions_populate_calculate_and_persist_across_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("quick-defaults.db");
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    drop(socket);
+    let acceptor = Profile {
+        name: "Broker desk".into(),
+        version: Version::Fix44,
+        role: Role::Acceptor,
+        sender: "BROKER".into(),
+        target: "TRADER".into(),
+        address,
+        heartbeat: 30,
+    };
+    let mut ui = workspace_with_profile(&db, &acceptor);
+    ui.key(Key::F5, Modifiers::NONE);
+    ui.wait_for(accesskit::Role::Label, "Listening");
+    let stream = std::net::TcpStream::connect(address).unwrap();
+    let mut peer = Wire::new(stream, &acceptor);
+    peer.logon(1, false);
+    peer.receive(b"A", 1);
+    ui.wait_for(accesskit::Role::Label, "Logon complete.");
+
+    peer.send(
+        b"D",
+        2,
+        &[
+            (11, b"ORD-100"),
+            (55, b"AAPL"),
+            (54, b"1"),
+            (38, b"100"),
+            (40, b"2"),
+            (44, b"150.00"),
+            (60, b"20260101-00:00:00.000"),
+        ],
+    );
+    ui.wait_for(accesskit::Role::Label, "Incoming Orders Queue (1)");
+
+    // 1. Ack with zero input.
+    ui.click("Ack");
+    ui.click("Send");
+    let mut decoder = Decoder::new(256);
+    let ack_raw = peer.receive(b"8", 2);
+    let ack = decoder.decode(&ack_raw).unwrap().fields();
+    let order_id = ack.get(37).unwrap().to_vec();
+    ui.wait_for_workspace();
+
+    // 2. Partial fill opens pre-populated; changing LastQty & LastPx recalculates CumQty/LeavesQty/AvgPx.
+    ui.click("Part…");
+    ui.enter("LastQty", "25");
+    ui.enter("LastPx", "149.80");
+    ui.enter_additional_tags("30=XNAS");
+    ui.click("Send");
+    let p1_raw = peer.receive(b"8", 3);
+    let p1 = decoder.decode(&p1_raw).unwrap().fields();
+    assert_eq!(p1.get(37), Some(order_id.as_slice()));
+    assert_eq!(p1.get(32), Some(&b"25"[..]));
+    assert_eq!(p1.get(31), Some(&b"149.80"[..]));
+    assert_eq!(p1.get(14), Some(&b"25"[..]));
+    assert_eq!(p1.get(151), Some(&b"75"[..]));
+    assert_eq!(p1.get(6), Some(&b"149.8"[..]));
+    assert_eq!(p1.get(30), Some(&b"XNAS"[..]));
+    ui.wait_for_workspace();
+
+    // 3. Reopening Part… recalls LastQty=25 & 30=XNAS and calculates CumQty=50, LeavesQty=50, AvgPx=149.9.
+    ui.click("Part…");
+    ui.click("Send");
+    let p2_raw = peer.receive(b"8", 4);
+    let p2 = decoder.decode(&p2_raw).unwrap().fields();
+    assert_eq!(p2.get(37), Some(order_id.as_slice()));
+    assert_eq!(p2.get(32), Some(&b"25"[..]));
+    assert_eq!(p2.get(31), Some(&b"150.00"[..]));
+    assert_eq!(p2.get(14), Some(&b"50"[..]));
+    assert_eq!(p2.get(151), Some(&b"50"[..]));
+    assert_eq!(p2.get(6), Some(&b"149.9"[..]));
+    assert_eq!(p2.get(30), Some(&b"XNAS"[..]));
+    ui.wait_for_workspace();
+
+    // 4. Full fill calculates remaining 50 and exact weighted AvgPx=149.95 with zero input.
+    ui.click("Fill");
+    ui.click("Send");
+    let full_raw = peer.receive(b"8", 5);
+    let full = decoder.decode(&full_raw).unwrap().fields();
+    assert_eq!(full.get(37), Some(order_id.as_slice()));
+    assert_eq!(full.get(32), Some(&b"50"[..]));
+    assert_eq!(full.get(14), Some(&b"100"[..]));
+    assert_eq!(full.get(151), Some(&b"0"[..]));
+    assert_eq!(full.get(6), Some(&b"149.95"[..]));
+    ui.wait_for_workspace();
+
+    // 5. Edited preference on a closed (unsent) dialog also persists across dialog opens.
+    ui.click("Rej");
+    let disc = ui.wait_for(accesskit::Role::DisclosureTriangle, "Additional FIX fields");
+    ui.action(disc, accesskit::Action::Click);
+    ui.enter("Text (58)", "Risk limit exceeded");
+    ui.click("Close");
+    ui.wait_for_workspace();
+
+    ui.click("Rej");
+    ui.click("Send");
+    let rej_raw = peer.receive(b"8", 6);
+    let rej = decoder.decode(&rej_raw).unwrap().fields();
+    assert_eq!(rej.get(58), Some(&b"Risk limit exceeded"[..]));
+    ui.wait_for_workspace();
+
+    // 6. Persisted execution defaults survive closing and reopening the workspace.
+    drop(peer);
+    ui.key(Key::F5, Modifiers::NONE);
+    ui.wait_for_stopped();
+    let profile_id = ui.workspace.selected.unwrap();
+    drop(ui);
+
+    let reopened = Driver::new(&db);
+    let saved = reopened
+        .workspace
+        .execution_defaults
+        .get(&profile_id)
+        .unwrap();
+    assert_eq!(
+        saved
+            .for_action(fixtester_desktop::model::execution::Action::PartialFill)
+            .last_qty,
+        "25"
+    );
+    assert_eq!(
+        saved
+            .for_action(fixtester_desktop::model::execution::Action::PartialFill)
+            .additional,
+        "30=XNAS"
+    );
+    assert_eq!(
+        saved
+            .for_action(fixtester_desktop::model::execution::Action::Reject)
+            .text,
+        "Risk limit exceeded"
+    );
+    assert_eq!(saved.symbol_price("AAPL"), Some("150.00"));
 }
 
 #[test]

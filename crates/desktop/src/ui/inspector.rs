@@ -164,14 +164,14 @@ impl Workspace {
             if self.active() && Source::identify(version, row).is_some() {
                 let scope = egui::UiBuilder::new()
                     .scope_id(egui::Id::unique(("inspector-execution", row.id)));
-                let draft = ui
+                let selection = ui
                     .scope_builder(scope, |ui| {
                         ui.menu_button("Execution actions", |ui| execution::menu(ui, version, row))
                             .inner
                             .flatten()
                     })
                     .inner;
-                self.open_execution(draft);
+                self.open_execution_for(version, selection);
             }
             if self.active()
                 && row.direction == Direction::Sent

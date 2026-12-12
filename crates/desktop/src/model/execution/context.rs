@@ -197,6 +197,10 @@ impl Context {
             format!("FT-R{}", self.row)
         }
     }
+
+    pub(super) fn row(&self) -> i64 {
+        self.row
+    }
 }
 
 pub(super) fn read_order(

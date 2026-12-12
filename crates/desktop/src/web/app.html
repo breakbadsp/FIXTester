@@ -793,9 +793,9 @@ function renderBlotter(p) {
       if (!o) return;
       const act = btn.dataset.blotterAct;
       const px = o.price === 'MKT' ? '' : o.price;
-      if (act === 'ack' || act === 'reject') quickExec(p.id, o.latest_order_entry_id, act);
-      else if (act === 'fill') quickExec(p.id, o.latest_order_entry_id, 'fill', '', px);
-      else if (act === 'part') openPartModal(p.id, o.latest_order_entry_id, o.leaves_qty, o.price);
+      if (act === 'ack' || act === 'reject') quickExec(p.id, o.latest_order_entry_id, act, '', '', o.symbol);
+      else if (act === 'fill') quickExec(p.id, o.latest_order_entry_id, 'fill', '', px, o.symbol);
+      else if (act === 'part') openPartModal(p.id, o.latest_order_entry_id, o.leaves_qty, o.price, o.symbol, o.cum_qty, o.quantity);
       else if (act === 'replace') openReplaceModal(p.id, o.latest_order_entry_id, o.quantity, o.price);
       else if (act === 'cancel') orderAction(p.id, o.latest_order_entry_id, 'cancel');
     };
@@ -943,9 +943,30 @@ async function exportFix(id) {
   } catch (e) { toast(e.message, true); }
 }
 
-async function quickExec(id, entryId, action, qty = '', px = '') {
+function loadQuickPref(profileId, key) {
+  try { return localStorage.getItem(`ft_qexec_${profileId}_${key}`) || ''; } catch { return ''; }
+}
+function saveQuickPref(profileId, key, val) {
+  try { localStorage.setItem(`ft_qexec_${profileId}_${key}`, String(val ?? '')); } catch {}
+}
+function defaultPartQty(profileId, leavesStr) {
+  const leaves = parseFloat(leavesStr);
+  if (!Number.isFinite(leaves) || leaves <= 0) return '';
+  const saved = loadQuickPref(profileId, 'partial_qty');
+  const savedNum = parseFloat(saved);
+  if (Number.isFinite(savedNum) && savedNum > 0 && savedNum < leaves) return saved;
+  if (leaves >= 2) return String(Math.floor(leaves / 2));
+  return String(Number((leaves / 2).toFixed(6)));
+}
+function defaultFillPrice(profileId, orderPx, symbol) {
+  if (orderPx && orderPx !== 'MKT') return orderPx;
+  return (symbol && loadQuickPref(profileId, `px_${symbol}`)) || loadQuickPref(profileId, 'last_px') || '';
+}
+
+async function quickExec(id, entryId, action, qty = '', px = '', symbol = '') {
   if (action === 'fill' && !px) {
-    px = prompt('Fill price (required for Market orders):', '') || '';
+    const savedPx = defaultFillPrice(id, '', symbol);
+    px = prompt('Fill price (required for Market orders):', savedPx) || '';
     if (!px) return;
   }
   await sessionPost(id, 'execute', {
@@ -954,22 +975,46 @@ async function quickExec(id, entryId, action, qty = '', px = '') {
     quantity: qty || null,
     price: px || null,
   });
+  if (action === 'partial' && qty) saveQuickPref(id, 'partial_qty', qty);
+  if ((action === 'partial' || action === 'fill') && px) {
+    saveQuickPref(id, 'last_px', px);
+    if (symbol) saveQuickPref(id, `px_${symbol}`, px);
+  }
 }
 
-function openPartModal(id, entryId, leaves, px) {
+function openPartModal(id, entryId, leaves, px, symbol = '', cum = '0', total = '') {
+  const defQty = defaultPartQty(id, leaves);
+  const defPx = defaultFillPrice(id, px, symbol);
   openModal('Partial Fill', `
+    <div class="muted mono" style="margin-bottom:8px;font-size:11.5px" id="pf-calc"></div>
     <div class="form-grid">
-      <label>Fill Qty</label><input id="pf-qty" value="10" placeholder="Less than ${esc(leaves)}">
-      <label>Fill Price</label><input id="pf-px" value="${esc(px === 'MKT' ? '' : px)}" placeholder="Override price">
+      <label>Fill Qty</label><input id="pf-qty" value="${esc(defQty)}" placeholder="Less than ${esc(leaves)}">
+      <label>Fill Price</label><input id="pf-px" value="${esc(defPx)}" placeholder="Fill price">
     </div>
     <div class="modal-foot">
       <button onclick="closeModal()">Cancel</button>
-      <button class="primary" onclick="submitPart(${id},${entryId})">Send Partial Fill</button>
+      <button class="primary" id="pf-submit">Send Partial Fill</button>
     </div>
   `);
+  $('pf-submit').onclick = () => submitPart(id, entryId, symbol);
+  const updateCalc = () => {
+    const q = parseFloat($('pf-qty').value);
+    const c = parseFloat(cum) || 0;
+    const lv = parseFloat(leaves) || 0;
+    const t = parseFloat(total) || (c + lv);
+    if (Number.isFinite(q) && q > 0) {
+      const nextCum = Number((c + q).toFixed(6));
+      const nextLv = Number(Math.max(0, t - nextCum).toFixed(6));
+      $('pf-calc').textContent = `Calculated: CumQty ${nextCum} / ${t} · LeavesQty ${nextLv}`;
+    } else {
+      $('pf-calc').textContent = `Remaining LeavesQty: ${leaves}`;
+    }
+  };
+  $('pf-qty').oninput = updateCalc;
+  updateCalc();
 }
-async function submitPart(id, entryId) {
-  await quickExec(id, entryId, 'partial', $('pf-qty').value, $('pf-px').value);
+async function submitPart(id, entryId, symbol = '') {
+  await quickExec(id, entryId, 'partial', $('pf-qty').value, $('pf-px').value, symbol);
   closeModal();
 }
 

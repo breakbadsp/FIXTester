@@ -796,3 +796,42 @@ fn set_sequences_normalizes_zero_clear_history_and_auto_match_persist() {
     assert_eq!(loaded.get(&first), Some(&true));
     assert_eq!(loaded.get(&second), Some(&false));
 }
+
+#[test]
+fn execution_defaults_persist_per_profile_across_reopen() {
+    use crate::model::execution::{Action, ExecutionActionDefaults, ExecutionDefaults};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("exec-defaults.db");
+    let mut store = Store::open(&path).unwrap();
+    let first = store.save_profile(None, &profile(1)).unwrap();
+    let second = store.save_profile(None, &profile(2)).unwrap();
+
+    let mut defaults = ExecutionDefaults::default();
+    defaults.actions.insert(
+        Action::PartialFill.key().into(),
+        ExecutionActionDefaults {
+            last_qty: "25".into(),
+            last_px: "149.80".into(),
+            text: "Part fill note".into(),
+            additional: "30=XNAS".into(),
+            ..ExecutionActionDefaults::default()
+        },
+    );
+    defaults
+        .symbol_prices
+        .insert("AAPL".into(), "149.80".into());
+    defaults.last_price = "149.80".into();
+    store.save_execution_defaults(first, &defaults).unwrap();
+    drop(store);
+
+    let reopened = Store::open(&path).unwrap();
+    let loaded_first = reopened.load_execution_defaults(first).unwrap();
+    assert_eq!(loaded_first, defaults);
+    assert_eq!(
+        reopened.load_execution_defaults(second).unwrap(),
+        ExecutionDefaults::default()
+    );
+    let all = reopened.load_all_execution_defaults().unwrap();
+    assert_eq!(all.get(&first), Some(&defaults));
+}

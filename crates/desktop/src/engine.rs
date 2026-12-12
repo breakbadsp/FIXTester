@@ -7,7 +7,7 @@
 
 mod dto;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{
     Arc, Mutex, MutexGuard,
@@ -23,7 +23,7 @@ use crate::load::{
     BenchmarkReport, LoadConfig, LoadCoordinator, LoadPreset, LoadStatus, report as load_report,
 };
 use crate::model::execution::automation::Settings;
-use crate::model::execution::{Action, Context, Report};
+use crate::model::execution::{Action, Context, ExecutionDefaults, Report};
 use crate::model::inspect::{
     build_blotter, decode_tree, diagnose, diff_against_chain, format_pipe,
 };
@@ -371,18 +371,24 @@ impl Engine {
     /// referencing an incoming order history entry.
     pub fn send_quick_execution(&self, id: i64, req: &QuickExecutionRequest) -> Result<()> {
         let action = req.parse_action()?;
-        let report = {
+        let (report, symbol, mut defaults) = {
             let guard = self.lock();
             let saved = find_profile(&guard.store, id)?;
             let row = find_entry(&guard.store, id, req.entry_id)?;
             let recent = guard.store.history(id, &Filter::default(), None)?;
-            let blotter = build_blotter(saved.profile.version, &recent);
-            let chain = blotter
-                .iter()
-                .find(|o| o.latest_order_entry_id == row.id || o.chain_entry_ids.contains(&row.id));
-            build_quick_report(saved.profile.version, &row, chain, action, req)?
+            let defaults = guard.store.load_execution_defaults(id).unwrap_or_default();
+            let (report, symbol) =
+                build_quick_report(saved.profile.version, &row, &recent, action, req, &defaults)?;
+            (report, symbol, defaults)
         };
-        self.lock().sessions.send(id, WireSend::Execution(report))?;
+        {
+            let guard = self.lock();
+            guard
+                .sessions
+                .send(id, WireSend::Execution(report.clone()))?;
+            defaults.record_sent(&report, "", &symbol);
+            let _ = guard.store.save_execution_defaults(id, &defaults);
+        }
         self.bump();
         Ok(())
     }
@@ -742,160 +748,51 @@ fn build_profile_snapshots(guard: &EngineState) -> Result<Vec<ProfileSnapshot>> 
 fn build_quick_report(
     version: Version,
     row: &Entry,
-    chain: Option<&crate::model::inspect::BlotterOrder>,
+    recent: &[Entry],
     action: Action,
     req: &QuickExecutionRequest,
-) -> Result<Report> {
+    defaults: &ExecutionDefaults,
+) -> Result<(Report, String)> {
     let ctx = Context::read(version, row)?;
-    let mut report = Report::draft(&ctx, None, action)?;
-    let order_qty_str = chain.map_or_else(
-        || report_field(&mut report, 38).to_owned(),
-        |c| c.quantity.clone(),
-    );
-    let prior_cum_str = chain.map_or_else(|| "0".to_owned(), |c| c.cum_qty.clone());
-    let order_px = report_field(&mut report, 44).to_owned();
-    let fill_px = req
-        .price
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&order_px)
-        .to_owned();
+    let mut populated = Report::draft_populated(&ctx, None, action, recent, defaults)?;
+    let mut edited = BTreeSet::new();
+    let mut needs_recalc = false;
 
-    let total_scaled = parse_scaled_decimal(&order_qty_str)?;
-    let prior_cum = parse_scaled_decimal(&prior_cum_str).unwrap_or(0);
-    let remaining = total_scaled.saturating_sub(prior_cum);
-
-    match action {
-        Action::FullFill | Action::PartialFill => apply_quick_fill(
-            &mut report,
-            action,
-            total_scaled,
-            prior_cum,
-            remaining,
-            &fill_px,
-            req.quantity.as_deref(),
-        )?,
-        Action::Cancel => {
-            let cum_str = format_scaled_decimal(prior_cum);
-            let avg_px = if prior_cum == 0 || fill_px.is_empty() {
-                "0"
-            } else {
-                &fill_px
-            };
-            set_report_field(&mut report, 14, &cum_str);
-            set_report_field(&mut report, 151, "0");
-            set_report_field(&mut report, 6, avg_px);
-        }
-        Action::Reject => {
-            if let Some(text) = req.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                set_report_field(&mut report, 58, text);
-            }
-        }
-        _ => {}
+    if action == Action::PartialFill
+        && let Some(qty) = req
+            .quantity
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        set_report_field(&mut populated.report, 32, qty);
+        edited.insert(32);
+        needs_recalc = true;
     }
-    report.validate()?;
-    Ok(report)
-}
-
-fn apply_quick_fill(
-    report: &mut Report,
-    action: Action,
-    total_scaled: u128,
-    prior_cum: u128,
-    remaining: u128,
-    fill_px: &str,
-    partial_qty: Option<&str>,
-) -> Result<()> {
-    if fill_px.is_empty() {
+    if matches!(action, Action::PartialFill | Action::FullFill)
+        && let Some(px) = req
+            .price
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        set_report_field(&mut populated.report, 31, px);
+        edited.insert(31);
+        needs_recalc = true;
+    }
+    if needs_recalc {
+        populated.report.recalculate(&populated.calc_base, &edited);
+    }
+    if let Some(text) = req.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        set_report_field(&mut populated.report, 58, text);
+    }
+    if matches!(action, Action::PartialFill | Action::FullFill)
+        && populated.report.value(31).trim().is_empty()
+    {
         return Err(invalid("Enter a fill price for a Market order."));
     }
-    if action == Action::FullFill {
-        if remaining == 0 {
-            return Err(invalid("Order is already fully filled."));
-        }
-        let last_qty = format_scaled_decimal(remaining);
-        let total_qty = format_scaled_decimal(total_scaled);
-        set_report_field(report, 32, &last_qty);
-        set_report_field(report, 31, fill_px);
-        set_report_field(report, 14, &total_qty);
-        set_report_field(report, 151, "0");
-        set_report_field(report, 6, fill_px);
-        return Ok(());
-    }
-    let fill_qty_raw = partial_qty
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| invalid("Enter a partial fill quantity."))?;
-    let fill_scaled = parse_scaled_decimal(fill_qty_raw)?;
-    if fill_scaled == 0 || fill_scaled >= remaining {
-        return Err(invalid(
-            "Partial fill quantity must be greater than 0 and less than remaining quantity.",
-        ));
-    }
-    let new_cum = format_scaled_decimal(prior_cum + fill_scaled);
-    let new_leaves = format_scaled_decimal(remaining - fill_scaled);
-    set_report_field(report, 32, fill_qty_raw);
-    set_report_field(report, 31, fill_px);
-    set_report_field(report, 14, &new_cum);
-    set_report_field(report, 151, &new_leaves);
-    set_report_field(report, 6, fill_px);
-    Ok(())
-}
-
-const DEC_SCALE: u128 = 1_000_000;
-
-fn parse_scaled_decimal(text: &str) -> Result<u128> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err(invalid("Enter a positive decimal quantity."));
-    }
-    let (whole_s, frac_s) = trimmed.split_once('.').unwrap_or((trimmed, ""));
-    if (whole_s.is_empty() && frac_s.is_empty())
-        || !whole_s.bytes().all(|b| b.is_ascii_digit())
-        || !frac_s.bytes().all(|b| b.is_ascii_digit())
-        || frac_s.len() > 6
-    {
-        return Err(invalid(
-            "Enter a non-negative decimal with up to 6 decimal places.",
-        ));
-    }
-    let whole: u128 = if whole_s.is_empty() {
-        0
-    } else {
-        whole_s
-            .parse()
-            .map_err(|_| invalid("Decimal value is too large."))?
-    };
-    let mut frac: u128 = 0;
-    for b in frac_s.bytes() {
-        frac = frac * 10 + u128::from(b - b'0');
-    }
-    for _ in frac_s.len()..6 {
-        frac *= 10;
-    }
-    whole
-        .checked_mul(DEC_SCALE)
-        .and_then(|v| v.checked_add(frac))
-        .ok_or_else(|| invalid("Decimal value overflows."))
-}
-
-fn format_scaled_decimal(value: u128) -> String {
-    let whole = value / DEC_SCALE;
-    let frac = value % DEC_SCALE;
-    if frac == 0 {
-        return whole.to_string();
-    }
-    let frac_str = format!("{frac:06}");
-    format!("{whole}.{}", frac_str.trim_end_matches('0'))
-}
-
-fn report_field(report: &mut Report, tag: u32) -> &str {
-    report
-        .fields_mut()
-        .iter()
-        .find(|f| f.tag == tag)
-        .map_or("", |f| f.value.as_str())
+    populated.report.validate()?;
+    Ok((populated.report, populated.symbol))
 }
 
 fn set_report_field(report: &mut Report, tag: u32, value: &str) {
