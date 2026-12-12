@@ -1,9 +1,11 @@
 Getting started
-Give the run a name. For a first test, select a matching initiator and acceptor on your test machine. Enable Auto-Ack and Full Fill Remainder. Send 100 orders in 10 seconds, then check for 100 acknowledgements and 100 fills.
+Give the run a name and choose Create Loopback Pair. This saves two FIX 4.4 profiles on 127.0.0.1 and selects only those two for the run. You can reuse them later. Enable Auto-Ack and Full Fill Remainder. Set Replace, Cancel and Reject to 0%. Send 100 orders in 10 seconds, then check for 100 acknowledgements and 100 fills.
 Save a preset to reuse settings. Check the selected sessions before you start.
 
-1. Topology and sessions
-An initiator connects to a peer and sends orders. A fast-broker acceptor listens for orders and simulates a trading venue. Select only the role you need when another system provides the other side.
+1. FIX sessions for this run
+Create profiles under Sessions → Add Profile in the workstation. Select the profiles for this run in the load test. Check the names above Start. Selecting a profile in the workstation does not select it for a load test.
+An initiator sends orders and receives execution reports on the same connection. An acceptor receives orders and sends execution reports according to the broker rules. Select just one role when another system provides the other side.
+Selecting both roles does not pair sessions. Each initiator connects to the address in its profile.
 Stop interactive sessions before using their profiles. For a local pair, match the port and reverse the sender and target IDs.
 
 2. Schedule and pacing

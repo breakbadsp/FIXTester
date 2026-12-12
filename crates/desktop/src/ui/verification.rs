@@ -189,6 +189,55 @@ impl Driver {
 }
 
 #[test]
+fn load_sessions_are_chosen_by_order_direction() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.db");
+    let client = Profile {
+        name: "Trader".into(),
+        role: Role::Initiator,
+        sender: "CLIENT".into(),
+        target: "BROKER".into(),
+        version: Version::Fix44,
+        address: "127.0.0.1:9500".parse().unwrap(),
+        heartbeat: 30,
+    };
+    let broker = Profile {
+        name: "Venue".into(),
+        role: Role::Acceptor,
+        sender: client.target.clone(),
+        target: client.sender.clone(),
+        ..client.clone()
+    };
+    let mut store = fixtester_desktop::store::Store::open(&path).unwrap();
+    store.save_profile(None, &client).unwrap();
+    store.save_profile(None, &broker).unwrap();
+    drop(store);
+    let mut ui = Driver::new(&path);
+    ui.workspace.load_mode = true;
+    ui.wait_for(accesskit::Role::Label, "Select at least one FIX session");
+    for (name, summary) in [
+        ("Venue", "Receive orders: Venue"),
+        ("Trader", "Send orders: Trader"),
+    ] {
+        let id = ui.wait_for(accesskit::Role::CheckBox, name);
+        ui.action(id, accesskit::Action::Click);
+        ui.wait_for(accesskit::Role::Label, summary);
+    }
+    let id = ui.wait_for(accesskit::Role::CheckBox, "Venue");
+    ui.action(id, accesskit::Action::Click);
+    ui.wait_for(accesskit::Role::Label, "Receive orders: None");
+    ui.wait_for(accesskit::Role::Label, "Send orders: Trader");
+    ui.click("Create Loopback Pair");
+    ui.wait_for(accesskit::Role::Label, "Send orders: Loopback Client");
+    ui.wait_for(accesskit::Role::Label, "Receive orders: Loopback Broker");
+    assert!(
+        ui.find(accesskit::Role::Label, "Send orders: Trader")
+            .is_none()
+    );
+    assert_eq!(ui.workspace.store.profiles().unwrap().len(), 4);
+}
+
+#[test]
 fn load_guide_preserves_the_run_setup() {
     let dir = tempfile::tempdir().unwrap();
     let mut ui = Driver::new(&dir.path().join("test.db"));

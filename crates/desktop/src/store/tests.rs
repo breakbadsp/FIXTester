@@ -17,6 +17,17 @@ fn profile(index: usize) -> Profile {
     }
 }
 
+#[test]
+fn loopback_pair_needs_two_free_profile_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("pair.db")).unwrap();
+    for index in 0..127 {
+        store.save_profile(None, &profile(index)).unwrap();
+    }
+    assert!(store.create_loopback_pair().is_err());
+    assert_eq!(store.profiles().unwrap().len(), 127);
+}
+
 fn append(store: &mut Store, id: i64, time: UtcMillis, raw: &[u8], sequence: u64) -> Result<()> {
     store.commit(
         id,
