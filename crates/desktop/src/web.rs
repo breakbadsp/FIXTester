@@ -422,7 +422,8 @@ async fn index_handler(State(state): State<WebState>, Query(query): Query<IndexQ
         set_auth_cookie(resp.headers_mut(), provided, state.tls);
         return resp;
     }
-    Html(APP_HTML).into_response()
+    let guide = crate::load::report::html_esc(include_str!("load/guide.txt"));
+    Html(APP_HTML.replace("<!--LOAD_GUIDE-->", &guide)).into_response()
 }
 
 async fn health_handler() -> Json<serde_json::Value> {

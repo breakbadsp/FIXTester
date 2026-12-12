@@ -189,6 +189,24 @@ impl Driver {
 }
 
 #[test]
+fn load_guide_preserves_the_run_setup() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ui = Driver::new(&dir.path().join("test.db"));
+    ui.workspace.load_mode = true;
+    ui.workspace.load_panel.config.name = "Morning run".into();
+    ui.click("Guide");
+    ui.enter("Search guide", "histogram");
+    ui.wait_for(accesskit::Role::Label, "Reading the report");
+    assert!(ui.find(accesskit::Role::Label, "Getting started").is_none());
+    ui.key(Key::Escape, Modifiers::NONE);
+    ui.wait_for(accesskit::Role::TextInput, "Morning run");
+    assert!(
+        ui.find(accesskit::Role::Label, "Reading the report")
+            .is_none()
+    );
+}
+
+#[test]
 fn workspace_new_report_replace_and_cancel() {
     order_flow(false);
 }

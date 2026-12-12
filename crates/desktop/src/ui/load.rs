@@ -25,6 +25,7 @@ pub(super) struct LoadPanelState {
     pub(super) notice_error: bool,
     pub(super) was_running: bool,
     pub(super) initialized: bool,
+    guide_search: Option<String>,
     pub(super) sla_p99_text: String,
     pub(super) sla_rate_text: String,
     pub(super) sla_rej_text: String,
@@ -62,6 +63,7 @@ impl Default for LoadPanelState {
             notice_error: false,
             was_running: false,
             initialized: false,
+            guide_search: None,
         }
     }
 }
@@ -123,16 +125,22 @@ impl LoadPanelState {
                 (p.muted, p.surface_recessed)
             };
             theme::pill_badge(ui, &status.phase, fg, fill, fg);
-            if !self.notice.is_empty() {
-                ui.add_space(8.0);
-                let col = if self.notice_error {
-                    p.sell_bright
-                } else {
-                    p.buy
-                };
-                ui.label(RichText::new(&self.notice).color(col));
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Guide").clicked() {
+                    self.guide_search = Some(String::new());
+                }
+                if !self.notice.is_empty() {
+                    ui.add_space(8.0);
+                    let col = if self.notice_error {
+                        p.sell_bright
+                    } else {
+                        p.buy
+                    };
+                    ui.label(RichText::new(&self.notice).color(col));
+                }
+            });
         });
+        self.draw_guide(ui.ctx(), p);
         ui.add_space(6.0);
 
         let avail = ui.available_size();
@@ -154,6 +162,52 @@ impl LoadPanelState {
                 },
             );
         });
+    }
+
+    fn draw_guide(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(search) = &mut self.guide_search else {
+            return;
+        };
+        let mut open = true;
+        egui::Window::new("Load Testing Guide")
+            .open(&mut open)
+            .collapsible(false)
+            .default_size(Vec2::new(560.0, 480.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let label = ui.label("Search guide");
+                    ui.text_edit_singleline(search).labelled_by(label.id);
+                });
+                let query = search.trim().to_lowercase();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mut found = false;
+                        for section in include_str!("../load/guide.txt").split("\n\n") {
+                            if !query.is_empty() && !section.to_lowercase().contains(&query) {
+                                continue;
+                            }
+                            found = true;
+                            let mut lines = section.lines();
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(lines.next().unwrap_or_default())
+                                    .strong()
+                                    .color(p.accent),
+                            );
+                            for line in lines {
+                                ui.label(line);
+                                ui.add_space(4.0);
+                            }
+                        }
+                        if !found {
+                            ui.label("No matching sections. Try another term.");
+                        }
+                    });
+            });
+        if !open || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.guide_search = None;
+        }
     }
 
     fn draw_setup_column(

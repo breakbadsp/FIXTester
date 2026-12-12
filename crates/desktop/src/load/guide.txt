@@ -1,0 +1,40 @@
+Getting started
+Give the run a name. For a first test, select a matching initiator and acceptor on your test machine. Enable Auto-Ack and Full Fill Remainder. Send 100 orders in 10 seconds, then check for 100 acknowledgements and 100 fills.
+Save a preset to reuse settings. Check the selected sessions before you start.
+
+1. Topology and sessions
+An initiator connects to a peer and sends orders. A fast-broker acceptor listens for orders and simulates a trading venue. Select only the role you need when another system provides the other side.
+Stop interactive sessions before using their profiles. For a local pair, match the port and reverse the sender and target IDs.
+
+2. Schedule and pacing
+Count in Duration spreads a fixed number of orders over the selected time. Target Rate sets orders per second for a duration. Each initiator runs the schedule. Two initiators at 500 orders/s target 1,000 orders/s together.
+Step Ladder increases the rate from Start toward End by the Step Increment after each step duration. Watch when latency starts to rise. Max Burst sends the requested count without pacing.
+Open-loop follows the schedule even if replies slow down. Closed-loop pauses at Max In-Flight until an order fills, cancels or is rejected. An acknowledgement alone leaves the order open.
+Warmup excludes orders sent during the first few seconds from latency samples. It uses part of the scheduled run. Set it to zero to measure startup.
+Stop ends new order generation. Drain Timeout limits how long to wait for outstanding replies. Abort ends the run without waiting.
+
+3. Batching and transport
+Batch Size sets the number of FIX messages that triggers a write. Flush Interval lets a smaller batch go out after a delay in microseconds (1,000 µs = 1 ms). Zero requests a flush at the next opportunity.
+Start with size 1 for latency tests. Try larger batches for throughput and compare p99 latency. TCP_NODELAY asks TCP to send small writes promptly.
+The engine currently uses system socket buffers and records summary metrics. Socket Buffer and Sampled capture have no effect in this version.
+
+4. Orders and actions
+Separate symbols with commas. FIXTester cycles through them unless Randomize Symbols is on. Side Mix selects buys, sells or both. Use equal minimum and maximum values for a fixed quantity or price.
+Limit orders specify a price. Market orders request execution at available prices. Time in Force controls validity. Day lasts for the trading day, GTC until cancelled, IOC cancels any unfilled balance immediately, and FOK requires an immediate full fill.
+Account identifies the customer. Additional FIX Tags adds fields to new orders. Enter pairs such as 100=XNAS;58=Test only if your peer accepts them.
+Replace % and Cancel % select how often to attempt each action. Trigger on acknowledgement or after a delay from submission in milliseconds. Cancel can also wait for the first partial fill. A filled order can no longer be changed.
+Replace Qty Delta adds to the original quantity. Price Delta uses basis points (bps). At a price of 100, +25 bps changes the price to 100.25.
+
+5. Fast broker
+Auto-Ack confirms acceptance. Partial Fills sets the number of executions before the final fill. Choose equal shares, a fixed quantity or a percentage per fill. Split Param supplies the quantity or percentage.
+Full Fill Remainder completes the balance. For example, two fixed fills of 20 on a 100-unit order leave 60 for the final fill. Without a final fill, orders can remain open.
+Venue Delay sets the minimum and maximum simulated delay in µs. Use the same value for a fixed delay. On Replace and On Cancel control acceptance or rejection. Fill Before Cancel simulates a fill that wins the race with a cancel.
+Reject % simulates rejected new orders. Reject Text explains the rejection to the sender.
+
+6. Pass and fail criteria
+Leave optional service level agreement (SLA) fields blank to skip them. Set limits for p99 acknowledgement time in µs, reject percentage and unresolved orders (Max Unacked). Minimum Rate is the percentage of the target to achieve. At 1,000 orders/s, 95% means at least 950 orders/s.
+
+Reading the report
+Compare sustained rate with the target. Peak rate shows the busiest second. Check warnings and open orders before drawing conclusions. If pacing slips, repeat at a lower rate. If orders remain open, check broker rules and drain time.
+p50 is the median. A p99 of 5 ms means about 99% of samples took 5 ms or less. Service latency starts at submission. Corrected latency starts at the scheduled time and includes late submissions.
+The histogram groups similar response times. The tail curve shows slow responses. Use the time series to locate spikes and the ladder to compare rates. Choose a baseline run with similar settings to compare results. Export HTML for charts, CSV for a spreadsheet or JSON for analysis.

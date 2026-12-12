@@ -453,7 +453,7 @@ fn append_sessions_table(h: &mut String, r: &BenchmarkReport) {
     h.push_str("</tbody></table>");
 }
 
-fn html_esc(s: &str) -> String {
+pub(crate) fn html_esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
