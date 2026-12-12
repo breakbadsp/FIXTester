@@ -2,13 +2,13 @@ use egui::{self, RichText};
 use fix_dict::Version;
 use fix_session::Role;
 use fixtester_desktop::model::OrderKind;
+use fixtester_desktop::model::execution::Action;
 use fixtester_desktop::model::execution::automation::REQUESTS;
-use fixtester_desktop::model::execution::{Action, Context, Report};
 use fixtester_desktop::model::inspect::{BlotterOrder, Severity};
 use fixtester_desktop::model::templates::builtin_automation_presets;
 use fixtester_desktop::store::SavedProfile;
 
-use super::dialogs::Dialog;
+use super::dialogs::{Dialog, execution::ExecutionSelection};
 use super::theme::{self, Palette};
 use super::{Workspace, paint_left_accent};
 
@@ -259,8 +259,14 @@ impl Workspace {
         let Some(row) = self.entries.iter().find(|e| e.id == entry_id).cloned() else {
             return;
         };
-        let draft = Context::read(version, &row).and_then(|ctx| Report::draft(&ctx, None, action));
-        self.open_execution(Some(draft));
+        self.open_execution_for(
+            version,
+            Some(ExecutionSelection {
+                entry: row,
+                child: None,
+                action,
+            }),
+        );
     }
 }
 

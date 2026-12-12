@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use rusqlite::params;
 
 use crate::model::OrderValues;
+use crate::model::execution::ExecutionDefaults;
 use crate::model::execution::automation::Settings;
 use crate::model::templates::{
     AutomationPreset, OrderTemplate, WorkspaceLayout, decode_automation_rules, decode_layout,
@@ -19,6 +20,7 @@ const KIND_PROFILE_AUTO: &str = "profile_automation";
 const KIND_PROFILE_AUTO_MATCH: &str = "profile_auto_match";
 const KIND_LAYOUT: &str = "workspace_layout";
 const KIND_UI_STATE: &str = "ui_state";
+const KIND_EXEC_DEFAULTS: &str = "execution_defaults";
 
 impl Store {
     pub fn order_templates(&self) -> Result<Vec<OrderTemplate>> {
@@ -143,6 +145,44 @@ impl Store {
             &profile.to_string(),
             if enabled { "1" } else { "0" },
         )
+    }
+
+    pub fn load_execution_defaults(&self, profile: i64) -> Result<ExecutionDefaults> {
+        let Some(raw) = self.get_kv(KIND_EXEC_DEFAULTS, &profile.to_string()) else {
+            return Ok(ExecutionDefaults::default());
+        };
+        Ok(serde_json::from_str(&raw).unwrap_or_default())
+    }
+
+    pub fn load_all_execution_defaults(&self) -> Result<BTreeMap<i64, ExecutionDefaults>> {
+        let mut query = self
+            .connection
+            .prepare("SELECT name,payload FROM workstation_store WHERE kind=?1")?;
+        let rows = query.query_map([KIND_EXEC_DEFAULTS], |row| {
+            let name: String = row.get(0)?;
+            let payload: String = row.get(1)?;
+            Ok((name, payload))
+        })?;
+        let mut map = BTreeMap::new();
+        for item in rows {
+            let (name, payload) = item?;
+            if let Ok(profile) = name.parse::<i64>()
+                && let Ok(parsed) = serde_json::from_str::<ExecutionDefaults>(&payload)
+            {
+                map.insert(profile, parsed);
+            }
+        }
+        Ok(map)
+    }
+
+    pub fn save_execution_defaults(
+        &self,
+        profile: i64,
+        defaults: &ExecutionDefaults,
+    ) -> Result<()> {
+        let payload = serde_json::to_string(defaults)
+            .map_err(|err| invalid(format!("Cannot serialize execution defaults: {err}")))?;
+        self.put_kv(KIND_EXEC_DEFAULTS, &profile.to_string(), &payload)
     }
 
     pub fn automation_presets(&self) -> Result<Vec<AutomationPreset>> {

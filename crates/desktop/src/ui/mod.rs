@@ -24,7 +24,10 @@ use fixtester_desktop::model::inspect::{BlotterOrder, build_blotter};
 use fixtester_desktop::model::templates::{
     AutomationPreset, InspectorDock, OrderTemplate, ThemeId, WorkspaceLayout, builtin_layouts,
 };
-use fixtester_desktop::model::{OrderKind, execution::automation::Settings};
+use fixtester_desktop::model::{
+    OrderKind,
+    execution::{ExecutionDefaults, automation::Settings},
+};
 use fixtester_desktop::store::{Entry, Filter, Reset, SavedProfile, Store};
 use fixtester_desktop::transport::{Phase, Sessions, Status, UNCONFIRMED_RESET};
 
@@ -141,6 +144,7 @@ pub struct Workspace {
     sessions: Sessions,
     automation: BTreeMap<i64, Settings>,
     auto_match: BTreeMap<i64, bool>,
+    execution_defaults: BTreeMap<i64, ExecutionDefaults>,
     pending_ops: BTreeMap<i64, PendingSessionOp>,
     seq_draft: SeqDraft,
     profiles: Vec<SavedProfile>,
@@ -186,6 +190,7 @@ impl Workspace {
             settings.enabled = false;
         }
         let auto_match = store.load_profile_auto_match().unwrap_or_default();
+        let execution_defaults = store.load_all_execution_defaults().unwrap_or_default();
         let layout = store.load_active_layout().unwrap_or_default();
         let saved_layouts = store.workspace_layouts().unwrap_or_default();
         let order_templates = store.order_templates().unwrap_or_default();
@@ -200,6 +205,7 @@ impl Workspace {
             sessions: Sessions::default(),
             automation,
             auto_match,
+            execution_defaults,
             pending_ops: BTreeMap::new(),
             seq_draft: SeqDraft::default(),
             profiles,

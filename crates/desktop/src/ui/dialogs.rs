@@ -28,7 +28,7 @@ pub(super) enum Dialog {
     Order(Box<OrderDraft>),
     Tags(TagDraft),
     Grouped(grouped::GroupedDraft),
-    Execution(execution::ExecutionDraft),
+    Execution(Box<execution::ExecutionDraft>),
     Automation(i64),
     Reset(i64),
     Export(String),
@@ -261,6 +261,9 @@ impl Workspace {
         {
             self.dialog = Some(dialog);
         } else {
+            if let Dialog::Execution(draft) = &dialog {
+                self.persist_execution_edits(draft);
+            }
             self.notice.clear();
         }
     }

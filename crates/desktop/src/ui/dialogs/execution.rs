@@ -1,26 +1,39 @@
+use std::collections::BTreeSet;
+
+use egui::RichText;
 use fix_dict::Version;
-use fixtester_desktop::Result;
 use fixtester_desktop::model::{
     TEXT_MAX,
-    execution::{Action, Context, Report, Source},
+    execution::{Action, Context, OrderCalculationBase, Report, Source},
 };
-use fixtester_desktop::store::Entry;
+use fixtester_desktop::store::{Entry, Filter};
 use fixtester_desktop::transport::Send;
 
 use super::{Dialog, Workspace, additional, field, submit};
+
+pub(in crate::ui) struct ExecutionSelection {
+    pub(in crate::ui) entry: Entry,
+    pub(in crate::ui) child: Option<usize>,
+    pub(in crate::ui) action: Action,
+}
 
 pub(in crate::ui) struct ExecutionDraft {
     pub(super) id: i64,
     pub(super) waiting: Option<u64>,
     report: Report,
     additional: String,
+    calc_base: OrderCalculationBase,
+    manually_edited: BTreeSet<u32>,
+    additional_edited: bool,
+    symbol: String,
+    summary_hint: Option<String>,
 }
 
 pub(in crate::ui) fn menu(
     ui: &mut egui::Ui,
     version: Version,
     row: &Entry,
-) -> Option<Result<Report>> {
+) -> Option<ExecutionSelection> {
     let context = match Context::read(version, row) {
         Ok(context) => context,
         Err(error) => {
@@ -30,7 +43,11 @@ pub(in crate::ui) fn menu(
     };
     let source = context.source();
     if source != Source::List {
-        return actions(ui, source.actions()).map(|action| Report::draft(&context, None, action));
+        return actions(ui, source.actions()).map(|action| ExecutionSelection {
+            entry: row.clone(),
+            child: None,
+            action,
+        });
     }
     ui.label("Select a list order");
     let mut choice = None;
@@ -42,7 +59,11 @@ pub(in crate::ui) fn menu(
                     .menu_button(name, |ui| actions(ui, source.actions()))
                     .inner
                 {
-                    choice = Some(Report::draft(&context, Some(index), action));
+                    choice = Some(ExecutionSelection {
+                        entry: row.clone(),
+                        child: Some(index),
+                        action,
+                    });
                     ui.close();
                 }
             }
@@ -91,22 +112,68 @@ fn action_buttons(ui: &mut egui::Ui, actions: impl Iterator<Item = Action>) -> O
 }
 
 impl Workspace {
-    pub(in crate::ui) fn open_execution(&mut self, draft: Option<Result<Report>>) {
-        let (Some(id), Some(result)) = (self.selected, draft) else {
+    pub(in crate::ui) fn open_execution_for(
+        &mut self,
+        version: Version,
+        selection: Option<ExecutionSelection>,
+    ) {
+        let (Some(id), Some(selection)) = (self.selected, selection) else {
             return;
         };
-        match result {
-            Ok(report) => {
+        let history = self
+            .store
+            .history(id, &Filter::default(), None)
+            .unwrap_or_else(|_| self.entries.clone());
+        let defaults = self
+            .execution_defaults
+            .get(&id)
+            .cloned()
+            .unwrap_or_default();
+        let populated = Context::read(version, &selection.entry).and_then(|context| {
+            Report::draft_populated(
+                &context,
+                selection.child,
+                selection.action,
+                &history,
+                &defaults,
+            )
+        });
+        match populated {
+            Ok(populated) => {
                 self.notice.clear();
-                self.dialog = Some(Dialog::Execution(ExecutionDraft {
+                self.open_dialog(Dialog::Execution(Box::new(ExecutionDraft {
                     id,
                     waiting: None,
-                    report,
-                    additional: String::new(),
-                }));
+                    report: populated.report,
+                    additional: populated.additional,
+                    calc_base: populated.calc_base,
+                    manually_edited: BTreeSet::new(),
+                    additional_edited: false,
+                    symbol: populated.symbol,
+                    summary_hint: populated.summary_hint,
+                })));
             }
             Err(error) => self.notice = error.to_string(),
         }
+    }
+
+    pub(super) fn persist_execution_edits(&mut self, draft: &ExecutionDraft) {
+        let entry = self.execution_defaults.entry(draft.id).or_default();
+        if entry.record_edits(
+            &draft.report,
+            &draft.additional,
+            &draft.symbol,
+            &draft.manually_edited,
+            draft.additional_edited,
+        ) {
+            let _ = self.store.save_execution_defaults(draft.id, entry);
+        }
+    }
+
+    fn persist_execution_sent(&mut self, draft: &ExecutionDraft) {
+        let entry = self.execution_defaults.entry(draft.id).or_default();
+        entry.record_sent(&draft.report, &draft.additional, &draft.symbol);
+        let _ = self.store.save_execution_defaults(draft.id, entry);
     }
 
     pub(super) fn execution_dialog(
@@ -114,6 +181,7 @@ impl Workspace {
         ui: &mut egui::Ui,
         draft: &mut ExecutionDraft,
     ) -> bool {
+        let p = self.palette();
         ui.heading(draft.report.action.label());
         let cancel_reject = matches!(
             draft.report.action,
@@ -128,14 +196,22 @@ impl Workspace {
                 "ExecutionReport (35=8) · ExecID assigned on Send"
             });
         }
+        if let Some(hint) = &draft.summary_hint {
+            ui.label(RichText::new(hint).small().monospace().color(p.muted));
+        }
+        let mut changed_tags = Vec::new();
         let height = (ui.ctx().content_rect().height() - 160.0).clamp(100.0, 540.0);
         egui::ScrollArea::vertical()
             .max_height(height)
             .show(ui, |ui| {
-                report_fields(ui, &mut draft.report, false);
+                changed_tags.extend(report_fields(ui, &mut draft.report, false));
+                let prev_additional = draft.additional.clone();
                 additional::show(ui, &mut draft.additional, &mut self.notice);
+                if draft.additional != prev_additional {
+                    draft.additional_edited = true;
+                }
                 egui::CollapsingHeader::new("Additional FIX fields").show(ui, |ui| {
-                    report_fields(ui, &mut draft.report, true);
+                    changed_tags.extend(report_fields(ui, &mut draft.report, true));
                     if !draft.report.carried_groups().is_empty() {
                         ui.label("Instrument groups from the selected message");
                         for (tag, value) in draft.report.carried_groups() {
@@ -144,6 +220,17 @@ impl Workspace {
                     }
                 });
             });
+        if !changed_tags.is_empty() {
+            let needs_recalc = changed_tags
+                .iter()
+                .any(|tag| matches!(tag, 14 | 31 | 32 | 38));
+            draft.manually_edited.extend(changed_tags);
+            if needs_recalc {
+                draft
+                    .report
+                    .recalculate(&draft.calc_base, &draft.manually_edited);
+            }
+        }
         match submit(ui, "Send") {
             Some(false) => return false,
             Some(true) => match draft.report.validate().and_then(|()| {
@@ -154,6 +241,7 @@ impl Workspace {
                 )
             }) {
                 Ok(epoch) => {
+                    self.persist_execution_sent(draft);
                     draft.waiting = Some(epoch);
                     self.notice.clear();
                 }
@@ -165,8 +253,9 @@ impl Workspace {
     }
 }
 
-fn report_fields(ui: &mut egui::Ui, report: &mut Report, detail: bool) {
+fn report_fields(ui: &mut egui::Ui, report: &mut Report, detail: bool) -> Vec<u32> {
     let dict = report.version().dictionary();
+    let mut changed = Vec::new();
     egui::Grid::new(("execution-fields", detail))
         .num_columns(2)
         .spacing([18.0, 6.0])
@@ -181,6 +270,7 @@ fn report_fields(ui: &mut egui::Ui, report: &mut Report, detail: bool) {
                     && let Some(def) = dict.field(item.tag)
                     && !def.values.is_empty()
                 {
+                    let before = item.value.clone();
                     let name = def.values.iter().find(|entry| entry.value == item.value);
                     let caption = name.map_or("Select a value".to_owned(), |entry| {
                         format!("{} · {}", entry.value, entry.name)
@@ -202,10 +292,14 @@ fn report_fields(ui: &mut egui::Ui, report: &mut Report, detail: bool) {
                         })
                         .response
                         .labelled_by(label.id);
+                    if item.value != before {
+                        changed.push(item.tag);
+                    }
                     ui.end_row();
-                } else {
-                    field(ui, &label, &mut item.value, TEXT_MAX);
+                } else if field(ui, &label, &mut item.value, TEXT_MAX).changed() {
+                    changed.push(item.tag);
                 }
             }
         });
+    changed
 }

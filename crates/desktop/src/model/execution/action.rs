@@ -77,6 +77,31 @@ impl Action {
         }
     }
 
+    pub const fn key(self) -> &'static str {
+        match self {
+            Acknowledge => "acknowledge",
+            PartialFill => "partial_fill",
+            FullFill => "full_fill",
+            Reject => "reject",
+            PendingNew => "pending_new",
+            PendingCancel => "pending_cancel",
+            Cancel => "cancel",
+            PendingReplace => "pending_replace",
+            Replace => "replace",
+            RejectCancel => "reject_cancel",
+            RejectReplace => "reject_replace",
+            Status => "status",
+            Expire => "expire",
+            DoneForDay => "done_for_day",
+            Stopped => "stopped",
+            Suspended => "suspended",
+            Calculated => "calculated",
+            Restate => "restate",
+            Correct => "correct",
+            Bust => "bust",
+        }
+    }
+
     pub fn less_common(self) -> bool {
         matches!(
             self,
