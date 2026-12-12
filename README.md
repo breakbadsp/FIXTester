@@ -72,6 +72,23 @@ a run:
   saved run history with Baseline Diff comparison, and standalone offline
   **HTML / JSON / CSV** report exports.
 
+For a DMA test through an OMS, enable **DMA timing**, select one Initiator
+and one Fast-Broker Acceptor, and set Replace % and Cancel % to zero. The
+Initiator connects to the OMS inbound endpoint. Configure the OMS outbound
+connection to the Acceptor. The OMS must preserve `ClOrdID (11)` and
+`ExecID (17)`. Reports add order-forward, Ack-return, and fill-return
+latency. Return latency starts when the broker submits its reply, so it
+excludes the broker delay. These measurements use one FIXTester process
+and include its queues, network transit, and OMS handling. In headless
+configuration, set `"dma": true`; old configurations keep DMA timing off.
+
+Run `python3 tools/verify-dma.py target/release/fixtester --out /tmp/dma-check`
+to check both directions through a proxy with fixed delays, then check
+that changed order IDs and execution IDs fail correlation. Add `--browser`
+with Playwright and Chromium installed to check the web controls and
+report. Use a new output directory. The guide in Load & Benchmark gives
+the tracker bounds and the meaning of each correlation counter.
+
 ## Start a session
 
 In the extracted Linux package, run `./start.sh` to launch FIXTester in

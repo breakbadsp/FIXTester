@@ -306,6 +306,8 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
               <input id="lt-drain" type="number" min="0" step="0.5" value="5">
             </div>
           </div>
+          <label class="lt-chk"><input type="checkbox" id="lt-dma"> DMA timing (one sender and one acceptor; preserve ClOrdID and ExecID)</label>
+          <div class="muted" style="font-size:11px">For DMA timing, set Replace % and Cancel % to 0.</div>
         </div>
 
         <div class="lt-sec">
@@ -1488,6 +1490,7 @@ function readLoadConfig() {
     schedule,
     injection,
     warmup_secs: Math.max(0, Number($('lt-warmup').value) || 0),
+    dma: $('lt-dma').checked,
     drain_timeout_secs: Math.max(0, Number($('lt-drain').value) || 0),
     batching: {
       batch_size: Math.max(1, Number($('lt-batch-size').value) || 1),
@@ -1555,6 +1558,7 @@ function applyLoadConfig(c) {
     if (c.injection.max_inflight != null) $('lt-max-inflight').value = c.injection.max_inflight;
   }
   $('lt-warmup').value = c.warmup_secs ?? 1;
+  $('lt-dma').checked = !!c.dma;
   $('lt-drain').value = c.drain_timeout_secs ?? 5;
   if (c.batching) {
     $('lt-batch-size').value = c.batching.batch_size ?? 16;
@@ -1821,6 +1825,11 @@ function renderLoadReport() {
     ['New → Full Fill', r.full_fill],
     ['Replace → Ack', r.replace_ack],
     ['Cancel → Ack', r.cancel_ack],
+    ...(r.dma ? [
+      ['DMA order forward', r.dma.order_forward],
+      ['DMA Ack return', r.dma.ack_return],
+      ['DMA fill return', r.dma.fill_return],
+    ] : []),
   ].map(([lbl, q]) => `<tr>
     <td>${esc(lbl)}</td><td class="mono">${q.count.toLocaleString()}</td>
     <td class="mono">${fmtUs(q.min_us)}</td><td class="mono">${fmtUs(Math.round(q.mean_us))}</td>
@@ -1844,6 +1853,7 @@ function renderLoadReport() {
       ${warnsHtml}
     </div>
     ${slaHtml}
+    ${r.dma ? `<div class="card"><strong>DMA correlation: ${Object.values(r.dma.diagnostics).some((n) => n !== 0) ? 'incomplete' : 'complete'}</strong><details><summary>Correlation counters</summary>${Object.entries(r.dma.diagnostics).map(([key, value]) => `<div>${esc(key.replaceAll('_', ' '))}: ${esc(value)}</div>`).join('')}</details></div>` : ''}
     <div class="kpi-grid">
       <div class="kpi-card"><div class="kl">Sustained Rate</div><div class="kv">${Math.round(r.sustained_orders_per_sec).toLocaleString()}/s</div>${base ? deltaBadge(r.sustained_orders_per_sec, base.sustained_orders_per_sec, false) : ''}</div>
       <div class="kpi-card"><div class="kl">Peak 1s Rate</div><div class="kv">${r.peak_orders_per_sec.toLocaleString()}/s</div>${base ? deltaBadge(r.peak_orders_per_sec, base.peak_orders_per_sec, false) : ''}</div>

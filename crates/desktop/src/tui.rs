@@ -749,6 +749,10 @@ impl TuiApp {
                     "Busy poll (1/0)",
                     u8::from(self.load_config.batching.busy_poll).to_string(),
                 ),
+                (
+                    "DMA timing (1/0)",
+                    u8::from(self.load_config.dma).to_string(),
+                ),
             ],
             active: 0,
         });
@@ -810,6 +814,11 @@ impl TuiApp {
             "1" => true,
             "0" => false,
             _ => batching.busy_poll,
+        };
+        self.load_config.dma = match modal_field(modal, 11).trim() {
+            "1" => true,
+            "0" => false,
+            _ => self.load_config.dma,
         };
         self.set_ok("Load configuration updated. Press 's' or Enter to start.");
     }

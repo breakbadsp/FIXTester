@@ -1,0 +1,249 @@
+"""Check DMA timing through a TCP proxy with fixed delays and optional ID changes."""
+
+import argparse
+from contextlib import ExitStack
+import errno
+import json
+from pathlib import Path
+import select
+import shutil
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+
+SOH = b"\x01"
+
+
+def api(url, path, body=None):
+    request = urllib.request.Request(url + path, data=None if body is None else json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=5) as response:
+        return json.load(response)
+
+
+def unused_address():
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        return listener.getsockname()
+
+
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+
+
+def change_ids(frame, forward, rewrite):
+    fields = frame.split(SOH)[:-1]
+    for index, field in enumerate(fields):
+        tag, value = field.split(b"=", 1)
+        if tag == b"11" and rewrite == "order":
+            fields[index] = tag + b"=" + (b"OMS-" + value if forward else value.removeprefix(b"OMS-"))
+        if tag == b"17" and not forward and rewrite == "exec":
+            fields[index] = tag + b"=OMS-" + value
+    body = SOH.join(fields[2:-1]) + SOH
+    message = fields[0] + SOH + b"9=" + str(len(body)).encode() + SOH + body
+    return message + b"10=" + f"{sum(message) % 256:03}".encode() + SOH
+
+
+class Forwarder:
+    def __init__(self, broker, rewrite):
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(1)
+        self.listener.settimeout(5)
+        self.address = self.listener.getsockname()
+        self.broker = broker
+        self.rewrite = rewrite
+        self.stopping = threading.Event()
+        self.streams = []
+        self.errors = []
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def pump(self, source, target, forward):
+        data = b""
+        try:
+            while not self.stopping.is_set():
+                try:
+                    chunk = source.recv(65536)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    try:
+                        target.shutdown(socket.SHUT_WR)
+                    except OSError as error:
+                        if error.errno != errno.ENOTCONN:
+                            raise
+                    return
+                data += chunk
+                assert len(data) <= 1024 * 1024
+                while True:
+                    first = data.find(SOH)
+                    second = data.find(SOH, first + 1) if first >= 0 else -1
+                    if second < 0:
+                        break
+                    assert data[first + 1:second].startswith(b"9=")
+                    size = second + 1 + int(data[first + 3:second]) + 7
+                    if len(data) < size:
+                        break
+                    frame, data = data[:size], data[size:]
+                    time.sleep(0.005 if forward else 0.007)
+                    target.sendall(change_ids(frame, forward, self.rewrite))
+        except Exception as error:
+            if not self.stopping.is_set():
+                self.errors.append(error)
+
+    def serve(self):
+        try:
+            client, _ = self.listener.accept()
+            broker = socket.create_connection(self.broker, timeout=5)
+            self.streams = [client, broker]
+            for stream in self.streams:
+                stream.settimeout(0.2)
+                stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            reverse = threading.Thread(target=self.pump, args=(broker, client, False), daemon=True)
+            reverse.start()
+            self.pump(client, broker, True)
+            reverse.join(timeout=5)
+        except Exception as error:
+            if not self.stopping.is_set():
+                self.errors.append(error)
+
+    def close(self):
+        self.stopping.set()
+        self.listener.close()
+        for stream in self.streams:
+            stream.close()
+        self.thread.join(timeout=6)
+
+
+def inspect_browser(url, screenshot):
+    from playwright.sync_api import expect, sync_playwright
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=shutil.which("chromium") or shutil.which("google-chrome"))
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.goto(url)
+        page.locator("#nav-load").click()
+        expect(page.locator("#lt-dma")).not_to_be_checked()
+        page.locator("#lt-dma").check()
+        assert page.evaluate("readLoadConfig().dma") is True
+        page.evaluate("applyLoadConfig({...readLoadConfig(), dma: false})")
+        expect(page.locator("#lt-dma")).not_to_be_checked()
+        page.evaluate("applyLoadConfig({...readLoadConfig(), dma: true})")
+        expect(page.locator("#lt-dma")).to_be_checked()
+        expect(page.get_by_text("DMA correlation: complete", exact=True)).to_be_visible()
+        for label in ["DMA order forward", "DMA Ack return", "DMA fill return"]:
+            expect(page.get_by_role("cell", name=label, exact=True)).to_be_visible()
+        if screenshot:
+            page.evaluate("""() => {
+              const config = S.loadReports.find(r => r.dma).config;
+              applyLoadConfig(config);
+              S.selectedInitIds = new Set(config.initiator_profile_ids);
+              S.selectedAccIds = new Set(config.acceptor_profile_ids);
+              renderLoadSessionPickers();
+            }""")
+            page.screenshot(path=str(screenshot), full_page=True)
+        assert not errors, errors
+        browser.close()
+
+
+def run_case(binary, destination, rewrite, browser, headless=False):
+    destination.mkdir()
+    with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+        log = stack.enter_context((destination / "app.log").open("w"))
+        process = subprocess.Popen([binary, "--web", "--data-dir", directory, "--listen", "127.0.0.1:0"],
+                                   stdout=subprocess.PIPE, stderr=log, text=True)
+        stack.callback(stop, process)
+        assert select.select([process.stdout], [], [], 10)[0], "No web startup output"
+        url = process.stdout.readline().strip().split()[-1]
+        broker_address = unused_address()
+        proxy = Forwarder(broker_address, rewrite)
+        stack.callback(proxy.close)
+        ids = []
+        for role, sender, target, address in [
+            ("initiator", "DMA_CLIENT", "DMA_BROKER", proxy.address),
+            ("acceptor", "DMA_BROKER", "DMA_CLIENT", broker_address),
+        ]:
+            ids.append(api(url, "/api/profiles", dict(id=None, name=role, version="FIX.4.4", sender=sender,
+                       target=target, role=role, address=f"{address[0]}:{address[1]}", heartbeat=30))["id"])
+        config = api(url, "/api/load/presets")[0]["config"]
+        config.update(name=f"DMA proxy {rewrite}", dma=True, initiator_profile_ids=ids[:1], acceptor_profile_ids=ids[1:],
+                      warmup_secs=0, drain_timeout_secs=2, sla={})
+        config["schedule"] = dict(type="count_in_duration", count=20, duration_secs=2)
+        config["orders"].update(replace_pct=0, cancel_pct=0)
+        config["broker"].update(partial_fills=1, full_fill_remainder=True, auto_ack=True,
+                                venue_delay_min_us=20000, venue_delay_max_us=20000)
+        (destination / "config.json").write_text(json.dumps(config, indent=2) + "\n")
+        if headless:
+            stop(process)
+            command = [binary, "--data-dir", directory, "--load-config", destination / "config.json",
+                       "--load-report-out", destination / "report.json"]
+            completed = subprocess.run(command, stdout=log, stderr=log, timeout=15, check=True)
+            assert completed.returncode == 0
+            process = subprocess.Popen([binary, "--web", "--data-dir", directory, "--listen", "127.0.0.1:0"],
+                                       stdout=subprocess.PIPE, stderr=log, text=True)
+            stack.callback(stop, process)
+            assert select.select([process.stdout], [], [], 10)[0]
+            url = process.stdout.readline().strip().split()[-1]
+            report = api(url, "/api/load/reports")[0]
+        else:
+            api(url, "/api/load/start", config)
+            deadline = time.monotonic() + 15
+            while True:
+                status = api(url, "/api/load/status")
+                if not status["running"]:
+                    break
+                assert time.monotonic() < deadline, "DMA run timed out"
+                time.sleep(0.03)
+            report = status["latest_report"]
+            assert report and not status["last_error"], status
+        assert report["funnel"]["orders_sent"] == report["funnel"]["acked"] == report["funnel"]["full_fills"] == 20
+        dma = report["dma"]
+        if rewrite == "none":
+            assert not any(dma["diagnostics"].values()), dma
+            for name, count, floor in [("order_forward", 20, 5000), ("ack_return", 20, 7000), ("fill_return", 40, 7000)]:
+                assert dma[name]["count"] == count and dma[name]["min_us"] >= floor, dma
+            if browser:
+                inspect_browser(url, destination / "web-dma.png")
+        else:
+            assert report["status"] == "Failed", report["status"]
+            assert dma["ack_return"]["count"] == dma["fill_return"]["count"] == 0, dma
+            assert dma["order_forward"]["count"] == (0 if rewrite == "order" else 20), dma
+            assert dma["diagnostics"]["unmatched_response_receives"] == 60, dma
+            assert any(w["code"] == "dma_correlation" for w in report["warnings"])
+        for format in ["json", "csv", "html"]:
+            with urllib.request.urlopen(f"{url}/api/load/reports/{report['id']}/export?format={format}", timeout=5) as response:
+                exported = response.read()
+            (destination / f"report.{format}").write_bytes(exported)
+            assert b"dma" in exported.lower()
+        assert not proxy.errors, proxy.errors
+        print("headless" if headless else rewrite, report["status"], json.dumps(dma), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--browser", action="store_true", help="Also check the web form and report using Playwright")
+    options = parser.parse_args()
+    options.out.mkdir(parents=True, exist_ok=False)
+    binary = options.binary.resolve(strict=True)
+    for rewrite in ["none", "order", "exec"]:
+        run_case(binary, options.out / rewrite, rewrite, options.browser and rewrite == "none")
+    run_case(binary, options.out / "headless", "none", False, headless=True)
+
+
+if __name__ == "__main__":
+    main()

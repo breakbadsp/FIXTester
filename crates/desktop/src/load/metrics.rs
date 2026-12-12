@@ -164,6 +164,8 @@ pub struct BenchmarkReport {
     pub sessions: Vec<SessionStats>,
     pub reject_reasons: BTreeMap<String, u64>,
     pub warnings: Vec<BenchmarkWarning>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dma: Option<super::dma::DmaReport>,
 }
 
 /// Pre-allocated HdrHistogram bundle for a single load worker (zero hot-path allocs).
