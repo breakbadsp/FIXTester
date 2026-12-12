@@ -926,7 +926,7 @@ impl Workspace {
             .show(ui, |ui| {
                 if self.load_mode {
                     self.load_panel
-                        .show(ui, &self.store, &self.sessions, &self.profiles, &p);
+                        .show(ui, &self.store, &self.sessions, &mut self.profiles, &p);
                 } else if let Some(saved) = selected {
                     self.session_bar(ui, &saved);
                     self.timeline(ui, &saved);

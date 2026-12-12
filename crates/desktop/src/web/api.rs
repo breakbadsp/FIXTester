@@ -414,6 +414,14 @@ pub async fn load_status(
         .map(Json)
 }
 
+pub async fn create_loopback_pair(
+    State(state): State<WebState>,
+) -> std::result::Result<Json<crate::store::LoopbackPair>, ApiError> {
+    run_blocking(&state.engine, Engine::create_loopback_pair)
+        .await
+        .map(Json)
+}
+
 pub async fn load_start(
     State(state): State<WebState>,
     Json(config): Json<LoadConfig>,

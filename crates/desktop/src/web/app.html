@@ -220,22 +220,29 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
           <button id="lt-preset-save" class="sm">Save</button>
           <button id="lt-preset-del" class="sm danger">Del</button>
         </div>
+        <div id="lt-session-summary" style="max-height:76px;overflow:auto;overflow-wrap:anywhere;margin-bottom:6px" aria-live="polite"></div>
+        <div id="lt-session-hint" class="muted" style="margin-bottom:6px"></div>
         <div class="row">
-          <button id="lt-start" class="primary" style="flex:1">▶ Start Load Test</button>
+          <button disabled id="lt-start" class="primary" style="flex:1">▶ Start Load Test</button>
           <button id="lt-stop" class="warn" style="display:none">⏸ Stop (Drain)</button>
           <button id="lt-abort" class="danger" style="display:none">⏹ Abort</button>
         </div>
       </div>
       <div class="scroll pad">
         <div class="lt-sec">
-          <h4>1. Topology &amp; Sessions</h4>
+          <h4>1. FIX sessions for this run</h4>
           <div class="lt-field" style="margin-bottom:6px">
             <label>Benchmark Run Name</label>
             <input id="lt-name" value="OMS Load Benchmark">
           </div>
-          <div class="muted" style="font-size:11px;margin-bottom:4px">Initiator Sessions (Order Generators)</div>
-          <div id="lt-init-list" style="margin-bottom:6px"></div>
-          <div class="muted" style="font-size:11px;margin-bottom:4px">Fast-Broker Acceptors (Optional — high-speed OMS/Venue sim)</div>
+          <button id="lt-loopback">Create Loopback Pair</button>
+          <div class="muted" style="margin:4px 0 8px">Save a local FIX 4.4 client and broker and select only this pair.</div>
+          <div style="margin-bottom:8px">Choose either role or both. Each initiator runs the full schedule.</div>
+          <strong>Send orders · Initiators</strong>
+          <div class="muted">Connect to the peer and receive execution reports.</div>
+          <div id="lt-init-list" style="margin-bottom:8px"></div>
+          <strong>Receive orders · Acceptors</strong>
+          <div class="muted">Listen for orders and send execution reports using the broker rules.</div>
           <div id="lt-acc-list"></div>
         </div>
 
@@ -504,13 +511,13 @@ const S = {
   view: 'workstation',
   loadStatus: null,
   loadWasRunning: false,
+  creatingPair: false,
   loadPresets: [],
   loadReports: [],
   selectedReportId: null,
   baselineReportId: '',
   selectedInitIds: new Set(),
   selectedAccIds: new Set(),
-  loadSessionsInitialized: false,
   authRequired: false,
   sse: null,
   refreshTimer: null,
@@ -1374,36 +1381,49 @@ function updateSchedVisibility() {
 
 function renderLoadSessionPickers() {
   if (!S.snap) return;
-  const inits = S.snap.profiles.filter((p) => p.role === 'initiator');
-  const accs = S.snap.profiles.filter((p) => p.role === 'acceptor');
-  if (!S.loadSessionsInitialized) {
-    if (inits.length) S.selectedInitIds.add(inits[0].id);
-    if (accs.length) S.selectedAccIds.add(accs[0].id);
-    if (inits.length || accs.length) S.loadSessionsInitialized = true;
-  }
-  const renderList = (elId, list, set, kind) => {
+  const running = S.loadStatus?.running;
+  const active = new Set(S.loadStatus?.active_profile_ids);
+  const renderList = (elId, role, selected) => {
+    const profiles = S.snap.profiles.filter((p) => p.role === role);
+    for (const id of selected) {
+      if (!profiles.some((p) => p.id === id)) selected.delete(id);
+    }
+    const checked = running ? active : selected;
     const el = $(elId);
-    if (!list.length) {
-      el.innerHTML = `<div class="muted" style="font-size:11px">No ${kind} profiles saved yet.</div>`;
+    if (!profiles.length) {
+      el.innerHTML = '<div class="muted">Create a profile in Workstation → Sessions → Add Profile.</div>';
       return;
     }
-    el.innerHTML = list.map((p) => `
+    el.innerHTML = profiles.map((p) => `
       <label class="lt-chk">
-        <input type="checkbox" data-lt-prof="${p.id}" data-lt-kind="${kind}" ${set.has(p.id) ? 'checked' : ''}>
-        <span>${esc(p.name)}</span>
-        <span class="muted mono" style="font-size:10.5px">(${esc(p.address)})</span>
-        ${p.running ? '<span class="pill warn" style="font-size:10px">Running</span>' : ''}
+        <input type="checkbox" data-lt-prof="${p.id}" ${checked.has(p.id) ? 'checked' : ''} ${running ? 'disabled' : ''}>
+        <span style="overflow-wrap:anywhere">${esc(p.name)}${p.running ? ' (interactive session running)' : ''}
+          <br><span class="muted mono">Local ${esc(p.sender)} · Peer ${esc(p.target)} · ${esc(p.address)}</span>
+        </span>
       </label>
     `).join('');
-    el.querySelectorAll('input[data-lt-prof]').forEach((cb) => {
+    el.querySelectorAll('input').forEach((cb) => {
       cb.onchange = () => {
         const id = Number(cb.dataset.ltProf);
-        if (cb.checked) set.add(id); else set.delete(id);
+        if (cb.checked) selected.add(id); else selected.delete(id);
+        updateSummary();
       };
     });
   };
-  renderList('lt-init-list', inits, S.selectedInitIds, 'initiator');
-  renderList('lt-acc-list', accs, S.selectedAccIds, 'acceptor');
+  function updateSummary() {
+    const selected = running ? active : new Set([...S.selectedInitIds, ...S.selectedAccIds]);
+    const profiles = S.snap.profiles.filter((p) => selected.has(p.id));
+    const names = (role) => profiles.filter((p) => p.role === role).map((p) => esc(p.name)).join(', ') || 'None';
+    $('lt-session-summary').innerHTML = `<b>Send orders:</b> ${names('initiator')}<br><b>Receive orders:</b> ${names('acceptor')}`;
+    const busy = profiles.some((p) => p.running);
+    $('lt-session-hint').textContent = busy ? 'Stop the selected interactive sessions first.'
+      : profiles.length ? '' : 'Select at least one FIX session below.';
+    $('lt-start').disabled = S.creatingPair || busy || !profiles.length;
+    $('lt-loopback').disabled = S.creatingPair || !!running;
+  }
+  renderList('lt-init-list', 'initiator', S.selectedInitIds);
+  renderList('lt-acc-list', 'acceptor', S.selectedAccIds);
+  updateSummary();
 }
 
 function readLoadConfig() {
@@ -1604,7 +1624,11 @@ async function refreshLoadReports(selectId = null) {
 async function refreshLoadStatus() {
   try {
     const st = await api('/api/load/status');
+    const previous = S.loadStatus;
     S.loadStatus = st;
+    if (previous?.running !== st.running || (st.running && previous.active_profile_ids.join() !== st.active_profile_ids.join())) {
+      renderLoadSessionPickers();
+    }
     $('nav-load-badge').style.display = st.running ? '' : 'none';
     $('lt-start').style.display = st.running ? 'none' : '';
     $('lt-stop').style.display = st.running ? '' : 'none';
@@ -1877,6 +1901,29 @@ $('lt-preset-del').onclick = async () => {
     toast(`Deleted preset "${p.name}"`);
     await refreshLoadPresets();
   } catch (e) { toast(e.message, true); }
+};
+$('lt-loopback').onclick = async () => {
+  S.creatingPair = true;
+  $('lt-loopback').disabled = true;
+  $('lt-start').disabled = true;
+  try {
+    const pair = await api('/api/load/loopback', { method: 'POST' });
+    S.selectedInitIds.clear();
+    S.selectedAccIds.clear();
+    await refresh();
+    S.selectedInitIds.add(pair.initiator_id);
+    S.selectedAccIds.add(pair.acceptor_id);
+    renderLoadSessionPickers();
+    if (S.selectedInitIds.size && S.selectedAccIds.size) {
+      toast('Loopback pair saved and selected.');
+    } else {
+      toast('Pair saved. Refresh the page to select the new profiles.', true);
+    }
+  } catch (e) { toast(e.message, true); }
+  finally {
+    S.creatingPair = false;
+    renderLoadSessionPickers();
+  }
 };
 $('lt-start').onclick = async () => {
   try {

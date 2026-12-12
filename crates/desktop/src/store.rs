@@ -2,6 +2,7 @@ mod templates;
 
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -98,6 +99,12 @@ impl Drop for PendingWrites {
             }
         }
     }
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct LoopbackPair {
+    pub initiator_id: i64,
+    pub acceptor_id: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -367,8 +374,52 @@ impl Store {
     }
 
     pub fn save_profile(&mut self, id: Option<i64>, profile: &Profile) -> Result<i64> {
-        profile.validate()?;
         let tx = self.write_transaction()?;
+        let id = Self::save_profile_in(&tx, id, profile)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn create_loopback_pair(&self) -> Result<LoopbackPair> {
+        let tx = self.write_transaction()?;
+        let profiles = self.profiles()?;
+        for _ in 0..16 {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            let address = listener.local_addr()?;
+            let port = address.port();
+            if profiles.iter().any(|p| p.profile.address.port() == port) {
+                continue;
+            }
+            let client = Profile {
+                name: format!("Loopback Client {port}"),
+                version: Version::Fix44,
+                sender: format!("CLIENT_{port}"),
+                target: format!("BROKER_{port}"),
+                role: Role::Initiator,
+                address,
+                heartbeat: 30,
+            };
+            let broker = Profile {
+                name: format!("Loopback Broker {port}"),
+                sender: client.target.clone(),
+                target: client.sender.clone(),
+                role: Role::Acceptor,
+                ..client.clone()
+            };
+            let pair = LoopbackPair {
+                initiator_id: Self::save_profile_in(&tx, None, &client)?,
+                acceptor_id: Self::save_profile_in(&tx, None, &broker)?,
+            };
+            tx.commit()?;
+            return Ok(pair);
+        }
+        Err(invalid(
+            "Could not find an unused loopback port. Try again.",
+        ))
+    }
+
+    fn save_profile_in(tx: &Transaction<'_>, id: Option<i64>, profile: &Profile) -> Result<i64> {
+        profile.validate()?;
         let role = i64::from(profile.role == Role::Acceptor);
         let address = profile.address.to_string();
         if let Some(id) = id {
@@ -391,12 +442,11 @@ impl Store {
                     "The FIX version and CompIDs of a saved profile are fixed.",
                 ));
             }
-            tx.commit()?;
             return Ok(id);
         }
         let count: i64 = tx.query_row("SELECT count(*) FROM profile", [], |row| row.get(0))?;
         if count >= PROFILES_MAX {
-            return Err(invalid("The database already has 128 profiles."));
+            return Err(invalid("The database can hold at most 128 profiles."));
         }
         let added = tx.execute(
             "INSERT INTO profile(name,version,sender,target,role,address,heartbeat)
@@ -416,9 +466,7 @@ impl Store {
                 "A profile already uses this FIX version and CompID pair.",
             ));
         }
-        let id = tx.last_insert_rowid();
-        tx.commit()?;
-        Ok(id)
+        Ok(tx.last_insert_rowid())
     }
 
     pub fn checkpoint(&self, id: i64) -> Result<Checkpoint> {

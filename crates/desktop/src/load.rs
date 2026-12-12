@@ -41,6 +41,7 @@ use metrics::{
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LoadStatus {
+    pub active_profile_ids: Vec<i64>,
     pub running: bool,
     pub phase: String,
     pub elapsed_secs: f64,
@@ -67,6 +68,7 @@ pub struct LoadStatus {
 impl Default for LoadStatus {
     fn default() -> Self {
         Self {
+            active_profile_ids: Vec::new(),
             running: false,
             phase: "Idle".into(),
             elapsed_secs: 0.0,
@@ -286,6 +288,11 @@ impl LoadCoordinator {
         };
 
         LoadStatus {
+            active_profile_ids: if running {
+                active.active_profile_ids.clone()
+            } else {
+                Vec::new()
+            },
             running,
             phase,
             elapsed_secs: elapsed,

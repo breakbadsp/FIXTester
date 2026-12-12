@@ -285,6 +285,7 @@ pub(crate) fn build_router(state: WebState) -> Router {
         .route("/api/templates", post(api::save_template))
         .route("/api/templates/{name}", delete(api::delete_template))
         .route("/api/load/status", get(api::load_status))
+        .route("/api/load/loopback", post(api::create_loopback_pair))
         .route("/api/load/start", post(api::load_start))
         .route("/api/load/stop", post(api::load_stop))
         .route("/api/load/reports", get(api::load_reports))
@@ -731,45 +732,30 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn web_api_runs_load_benchmark_and_exports_reports() {
-        use crate::engine::ProfileInput;
         use crate::load::{LoadConfig, ScheduleKind};
         use axum::body::to_bytes;
-        use std::net::TcpListener as StdTcpListener;
 
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::open(&dir.path().join("web_load.sqlite3")).unwrap();
-        let addr = StdTcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .to_string();
-        let acc = engine
-            .save_profile(&ProfileInput {
-                id: None,
-                name: "Web Broker".into(),
-                version: "FIX.4.4".into(),
-                sender: "WBRK".into(),
-                target: "WCLI".into(),
-                role: "acceptor".into(),
-                address: addr.clone(),
-                heartbeat: 30,
-            })
+        let app = build_router(WebState::new(engine.clone(), None, false, false));
+        let response = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/load/loopback")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
             .unwrap();
-        let init = engine
-            .save_profile(&ProfileInput {
-                id: None,
-                name: "Web Client".into(),
-                version: "FIX.4.4".into(),
-                sender: "WCLI".into(),
-                target: "WBRK".into(),
-                role: "initiator".into(),
-                address: addr,
-                heartbeat: 30,
-            })
-            .unwrap();
-
-        let state = WebState::new(engine.clone(), None, false, false);
-        let app = build_router(state);
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+        let pair: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let init = pair["initiator_id"].as_i64().unwrap();
+        let acc = pair["acceptor_id"].as_i64().unwrap();
+        assert!(!engine.load_status().running);
 
         let mut cfg = LoadConfig {
             name: "Web API Load Check".into(),
@@ -781,6 +767,9 @@ mod tests {
             ..LoadConfig::default()
         };
         cfg.orders.additional_tags = "58=WEBQA".into();
+        cfg.orders.cancel_pct = 0;
+        cfg.orders.replace_pct = 0;
+        cfg.broker.reject_pct = 0;
 
         let start = app
             .clone()
@@ -814,6 +803,8 @@ mod tests {
                 .unwrap();
             let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             if !val["running"].as_bool().unwrap_or(true) {
+                assert_eq!(val["acked"], 120);
+                assert_eq!(val["full_fills"], 120);
                 report_id = val["latest_report"]["id"].as_str().map(str::to_owned);
                 break;
             }

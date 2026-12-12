@@ -49,7 +49,7 @@ impl Workspace {
                 ui.selectable_label(self.load_mode, RichText::new(load_label).color(p.accent));
             if lt_btn.clicked() {
                 self.load_mode = true;
-                self.load_panel.refresh_lists(&self.store, &self.profiles);
+                self.load_panel.refresh_lists(&self.store);
             }
         });
         ui.add_space(4.0);

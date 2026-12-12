@@ -535,6 +535,19 @@ impl Engine {
         self.lock().store.purge()
     }
 
+    pub fn create_loopback_pair(&self) -> Result<crate::store::LoopbackPair> {
+        let guard = self.lock();
+        if guard.load.is_running() {
+            return Err(invalid(
+                "Stop the load test before creating a loopback pair.",
+            ));
+        }
+        let pair = guard.store.create_loopback_pair()?;
+        drop(guard);
+        self.bump();
+        Ok(pair)
+    }
+
     pub fn start_load_test(&self, config: LoadConfig) -> Result<()> {
         {
             let mut guard = self.lock();

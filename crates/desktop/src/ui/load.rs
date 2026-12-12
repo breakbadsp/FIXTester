@@ -69,7 +69,7 @@ impl Default for LoadPanelState {
 }
 
 impl LoadPanelState {
-    pub(super) fn refresh_lists(&mut self, store: &Store, profiles: &[SavedProfile]) {
+    pub(super) fn refresh_lists(&mut self, store: &Store) {
         self.presets = load_report::list_presets(store).unwrap_or_default();
         self.reports = load_report::list_reports(store).unwrap_or_default();
         if self.selected_report_id.is_none()
@@ -80,15 +80,7 @@ impl LoadPanelState {
         {
             self.selected_report_id = self.reports.first().map(|r| r.id.clone());
         }
-        if !self.initialized {
-            if let Some(p) = profiles.iter().find(|p| p.profile.role == Role::Initiator) {
-                self.config.initiator_profile_ids.push(p.id);
-            }
-            if let Some(p) = profiles.iter().find(|p| p.profile.role == Role::Acceptor) {
-                self.config.acceptor_profile_ids.push(p.id);
-            }
-            self.initialized = true;
-        }
+        self.initialized = true;
     }
 
     pub(super) fn show(
@@ -96,15 +88,15 @@ impl LoadPanelState {
         ui: &mut egui::Ui,
         store: &Store,
         sessions: &Sessions,
-        profiles: &[SavedProfile],
+        profiles: &mut Vec<SavedProfile>,
         p: &Palette,
     ) {
         if !self.initialized {
-            self.refresh_lists(store, profiles);
+            self.refresh_lists(store);
         }
         let status = self.coordinator.status();
         if self.was_running && !status.running {
-            self.refresh_lists(store, profiles);
+            self.refresh_lists(store);
             if let Some(rep) = &status.latest_report {
                 self.selected_report_id = Some(rep.id.clone());
             }
@@ -215,16 +207,19 @@ impl LoadPanelState {
         ui: &mut egui::Ui,
         store: &Store,
         sessions: &Sessions,
-        profiles: &[SavedProfile],
+        profiles: &mut Vec<SavedProfile>,
         status: &LoadStatus,
         p: &Palette,
     ) {
-        self.draw_action_header(ui, store, sessions, status, p);
+        let ready = self.draw_session_summary(ui, profiles, sessions, p);
+        self.draw_action_header(ui, store, ready, status, p);
         ui.add_space(4.0);
         egui::ScrollArea::vertical()
             .id_salt("load_setup_scroll")
             .show(ui, |ui| {
-                self.draw_topology_section(ui, sessions, profiles, p);
+                ui.add_enabled_ui(!status.running, |ui| {
+                    self.draw_topology_section(ui, store, sessions, profiles, p);
+                });
                 self.draw_schedule_section(ui, p);
                 self.draw_batching_section(ui, p);
                 self.draw_order_mix_section(ui, p);
@@ -233,12 +228,65 @@ impl LoadPanelState {
             });
     }
 
+    fn draw_session_summary(
+        &mut self,
+        ui: &mut egui::Ui,
+        profiles: &[SavedProfile],
+        sessions: &Sessions,
+        p: &Palette,
+    ) -> bool {
+        let mut busy = false;
+        let mut selected = false;
+        egui::ScrollArea::vertical()
+            .id_salt("load_selected")
+            .max_height(78.0)
+            .show(ui, |ui| {
+                for (role, label, ids) in [
+                    (
+                        Role::Initiator,
+                        "Send orders",
+                        &mut self.config.initiator_profile_ids,
+                    ),
+                    (
+                        Role::Acceptor,
+                        "Receive orders",
+                        &mut self.config.acceptor_profile_ids,
+                    ),
+                ] {
+                    ids.retain(|id| {
+                        profiles
+                            .iter()
+                            .any(|pr| pr.id == *id && pr.profile.role == role)
+                    });
+                    let names = profiles
+                        .iter()
+                        .filter(|pr| ids.contains(&pr.id))
+                        .map(|pr| pr.profile.name.as_str())
+                        .collect::<Vec<_>>();
+                    selected |= !ids.is_empty();
+                    busy |= ids.iter().any(|id| sessions.is_running(*id));
+                    let summary = if names.is_empty() {
+                        "None".into()
+                    } else {
+                        names.join(", ")
+                    };
+                    ui.label(format!("{label}: {summary}"));
+                }
+            });
+        if busy {
+            ui.colored_label(p.warn, "Stop the selected interactive sessions first.");
+        } else if !selected {
+            ui.label("Select at least one FIX session below.");
+        }
+        selected && !busy
+    }
+
     #[allow(clippy::too_many_lines)]
     fn draw_action_header(
         &mut self,
         ui: &mut egui::Ui,
         store: &Store,
-        sessions: &Sessions,
+        ready: bool,
         status: &LoadStatus,
         p: &Palette,
     ) {
@@ -307,36 +355,26 @@ impl LoadPanelState {
                     self.set_ok("Load test aborted.".into());
                 }
             } else if ui
-                .add_sized(
-                    [ui.available_width(), 30.0],
-                    theme::tinted_button(
-                        RichText::new("▶  Start Load Test").strong().color(p.buy),
-                        p.buy_fill,
-                        p.buy,
-                    ),
-                )
+                .add_enabled_ui(ready, |ui| {
+                    ui.add_sized(
+                        [ui.available_width(), 30.0],
+                        theme::tinted_button(
+                            RichText::new("▶  Start Load Test").strong().color(p.buy),
+                            p.buy_fill,
+                            p.buy,
+                        ),
+                    )
+                })
+                .inner
                 .clicked()
             {
-                self.start_clicked(store, sessions);
+                self.start_clicked(store);
             }
         });
     }
 
-    fn start_clicked(&mut self, store: &Store, sessions: &Sessions) {
+    fn start_clicked(&mut self, store: &Store) {
         self.apply_sla_texts();
-        for &id in self
-            .config
-            .initiator_profile_ids
-            .iter()
-            .chain(self.config.acceptor_profile_ids.iter())
-        {
-            if sessions.is_running(id) {
-                self.set_err(format!(
-                    "Profile {id} is running interactively. Stop it before starting a load test."
-                ));
-                return;
-            }
-        }
         match self.coordinator.start(store, self.config.clone()) {
             Ok(()) => {
                 self.was_running = true;
@@ -346,51 +384,79 @@ impl LoadPanelState {
         }
     }
 
+    fn create_loopback_pair(
+        &mut self,
+        store: &Store,
+        profiles: &mut Vec<SavedProfile>,
+    ) -> fixtester_desktop::Result<()> {
+        let pair = store.create_loopback_pair()?;
+        *profiles = store.profiles()?;
+        self.config.initiator_profile_ids = vec![pair.initiator_id];
+        self.config.acceptor_profile_ids = vec![pair.acceptor_id];
+        self.set_ok("Loopback pair saved and selected.".into());
+        Ok(())
+    }
+
     fn draw_topology_section(
         &mut self,
         ui: &mut egui::Ui,
+        store: &Store,
         sessions: &Sessions,
-        profiles: &[SavedProfile],
+        profiles: &mut Vec<SavedProfile>,
         p: &Palette,
     ) {
-        section_frame(ui, p, "1. Topology & Sessions", |ui| {
+        section_frame(ui, p, "1. FIX sessions for this run", |ui| {
             ui.horizontal(|ui| {
                 ui.label("Run name:");
                 ui.text_edit_singleline(&mut self.config.name);
             });
-            ui.label(
-                RichText::new("Initiators (Order Generators):")
-                    .small()
-                    .color(p.muted),
-            );
-            for prof in profiles
-                .iter()
-                .filter(|x| x.profile.role == Role::Initiator)
+            if ui.button("Create Loopback Pair").clicked()
+                && let Err(error) = self.create_loopback_pair(store, profiles)
             {
-                let mut checked = self.config.initiator_profile_ids.contains(&prof.id);
-                let label = if sessions.is_running(prof.id) {
-                    format!("{} ({}) [Running]", prof.profile.name, prof.profile.address)
-                } else {
-                    format!("{} ({})", prof.profile.name, prof.profile.address)
-                };
-                if ui.checkbox(&mut checked, label).changed() {
-                    toggle_id(&mut self.config.initiator_profile_ids, prof.id, checked);
-                }
+                self.set_err(error.to_string());
             }
-            ui.label(
-                RichText::new("Fast-Broker Acceptors (Optional):")
-                    .small()
-                    .color(p.muted),
-            );
-            for prof in profiles.iter().filter(|x| x.profile.role == Role::Acceptor) {
-                let mut checked = self.config.acceptor_profile_ids.contains(&prof.id);
-                let label = if sessions.is_running(prof.id) {
-                    format!("{} ({}) [Running]", prof.profile.name, prof.profile.address)
-                } else {
-                    format!("{} ({})", prof.profile.name, prof.profile.address)
-                };
-                if ui.checkbox(&mut checked, label).changed() {
-                    toggle_id(&mut self.config.acceptor_profile_ids, prof.id, checked);
+            ui.small("Save a local FIX 4.4 client and broker and select only this pair.");
+            ui.label("Choose either role or both. Each initiator runs the full schedule.");
+            for (role, title, explanation, ids) in [
+                (
+                    Role::Initiator,
+                    "Send orders · Initiators",
+                    "Connect to the peer and receive execution reports.",
+                    &mut self.config.initiator_profile_ids,
+                ),
+                (
+                    Role::Acceptor,
+                    "Receive orders · Acceptors",
+                    "Listen for orders and send execution reports using the broker rules.",
+                    &mut self.config.acceptor_profile_ids,
+                ),
+            ] {
+                ui.add_space(4.0);
+                ui.label(RichText::new(title).strong().color(p.accent));
+                ui.label(explanation);
+                let mut available = false;
+                for saved in profiles.iter().filter(|pr| pr.profile.role == role) {
+                    available = true;
+                    let profile = &saved.profile;
+                    let mut checked = ids.contains(&saved.id);
+                    let busy = sessions.is_running(saved.id);
+                    let suffix = if busy {
+                        " (interactive session running)"
+                    } else {
+                        ""
+                    };
+                    let label = format!(
+                        "{}{}\nLocal {} · Peer {} · {}",
+                        profile.name, suffix, profile.sender, profile.target, profile.address
+                    );
+                    if ui.checkbox(&mut checked, label).changed() {
+                        toggle_id(ids, saved.id, checked);
+                    }
+                }
+                if !available {
+                    ui.label(
+                        RichText::new("Create a profile in Sessions → Add profile.").color(p.muted),
+                    );
                 }
             }
         });
