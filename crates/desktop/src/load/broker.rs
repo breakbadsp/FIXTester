@@ -27,7 +27,7 @@ use super::config::{
 };
 use super::initiator::LiveCounters;
 use super::metrics::SessionStats;
-use super::wire::{FastLink, FastRng, extract_tag_str, push_tag_str, push_tag_u64};
+use super::wire::{FastLink, FastRng, Receiver, tag_str};
 
 const LISTEN_TOKEN: Token = Token(0);
 
@@ -37,7 +37,7 @@ pub struct BrokerOutcome {
     pub final_seq: SequenceNumbers,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct BrokerOrder {
     order_id: String,
     cl_ord_id: String,
@@ -46,7 +46,6 @@ struct BrokerOrder {
     qty: u64,
     cum_qty: u64,
     price: String,
-    closed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -64,17 +63,20 @@ enum PlannedReply {
     },
 }
 
+struct BrokerOutput {
+    exec_seq: u64,
+    live: Arc<LiveCounters>,
+}
+
 struct BrokerEngine {
-    version: Version,
+    output: BrokerOutput,
     cfg: FastBrokerConfig,
     rng: FastRng,
-    live: Arc<LiveCounters>,
     orders: HashMap<u64, BrokerOrder>,
     cl_to_uid: HashMap<String, u64>,
     timers: BinaryHeap<Reverse<(Instant, PlannedReply)>>,
     stats: SessionStats,
     order_seq: u64,
-    exec_seq: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -84,7 +86,7 @@ pub fn run_broker_worker(
     broker_cfg: FastBrokerConfig,
     batching: &BatchingConfig,
     live: Arc<LiveCounters>,
-    ready: &Arc<AtomicBool>,
+    ready: &std::sync::mpsc::Sender<mio::Waker>,
     stop: &Arc<AtomicBool>,
     abort: &Arc<AtomicBool>,
 ) -> BrokerOutcome {
@@ -114,7 +116,7 @@ fn run_broker_inner(
     broker_cfg: FastBrokerConfig,
     batching: &BatchingConfig,
     live: Arc<LiveCounters>,
-    ready: &Arc<AtomicBool>,
+    ready: &std::sync::mpsc::Sender<mio::Waker>,
     stop: &Arc<AtomicBool>,
     abort: &Arc<AtomicBool>,
 ) -> Result<BrokerOutcome> {
@@ -124,14 +126,13 @@ fn run_broker_inner(
     listen_poll
         .registry()
         .register(&mut listener, LISTEN_TOKEN, Interest::READABLE)?;
-    ready.store(true, Ordering::Release);
+    let _ = ready.send(mio::Waker::new(listen_poll.registry(), Token(1))?);
 
     let seed = now().0 ^ saved.id.cast_unsigned().wrapping_mul(0x9e37_79b9);
     let mut engine = BrokerEngine {
-        version: saved.profile.version,
+        output: BrokerOutput { live, exec_seq: 0 },
         cfg: broker_cfg,
         rng: FastRng::new(seed),
-        live,
         orders: HashMap::with_capacity(16_384),
         cl_to_uid: HashMap::with_capacity(16_384),
         timers: BinaryHeap::new(),
@@ -142,7 +143,6 @@ fn run_broker_inner(
             ..SessionStats::default()
         },
         order_seq: 0,
-        exec_seq: 0,
     };
 
     while !stop.load(Ordering::Relaxed) && !abort.load(Ordering::Relaxed) {
@@ -182,9 +182,10 @@ fn serve_connection(
     stop: &AtomicBool,
     abort: &AtomicBool,
 ) -> Result<()> {
+    let mut receiver = Receiver::new();
     while !abort.load(Ordering::Relaxed) && !link.is_disconnected() {
-        let closed = link.read_and_process(|msg_type, raw, link_ref| {
-            engine.on_inbound(msg_type, raw, link_ref);
+        let closed = receiver.read_and_process(link, |msg_type, fields, link_ref| {
+            engine.on_inbound(msg_type, fields, link_ref)
         })?;
         if closed {
             break;
@@ -222,34 +223,42 @@ impl BrokerEngine {
         Some(due.saturating_duration_since(Instant::now()))
     }
 
-    fn on_inbound(&mut self, msg_type: &[u8], raw: &[u8], link: &mut FastLink) {
+    fn on_inbound(
+        &mut self,
+        msg_type: &[u8],
+        fields: fix_codec::Fields<'_>,
+        link: &mut FastLink,
+    ) -> Result<()> {
         match msg_type {
-            b"D" => self.handle_new(raw, link),
-            b"G" => self.handle_replace(raw, link),
-            b"F" => self.handle_cancel(raw, link),
-            _ => {}
+            b"D" => self.handle_new(fields, link),
+            b"G" => self.handle_replace(fields, link),
+            b"F" => self.handle_cancel(fields, link),
+            _ => Ok(()),
         }
     }
 
-    fn handle_new(&mut self, raw: &[u8], link: &mut FastLink) {
-        let cl_ord_id = extract_tag_str(raw, 11).unwrap_or_default().to_owned();
+    fn handle_new(&mut self, fields: fix_codec::Fields<'_>, link: &mut FastLink) -> Result<()> {
+        let cl_ord_id = tag_str(fields, 11).unwrap_or_default().to_owned();
         if cl_ord_id.is_empty() {
-            return;
+            return Ok(());
         }
-        let symbol = extract_tag_str(raw, 55).unwrap_or("SYM").to_owned();
-        let side = extract_tag_str(raw, 54).unwrap_or("1").to_owned();
-        let qty: u64 = extract_tag_str(raw, 38)
+        let symbol = tag_str(fields, 55).unwrap_or("SYM").to_owned();
+        let side = tag_str(fields, 54).unwrap_or("1").to_owned();
+        let qty: u64 = tag_str(fields, 38)
             .and_then(|s| s.split('.').next())
             .and_then(|s| s.parse().ok())
             .unwrap_or(100)
             .max(1);
-        let price = extract_tag_str(raw, 44).unwrap_or("100.00").to_owned();
+        let price = tag_str(fields, 44).unwrap_or("100.00").to_owned();
 
         self.order_seq += 1;
         let uid = self.order_seq;
         let order_id = format!("BRK-{uid}");
         self.stats.orders_received += 1;
-        self.live.broker_received.fetch_add(1, Ordering::Relaxed);
+        self.output
+            .live
+            .broker_received
+            .fetch_add(1, Ordering::Relaxed);
 
         let order = BrokerOrder {
             order_id,
@@ -259,19 +268,18 @@ impl BrokerEngine {
             qty,
             cum_qty: 0,
             price,
-            closed: false,
         };
         self.orders.insert(uid, order);
         self.cl_to_uid.insert(cl_ord_id, uid);
 
+        let delay = self.next_delay();
         if self.rng.pct_hit(self.cfg.reject_pct) {
-            self.dispatch_or_schedule(link, PlannedReply::Reject { uid });
-            return;
+            return self.dispatch_or_schedule(link, PlannedReply::Reject { uid }, delay);
         }
         if self.cfg.auto_ack {
-            self.dispatch_or_schedule(link, PlannedReply::Ack { uid });
+            self.dispatch_or_schedule(link, PlannedReply::Ack { uid }, delay)?;
         }
-        self.plan_fills(link, uid, qty);
+        self.plan_fills(link, uid, qty, delay)
     }
 
     fn evict_order(&mut self, uid: u64) {
@@ -280,11 +288,15 @@ impl BrokerEngine {
         }
     }
 
-    fn plan_fills(&mut self, link: &mut FastLink, uid: u64, total_qty: u64) {
+    fn plan_fills(
+        &mut self,
+        link: &mut FastLink,
+        uid: u64,
+        total_qty: u64,
+        mut cumulative_delay: Duration,
+    ) -> Result<()> {
         let mut remaining = total_qty;
         let partials = u64::from(self.cfg.partial_fills);
-        let base_delay = self.next_delay();
-        let mut cumulative_delay = base_delay;
 
         if partials > 0 && remaining > 1 {
             for idx in 0..partials {
@@ -313,12 +325,7 @@ impl BrokerEngine {
                     fill_qty: slice,
                     is_final: false,
                 };
-                if cumulative_delay.is_zero() {
-                    let _ = self.emit_reply(link, reply);
-                } else {
-                    self.timers
-                        .push(Reverse((Instant::now() + cumulative_delay, reply)));
-                }
+                self.dispatch_or_schedule(link, reply, cumulative_delay)?;
             }
         }
 
@@ -329,125 +336,114 @@ impl BrokerEngine {
                 fill_qty: remaining,
                 is_final: true,
             };
-            if cumulative_delay.is_zero() {
-                let _ = self.emit_reply(link, reply);
-            } else {
-                self.timers
-                    .push(Reverse((Instant::now() + cumulative_delay, reply)));
-            }
+            self.dispatch_or_schedule(link, reply, cumulative_delay)?;
         }
+        Ok(())
     }
 
-    fn handle_replace(&mut self, raw: &[u8], link: &mut FastLink) {
-        let cl_id = extract_tag_str(raw, 11).unwrap_or_default().to_owned();
-        let orig_id = extract_tag_str(raw, 41).unwrap_or_default().to_owned();
+    fn handle_replace(&mut self, fields: fix_codec::Fields<'_>, link: &mut FastLink) -> Result<()> {
+        let cl_id = tag_str(fields, 11).unwrap_or_default().to_owned();
+        let orig_id = tag_str(fields, 41).unwrap_or_default().to_owned();
         self.stats.replaces += 1;
 
         let Some(&uid) = self.cl_to_uid.get(&orig_id) else {
-            let _ = self.send_cancel_reject(link, &cl_id, &orig_id, "2", "Replace rejected");
-            return;
+            self.send_cancel_reject(link, &cl_id, &orig_id, "2", "Replace rejected")?;
+            return Ok(());
         };
-        if self.cfg.replace_policy == BrokerReplacePolicy::Reject
-            || self.orders.get(&uid).is_none_or(|o| o.closed)
+        let Some(order) = self.orders.get_mut(&uid) else {
+            return self.send_cancel_reject(link, &cl_id, &orig_id, "2", "Replace rejected");
+        };
+        if cl_id.is_empty() || self.cfg.replace_policy == BrokerReplacePolicy::Reject {
+            return self.send_cancel_reject(link, &cl_id, &orig_id, "2", "Replace rejected");
+        }
+        if let Some(new_qty) = tag_str(fields, 38)
+            .and_then(|s| s.split('.').next())
+            .and_then(|s| s.parse::<u64>().ok())
         {
-            let _ = self.send_cancel_reject(link, &cl_id, &orig_id, "2", "Replace rejected");
-            return;
+            order.qty = new_qty.max(order.cum_qty);
         }
-        let mut done_now = false;
-        let snapshot = if let Some(order) = self.orders.get_mut(&uid) {
-            if let Some(new_qty) = extract_tag_str(raw, 38)
-                .and_then(|s| s.split('.').next())
-                .and_then(|s| s.parse::<u64>().ok())
-            {
-                order.qty = new_qty.max(order.cum_qty);
-            }
-            if let Some(new_px) = extract_tag_str(raw, 44) {
-                new_px.clone_into(&mut order.price);
-            }
-            cl_id.clone_into(&mut order.cl_ord_id);
-            let leaves = order.qty.saturating_sub(order.cum_qty);
-            if leaves == 0 {
-                order.closed = true;
-                done_now = true;
-            }
-            Some((order.clone(), leaves))
-        } else {
-            None
-        };
+        if let Some(new_px) = tag_str(fields, 44) {
+            new_px.clone_into(&mut order.price);
+        }
+        cl_id.clone_into(&mut order.cl_ord_id);
+        let leaves = order.qty.saturating_sub(order.cum_qty);
+        let ord_status = if leaves == 0 { "2" } else { "5" };
+        self.output.send_exec_report(
+            link,
+            order,
+            Some(&orig_id),
+            "5",
+            ord_status,
+            0,
+            leaves,
+            None,
+        )?;
         self.cl_to_uid.remove(&orig_id);
-        if let Some((order, leaves)) = snapshot {
-            if done_now {
-                self.orders.remove(&uid);
-            } else {
-                self.cl_to_uid.insert(cl_id, uid);
-            }
-            let ord_status = if leaves == 0 { "2" } else { "5" };
-            let _ = self.send_exec_report(
-                link,
-                &order,
-                Some(&orig_id),
-                "5",
-                ord_status,
-                0,
-                leaves,
-                None,
-            );
+        if leaves == 0 {
+            self.orders.remove(&uid);
+        } else {
+            self.cl_to_uid.insert(cl_id, uid);
         }
+        Ok(())
     }
 
-    fn handle_cancel(&mut self, raw: &[u8], link: &mut FastLink) {
-        let cl_id = extract_tag_str(raw, 11).unwrap_or_default().to_owned();
-        let orig_id = extract_tag_str(raw, 41).unwrap_or_default().to_owned();
+    fn handle_cancel(&mut self, fields: fix_codec::Fields<'_>, link: &mut FastLink) -> Result<()> {
+        let cl_id = tag_str(fields, 11).unwrap_or_default().to_owned();
+        let orig_id = tag_str(fields, 41).unwrap_or_default().to_owned();
         self.stats.cancels += 1;
 
         let Some(&uid) = self.cl_to_uid.get(&orig_id) else {
-            let _ = self.send_cancel_reject(link, &cl_id, &orig_id, "1", "Too late to cancel");
-            return;
+            self.send_cancel_reject(link, &cl_id, &orig_id, "1", "Too late to cancel")?;
+            return Ok(());
         };
         let Some(order) = self.orders.get_mut(&uid) else {
-            let _ = self.send_cancel_reject(link, &cl_id, &orig_id, "1", "Too late to cancel");
-            return;
+            self.send_cancel_reject(link, &cl_id, &orig_id, "1", "Too late to cancel")?;
+            return Ok(());
         };
-        if order.closed {
-            let _ = self.send_cancel_reject(link, &cl_id, &orig_id, "1", "Too late to cancel");
-            return;
+        if cl_id.is_empty() {
+            self.send_cancel_reject(link, &cl_id, &orig_id, "1", "Too late to cancel")?;
+            return Ok(());
         }
         match self.cfg.cancel_policy {
             BrokerCancelPolicy::Reject => {
-                let _ = self.send_cancel_reject(link, &cl_id, &orig_id, "1", "Cancel rejected");
+                self.send_cancel_reject(link, &cl_id, &orig_id, "1", "Cancel rejected")?;
             }
             BrokerCancelPolicy::FillBeforeCancel => {
                 let rem = order.qty.saturating_sub(order.cum_qty);
                 order.cum_qty = order.qty;
-                order.closed = true;
-                let snapshot = order.clone();
-                self.evict_order(uid);
-                let exec_type = if self.version == Version::Fix42 {
+                let exec_type = if link.version == Version::Fix42 {
                     "2"
                 } else {
                     "F"
                 };
-                let _ = self.send_exec_report(link, &snapshot, None, exec_type, "2", rem, 0, None);
-                let _ = self.send_cancel_reject(link, &cl_id, &orig_id, "1", "Too late to cancel");
+                self.output
+                    .send_exec_report(link, order, None, exec_type, "2", rem, 0, None)?;
+                self.evict_order(uid);
+                self.send_cancel_reject(link, &cl_id, &orig_id, "1", "Too late to cancel")?;
             }
             BrokerCancelPolicy::Ack => {
-                order.closed = true;
-                let mut snapshot = order.clone();
-                cl_id.clone_into(&mut snapshot.cl_ord_id);
-                self.evict_order(uid);
-                let _ =
-                    self.send_exec_report(link, &snapshot, Some(&orig_id), "4", "4", 0, 0, None);
+                order.cl_ord_id = cl_id;
+                self.output
+                    .send_exec_report(link, order, Some(&orig_id), "4", "4", 0, 0, None)?;
+                self.cl_to_uid.remove(&orig_id);
+                self.orders.remove(&uid);
             }
         }
+        Ok(())
     }
 
-    fn dispatch_or_schedule(&mut self, link: &mut FastLink, reply: PlannedReply) {
-        let delay = self.next_delay();
+    fn dispatch_or_schedule(
+        &mut self,
+        link: &mut FastLink,
+        reply: PlannedReply,
+        delay: Duration,
+    ) -> Result<()> {
         if delay.is_zero() {
-            let _ = self.emit_reply(link, reply);
+            self.emit_reply(link, reply)?;
         } else {
             self.timers.push(Reverse((Instant::now() + delay, reply)));
         }
+        Ok(())
     }
 
     fn fire_due_replies(&mut self, link: &mut FastLink) -> Result<()> {
@@ -463,30 +459,34 @@ impl BrokerEngine {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
     fn emit_reply(&mut self, link: &mut FastLink, reply: PlannedReply) -> Result<()> {
         match reply {
             PlannedReply::Ack { uid } => {
-                let Some(order) = self.orders.get(&uid).cloned() else {
+                let Some(order) = self.orders.get(&uid) else {
                     return Ok(());
                 };
-                if order.closed {
-                    return Ok(());
-                }
                 let leaves = order.qty.saturating_sub(order.cum_qty);
                 self.stats.acks += 1;
-                self.send_exec_report(link, &order, None, "0", "0", 0, leaves, None)
+                self.output
+                    .send_exec_report(link, order, None, "0", "0", 0, leaves, None)
             }
             PlannedReply::Reject { uid } => {
                 let Some(order) = self.orders.get_mut(&uid) else {
                     return Ok(());
                 };
-                order.closed = true;
-                let snap = order.clone();
-                self.evict_order(uid);
-                let text = self.cfg.reject_text.clone();
                 self.stats.rejects += 1;
-                self.send_exec_report(link, &snap, None, "8", "8", 0, 0, Some(&text))
+                self.output.send_exec_report(
+                    link,
+                    order,
+                    None,
+                    "8",
+                    "8",
+                    0,
+                    0,
+                    Some(&self.cfg.reject_text),
+                )?;
+                self.evict_order(uid);
+                Ok(())
             }
             PlannedReply::Fill {
                 uid,
@@ -496,12 +496,8 @@ impl BrokerEngine {
                 let Some(order) = self.orders.get_mut(&uid) else {
                     return Ok(());
                 };
-                if order.closed {
-                    return Ok(());
-                }
                 let rem = order.qty.saturating_sub(order.cum_qty);
                 if rem == 0 {
-                    order.closed = true;
                     self.evict_order(uid);
                     return Ok(());
                 }
@@ -510,41 +506,55 @@ impl BrokerEngine {
                 let leaves = order.qty.saturating_sub(order.cum_qty);
                 let done = leaves == 0;
                 if done {
-                    order.closed = true;
                     self.stats.full_fills += 1;
                 } else {
                     self.stats.partial_fills += 1;
                 }
-                let snap = order.clone();
+                let ord_status = if done { "2" } else { "1" };
+                let exec_type = if link.version == Version::Fix42 {
+                    ord_status
+                } else {
+                    "F"
+                };
+                self.output.send_exec_report(
+                    link, order, None, exec_type, ord_status, actual, leaves, None,
+                )?;
                 if done {
                     self.evict_order(uid);
                 }
-                let (exec_type, ord_status) = if done {
-                    (
-                        if self.version == Version::Fix42 {
-                            "2"
-                        } else {
-                            "F"
-                        },
-                        "2",
-                    )
-                } else {
-                    (
-                        if self.version == Version::Fix42 {
-                            "1"
-                        } else {
-                            "F"
-                        },
-                        "1",
-                    )
-                };
-                self.send_exec_report(
-                    link, &snap, None, exec_type, ord_status, actual, leaves, None,
-                )
+                Ok(())
             }
         }
     }
 
+    fn send_cancel_reject(
+        &mut self,
+        link: &mut FastLink,
+        cl_ord_id: &str,
+        orig_cl_ord_id: &str,
+        response_to: &str,
+        reason: &str,
+    ) -> Result<()> {
+        let res = link.queue_app_frame(b"9", |body, _| {
+            body.field(37, b"NONE");
+            if !cl_ord_id.is_empty() {
+                body.field(11, cl_ord_id.as_bytes());
+            }
+            if !orig_cl_ord_id.is_empty() {
+                body.field(41, orig_cl_ord_id.as_bytes());
+            }
+            body.field(39, b"8");
+            body.field(434, response_to.as_bytes());
+            body.field(102, b"0");
+            body.field(58, reason.as_bytes());
+        });
+        self.stats.rejects += 1;
+        self.output.live.broker_sent.fetch_add(1, Ordering::Relaxed);
+        res
+    }
+}
+
+impl BrokerOutput {
     #[allow(clippy::too_many_arguments)]
     fn send_exec_report(
         &mut self,
@@ -558,68 +568,48 @@ impl BrokerEngine {
         text: Option<&str>,
     ) -> Result<()> {
         self.exec_seq += 1;
-        let mut body = std::mem::take(&mut link.body_scratch);
-        body.clear();
-        push_tag_str(&mut body, 37, &order.order_id);
-        push_tag_str(&mut body, 11, &order.cl_ord_id);
-        if let Some(orig) = orig_cl_ord_id {
-            push_tag_str(&mut body, 41, orig);
-        }
-        let mut ex_buf = itoa::Buffer::new();
-        body.extend_from_slice(b"17=EX-");
-        body.extend_from_slice(ex_buf.format(self.exec_seq).as_bytes());
-        body.push(1);
-        if self.version == Version::Fix42 {
-            push_tag_str(&mut body, 20, "0");
-        }
-        push_tag_str(&mut body, 150, exec_type);
-        push_tag_str(&mut body, 39, ord_status);
-        push_tag_str(&mut body, 55, &order.symbol);
-        push_tag_str(&mut body, 54, &order.side);
-        push_tag_u64(&mut body, 38, order.qty);
-        push_tag_u64(&mut body, 151, leaves_qty);
-        push_tag_u64(&mut body, 14, order.cum_qty);
-        push_tag_str(
-            &mut body,
-            6,
-            if order.cum_qty > 0 { &order.price } else { "0" },
-        );
-        if last_qty > 0 {
-            push_tag_u64(&mut body, 32, last_qty);
-            push_tag_str(&mut body, 31, &order.price);
-        }
-        if let Some(msg) = text
-            && !msg.is_empty()
-        {
-            push_tag_str(&mut body, 58, msg);
-        }
-        let res = link.queue_app_frame(b"8", &body);
-        link.body_scratch = body;
+        let version = link.version;
+        link.queue_app_frame(b"8", |body, _| {
+            body.field(37, order.order_id.as_bytes());
+            body.field(11, order.cl_ord_id.as_bytes());
+            if let Some(orig) = orig_cl_ord_id {
+                body.field(41, orig.as_bytes());
+            }
+            let mut ex_buf = itoa::Buffer::new();
+            let mut exec_id = [0; 23];
+            exec_id[..3].copy_from_slice(b"EX-");
+            let seq = ex_buf.format(self.exec_seq).as_bytes();
+            exec_id[3..3 + seq.len()].copy_from_slice(seq);
+            body.field(17, &exec_id[..3 + seq.len()]);
+            if version == Version::Fix42 {
+                body.field(20, b"0");
+            }
+            body.field(150, exec_type.as_bytes());
+            body.field(39, ord_status.as_bytes());
+            body.field(55, order.symbol.as_bytes());
+            body.field(54, order.side.as_bytes());
+            body.field_u64(38, order.qty);
+            body.field_u64(151, leaves_qty);
+            body.field_u64(14, order.cum_qty);
+            body.field(
+                6,
+                if order.cum_qty > 0 {
+                    order.price.as_bytes()
+                } else {
+                    b"0"
+                },
+            );
+            if last_qty > 0 {
+                body.field_u64(32, last_qty);
+                body.field(31, order.price.as_bytes());
+            }
+            if let Some(msg) = text
+                && !msg.is_empty()
+            {
+                body.field(58, msg.as_bytes());
+            }
+        })?;
         self.live.broker_sent.fetch_add(1, Ordering::Relaxed);
-        res
-    }
-
-    fn send_cancel_reject(
-        &mut self,
-        link: &mut FastLink,
-        cl_ord_id: &str,
-        orig_cl_ord_id: &str,
-        response_to: &str,
-        reason: &str,
-    ) -> Result<()> {
-        let mut body = std::mem::take(&mut link.body_scratch);
-        body.clear();
-        push_tag_str(&mut body, 37, "NONE");
-        push_tag_str(&mut body, 11, cl_ord_id);
-        push_tag_str(&mut body, 41, orig_cl_ord_id);
-        push_tag_str(&mut body, 39, "8");
-        push_tag_str(&mut body, 434, response_to);
-        push_tag_str(&mut body, 102, "0");
-        push_tag_str(&mut body, 58, reason);
-        let res = link.queue_app_frame(b"9", &body);
-        link.body_scratch = body;
-        self.stats.rejects += 1;
-        self.live.broker_sent.fetch_add(1, Ordering::Relaxed);
-        res
+        Ok(())
     }
 }

@@ -12,19 +12,21 @@ Stop interactive sessions before using their profiles. For a local pair, match t
 Count in Duration spreads a fixed number of orders over the selected time. Target Rate sets orders per second for a duration. Each initiator runs the schedule. Two initiators at 500 orders/s target 1,000 orders/s together.
 Step Ladder increases the rate from Start toward End by the Step Increment after each step duration. Watch when latency starts to rise. Max Burst sends the requested count without pacing.
 Open-loop follows the schedule even if replies slow down. Closed-loop pauses at Max In-Flight until an order fills, cancels or is rejected. An acknowledgement alone leaves the order open.
+The Throughput preset limits the run to 128 open orders. Use Max Burst Storm to test how the peer handles an unrestricted queue.
 Warmup excludes orders sent during the first few seconds from latency samples. It uses part of the scheduled run. Set it to zero to measure startup.
 Stop ends new order generation. Drain Timeout limits how long to wait for outstanding replies. Abort ends the run without waiting.
 
 3. Batching and transport
 Batch Size sets the number of FIX messages that triggers a write. Flush Interval lets a smaller batch go out after a delay in microseconds (1,000 µs = 1 ms). Zero requests a flush at the next opportunity.
-Start with size 1 for latency tests. Try larger batches for throughput and compare p99 latency. TCP_NODELAY asks TCP to send small writes promptly.
+Busy poll checks for work continuously for 3 ms after each transfer. This reduces latency but can use one CPU core per active session. Turn it off when sessions share cores.
+Use a zero flush interval for latency tests. Try larger batches for throughput and compare p99 latency. TCP_NODELAY asks TCP to send small writes promptly.
 The engine currently uses system socket buffers and records summary metrics. Socket Buffer and Sampled capture have no effect in this version.
 
 4. Orders and actions
 Separate symbols with commas. FIXTester cycles through them unless Randomize Symbols is on. Side Mix selects buys, sells or both. Use equal minimum and maximum values for a fixed quantity or price.
 Limit orders specify a price. Market orders request execution at available prices. Time in Force controls validity. Day lasts for the trading day, GTC until cancelled, IOC cancels any unfilled balance immediately, and FOK requires an immediate full fill.
 Account identifies the customer. Additional FIX Tags adds fields to new orders. Enter pairs such as 100=XNAS;58=Test only if your peer accepts them.
-Replace % and Cancel % select how often to attempt each action. Trigger on acknowledgement or after a delay from submission in milliseconds. Cancel can also wait for the first partial fill. A filled order can no longer be changed.
+Replace % and Cancel % select how often to attempt each action. Trigger on acknowledgement or after a delay from submission in milliseconds. Cancel can also wait for the first partial fill. A filled order can no longer be changed. Quick Smoke sends new orders only. The Sustained OMS Load preset uses a 2 ms venue delay to allow replacements and cancellations before the final fill.
 Replace Qty Delta adds to the original quantity. Price Delta uses basis points (bps). At a price of 100, +25 bps changes the price to 100.25.
 
 5. Fast broker

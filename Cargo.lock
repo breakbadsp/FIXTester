@@ -1184,6 +1184,7 @@ dependencies = [
  "proptest",
  "ratatui",
  "rusqlite",
+ "rustix 1.1.6",
  "rustls",
  "rustls-pemfile",
  "serde",

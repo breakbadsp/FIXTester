@@ -3,19 +3,18 @@
 use std::io::{ErrorKind, Read, Write};
 use std::time::{Duration, Instant};
 
-use fix_codec::{Body, Decoder, SOH, UtcMillis, frame, frame_with_checksum, write_utc_timestamp};
+use fix_codec::{Body, Decoder, Fields, UtcMillis, frame, write_utc_timestamp};
 use fix_dict::Version;
 use fix_session::{Config, Disposition, Event, Session, SessionTime, State};
 use mio::net::TcpStream;
-use mio::{Events, Interest, Poll, Token};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use crate::model::{FIELDS_MAX, MESSAGE_MAX, Profile, now};
 use crate::{Result, invalid};
 
 use super::config::BatchingConfig;
 
-pub const STREAM_TOKEN: Token = Token(1);
-const READ_CHUNK: usize = 16_384;
+const READ_CHUNK: usize = 65_536;
 const TX_BUF_MAX: usize = 64 * 1024 * 1024;
 
 /// Fast xorshift64 PRNG (zero-allocation, deterministic when seeded).
@@ -93,28 +92,22 @@ impl CachedTimestamp {
 /// Non-blocking FIX session link with coalesced TX batch buffer and zero-copy RX frame loop.
 #[derive(Debug)]
 pub struct FastLink {
-    pub poll: Poll,
-    pub events: Events,
     pub stream: TcpStream,
     pub session: Session,
     pub version: Version,
     pub epoch: Instant,
-    pub decoder: Decoder,
-    pub rx_buf: Vec<u8>,
     pub tx_buf: Vec<u8>,
     pub tx_offset: usize,
     pub pending_frames: usize,
     pub batch_since: Option<Instant>,
     pub batching: BatchingConfig,
     pub ts_cache: CachedTimestamp,
-    pub body_scratch: Vec<u8>,
-    pub frame_scratch: Vec<u8>,
     pub tx_msgs: u64,
     pub rx_msgs: u64,
     pub backpressure_events: u64,
     pub max_write_stall_us: u64,
     pub seq_gaps: u64,
-    write_interest: bool,
+    last_io: Instant,
     tx_blocked: bool,
     stall_started: Option<Instant>,
 }
@@ -127,13 +120,9 @@ impl FastLink {
         batching: BatchingConfig,
     ) -> Result<Self> {
         let _ = stream.set_nodelay(batching.tcp_nodelay);
-        let poll = Poll::new()?;
-        let mut stream = stream;
-        poll.registry().register(
-            &mut stream,
-            STREAM_TOKEN,
-            Interest::READABLE | Interest::WRITABLE,
-        )?;
+        // Only the dedicated benchmark workers need precise wakeups.
+        #[cfg(target_os = "linux")]
+        let _ = rustix::thread::set_current_timer_slack(std::num::NonZeroU64::new(1));
 
         let mut cfg = Config::new(
             profile.role,
@@ -149,28 +138,22 @@ impl FastLink {
         let epoch = Instant::now();
         let session = Session::new(cfg, seq);
         let mut link = Self {
-            poll,
-            events: Events::with_capacity(16),
             stream,
             session,
             version: profile.version,
             epoch,
-            decoder: Decoder::new(FIELDS_MAX),
-            rx_buf: Vec::with_capacity(READ_CHUNK * 2),
             tx_buf: Vec::with_capacity(READ_CHUNK * 4),
             tx_offset: 0,
             pending_frames: 0,
             batch_since: None,
             batching,
             ts_cache: CachedTimestamp::default(),
-            body_scratch: Vec::with_capacity(512),
-            frame_scratch: Vec::with_capacity(1024),
             tx_msgs: 0,
             rx_msgs: 0,
             backpressure_events: 0,
             max_write_stall_us: 0,
             seq_gaps: 0,
-            write_interest: true,
+            last_io: epoch,
             tx_blocked: false,
             stall_started: None,
         };
@@ -208,129 +191,65 @@ impl FastLink {
         } else {
             timeout
         };
-        match self.poll.poll(&mut self.events, Some(effective)) {
-            Ok(()) => {
-                if self.events.iter().any(mio::event::Event::is_writable) {
+        if effective.is_zero() && !self.tx_blocked {
+            return Ok(());
+        }
+        // Idle or blocked peers must not occupy a core indefinitely.
+        if self.batching.busy_poll
+            && !self.tx_blocked
+            && self.is_active()
+            && self.last_io.elapsed() < Duration::from_millis(3)
+        {
+            std::hint::spin_loop();
+            return Ok(());
+        }
+        // On Linux ppoll preserves sub-millisecond flush and pacing deadlines.
+        let mut interest = PollFlags::IN;
+        if self.tx_blocked {
+            interest |= PollFlags::OUT;
+        }
+        let mut fds = [PollFd::new(&self.stream, interest)];
+        let wait = Timespec::try_from(effective).map_err(|_| invalid("Invalid poll timeout."))?;
+        match poll(&mut fds, Some(&wait)) {
+            Ok(_) => {
+                if fds[0].revents().contains(PollFlags::OUT) {
                     self.tx_blocked = false;
                 }
                 Ok(())
             }
-            Err(err) if err.kind() == ErrorKind::Interrupted => Ok(()),
-            Err(err) => Err(err.into()),
+            Err(rustix::io::Errno::INTR) => Ok(()),
+            Err(err) => Err(std::io::Error::from(err).into()),
         }
     }
 
-    /// Reads all currently available TCP bytes and invokes `on_app` for each valid inbound app frame.
-    pub fn read_and_process(
+    pub fn queue_app_frame(
         &mut self,
-        mut on_app: impl FnMut(&[u8], &[u8], &mut Self),
-    ) -> Result<bool> {
-        let mut chunk = [0u8; READ_CHUNK];
-        let mut closed = false;
-        loop {
-            match self.stream.read(&mut chunk) {
-                Ok(0) => {
-                    closed = true;
-                    break;
-                }
-                Ok(n) => {
-                    self.rx_buf.extend_from_slice(&chunk[..n]);
-                    if self.rx_buf.len() > 8 * 1024 * 1024 {
-                        return Err(invalid(
-                            "Inbound FIX stream exceeded 8 MiB without framing.",
-                        ));
-                    }
-                }
-                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
-                Err(err) if err.kind() == ErrorKind::Interrupted => {}
-                Err(err) => return Err(err.into()),
-            }
-        }
-
-        let mut consumed = 0usize;
-        while consumed < self.rx_buf.len() {
-            match frame(&self.rx_buf[consumed..], MESSAGE_MAX) {
-                Ok(Some(len)) => {
-                    let raw = self.rx_buf[consumed..consumed + len].to_vec();
-                    consumed += len;
-                    self.rx_msgs += 1;
-                    self.handle_inbound_frame(&raw, &mut on_app);
-                }
-                Ok(None) => break,
-                Err(err) => {
-                    return Err(invalid(format!("Invalid inbound FIX frame: {err:?}")));
-                }
-            }
-        }
-        if consumed > 0 {
-            self.rx_buf.drain(..consumed);
-        }
-
+        msg_type: &[u8],
+        fill: impl FnOnce(&mut Body<'_>, &[u8]),
+    ) -> Result<()> {
         let t = self.session_time();
-        if self
-            .session
-            .next_deadline_ms()
-            .is_some_and(|due| due <= t.elapsed_ms)
-        {
-            self.session.on_timer_at(t);
-            self.drain_session_output();
-        }
-        Ok(closed)
-    }
-
-    fn handle_inbound_frame(
-        &mut self,
-        raw: &[u8],
-        on_app: &mut impl FnMut(&[u8], &[u8], &mut Self),
-    ) {
-        if frame_with_checksum(raw, MESSAGE_MAX)
-            .ok()
-            .flatten()
-            .is_none_or(|f| f.checksum.is_err())
-        {
-            return;
-        }
-        let t = self.session_time();
-        let (disp, msg_type) = {
-            let Ok(message) = self.decoder.decode(raw) else {
-                return;
-            };
-            let disp = self.session.on_message_at(t, &message);
-            let mt = matches!(disp, Disposition::Deliver).then(|| message.msg_type().to_vec());
-            (disp, mt)
-        };
-        for ev in self.session.take_events() {
-            if matches!(ev, Event::GapDetected { .. }) {
-                self.seq_gaps += 1;
-            }
-        }
-        self.drain_session_output();
-        if matches!(disp, Disposition::Deliver)
-            && let Some(mt) = msg_type
-        {
-            on_app(&mt, raw, self);
-        }
-    }
-
-    /// Encodes a FIX application body (built in `body_scratch`) through `Session` into the coalesced TX buffer.
-    pub fn queue_app_frame(&mut self, msg_type: &[u8], body: &[u8]) -> Result<()> {
-        let t = self.session_time();
+        let timestamp = self.ts_cache.format(t.utc);
         self.session
-            .send_app_at(t, msg_type, |encoder_body| {
-                write_raw_fields(encoder_body, body);
-            })
+            .send_app_at(t, msg_type, |body| fill(body, timestamp))
             .map_err(|err| invalid(format!("FIX encode error: {err:?}")))?;
-        self.drain_session_output();
+        // send_app_at emits exactly one frame. Admin output is drained separately.
+        self.session.take_output(&mut self.tx_buf);
+        self.tx_msgs += 1;
         if self.tx_buf.len().saturating_sub(self.tx_offset) > TX_BUF_MAX {
             return Err(invalid(
                 "Outbound TCP buffer exceeded 64 MiB under sustained backpressure.",
             ));
         }
         self.pending_frames += 1;
-        if self.batch_since.is_none() {
+        if self.batching.flush_interval_us > 0 && self.batch_since.is_none() {
             self.batch_since = Some(Instant::now());
         }
-        if self.should_flush_now() {
+        // With no timer, coalesce only work already ready in this turn.
+        // Both workers flush the remainder before waiting for the next event.
+        if !self.tx_blocked
+            && (self.pending_frames >= self.batching.batch_size
+                || self.batch_since.is_some() && self.should_flush_now())
+        {
             self.flush_tx()?;
         }
         Ok(())
@@ -381,6 +300,7 @@ impl FastLink {
                     return Err(invalid("Peer closed connection during write."));
                 }
                 Ok(n) => {
+                    self.last_io = Instant::now();
                     self.tx_offset += n;
                     if let Some(started) = self.stall_started.take() {
                         let stall_us =
@@ -398,7 +318,6 @@ impl FastLink {
                     if self.stall_started.is_none() {
                         self.stall_started = Some(Instant::now());
                     }
-                    self.set_write_interest(true)?;
                     return Ok(());
                 }
                 Err(err) if err.kind() == ErrorKind::Interrupted => {}
@@ -408,23 +327,6 @@ impl FastLink {
         self.tx_buf.clear();
         self.tx_offset = 0;
         self.tx_blocked = false;
-        self.set_write_interest(false)?;
-        Ok(())
-    }
-
-    fn set_write_interest(&mut self, want_write: bool) -> Result<()> {
-        if self.write_interest == want_write {
-            return Ok(());
-        }
-        let interest = if want_write {
-            Interest::READABLE | Interest::WRITABLE
-        } else {
-            Interest::READABLE
-        };
-        self.poll
-            .registry()
-            .reregister(&mut self.stream, STREAM_TOKEN, interest)?;
-        self.write_interest = want_write;
         Ok(())
     }
 
@@ -438,118 +340,85 @@ impl FastLink {
     }
 }
 
-fn write_raw_fields(encoder_body: &mut Body<'_>, raw: &[u8]) {
-    let mut i = 0;
-    while i < raw.len() {
-        let mut tag_num: u32 = 0;
-        let start = i;
-        while i < raw.len() && raw[i] != b'=' {
-            let b = raw[i];
-            if !b.is_ascii_digit() {
+/// The callback can write replies while borrowing decoded fields from this buffer.
+pub(super) struct Receiver {
+    decoder: Decoder,
+    buffer: Box<[u8]>,
+    filled: usize,
+}
+
+impl Receiver {
+    pub(super) fn new() -> Self {
+        Self {
+            decoder: Decoder::new(FIELDS_MAX),
+            buffer: vec![0; READ_CHUNK + MESSAGE_MAX].into_boxed_slice(),
+            filled: 0,
+        }
+    }
+
+    pub(super) fn read_and_process(
+        &mut self,
+        link: &mut FastLink,
+        mut on_app: impl FnMut(&[u8], Fields<'_>, &mut FastLink) -> Result<()>,
+    ) -> Result<bool> {
+        // Limit each turn so a busy peer cannot starve pacing or timer deadlines.
+        match link
+            .stream
+            .read(&mut self.buffer[self.filled..self.filled + READ_CHUNK])
+        {
+            Ok(0) => return Ok(true),
+            Ok(n) => {
+                link.last_io = Instant::now();
+                self.filled += n;
+            }
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+            Err(err) => return Err(err.into()),
+        }
+
+        let mut consumed = 0;
+        while consumed < self.filled {
+            let bytes = &self.buffer[consumed..self.filled];
+            let Some(len) = frame(bytes, MESSAGE_MAX)
+                .map_err(|err| invalid(format!("Invalid inbound FIX frame: {err:?}")))?
+            else {
                 break;
+            };
+            consumed += len;
+            link.rx_msgs += 1;
+            let Ok(message) = self.decoder.decode(&bytes[..len]) else {
+                continue;
+            };
+            let disposition = link.session.on_message_at(link.session_time(), &message);
+            for event in link.session.take_events() {
+                if matches!(event, Event::GapDetected { .. }) {
+                    link.seq_gaps += 1;
+                }
             }
-            tag_num = tag_num
-                .saturating_mul(10)
-                .saturating_add(u32::from(b - b'0'));
-            i += 1;
-        }
-        if i >= raw.len() || i == start || raw[i] != b'=' {
-            while i < raw.len() && raw[i] != SOH {
-                i += 1;
+            link.drain_session_output();
+            if matches!(disposition, Disposition::Deliver) {
+                on_app(message.msg_type(), message.fields(), link)?;
             }
-            i += 1;
-            continue;
         }
-        i += 1;
-        let val_start = i;
-        while i < raw.len() && raw[i] != SOH {
-            i += 1;
+        self.buffer.copy_within(consumed..self.filled, 0);
+        self.filled -= consumed;
+        if self.filled > MESSAGE_MAX {
+            return Err(invalid("Incomplete FIX frame exceeds the message limit."));
         }
-        let val = &raw[val_start..i];
-        if tag_num > 0 && !val.is_empty() {
-            encoder_body.field(tag_num, val);
+        if link
+            .session
+            .next_deadline_ms()
+            .is_some_and(|due| link.epoch.elapsed().as_millis() >= u128::from(due))
+        {
+            link.session.on_timer_at(link.session_time());
+            link.drain_session_output();
         }
-        i += 1;
+        Ok(false)
     }
 }
 
-/// Ultra-fast zero-allocation tag scan over a valid SOH-delimited FIX frame.
 #[inline]
-pub fn extract_tag_bytes(raw: &[u8], target_tag: u32) -> Option<&[u8]> {
-    let mut i = 0;
-    while i < raw.len() {
-        let mut t: u32 = 0;
-        let start = i;
-        while i < raw.len() && raw[i] != b'=' {
-            let b = raw[i];
-            if !b.is_ascii_digit() {
-                break;
-            }
-            t = t.saturating_mul(10).saturating_add(u32::from(b - b'0'));
-            i += 1;
-        }
-        if i >= raw.len() || i == start || raw[i] != b'=' {
-            while i < raw.len() && raw[i] != SOH {
-                i += 1;
-            }
-            i += 1;
-            continue;
-        }
-        i += 1; // skip '='
-        let val_start = i;
-        while i < raw.len() && raw[i] != SOH {
-            i += 1;
-        }
-        if t == target_tag {
-            return Some(&raw[val_start..i]);
-        }
-        i += 1; // skip SOH
-    }
-    None
-}
-
-#[inline]
-pub fn extract_tag_str(raw: &[u8], target_tag: u32) -> Option<&str> {
-    extract_tag_bytes(raw, target_tag).and_then(|b| std::str::from_utf8(b).ok())
-}
-
-#[inline]
-pub fn push_tag_str(buf: &mut Vec<u8>, tag_num: u32, val: &str) {
-    let mut tmp = itoa::Buffer::new();
-    buf.extend_from_slice(tmp.format(tag_num).as_bytes());
-    buf.push(b'=');
-    buf.extend_from_slice(val.as_bytes());
-    buf.push(SOH);
-}
-
-#[inline]
-pub fn push_tag_bytes(buf: &mut Vec<u8>, tag_num: u32, val: &[u8]) {
-    let mut tmp = itoa::Buffer::new();
-    buf.extend_from_slice(tmp.format(tag_num).as_bytes());
-    buf.push(b'=');
-    buf.extend_from_slice(val);
-    buf.push(SOH);
-}
-
-#[inline]
-pub fn push_tag_u64(buf: &mut Vec<u8>, tag_num: u32, val: u64) {
-    let mut tmp = itoa::Buffer::new();
-    buf.extend_from_slice(tmp.format(tag_num).as_bytes());
-    buf.push(b'=');
-    buf.extend_from_slice(tmp.format(val).as_bytes());
-    buf.push(SOH);
-}
-
-pub fn format_price_2dp(buf: &mut Vec<u8>, price_cents: u64) {
-    let whole = price_cents / 100;
-    let frac = price_cents % 100;
-    let mut tmp = itoa::Buffer::new();
-    buf.extend_from_slice(tmp.format(whole).as_bytes());
-    buf.push(b'.');
-    if frac < 10 {
-        buf.push(b'0');
-    }
-    buf.extend_from_slice(tmp.format(frac).as_bytes());
+pub(super) fn tag_str(fields: Fields<'_>, tag: u32) -> Option<&str> {
+    std::str::from_utf8(fields.get(tag)?).ok()
 }
 
 /// Connects a non-blocking `mio::net::TcpStream` with a bounded timeout.

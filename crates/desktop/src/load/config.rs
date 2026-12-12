@@ -168,8 +168,11 @@ pub enum BrokerReplacePolicy {
 pub struct BatchingConfig {
     /// Max FIX frames coalesced before flushing to TCP (`1` = immediate min latency).
     pub batch_size: usize,
-    /// Max microseconds to hold a partial batch before flushing (`0` = flush immediately).
+    /// Max microseconds to hold a partial batch before flushing (`0` = flush before waiting).
     pub flush_interval_us: u64,
+    /// Poll continuously during active traffic to avoid scheduler wakeup delays.
+    #[serde(default)]
+    pub busy_poll: bool,
     pub tcp_nodelay: bool,
     /// Optional TCP buffer hint in KiB (`0` = OS default).
     pub socket_buf_kb: usize,
@@ -180,7 +183,8 @@ impl Default for BatchingConfig {
     fn default() -> Self {
         Self {
             batch_size: 16,
-            flush_interval_us: 250,
+            flush_interval_us: 0,
+            busy_poll: true,
             tcp_nodelay: true,
             socket_buf_kb: 256,
             capture_mode: CaptureMode::Turbo,
@@ -228,11 +232,11 @@ impl Default for OrderMixConfig {
             time_in_force: "0".into(),
             customer: String::new(),
             additional_tags: String::new(),
-            replace_pct: 15,
+            replace_pct: 0,
             replace_qty_delta: 50,
             replace_price_bps: 10,
             replace_trigger: LifecycleTrigger::OnAck,
-            cancel_pct: 10,
+            cancel_pct: 0,
             cancel_trigger: LifecycleTrigger::OnAck,
         }
     }
@@ -551,6 +555,21 @@ pub fn parse_load_additional_tags(raw: &str) -> Result<Vec<(u32, String)>> {
     Ok(out)
 }
 
+fn burst_config() -> LoadConfig {
+    LoadConfig {
+        name: "Max Burst Storm (20k)".into(),
+        schedule: ScheduleKind::MaxBurst { count: 20_000 },
+        warmup_secs: 0.0,
+        drain_timeout_secs: 8.0,
+        batching: BatchingConfig {
+            batch_size: 64,
+            flush_interval_us: 200,
+            ..BatchingConfig::default()
+        },
+        ..LoadConfig::default()
+    }
+}
+
 pub fn builtin_load_presets() -> Vec<LoadPreset> {
     vec![
         LoadPreset {
@@ -570,6 +589,17 @@ pub fn builtin_load_presets() -> Vec<LoadPreset> {
             name: "Sustained OMS Load (10k @ 2,000/s + Rep/Cxl)".into(),
             config: LoadConfig {
                 name: "Sustained OMS Load".into(),
+                orders: OrderMixConfig {
+                    replace_pct: 15,
+                    cancel_pct: 10,
+                    ..OrderMixConfig::default()
+                },
+                // Allow the peer to modify orders before the final fill.
+                broker: FastBrokerConfig {
+                    venue_delay_min_us: 2_000,
+                    venue_delay_max_us: 2_000,
+                    ..FastBrokerConfig::default()
+                },
                 schedule: ScheduleKind::TargetRate {
                     rate_per_sec: 2_000,
                     duration_secs: 5.0,
@@ -596,17 +626,14 @@ pub fn builtin_load_presets() -> Vec<LoadPreset> {
         },
         LoadPreset {
             name: "Max Burst Storm (20k Unthrottled)".into(),
+            config: burst_config(),
+        },
+        LoadPreset {
+            name: "Throughput (20k, 128 in flight)".into(),
             config: LoadConfig {
-                name: "Max Burst Storm (20k)".into(),
-                schedule: ScheduleKind::MaxBurst { count: 20_000 },
-                warmup_secs: 0.0,
-                drain_timeout_secs: 8.0,
-                batching: BatchingConfig {
-                    batch_size: 64,
-                    flush_interval_us: 200,
-                    ..BatchingConfig::default()
-                },
-                ..LoadConfig::default()
+                name: "Throughput (20k)".into(),
+                injection: InjectionMode::ClosedLoop { max_inflight: 128 },
+                ..burst_config()
             },
         },
     ]
