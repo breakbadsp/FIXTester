@@ -9,17 +9,19 @@ import time
 import urllib.request
 
 
-def pin_workers(process, cpus):
-    pending = dict(zip(("fix-load-", "fix-broker-"), cpus))
+def pin_workers(process, pair, cpus):
+    pending = {
+        f"fix-load-{pair['initiator_id']}": cpus[0],
+        f"fix-broker-{pair['acceptor_id']}": cpus[1],
+    }
     deadline = time.monotonic() + 5
     while pending and time.monotonic() < deadline and process.poll() is None:
         for task in Path(f"/proc/{process.pid}/task").glob("*"):
             try:
-                name = (task / "comm").read_text()
-                prefix = next((key for key in pending if name.startswith(key)), None)
-                if prefix:
-                    os.sched_setaffinity(int(task.name), {pending[prefix]})
-                    del pending[prefix]
+                name = (task / "comm").read_text().strip()
+                if name in pending:
+                    os.sched_setaffinity(int(task.name), {pending[name]})
+                    del pending[name]
             except (FileNotFoundError, ProcessLookupError):
                 continue
         if pending:
@@ -33,7 +35,7 @@ def measure(binary, rate, options):
     with tempfile.TemporaryDirectory() as directory:
         cmd = [binary, "--data-dir", directory]
         server = subprocess.Popen(
-            cmd + ["--listen", "localhost:0", "--no-auth"],
+            cmd + ["--listen", "127.0.0.1:0", "--no-auth"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
         )
         try:
@@ -72,7 +74,7 @@ def measure(binary, rate, options):
         ) as process:
             try:
                 if options.cpus:
-                    pin_workers(process, options.cpus)
+                    pin_workers(process, pair, options.cpus)
                 stdout, stderr = process.communicate(timeout=seconds + 30)
             finally:
                 if process.poll() is None:

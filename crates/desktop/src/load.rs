@@ -735,6 +735,43 @@ mod tests {
     }
 
     #[test]
+    fn closed_loop_ladder_finishes_at_the_inflight_limit_without_fills() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("ladder.sqlite3")).unwrap();
+        let pair = store.create_loopback_pair().unwrap();
+        let config = LoadConfig {
+            initiator_profile_ids: vec![pair.initiator_id],
+            acceptor_profile_ids: vec![pair.acceptor_id],
+            schedule: ScheduleKind::StepLadder {
+                start_rate: 5,
+                end_rate: 10,
+                step_rate: 5,
+                step_secs: 0.2,
+            },
+            injection: InjectionMode::ClosedLoop { max_inflight: 1 },
+            broker: FastBrokerConfig {
+                partial_fills: 0,
+                full_fill_remainder: false,
+                ..FastBrokerConfig::default()
+            },
+            warmup_secs: 0.0,
+            drain_timeout_secs: 0.1,
+            ..LoadConfig::default()
+        };
+        let mut coord = LoadCoordinator::default();
+        coord.start(&store, config).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while coord.is_running() {
+            assert!(Instant::now() < deadline, "ladder did not finish");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let report = coord.status().latest_report.unwrap();
+        assert_eq!(report.funnel.orders_sent, 1);
+        assert_eq!(report.funnel.acked, 1);
+        assert_eq!(report.funnel.full_fills, 0);
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn high_speed_loopback_load_benchmark_produces_hdr_histograms_and_reports() {
         let dir = tempfile::tempdir().unwrap();
