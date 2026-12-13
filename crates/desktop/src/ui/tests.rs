@@ -275,7 +275,7 @@ impl Panel {
         }
     }
     pub(super) fn results(&mut self, ui: &mut Ui, lab: &Lab) {
-        ui.heading("Counterparty Tests");
+        ui.heading("FIX Conformance");
         let Ok(r) = lab.report_at(self.generation) else {
             ui.label("Analyze history, import a recording or observe a running session. These actions send no FIX messages.");
             ui.label("Results stay in memory until replaced or cleared.");

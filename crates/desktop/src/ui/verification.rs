@@ -1875,10 +1875,15 @@ fn counterparty_import_inspect_save_and_replay_offline() {
     let mut ui = Driver::new(&dir.path().join("lab.db"));
     let path = dir.path().join("raw.log");
     std::fs::write(&path, b"35=D|54=Z|554=secret|").unwrap();
-    ui.workspace.view = super::WorkspaceView::Tests;
+    ui.click("FIX Conformance");
     ui.workspace.tests.set_file_for_test(&path);
     ui.click("Import recording");
     ui.wait_for(accesskit::Role::Label, "Imported offline");
+    ui.click("Load & Benchmark");
+    ui.wait_for(accesskit::Role::Button, "Start Load Test");
+    ui.click("Workstation");
+    ui.wait_for(accesskit::Role::Button, "Add profile");
+    ui.click("FIX Conformance");
     ui.click("Fail · field.enum");
     ui.wait_for(accesskit::Role::Label, "54 Side = Z");
     let saved = dir.path().join("saved.jsonl");

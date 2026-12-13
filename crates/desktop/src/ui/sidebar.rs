@@ -9,48 +9,29 @@ use fixtester_desktop::transport::Phase;
 
 use super::dialogs::{Dialog, ProfileDraft};
 use super::theme::{self, Palette};
-use super::{Workspace, paint_left_accent, phase_visuals};
+use super::{Workspace, WorkspaceView, paint_left_accent, phase_visuals};
 
 impl Workspace {
-    pub(super) fn sidebar(&mut self, ui: &mut egui::Ui) {
-        let p = self.palette();
-        self.sidebar_heading(ui);
-        let load_running = self.load_panel.coordinator.is_running();
-        let load_label = if load_running {
-            "⚡ Load (RUN)"
-        } else {
-            "⚡ Load Test"
-        };
-        ui.horizontal(|ui| {
-            let ws_btn = ui.selectable_label(
-                self.view == super::WorkspaceView::Workstation,
-                "Workstation",
-            );
-            if ws_btn.clicked() {
-                self.view = super::WorkspaceView::Workstation;
-            }
-            let lt_btn = ui.selectable_label(
-                self.view == super::WorkspaceView::Load,
-                RichText::new(load_label).color(p.accent),
-            );
-            if lt_btn.clicked() {
-                self.view = super::WorkspaceView::Load;
-                self.load_panel.refresh_lists(&self.store);
-            }
-        });
-        if ui
-            .selectable_label(
-                self.view == super::WorkspaceView::Tests,
-                "Counterparty Tests",
-            )
-            .clicked()
-        {
-            self.view = super::WorkspaceView::Tests;
-        }
-        if self.view == super::WorkspaceView::Tests {
+    pub(super) fn draw_navigation(&mut self, ui: &mut egui::Ui, panel_frame: egui::Frame) {
+        egui::Panel::top("workspace_tabs")
+            .frame(panel_frame.inner_margin(egui::Margin::symmetric(12, 6)))
+            .show(ui, |ui| self.workspace_tabs(ui));
+        let left_resp = egui::Panel::left("sessions")
+            .frame(panel_frame)
+            .resizable(true)
+            .default_size(self.layout.left_width)
+            .size_range(175.0..=330.0)
+            .show(ui, |ui| self.sidebar(ui));
+        self.layout.left_width = left_resp.response.rect.width();
+    }
+
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        if self.view == WorkspaceView::Tests {
             self.test_sources(ui);
             return;
         }
+        let p = self.palette();
+        let load_running = self.load_panel.coordinator.is_running();
         ui.add_space(4.0);
         if ui
             .add_enabled(
@@ -85,7 +66,7 @@ impl Workspace {
         }
     }
 
-    fn sidebar_heading(&self, ui: &mut egui::Ui) {
+    fn workspace_tabs(&mut self, ui: &mut egui::Ui) {
         let p = self.palette();
         let active_count = self.sessions.count();
         ui.horizontal(|ui| {
@@ -96,6 +77,21 @@ impl Workspace {
                     .strong()
                     .color(p.text),
             );
+            ui.separator();
+            ui.selectable_value(&mut self.view, WorkspaceView::Workstation, "Workstation");
+            let load = if self.load_panel.coordinator.is_running() {
+                "⚡ Load & Benchmark · RUN"
+            } else {
+                "⚡ Load & Benchmark"
+            };
+            if ui
+                .selectable_value(&mut self.view, WorkspaceView::Load, load)
+                .changed()
+            {
+                self.load_panel.refresh_lists(&self.store);
+            }
+            ui.selectable_value(&mut self.view, WorkspaceView::Tests, "FIX Conformance")
+                .on_hover_text("Analyze FIX messages and test counterparty behaviour");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (fg, fill, border) = if active_count > 0 {
                     (p.buy, p.buy_fill, p.buy)

@@ -911,14 +911,7 @@ impl Workspace {
             .inner_margin(egui::Margin::symmetric(10, 10))
             .stroke(Stroke::new(1.0, p.border));
 
-        // Column 1: Docked Sessions & Templates rail
-        let left_resp = egui::Panel::left("sessions")
-            .frame(panel_frame)
-            .resizable(true)
-            .default_size(self.layout.left_width)
-            .size_range(175.0..=330.0)
-            .show(ui, |ui| self.sidebar(ui));
-        self.layout.left_width = left_resp.response.rect.width();
+        self.draw_navigation(ui, panel_frame);
 
         let selected = self.selected().cloned();
         if self.view == WorkspaceView::Workstation
@@ -928,7 +921,6 @@ impl Workspace {
         }
 
         self.draw_test_inspector(ui, panel_frame);
-        // Column 2: Active session workspace OR Load & Benchmark Studio
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE

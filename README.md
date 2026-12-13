@@ -100,7 +100,7 @@ instance, run `./kill.sh PID` with the process ID from the launcher.
 The script checks the executable and sends SIGTERM. After five seconds,
 it forces the process to exit. This can interrupt a report or sequence update.
 
-In Workstation or Load Test, select a stopped session under Sessions and
+In Workstation or Load & Benchmark, select a stopped session under Sessions and
 choose **Delete session**. This removes its history, sequence numbers,
 and saved session settings. Saved reports remain available.
 
@@ -343,9 +343,10 @@ with MsgType `8`. For an acknowledgement, paste these fields and replace
 Select the initiator to inspect the report. Send Replace and Cancel
 from the sent rows as described above.
 
-## Counterparty Tests
+## FIX Conformance
 
-Open **Counterparty Tests** on desktop or web. Select **Analyze history** in
+Open the **FIX Conformance** tab on desktop or web to check counterparty
+behaviour against the available FIX rules. Select **Analyze history** in
 the Timeline to include the selected row and nearby messages, even when a
 filter hides Heartbeats. History lacks connection IDs and write completion
 times. FIXTester checks each saved row separately. Use **Observe live session**

@@ -25,7 +25,7 @@ impl Workspace {
             ui.strong("Timeline");
             if ui
                 .small_button("Analyze history")
-                .on_hover_text("Analyze in Counterparty Tests")
+                .on_hover_text("Analyze in FIX Conformance")
                 .clicked()
             {
                 self.analyze_history(self.selected_row);

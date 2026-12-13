@@ -133,10 +133,10 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
 <div class="app">
   <header class="topbar">
     <div class="brand"><span id="sse-dot" class="dot"></span> <!--VERSION--> <span class="pill">WEB</span></div>
-    <nav class="view-nav">
-      <button id="nav-workstation" class="view-btn active" data-view="workstation">Workstation</button>
+    <nav class="view-nav" aria-label="Workspaces">
+      <button id="nav-workstation" aria-current="page" class="view-btn active" data-view="workstation">Workstation</button>
       <button id="nav-load" class="view-btn" data-view="load">⚡ Load &amp; Benchmark <span id="nav-load-badge" class="pill buy" style="display:none;margin-left:4px">RUN</span></button>
-      <button class="view-btn" data-view="tests">Counterparty Tests</button>
+      <button id="nav-tests" class="view-btn" data-view="tests" title="Analyze FIX messages and test counterparty behaviour">FIX Conformance</button>
     </nav>
     <span id="conn-label" class="muted mono" style="font-size:11px">Connecting…</span>
     <div class="spacer"></div>
@@ -183,7 +183,7 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
       </div>
       <div class="card" style="flex:1;display:flex;flex-direction:column;min-height:0">
         <div class="row" style="margin-bottom:6px">
-          <button class="sm" id="tests-history" title="Analyze in Counterparty Tests">Analyze history</button>
+          <button class="sm" id="tests-history" title="Analyze in FIX Conformance">Analyze history</button>
           <input id="f-q" placeholder="Search tags, values, ClOrdID, summary… (/)" style="flex:1;min-width:160px">
           <select id="f-dir"><option value="">All Dir</option><option value="tx">TX Only</option><option value="rx">RX Only</option></select>
           <label><input type="checkbox" id="f-app"> App</label>
@@ -1393,7 +1393,12 @@ function setView(v) {
   if (v === 'tests') refreshTests();
   document.querySelector('.main').style.display = v === 'workstation' ? '' : 'none';
   $('load-view').style.display = v === 'load' ? '' : 'none';
-  document.querySelectorAll('[data-view]').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
+  document.querySelectorAll('[data-view]').forEach((b) => {
+    const current = b.dataset.view === v;
+    b.classList.toggle('active', current);
+    if (current) b.setAttribute('aria-current', 'page');
+    else b.removeAttribute('aria-current');
+  });
   if (v === 'load') {
     refreshLoadPresets();
     refreshLoadReports();

@@ -30,7 +30,8 @@ def check_workstation(page):
     expect(page.locator(".brand")).to_contain_text(version)
     expect(page.locator("#conn-label")).to_have_text("Live SSE")
     expect(page.locator("#auth-modal")).to_be_hidden()
-    page.get_by_role("button", name="Counterparty Tests").click()
+    page.get_by_role("button", name="FIX Conformance").click()
+    expect(page.locator("#nav-tests")).to_have_attribute("aria-current", "page")
     page.locator("#ct-file").set_input_files({
         "name": "messages.log", "mimeType": "text/plain",
         "buffer": b"35=D|54=Z|38=ABC|554=private-test|",
@@ -154,7 +155,7 @@ def check_counterparty(page):
             "target": "BROKER", "role": "initiator", "heartbeat": 30,
             "address": f"127.0.0.1:{listener.getsockname()[1]}",
         }).json()["id"]
-        page.get_by_role("button", name="Counterparty Tests").click()
+        page.get_by_role("button", name="FIX Conformance").click()
         page.locator("#ct-profile").select_option(str(profile))
         page.locator("#ct-active summary").click()
         page.locator("#ct-case").select_option("test_request")
