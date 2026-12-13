@@ -614,42 +614,8 @@ impl Engine {
     }
 
     pub fn export_load_report(&self, id: &str, format: &str) -> Result<(String, String, Vec<u8>)> {
-        let report = self.load_report(id)?;
-        let safe_id: String = report
-            .id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        match format.to_ascii_lowercase().as_str() {
-            "json" => {
-                let bytes = serde_json::to_vec_pretty(&report)
-                    .map_err(|err| invalid(format!("Failed to serialize report JSON: {err}")))?;
-                Ok((
-                    format!("fixtester-load-{safe_id}.json"),
-                    "application/json; charset=utf-8".into(),
-                    bytes,
-                ))
-            }
-            "csv" => Ok((
-                format!("fixtester-load-{safe_id}.csv"),
-                "text/csv; charset=utf-8".into(),
-                load_report::render_csv_report(&report).into_bytes(),
-            )),
-            "html" | "" => Ok((
-                format!("fixtester-load-{safe_id}.html"),
-                "text/html; charset=utf-8".into(),
-                load_report::render_html_report(&report).into_bytes(),
-            )),
-            other => Err(invalid(format!(
-                "Unsupported report export format '{other}'. Use html, json, or csv."
-            ))),
-        }
+        let open_store = self.lock().store.connector();
+        load_report::export_report(&open_store()?, id, format)
     }
 
     pub fn load_presets(&self) -> Result<Vec<LoadPreset>> {

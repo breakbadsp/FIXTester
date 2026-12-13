@@ -286,6 +286,14 @@ impl DmaTracker {
         }
     }
 
+    pub(super) fn measurements(&self) -> super::measurements::DmaData {
+        super::measurements::DmaData {
+            order_forward: (&self.forward).into(),
+            ack_return: (&self.ack).into(),
+            fill_return: (&self.fill).into(),
+        }
+    }
+
     pub fn report(&self) -> DmaReport {
         let mut diagnostics = self.diagnostics.clone();
         diagnostics.unmatched_order_sends +=

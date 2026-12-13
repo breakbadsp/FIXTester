@@ -846,6 +846,41 @@ mod tests {
         assert!(html.contains("Web API Load Check"));
         assert!(html.contains("<svg"));
 
+        for format in ["raw", "advanced"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .uri(format!(
+                            "/api/load/reports/{report_id}/export?format={format}"
+                        ))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{format}");
+            let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
+                .await
+                .unwrap();
+            if format == "raw" {
+                let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(data["report"]["id"], report_id);
+                let session = &data["measurements"]["initiators"][0];
+                assert_eq!(session["profile_id"], init);
+                let bins = session["latency_us"]["ack_service"].as_array().unwrap();
+                assert_eq!(
+                    bins.iter().map(|bin| bin[1].as_u64().unwrap()).sum::<u64>(),
+                    120
+                );
+            } else {
+                let page = std::str::from_utf8(&bytes).unwrap();
+                assert!(page.contains("Advanced benchmark report"));
+                assert!(page.contains("Slowest seconds"));
+                assert!(page.contains(&report_id));
+            }
+        }
+
         let csv_resp = app
             .oneshot(
                 HttpRequest::builder()

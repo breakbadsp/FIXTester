@@ -1823,3 +1823,48 @@ fn workstation_abort_and_confirmed_deletion_survive_reopen() {
     let reopened = Driver::new(&path);
     assert!(reopened.workspace.store.profiles().unwrap().is_empty());
 }
+
+#[test]
+fn run_history_regenerates_a_multi_session_report_after_reopen() {
+    use fixtester_desktop::load::{ScheduleKind, report};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.db");
+    let store = fixtester_desktop::store::Store::open(&path).unwrap();
+    let a = store.create_loopback_pair().unwrap();
+    let b = store.create_loopback_pair().unwrap();
+    drop(store);
+    let mut ui = Driver::new(&path);
+    ui.workspace.load_mode = true;
+    let config = &mut ui.workspace.load_panel.config;
+    config.initiator_profile_ids = vec![a.initiator_id, b.initiator_id];
+    config.acceptor_profile_ids = vec![a.acceptor_id, b.acceptor_id];
+    config.name = "Two <clients>".into();
+    config.warmup_secs = 0.0;
+    config.schedule = ScheduleKind::MaxBurst { count: 120 };
+    config.orders.replace_pct = 0;
+    config.orders.cancel_pct = 0;
+    config.broker.reject_pct = 0;
+    ui.click("Start Load Test");
+    ui.wait_for(accesskit::Role::Button, "Advanced report");
+    let id = ui.workspace.load_panel.selected_report_id.clone().unwrap();
+    drop(ui);
+
+    let mut reopened = Driver::new(&path);
+    reopened.workspace.load_mode = true;
+    reopened.wait_for(accesskit::Role::Button, "Raw JSON");
+    assert_eq!(
+        reopened.workspace.load_panel.selected_report_id.as_ref(),
+        Some(&id)
+    );
+    let (name, _, bytes) =
+        report::export_report(&reopened.workspace.store, &id, "advanced").unwrap();
+    assert!(name.ends_with("-advanced.html"));
+    let page = String::from_utf8(bytes).unwrap();
+    assert!(page.contains("Two &lt;clients&gt;"));
+    assert_eq!(
+        page.matches("New → Ack · service</td><td>120</td>").count(),
+        2
+    );
+    assert_eq!(page.matches("Slowest seconds").count(), 2);
+}

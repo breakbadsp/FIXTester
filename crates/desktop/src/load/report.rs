@@ -7,28 +7,25 @@ use crate::store::Store;
 use crate::{Result, invalid};
 
 use super::config::{LoadPreset, builtin_load_presets};
+use super::measurements::{Measurements, VERSION};
 use super::metrics::{BenchmarkReport, Quantiles, WarningSeverity, fmt_us};
 
-const KIND_LOAD_REPORT: &str = "load_report";
 const KIND_LOAD_PRESET: &str = "load_preset";
-const MAX_SAVED_REPORTS: usize = 30;
 
-pub fn save_report(store: &Store, report: &BenchmarkReport) -> Result<()> {
-    let payload = serde_json::to_string(report)
+pub(super) fn save_report(
+    store: &Store,
+    report: &BenchmarkReport,
+    data: &Measurements,
+) -> Result<()> {
+    let summary = serde_json::to_string(report)
         .map_err(|err| invalid(format!("Failed to serialize benchmark report: {err}")))?;
-    store.put_kv(KIND_LOAD_REPORT, &report.id, &payload)?;
-    if let Ok(all) = store.list_kv(KIND_LOAD_REPORT)
-        && all.len() > MAX_SAVED_REPORTS
-    {
-        for (old_id, _) in all.into_iter().skip(MAX_SAVED_REPORTS) {
-            let _ = store.delete_kv(KIND_LOAD_REPORT, &old_id);
-        }
-    }
-    Ok(())
+    let inputs = serde_json::to_string(data)
+        .map_err(|err| invalid(format!("Failed to serialize measurements: {err}")))?;
+    store.save_benchmark(&report.id, &summary, &inputs)
 }
 
 pub fn list_reports(store: &Store) -> Result<Vec<BenchmarkReport>> {
-    let rows = store.list_kv(KIND_LOAD_REPORT)?;
+    let rows = store.benchmark_reports()?;
     let mut out = Vec::new();
     for (_, payload) in rows {
         if let Ok(rep) = serde_json::from_str::<BenchmarkReport>(&payload) {
@@ -39,15 +36,94 @@ pub fn list_reports(store: &Store) -> Result<Vec<BenchmarkReport>> {
 }
 
 pub fn get_report(store: &Store, id: &str) -> Result<BenchmarkReport> {
-    let payload = store
-        .get_kv(KIND_LOAD_REPORT, id)
-        .ok_or_else(|| invalid("Benchmark report not found."))?;
+    let payload = store.benchmark_report(id)?;
     serde_json::from_str(&payload)
         .map_err(|err| invalid(format!("Corrupt benchmark report: {err}")))
 }
 
 pub fn delete_report(store: &Store, id: &str) -> Result<()> {
-    store.delete_kv(KIND_LOAD_REPORT, id)
+    store.delete_benchmark(id)
+}
+
+fn read_measurements(store: &Store, report: &BenchmarkReport) -> Result<Measurements> {
+    if report.measurement_version != Some(VERSION) {
+        return Err(invalid(
+            "This run has no supported measurements. Use the standard report.",
+        ));
+    }
+    let inputs = store.benchmark_measurements(&report.id)?;
+    let measurements: Measurements = serde_json::from_str(&inputs)
+        .map_err(|err| invalid(format!("Corrupt benchmark measurements: {err}")))?;
+    if measurements.version != VERSION || measurements.run_id != report.id {
+        return Err(invalid("Measurements do not match the saved run."));
+    }
+    Ok(measurements)
+}
+
+pub fn export_report(store: &Store, id: &str, format: &str) -> Result<(String, String, Vec<u8>)> {
+    let report = get_report(store, id)?;
+    let safe_id: String = report
+        .id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    match format.to_ascii_lowercase().as_str() {
+        "raw" | "advanced" => {
+            let measurements = read_measurements(store, &report)?;
+            if format.eq_ignore_ascii_case("raw") {
+                #[derive(serde::Serialize)]
+                struct Archive {
+                    report: BenchmarkReport,
+                    measurements: Measurements,
+                }
+                let bytes = serde_json::to_vec(&Archive {
+                    report,
+                    measurements,
+                })
+                .map_err(|err| invalid(format!("Cannot export benchmark data: {err}")))?;
+                Ok((
+                    format!("fixtester-load-{safe_id}-raw.json"),
+                    "application/json; charset=utf-8".into(),
+                    bytes,
+                ))
+            } else {
+                let html = render_html(&report, Some(&measurements));
+                Ok((
+                    format!("fixtester-load-{safe_id}-advanced.html"),
+                    "text/html; charset=utf-8".into(),
+                    html.into_bytes(),
+                ))
+            }
+        }
+        "json" => {
+            let bytes = serde_json::to_vec_pretty(&report)
+                .map_err(|err| invalid(format!("Failed to serialize report JSON: {err}")))?;
+            Ok((
+                format!("fixtester-load-{safe_id}.json"),
+                "application/json; charset=utf-8".into(),
+                bytes,
+            ))
+        }
+        "csv" => Ok((
+            format!("fixtester-load-{safe_id}.csv"),
+            "text/csv; charset=utf-8".into(),
+            render_csv_report(&report).into_bytes(),
+        )),
+        "html" | "" => Ok((
+            format!("fixtester-load-{safe_id}.html"),
+            "text/html; charset=utf-8".into(),
+            render_html_report(&report).into_bytes(),
+        )),
+        other => Err(invalid(format!(
+            "Unsupported report export format '{other}'. Use html, json, csv, advanced, or raw."
+        ))),
+    }
 }
 
 pub fn list_presets(store: &Store) -> Result<Vec<LoadPreset>> {
@@ -173,26 +249,23 @@ fn csv_esc(s: &str) -> String {
 
 /// Generates a self-contained offline HTML report with inline SVG histograms & tail curves.
 pub fn render_html_report(r: &BenchmarkReport) -> String {
+    render_html(r, None)
+}
+
+fn render_html(r: &BenchmarkReport, data: Option<&Measurements>) -> String {
+    let title = if data.is_some() {
+        "Advanced benchmark report"
+    } else {
+        "Benchmark Report"
+    };
     let mut h = String::with_capacity(16_384);
-    let badge_cls = if r.sla_passed
-        && r.warnings
-            .iter()
-            .all(|w| w.severity != WarningSeverity::Critical)
-    {
-        "pass"
-    } else {
-        "fail"
-    };
-    let badge_txt = if badge_cls == "pass" {
-        "PASS"
-    } else {
-        "WARNINGS / SLA FAIL"
-    };
+    let badge_cls = if r.status == "Passed" { "pass" } else { "fail" };
+    let badge_txt = html_esc(&r.status);
 
     let _ = write!(
         h,
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-        <title>FIXTester Benchmark — {}</title>\
+        <title>FIXTester {title} — {}</title>\
         <style>\
         body{{margin:0;padding:24px;background:#0b0d0e;color:#e4ece8;font:13px/1.5 system-ui,sans-serif}}\
         .wrap{{max-width:1180px;margin:0 auto}}\
@@ -210,9 +283,9 @@ pub fn render_html_report(r: &BenchmarkReport) -> String {
         th,td{{padding:6px 8px;border-bottom:1px solid #202a2e;text-align:right;font-family:ui-monospace,monospace;font-size:12px}}\
         th:first-child,td:first-child{{text-align:left;font-family:system-ui,sans-serif}}\
         th{{color:#7f948e;background:#080a0b}}\
-        .card{{background:#111517;border:1px solid #202a2e;border-radius:6px;padding:12px;margin:10px 0}}\
+        .card{{overflow:auto;background:#111517;border:1px solid #202a2e;border-radius:6px;padding:12px;margin:10px 0}}\
         </style></head><body><div class=\"wrap\">\
-        <h1>FIXTester Benchmark Report — {} <span class=\"badge {badge_cls}\">{badge_txt}</span></h1>\
+        <h1>FIXTester {title} — {} <span class=\"badge {badge_cls}\">{badge_txt}</span></h1>\
         <p style=\"color:#7f948e\">Schedule: {} · Batch: {} · TCP_NODELAY: {} · Duration: {:.2}s (Steady: {:.2}s)</p>",
         html_esc(&r.name),
         html_esc(&r.name),
@@ -226,6 +299,9 @@ pub fn render_html_report(r: &BenchmarkReport) -> String {
     append_kpis(&mut h, r);
     append_warnings(&mut h, r);
     append_sla_table(&mut h, r);
+    if let Some(data) = data {
+        super::advanced::append_analysis(&mut h, r, data);
+    }
     append_quantile_table(&mut h, r);
     append_svg_charts(&mut h, r);
     append_sessions_table(&mut h, r);
@@ -236,6 +312,13 @@ pub fn render_html_report(r: &BenchmarkReport) -> String {
 
 fn append_kpis(h: &mut String, r: &BenchmarkReport) {
     h.push_str("<div class=\"grid\">");
+    let ack_time = |us| {
+        if r.ack_service.count == 0 {
+            "No samples".into()
+        } else {
+            fmt_us(us)
+        }
+    };
     for (label, val) in [
         (
             "Sustained Rate",
@@ -244,10 +327,10 @@ fn append_kpis(h: &mut String, r: &BenchmarkReport) {
         ("Peak 1s Rate", format!("{} ord/s", r.peak_orders_per_sec)),
         ("Orders Sent", r.funnel.orders_sent.to_string()),
         ("Full Fills", r.funnel.full_fills.to_string()),
-        ("Ack p50", fmt_us(r.ack_service.p50_us)),
-        ("Ack p99", fmt_us(r.ack_service.p99_us)),
-        ("Ack p99.9", fmt_us(r.ack_service.p99_9_us)),
-        ("Ack Max", fmt_us(r.ack_service.max_us)),
+        ("Ack p50", ack_time(r.ack_service.p50_us)),
+        ("Ack p99", ack_time(r.ack_service.p99_us)),
+        ("Ack p99.9", ack_time(r.ack_service.p99_9_us)),
+        ("Ack Max", ack_time(r.ack_service.max_us)),
         ("Rejected", r.funnel.rejected.to_string()),
         ("Orphan / Unacked", r.funnel.unacked_or_orphan.to_string()),
     ] {
@@ -337,6 +420,13 @@ fn append_quantile_table(h: &mut String, r: &BenchmarkReport) {
 }
 
 fn append_quantile_row(h: &mut String, name: &str, q: &Quantiles) {
+    if q.count == 0 {
+        let _ = write!(
+            h,
+            "<tr><td>{name}</td><td>0</td><td colspan=\"10\">No samples</td></tr>"
+        );
+        return;
+    }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let mean_u = q.mean_us.round().max(0.0) as u64;
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

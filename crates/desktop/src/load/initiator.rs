@@ -50,6 +50,7 @@ pub struct InitiatorOutcome {
     pub histograms: Option<WorkerHistograms>,
     pub time_series: Vec<TimeSeriesPoint>,
     pub step_summaries: Vec<StepSummary>,
+    pub(super) step_ack_us: Vec<super::measurements::Bins>,
     pub reject_reasons: BTreeMap<String, u64>,
     pub warmup_orders: u64,
     pub replaces_acked: u64,
@@ -323,22 +324,19 @@ pub fn run_initiator_worker(
     stop: &Arc<AtomicBool>,
     abort: &Arc<AtomicBool>,
 ) -> InitiatorOutcome {
-    let profile_id = saved.id;
-    let profile_name = saved.profile.name.clone();
+    let stats = SessionStats::for_profile(&saved);
     match run_initiator_inner(saved, &mut seq, config, live, stop, abort) {
         Ok(outcome) => outcome,
         Err(err) => InitiatorOutcome {
             stats: SessionStats {
-                profile_id,
-                name: profile_name,
-                role: "initiator".into(),
                 error: Some(err.to_string()),
-                ..SessionStats::default()
+                ..stats
             },
             final_seq: seq,
             histograms: None,
             time_series: Vec::new(),
             step_summaries: Vec::new(),
+            step_ack_us: Vec::new(),
             reject_reasons: BTreeMap::new(),
             warmup_orders: 0,
             replaces_acked: 0,
@@ -392,12 +390,7 @@ fn run_initiator_inner(
     let warmup_end = run_start + Duration::from_secs_f64(config.warmup_secs.max(0.0));
     let seed = now().0 ^ saved.id.cast_unsigned().wrapping_mul(0x517c_c1b7);
     let mut st = InitiatorState {
-        stats: SessionStats {
-            profile_id: saved.id,
-            name: saved.profile.name.clone(),
-            role: "initiator".into(),
-            ..SessionStats::default()
-        },
+        stats: SessionStats::for_profile(&saved),
         saved,
         config,
         symbols,
@@ -426,7 +419,7 @@ fn run_initiator_inner(
     plan.finalize_current_step(Instant::now());
     link.send_logout_and_flush();
     *seq = link.session.sequence_numbers();
-    run_res?;
+    st.stats.error = run_res.err().map(|err| err.to_string());
     st.flush_second_bucket(plan.current_target_rate());
     st.stats.tx_msgs = link.tx_msgs;
     st.stats.rx_msgs = link.rx_msgs;
@@ -443,6 +436,12 @@ fn run_initiator_inner(
         final_seq: *seq,
         histograms: Some(st.hists),
         time_series: st.time_series,
+        step_ack_us: plan
+            .steps
+            .iter()
+            .take(step_summaries.len())
+            .map(|s| (&s.hist).into())
+            .collect(),
         step_summaries,
         reject_reasons: st.reject_reasons,
         warmup_orders: st.warmup_orders,
@@ -965,6 +964,7 @@ impl InitiatorState {
         pt.inflight = self.open_count;
         pt.target_rate = target_rate;
         if !self.sec_hist.is_empty() {
+            pt.timed_acks = self.sec_hist.len();
             pt.p50_us = self.sec_hist.value_at_quantile(0.50);
             pt.p99_us = self.sec_hist.value_at_quantile(0.99);
             pt.p99_9_us = self.sec_hist.value_at_quantile(0.999);
