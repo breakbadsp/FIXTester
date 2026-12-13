@@ -449,18 +449,22 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
       <div class="card">
         <div class="row" style="justify-content:space-between">
           <div class="row">
-            <strong style="color:var(--accent-hi)">Benchmark Reports</strong>
-            <select id="lt-rep-sel" style="min-width:210px"></select>
-            <span class="muted" style="font-size:11px">vs Baseline:</span>
-            <select id="lt-base-sel" style="min-width:170px"><option value="">None</option></select>
+            <strong style="color:var(--accent-hi)">Run history</strong>
+            <select id="lt-history-session" aria-label="Filter runs by session" style="max-width:210px"><option value="">All sessions</option></select>
+            <select id="lt-rep-sel" aria-label="Saved run" style="max-width:330px"></select>
+            <label for="lt-base-sel" class="muted">Baseline</label>
+            <select id="lt-base-sel" style="max-width:220px"><option value="">None</option></select>
           </div>
           <div class="row">
-            <button id="lt-dl-html" class="sm primary" disabled>HTML Report</button>
+            <button id="lt-dl-advanced" class="sm primary" title="Generate an offline HTML report from saved measurements" disabled>Advanced report</button>
+            <button id="lt-dl-raw" class="sm" disabled>Raw JSON</button>
+            <button id="lt-dl-html" class="sm" disabled>HTML Report</button>
             <button id="lt-dl-json" class="sm" disabled>JSON</button>
             <button id="lt-dl-csv" class="sm" disabled>CSV</button>
-            <button id="lt-del-rep" class="sm danger" disabled>Delete</button>
+            <button id="lt-del-rep" title="Delete the run and its saved measurements" class="sm danger" disabled>Delete</button>
           </div>
         </div>
+        <div id="lt-history-note" class="muted" aria-live="polite"></div>
       </div>
 
       <div id="lt-report-body">
@@ -1628,24 +1632,47 @@ async function refreshLoadPresets() {
   } catch (e) { toast(e.message, true); }
 }
 
+const sessionLabel = (s) => `${s.name} · ${s.role} #${s.profile_id}`;
+const runLabel = (r) => `${new Date(r.started_ms).toISOString().replace('T',' ').replace('Z',' UTC')} · ${r.name} · ${Math.round(r.sustained_orders_per_sec)}/s · ${r.status}`;
+
 async function refreshLoadReports(selectId = null) {
   try {
     S.loadReports = await api('/api/load/reports');
-    if (selectId && S.loadReports.some((r) => r.id === selectId)) {
-      S.selectedReportId = selectId;
-    } else if (!S.selectedReportId || !S.loadReports.some((r) => r.id === S.selectedReportId)) {
-      S.selectedReportId = S.loadReports[0] ? S.loadReports[0].id : null;
+    const filter = $('lt-history-session');
+    const key = selectId ? '' : filter.value;
+    const labels = new Map();
+    for (const r of S.loadReports) {
+      for (const s of r.sessions) {
+        const id = String(s.profile_id);
+        if (!labels.has(id)) labels.set(id, sessionLabel(s));
+      }
     }
-    $('lt-rep-sel').innerHTML = S.loadReports.length
-      ? S.loadReports.map((r) => `<option value="${esc(r.id)}" ${r.id === S.selectedReportId ? 'selected' : ''}>${esc(r.name)} (${esc(r.status)}) · ${Math.round(r.sustained_orders_per_sec)}/s</option>`).join('')
-      : '<option value="">No saved runs</option>';
-    $('lt-base-sel').innerHTML = '<option value="">None</option>' + S.loadReports
-      .filter((r) => r.id !== S.selectedReportId)
-      .map((r) => `<option value="${esc(r.id)}" ${r.id === S.baselineReportId ? 'selected' : ''}>${esc(r.name)} (${Math.round(r.sustained_orders_per_sec)}/s)</option>`).join('');
-    const has = !!S.selectedReportId;
-    ['lt-dl-html','lt-dl-json','lt-dl-csv','lt-del-rep'].forEach((id) => $(id).disabled = !has);
-    renderLoadReport();
+    filter.replaceChildren(new Option('All sessions', ''), ...Array.from(labels, ([id, label]) => new Option(label, id)));
+    filter.value = labels.has(key) ? key : '';
+    renderRunHistory(selectId || S.selectedReportId);
   } catch (e) { toast(e.message, true); }
+}
+
+function renderRunHistory(selectedId) {
+  const key = $('lt-history-session').value;
+  const runs = S.loadReports.filter((r) => !key || r.sessions.some((s) => String(s.profile_id) === key));
+  const run = runs.find((r) => r.id === selectedId) || runs[0];
+  S.selectedReportId = run?.id || null;
+  const baselines = runs.filter((r) => r !== run);
+  if (!baselines.some((r) => r.id === S.baselineReportId)) S.baselineReportId = '';
+  $('lt-rep-sel').replaceChildren(...(run
+    ? runs.map((r) => new Option(runLabel(r), r.id, false, r === run))
+    : [new Option('No saved runs', '')]));
+  $('lt-base-sel').replaceChildren(new Option('None', ''),
+    ...baselines.map((r) => new Option(runLabel(r), r.id, false, r.id === S.baselineReportId)));
+  for (const id of ['lt-dl-html','lt-dl-json','lt-dl-csv','lt-del-rep']) $(id).disabled = !run;
+  for (const id of ['lt-dl-advanced','lt-dl-raw']) $(id).disabled = !run?.measurement_version;
+  const session = run?.sessions.find((s) => String(s.profile_id) === key);
+  const summary = session
+    ? `${session.name} · TX ${session.tx_msgs} · RX ${session.rx_msgs} · ${session.acks} Acks · ${session.rejects} rejects · ${session.seq_gaps} gaps · ${session.disconnects} disconnects`
+    : '';
+  $('lt-history-note').textContent = [summary, run && !run.measurement_version ? 'Summary only. This run has no saved measurements.' : ''].filter(Boolean).join(' · ');
+  renderLoadReport();
 }
 
 async function refreshLoadStatus() {
@@ -1911,15 +1938,17 @@ function renderLoadReport() {
 }
 
 async function downloadReport(fmt) {
-  if (!S.selectedReportId) return;
+  const id = S.selectedReportId;
+  if (!id) return;
   try {
-    const res = await fetch(`/api/load/reports/${encodeURIComponent(S.selectedReportId)}/export?format=${fmt}`, { credentials: 'same-origin' });
+    const res = await fetch(`/api/load/reports/${encodeURIComponent(id)}/export?format=${fmt}`, { credentials: 'same-origin' });
     if (!res.ok) throw new Error(`Export failed (${res.status})`);
     const blob = await res.blob();
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `fixtester-load-${S.selectedReportId}.${fmt}`;
+    const suffix = fmt === 'advanced' ? '-advanced.html' : fmt === 'raw' ? '-raw.json' : `.${fmt}`;
+    a.download = `fixtester-load-${id}${suffix}`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   } catch (e) { toast(e.message, true); }
@@ -1989,7 +2018,10 @@ $('lt-stop').onclick = async () => {
 $('lt-abort').onclick = async () => {
   try { await api('/api/load/stop', { method: 'POST', body: JSON.stringify({ abort: true }) }); toast('Load test aborted.'); } catch (e) { toast(e.message, true); }
 };
-$('lt-rep-sel').onchange = (e) => { S.selectedReportId = e.target.value || null; refreshLoadReports(S.selectedReportId); };
+$('lt-history-session').onchange = () => renderRunHistory(S.selectedReportId);
+$('lt-rep-sel').onchange = (e) => renderRunHistory(e.target.value);
+$('lt-dl-advanced').onclick = () => downloadReport('advanced');
+$('lt-dl-raw').onclick = () => downloadReport('raw');
 $('lt-base-sel').onchange = (e) => { S.baselineReportId = e.target.value || ''; renderLoadReport(); };
 $('lt-dl-html').onclick = () => downloadReport('html');
 $('lt-dl-json').onclick = () => downloadReport('json');

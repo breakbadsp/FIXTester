@@ -91,19 +91,14 @@ pub fn run_broker_worker(
     stop: &Arc<AtomicBool>,
     abort: &Arc<AtomicBool>,
 ) -> BrokerOutcome {
-    let profile_id = saved.id;
-    let profile_name = saved.profile.name.clone();
     match run_broker_inner(
         saved, &mut seq, broker_cfg, batching, live, ready, stop, abort,
     ) {
         Ok(outcome) => outcome,
         Err(err) => BrokerOutcome {
             stats: SessionStats {
-                profile_id,
-                name: profile_name,
-                role: "acceptor".into(),
                 error: Some(err.to_string()),
-                ..SessionStats::default()
+                ..SessionStats::for_profile(saved)
             },
             final_seq: seq,
         },
@@ -137,12 +132,7 @@ fn run_broker_inner(
         orders: HashMap::with_capacity(16_384),
         cl_to_uid: HashMap::with_capacity(16_384),
         timers: BinaryHeap::new(),
-        stats: SessionStats {
-            profile_id: saved.id,
-            name: saved.profile.name.clone(),
-            role: "acceptor".into(),
-            ..SessionStats::default()
-        },
+        stats: SessionStats::for_profile(saved),
         order_seq: 0,
     };
 
@@ -162,7 +152,10 @@ fn run_broker_inner(
                 engine.orders.clear();
                 engine.cl_to_uid.clear();
                 engine.timers.clear();
-                conn_res?;
+                if let Err(err) = conn_res {
+                    engine.stats.error = Some(err.to_string());
+                    break;
+                }
             }
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
                 let _ = listen_poll.poll(&mut listen_events, Some(Duration::from_millis(15)));

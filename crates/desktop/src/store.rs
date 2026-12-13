@@ -1,3 +1,4 @@
+mod benchmarks;
 mod templates;
 
 use std::collections::BTreeMap;

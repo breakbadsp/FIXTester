@@ -20,7 +20,7 @@ Stop ends new order generation. Drain Timeout limits how long to wait for outsta
 Batch Size sets the number of FIX messages that triggers a write. Flush Interval lets a smaller batch go out after a delay in microseconds (1,000 µs = 1 ms). Zero requests a flush at the next opportunity.
 Busy poll checks for work continuously for 3 ms after each transfer. This reduces latency but can use one CPU core per active session. Turn it off when sessions share cores.
 Use a zero flush interval for latency tests. Try larger batches for throughput and compare p99 latency. TCP_NODELAY asks TCP to send small writes promptly.
-The engine currently uses system socket buffers and records summary metrics. Socket Buffer and Sampled capture have no effect in this version.
+The engine uses system socket buffers and records benchmark measurements. Socket Buffer and Sampled capture have no effect in this version.
 
 4. Orders and actions
 Separate symbols with commas. FIXTester cycles through them unless Randomize Symbols is on. Side Mix selects buys, sells or both. Use equal minimum and maximum values for a fixed quantity or price.
@@ -100,6 +100,13 @@ Seq Gaps count FIX sequence gaps. Check the affected session's sequence numbers,
 Finding the source of a slowdown
 Repeat the same schedule with a local loopback pair. If sends are late there too, check the generator first. Keep the batch size, busy poll setting and order mix the same.
 If only the remote run slows down, compare network round-trip time with the order management system (OMS) logs. Stable network time and longer processing in the OMS point to the OMS. A slow Ack alone cannot separate the two.
+
+Run history and advanced reports
+Filter Run history by session. Select a run by its UTC start time. The filter shows runs that included this profile. Each report covers the full run. Use the session sections to check individual connections.
+Select Advanced report to generate an offline HTML file from saved measurements. On the desktop, check the displayed file path. In the web app, check your downloads. You can repeat this step after you restart FIXTester.
+Check the slowest seconds for an increase in open orders or rejects. Compare the number of replies above 100 µs, 1 ms and 10 ms. These counts overlap. A reply above 10 ms also exceeds both lower limits.
+Raw JSON includes the report, settings, per-initiator one-second readings, ladder steps, reject counts and latency histograms. Version 1 stores each nonempty bin as [upper bound in microseconds, sample count]. The recorder limits times to 1 µs through 60 seconds and uses three significant digits. It discards individual order IDs and event times.
+FIXTester keeps the latest 30 runs. Deletion and automatic removal erase the measurements with the run. Export Raw JSON before removal for analysis outside FIXTester. Older runs with only a summary still support the standard exports.
 
 Baseline comparison and exports
 Choose a baseline with the same sessions, schedule, warmup and transport settings. The percentage next to “vs base” is the change divided by the baseline value. A p99 change from 5 ms to 4 ms shows −20%. Lower latency and higher throughput are usually better.

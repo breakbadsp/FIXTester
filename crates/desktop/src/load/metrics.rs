@@ -50,6 +50,8 @@ pub struct TimeSeriesPoint {
     pub tx_replaces: u64,
     pub tx_cancels: u64,
     pub rx_acks: u64,
+    #[serde(default)]
+    pub timed_acks: u64,
     pub rx_fills: u64,
     pub rx_rejects: u64,
     pub inflight: u64,
@@ -91,6 +93,12 @@ pub struct SessionStats {
     pub profile_id: i64,
     pub name: String,
     pub role: String,
+    #[serde(default)]
+    pub fix_version: String,
+    #[serde(default)]
+    pub sender_comp_id: String,
+    #[serde(default)]
+    pub target_comp_id: String,
     pub tx_msgs: u64,
     pub rx_msgs: u64,
     pub orders_sent: u64,
@@ -109,6 +117,25 @@ pub struct SessionStats {
     pub disconnects: u64,
     pub unacked: u64,
     pub error: Option<String>,
+}
+
+impl SessionStats {
+    pub(super) fn for_profile(saved: &crate::store::SavedProfile) -> Self {
+        let profile = &saved.profile;
+        Self {
+            profile_id: saved.id,
+            name: profile.name.clone(),
+            role: match profile.role {
+                fix_session::Role::Initiator => "initiator",
+                fix_session::Role::Acceptor => "acceptor",
+            }
+            .into(),
+            fix_version: profile.version.begin_string().into(),
+            sender_comp_id: profile.sender.clone(),
+            target_comp_id: profile.target.clone(),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -137,6 +164,8 @@ pub struct SlaCheck {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchmarkReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measurement_version: Option<u32>,
     pub id: String,
     pub name: String,
     pub started_ms: u64,

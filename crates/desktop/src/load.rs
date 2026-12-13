@@ -1,9 +1,11 @@
 //! High-throughput FIX Load Generator, Fast-Broker Simulator, and Benchmarking Coordinator.
 
+mod advanced;
 pub mod broker;
 pub mod config;
 mod dma;
 pub mod initiator;
+mod measurements;
 pub mod metrics;
 pub mod report;
 pub mod wire;
@@ -205,6 +207,7 @@ impl LoadCoordinator {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             res.last_error = None;
+            res.latest_report = None;
         }
 
         let live_c = Arc::clone(&live);
@@ -474,11 +477,13 @@ fn execute_coordinated_run(
         &init_outcomes,
         &broker_outcomes,
     )?;
+    let mut dma_us = None;
     if let Some(dma) = &live.dma {
-        let timing = dma
+        let tracker = dma
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .report();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let timing = tracker.report();
+        dma_us = Some(tracker.measurements());
         if timing.diagnostics.has_errors() {
             report.warnings.push(BenchmarkWarning {
                 severity: WarningSeverity::Critical,
@@ -495,23 +500,28 @@ fn execute_coordinated_run(
     }
 
     // Checkpoint final sequence numbers & persist benchmark report in SQLite.
-    if let Ok(store) = open_store() {
-        for o in &init_outcomes {
-            let _ = store.set_sequences(
-                o.stats.profile_id,
-                o.final_seq.next_sender,
-                o.final_seq.next_target,
-            );
-        }
-        for o in &broker_outcomes {
-            let _ = store.set_sequences(
-                o.stats.profile_id,
-                o.final_seq.next_sender,
-                o.final_seq.next_target,
-            );
-        }
-        let _ = report::save_report(&store, &report);
+    let store = open_store()?;
+    for o in &init_outcomes {
+        let _ = store.set_sequences(
+            o.stats.profile_id,
+            o.final_seq.next_sender,
+            o.final_seq.next_target,
+        );
     }
+    for o in &broker_outcomes {
+        let _ = store.set_sequences(
+            o.stats.profile_id,
+            o.final_seq.next_sender,
+            o.final_seq.next_target,
+        );
+    }
+    let measurements = measurements::Measurements {
+        version: measurements::VERSION,
+        run_id: report.id.clone(),
+        initiators: init_outcomes.into_iter().map(Into::into).collect(),
+        dma_us,
+    };
+    report::save_report(&store, &report, &measurements)?;
 
     Ok(report)
 }
@@ -563,6 +573,7 @@ fn assemble_report(
             entry.tx_replaces += pt.tx_replaces;
             entry.tx_cancels += pt.tx_cancels;
             entry.rx_acks += pt.rx_acks;
+            entry.timed_acks += pt.timed_acks;
             entry.rx_fills += pt.rx_fills;
             entry.rx_rejects += pt.rx_rejects;
             entry.inflight += pt.inflight;
@@ -641,6 +652,7 @@ fn assemble_report(
     };
 
     Ok(BenchmarkReport {
+        measurement_version: Some(measurements::VERSION),
         id: format!("run-{started_ms}"),
         name: if config.name.trim().is_empty() {
             "Load Benchmark".into()
@@ -707,6 +719,26 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
+    fn legacy_run_keeps_standard_exports_without_inventing_samples() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("legacy.db")).unwrap();
+        let mut old = assemble_report(123, 1.0, &LoadConfig::default(), &[], &[]).unwrap();
+        old.measurement_version = None;
+        store
+            .put_kv(
+                "load_report",
+                &old.id,
+                &serde_json::to_string(&old).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(report::list_reports(&store).unwrap().len(), 1);
+        assert!(report::export_report(&store, &old.id, "html").is_ok());
+        for format in ["advanced", "raw"] {
+            assert!(report::export_report(&store, &old.id, format).is_err());
+        }
+    }
+
+    #[test]
     fn quick_smoke_completes_without_rejects_and_keeps_seconds_separate() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("smoke.sqlite3")).unwrap();
@@ -769,6 +801,11 @@ mod tests {
         assert_eq!(report.funnel.orders_sent, 1);
         assert_eq!(report.funnel.acked, 1);
         assert_eq!(report.funnel.full_fills, 0);
+        let (_, _, bytes) = report::export_report(&store, &report.id, "raw").unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let steps = &raw["measurements"]["initiators"][0]["step_ack_us"];
+        assert_eq!(steps[0][0][1], 1);
+        assert_eq!(steps[1], serde_json::json!([]));
     }
 
     #[test]
@@ -990,6 +1027,12 @@ mod tests {
                 dma.diagnostics.summary()
             );
             assert_dma_exports(&rep);
+            let (_, _, bytes) = report::export_report(&store, &rep.id, "advanced").unwrap();
+            assert!(
+                String::from_utf8(bytes)
+                    .unwrap()
+                    .contains("Fill return</td><td>90</td>")
+            );
             let saved = report::list_reports(&store).unwrap();
             assert_eq!(saved[0].dma.as_ref().unwrap().fill_return.count, 90);
         }

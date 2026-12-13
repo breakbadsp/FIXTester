@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use egui::{self, Color32, Pos2, Rect, RichText, Stroke, Vec2};
@@ -26,6 +27,8 @@ pub(super) struct LoadPanelState {
     pub(super) was_running: bool,
     pub(super) initialized: bool,
     guide_search: Option<String>,
+    history_profile: Option<i64>,
+    export: Option<std::thread::JoinHandle<fixtester_desktop::Result<PathBuf>>>,
     pub(super) sla_p99_text: String,
     pub(super) sla_rate_text: String,
     pub(super) sla_rej_text: String,
@@ -64,6 +67,8 @@ impl Default for LoadPanelState {
             was_running: false,
             initialized: false,
             guide_search: None,
+            history_profile: None,
+            export: None,
         }
     }
 }
@@ -71,14 +76,9 @@ impl Default for LoadPanelState {
 impl LoadPanelState {
     pub(super) fn refresh_lists(&mut self, store: &Store) {
         self.presets = load_report::list_presets(store).unwrap_or_default();
-        self.reports = load_report::list_reports(store).unwrap_or_default();
-        if self.selected_report_id.is_none()
-            || !self
-                .reports
-                .iter()
-                .any(|r| Some(&r.id) == self.selected_report_id.as_ref())
-        {
-            self.selected_report_id = self.reports.first().map(|r| r.id.clone());
+        match load_report::list_reports(store) {
+            Ok(reports) => self.reports = reports,
+            Err(err) => self.set_err(err.to_string()),
         }
         self.initialized = true;
     }
@@ -98,10 +98,12 @@ impl LoadPanelState {
         if self.was_running && !status.running {
             self.refresh_lists(store);
             if let Some(rep) = &status.latest_report {
+                self.history_profile = None;
                 self.selected_report_id = Some(rep.id.clone());
             }
         }
         self.was_running = status.running;
+        self.poll_export(ui);
 
         ui.horizontal(|ui| {
             ui.heading(
@@ -826,112 +828,191 @@ impl LoadPanelState {
     ) {
         draw_live_bar(ui, status, p);
         ui.add_space(6.0);
-        self.draw_report_toolbar(ui, store, p);
+        self.draw_history(ui);
+        self.draw_report_toolbar(ui, store);
         ui.add_space(6.0);
         let selected = self
             .reports
             .iter()
-            .find(|r| Some(&r.id) == self.selected_report_id.as_ref())
-            .cloned();
+            .find(|r| Some(&r.id) == self.selected_report_id.as_ref());
         let baseline = self
             .reports
             .iter()
-            .find(|r| Some(&r.id) == self.baseline_report_id.as_ref())
-            .cloned();
+            .find(|r| Some(&r.id) == self.baseline_report_id.as_ref());
         egui::ScrollArea::vertical()
-            .id_salt("load_report_scroll")
+            .id_salt(("load_report_scroll", &self.selected_report_id))
             .show(ui, |ui| {
-                if let Some(report) = selected.as_ref() {
-                    draw_report_body(ui, report, baseline.as_ref(), p);
+                if let Some(report) = selected {
+                    draw_report_body(ui, report, baseline, p);
                 } else {
-                    ui.label(
-                        RichText::new("Run a load test to inspect HdrHistogram quantiles, warnings, and charts.")
-                            .color(p.muted),
-                    );
+                    ui.label(RichText::new("Run a load test to see saved reports.").color(p.muted));
                 }
             });
     }
 
-    fn draw_report_toolbar(&mut self, ui: &mut egui::Ui, store: &Store, p: &Palette) {
+    fn draw_session_filter(&mut self, ui: &mut egui::Ui) {
+        let mut sessions = BTreeMap::new();
+        for s in self.reports.iter().flat_map(|r| &r.sessions) {
+            sessions
+                .entry(s.profile_id)
+                .or_insert_with(|| format!("{} · {} #{}", s.name, s.role, s.profile_id));
+        }
+        self.history_profile = self.history_profile.filter(|id| sessions.contains_key(id));
+        ui.strong("Run history");
+        egui::ComboBox::from_id_salt("lt_history_session")
+            .selected_text(
+                self.history_profile
+                    .map_or("All sessions", |id| sessions[&id].as_str()),
+            )
+            .width(165.0)
+            .truncate()
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.history_profile, None, "All sessions");
+                for (id, label) in sessions {
+                    ui.selectable_value(&mut self.history_profile, Some(id), label);
+                }
+            });
+    }
+
+    fn draw_history(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            let sel_label = self
+            self.draw_session_filter(ui);
+            let runs: Vec<_> = self
                 .reports
+                .iter()
+                .filter(|r| {
+                    self.history_profile
+                        .is_none_or(|id| r.sessions.iter().any(|s| s.profile_id == id))
+                })
+                .collect();
+            let selected = runs
                 .iter()
                 .find(|r| Some(&r.id) == self.selected_report_id.as_ref())
-                .map_or_else(
-                    || "No saved reports".into(),
-                    |r| format!("{} ({})", r.name, r.status),
-                );
+                .or_else(|| runs.first());
+            self.selected_report_id = selected.map(|r| r.id.clone());
             egui::ComboBox::from_id_salt("lt_rep_sel_cb")
-                .selected_text(sel_label)
-                .width(220.0)
+                .selected_text(selected.map_or_else(|| "No saved reports".into(), |r| run_label(r)))
+                .width(255.0)
+                .truncate()
                 .show_ui(ui, |ui| {
-                    for r in &self.reports {
-                        let lbl = format!(
-                            "{} · {:.0}/s ({})",
-                            r.name, r.sustained_orders_per_sec, r.status
+                    for r in &runs {
+                        ui.selectable_value(
+                            &mut self.selected_report_id,
+                            Some(r.id.clone()),
+                            run_label(r),
                         );
-                        ui.selectable_value(&mut self.selected_report_id, Some(r.id.clone()), lbl);
                     }
                 });
-            ui.label(RichText::new("vs Base:").small().color(p.muted));
-            let base_lbl = self
-                .reports
-                .iter()
-                .find(|r| Some(&r.id) == self.baseline_report_id.as_ref())
-                .map_or_else(|| "None".into(), |r| r.name.clone());
+            let base = runs.iter().find(|r| {
+                Some(&r.id) == self.baseline_report_id.as_ref()
+                    && Some(&r.id) != self.selected_report_id.as_ref()
+            });
+            self.baseline_report_id = base.map(|r| r.id.clone());
+            ui.label("Baseline");
             egui::ComboBox::from_id_salt("lt_base_sel_cb")
-                .selected_text(base_lbl)
-                .width(140.0)
+                .selected_text(base.map_or_else(|| "None".into(), |r| run_label(r)))
+                .width(155.0)
+                .truncate()
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.baseline_report_id, None, "None");
-                    for r in &self.reports {
+                    for r in runs {
                         if Some(&r.id) != self.selected_report_id.as_ref() {
                             ui.selectable_value(
                                 &mut self.baseline_report_id,
                                 Some(r.id.clone()),
-                                &r.name,
+                                run_label(r),
                             );
                         }
                     }
                 });
-            if let Some(rep) = self
-                .reports
-                .iter()
-                .find(|r| Some(&r.id) == self.selected_report_id.as_ref())
-                .cloned()
+        });
+    }
+
+    fn draw_report_toolbar(&mut self, ui: &mut egui::Ui, store: &Store) {
+        let Some(report) = self
+            .reports
+            .iter()
+            .find(|r| Some(&r.id) == self.selected_report_id.as_ref())
+        else {
+            return;
+        };
+        let id = report.id.clone();
+        let has_data = report.measurement_version.is_some();
+        if let Some(s) = report
+            .sessions
+            .iter()
+            .find(|s| Some(s.profile_id) == self.history_profile)
+        {
+            ui.small(format!(
+                "{} · TX {} · RX {} · {} Acks · {} rejects · {} gaps · {} disconnects",
+                s.name, s.tx_msgs, s.rx_msgs, s.acks, s.rejects, s.seq_gaps, s.disconnects
+            ));
+        }
+        ui.horizontal_wrapped(|ui| {
+            if self.export.is_some() {
+                ui.spinner();
+                ui.label("Generating report…");
+                return;
+            }
+            for (label, format) in [
+                ("Advanced report", "advanced"),
+                ("Raw JSON", "raw"),
+                ("Export HTML", "html"),
+                ("JSON", "json"),
+                ("CSV", "csv"),
+            ] {
+                if !has_data && matches!(format, "advanced" | "raw") {
+                    continue;
+                }
+                if ui.button(label).clicked() {
+                    self.export_to_disk(store, id.clone(), format);
+                }
+            }
+            if !has_data {
+                ui.small("Summary only");
+            }
+            if ui
+                .button("Delete")
+                .on_hover_text("Delete this run and its saved measurements")
+                .clicked()
             {
-                if ui.button("Export HTML").clicked() {
-                    self.export_to_disk(&rep, "html");
-                }
-                if ui.button("JSON").clicked() {
-                    self.export_to_disk(&rep, "json");
-                }
-                if ui.button("CSV").clicked() {
-                    self.export_to_disk(&rep, "csv");
-                }
-                if ui.button("Delete").clicked() {
-                    let _ = load_report::delete_report(store, &rep.id);
-                    self.reports = load_report::list_reports(store).unwrap_or_default();
-                    self.selected_report_id = self.reports.first().map(|r| r.id.clone());
+                match load_report::delete_report(store, &id) {
+                    Ok(()) => self.refresh_lists(store),
+                    Err(err) => self.set_err(err.to_string()),
                 }
             }
         });
     }
 
-    fn export_to_disk(&mut self, report: &BenchmarkReport, fmt: &str) {
-        let filename = format!("fixtester-load-{}.{fmt}", report.id);
-        let path: PathBuf = std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(&filename);
-        let bytes = match fmt {
-            "json" => serde_json::to_vec_pretty(report).ok(),
-            "csv" => Some(load_report::render_csv_report(report).into_bytes()),
-            _ => Some(load_report::render_html_report(report).into_bytes()),
-        };
-        match bytes.and_then(|b| std::fs::write(&path, b).ok()) {
-            Some(()) => self.set_ok(format!("Saved {}", path.display())),
-            None => self.set_err(format!("Failed to write {}", path.display())),
+    fn poll_export(&mut self, ui: &egui::Ui) {
+        if let Some(job) = self.export.take() {
+            if job.is_finished() {
+                match job.join() {
+                    Ok(Ok(path)) => self.set_ok(format!("Saved {}", path.display())),
+                    Ok(Err(err)) => self.set_err(err.to_string()),
+                    Err(_) => self.set_err("Report export stopped unexpectedly.".into()),
+                }
+            } else {
+                self.export = Some(job);
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+
+    fn export_to_disk(&mut self, store: &Store, id: String, format: &'static str) {
+        let connect = store.connector();
+        let task = std::thread::Builder::new()
+            .name("benchmark-export".into())
+            .spawn(move || {
+                let (filename, _, bytes) = load_report::export_report(&connect()?, &id, format)?;
+                let path = std::env::current_dir()?.join(filename);
+                std::fs::write(&path, bytes)?;
+                Ok(path)
+            });
+        match task {
+            Ok(job) => self.export = Some(job),
+            Err(err) => self.set_err(err.to_string()),
         }
     }
 
@@ -974,6 +1055,18 @@ impl LoadPanelState {
         self.notice = msg;
         self.notice_error = true;
     }
+}
+
+fn run_label(r: &BenchmarkReport) -> String {
+    let mut buffer = [0; 21];
+    let time = fix_codec::write_utc_timestamp(fix_codec::UtcMillis(r.started_ms), &mut buffer);
+    format!(
+        "{} UTC · {} · {:.0}/s · {}",
+        String::from_utf8_lossy(time),
+        r.name,
+        r.sustained_orders_per_sec,
+        r.status
+    )
 }
 
 fn toggle_id(list: &mut Vec<i64>, id: i64, checked: bool) {
