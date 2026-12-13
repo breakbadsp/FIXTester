@@ -8,6 +8,7 @@ pub(crate) fn log_event(message: std::fmt::Arguments<'_>) {
     }
 }
 
+pub mod counterparty;
 pub mod engine;
 pub mod load;
 pub mod model;

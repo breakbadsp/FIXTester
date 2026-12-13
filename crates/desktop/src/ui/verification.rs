@@ -213,7 +213,7 @@ fn load_sessions_are_chosen_by_order_direction() {
     store.save_profile(None, &broker).unwrap();
     drop(store);
     let mut ui = Driver::new(&path);
-    ui.workspace.load_mode = true;
+    ui.workspace.view = super::WorkspaceView::Load;
     ui.wait_for(accesskit::Role::Label, "Select at least one FIX session");
     for (name, summary) in [
         ("Venue", "Receive orders: Venue"),
@@ -241,7 +241,7 @@ fn load_sessions_are_chosen_by_order_direction() {
 fn load_guide_preserves_the_run_setup() {
     let dir = tempfile::tempdir().unwrap();
     let mut ui = Driver::new(&dir.path().join("test.db"));
-    ui.workspace.load_mode = true;
+    ui.workspace.view = super::WorkspaceView::Load;
     ui.workspace.load_panel.config.name = "Morning run".into();
     ui.click("Guide");
     ui.enter("Search guide", "histogram");
@@ -1789,17 +1789,17 @@ fn workspace_handles_maximize_extreme_resizes_and_hidpi_scales() {
 fn abort_load_from_workstation_and_delete_stopped_session() {
     let dir = tempfile::tempdir().unwrap();
     let mut ui = Driver::new(&dir.path().join("test.db"));
-    ui.workspace.load_mode = true;
+    ui.workspace.view = super::WorkspaceView::Load;
     ui.click("Create Loopback Pair");
     ui.click("Start Load Test");
-    ui.workspace.load_mode = false;
+    ui.workspace.view = super::WorkspaceView::Workstation;
     ui.click("Abort load");
     let deadline = Instant::now() + Duration::from_secs(4);
     while ui.workspace.load_panel.coordinator.is_running() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(10));
     }
-    ui.workspace.load_mode = true;
+    ui.workspace.view = super::WorkspaceView::Load;
     ui.click("Delete session");
     ui.click("Delete permanently");
     assert_eq!(ui.workspace.store.profiles().unwrap().len(), 1);
@@ -1835,7 +1835,7 @@ fn run_history_regenerates_a_multi_session_report_after_reopen() {
     let b = store.create_loopback_pair().unwrap();
     drop(store);
     let mut ui = Driver::new(&path);
-    ui.workspace.load_mode = true;
+    ui.workspace.view = super::WorkspaceView::Load;
     let config = &mut ui.workspace.load_panel.config;
     config.initiator_profile_ids = vec![a.initiator_id, b.initiator_id];
     config.acceptor_profile_ids = vec![a.acceptor_id, b.acceptor_id];
@@ -1851,7 +1851,7 @@ fn run_history_regenerates_a_multi_session_report_after_reopen() {
     drop(ui);
 
     let mut reopened = Driver::new(&path);
-    reopened.workspace.load_mode = true;
+    reopened.workspace.view = super::WorkspaceView::Load;
     reopened.wait_for(accesskit::Role::Button, "Raw JSON");
     assert_eq!(
         reopened.workspace.load_panel.selected_report_id.as_ref(),
@@ -1867,4 +1867,31 @@ fn run_history_regenerates_a_multi_session_report_after_reopen() {
         2
     );
     assert_eq!(page.matches("Slowest seconds").count(), 2);
+}
+
+#[test]
+fn counterparty_import_inspect_save_and_replay_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ui = Driver::new(&dir.path().join("lab.db"));
+    let path = dir.path().join("raw.log");
+    std::fs::write(&path, b"35=D|54=Z|554=secret|").unwrap();
+    ui.click("FIX Conformance");
+    ui.workspace.tests.set_file_for_test(&path);
+    ui.click("Import recording");
+    ui.wait_for(accesskit::Role::Label, "Imported offline");
+    ui.click("Load & Benchmark");
+    ui.wait_for(accesskit::Role::Button, "Start Load Test");
+    ui.click("Workstation");
+    ui.wait_for(accesskit::Role::Button, "Add profile");
+    ui.click("FIX Conformance");
+    ui.click("Fail · field.enum");
+    ui.wait_for(accesskit::Role::Label, "54 Side = Z");
+    let saved = dir.path().join("saved.jsonl");
+    ui.workspace.tests.set_file_for_test(&saved);
+    ui.click("Save recording");
+    assert!(saved.exists());
+    ui.click("Replay offline");
+    ui.wait_for(accesskit::Role::Label, "Replayed offline");
+    ui.click("Clear results");
+    assert!(ui.workspace.store.lab.report().is_none());
 }

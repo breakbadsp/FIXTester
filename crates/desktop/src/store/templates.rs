@@ -24,6 +24,7 @@ const KIND_EXEC_DEFAULTS: &str = "execution_defaults";
 
 impl Store {
     pub(crate) fn delete_profile(&self, id: i64) -> Result<()> {
+        self.lab.available(id)?;
         let tx = self.write_transaction()?;
         tx.execute("DELETE FROM history WHERE profile=?1", [id])?;
         tx.execute("DELETE FROM order_values WHERE profile=?1", [id])?;

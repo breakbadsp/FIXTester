@@ -533,3 +533,97 @@ pub async fn load_preset_delete(
     run_blocking(&state.engine, move |e| e.delete_load_preset(&name)).await?;
     Ok(ok_msg("Load preset deleted."))
 }
+
+pub async fn tests_command(
+    State(s): State<WebState>,
+    Json(command): Json<crate::counterparty::Command>,
+) -> Result<Json<OkResponse>, ApiError> {
+    run_blocking(&s.engine, move |e| e.counterparty(command)).await?;
+    Ok(ok_msg("Accepted"))
+}
+
+pub async fn tests_status(State(s): State<WebState>) -> Json<crate::counterparty::Status> {
+    Json(s.engine.counterparty_lab().status())
+}
+
+pub async fn tests_results(State(s): State<WebState>) -> Result<Json<serde_json::Value>, ApiError> {
+    run_blocking(&s.engine, |e|{
+        let lab=e.counterparty_lab();
+        let (generation,report)=lab.snapshot();
+        Ok(Json(serde_json::json!({"generation":generation,"results":report.as_deref(),"catalogue":fixreagent::catalogue().collect::<Vec<_>>()})))
+    }).await
+}
+
+#[derive(Deserialize)]
+pub struct EvidenceQuery {
+    id: u64,
+    base: Option<u64>,
+    #[serde(default)]
+    reveal: bool,
+    generation: u64,
+}
+
+pub async fn tests_detail(
+    State(s): State<WebState>,
+    Query(q): Query<EvidenceQuery>,
+) -> Result<Json<crate::counterparty::Detail>, ApiError> {
+    run_blocking(&s.engine, move |e| {
+        let lab = e.counterparty_lab();
+        let report = lab.report_at(q.generation)?;
+        report.inspect(q.id, q.base, q.reveal).map(Json)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+pub struct PreviewQuery {
+    profile: i64,
+    scenario: fixreagent::Scenario,
+    reply_ms: u64,
+}
+
+pub async fn tests_preview(
+    State(s): State<WebState>,
+    Query(q): Query<PreviewQuery>,
+) -> Result<Json<crate::counterparty::Preview>, ApiError> {
+    run_blocking(&s.engine, move |e| {
+        e.preview_test(q.profile, q.scenario, q.reply_ms).map(Json)
+    })
+    .await
+}
+
+pub async fn tests_import(
+    State(s): State<WebState>,
+    Path(version): Path<String>,
+    body: axum::body::Bytes,
+) -> Result<Json<OkResponse>, ApiError> {
+    let version = fixreagent::Version::ALL
+        .into_iter()
+        .find(|v| v.begin_string() == version)
+        .ok_or_else(|| invalid("Unknown FIX version"))?;
+    s.engine.counterparty_lab().import(body.to_vec(), version)?;
+    Ok(ok_msg("Analyzing"))
+}
+
+#[derive(Deserialize)]
+pub struct SaveQuery {
+    generation: u64,
+}
+
+pub async fn tests_save(
+    State(s): State<WebState>,
+    Query(q): Query<SaveQuery>,
+) -> Result<Response, ApiError> {
+    let data = run_blocking(&s.engine, move |e| e.counterparty_lab().save(q.generation)).await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=counterparty.jsonl",
+            ),
+        ],
+        data,
+    )
+        .into_response())
+}

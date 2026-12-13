@@ -1,0 +1,417 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+use fixreagent::{Flow, Outcome, Policy, Profile, RecordedMessage, Recording, Scenario, Version};
+use fixtester_desktop::counterparty::{Source, analyze, import};
+
+fn frame(fields: &str) -> Vec<u8> {
+    let body = fields.replace('|', "\x01");
+    let raw = format!("8=FIX.4.4\x019={}\x01{body}", body.len());
+    let sum = raw.bytes().fold(0u8, u8::wrapping_add);
+    format!("{raw}10={sum:03}\x01").into_bytes()
+}
+
+fn ping() -> Recording {
+    let profile = Profile::standard(Version::Fix44);
+    let mut log = Recording::new(&profile, Policy::default(), 0, vec![]);
+    for (at, flow, body) in [
+        (
+            0,
+            Flow::Sent,
+            "35=1|49=CLIENT|56=BROKER|34=1|52=20261213-10:00:00|112=PING-47|",
+        ),
+        (
+            380,
+            Flow::Received,
+            "35=0|49=BROKER|56=CLIENT|34=1|52=20261213-10:00:00|112=PING-48|",
+        ),
+    ] {
+        log.push_message(at, RecordedMessage::wire(flow, frame(body)))
+            .unwrap();
+    }
+    log.header.end_ms = 2000;
+    log
+}
+
+#[test]
+fn replay_links_the_request_and_shows_the_unmatched_heartbeat_as_context() {
+    let mut log = ping();
+    let mut data = vec![];
+    log.write(&mut data).unwrap();
+    let imported = import(&data, Version::Fix42).unwrap();
+    assert_eq!(log, imported);
+    let report = analyze(imported, Source::Import).unwrap();
+    assert_eq!(report.cases.len(), 16);
+    let case = report
+        .cases
+        .iter()
+        .find(|c| c.spec.scenario == Scenario::TestRequest)
+        .unwrap();
+    assert_eq!(case.outcome, Outcome::Fail);
+    assert_eq!(case.evidence[0].events[0].0, 1);
+    let detail = report.inspect(2, Some(1), false).unwrap();
+    assert!(
+        detail
+            .fields
+            .iter()
+            .any(|f| f.tag == 112 && f.value == "PING-48")
+    );
+    assert!(detail.diff.iter().any(|d| d.tag == Some(112)));
+    log.push_message(
+        2000,
+        RecordedMessage::wire(
+            Flow::Received,
+            frame("35=0|49=BROKER|56=CLIENT|34=2|52=20261213-10:00:02|112=PING-47|"),
+        ),
+    )
+    .unwrap();
+    let report = analyze(log, Source::Import).unwrap();
+    assert!(
+        report
+            .cases
+            .iter()
+            .any(|c| c.spec.scenario == Scenario::TestRequest && c.outcome == Outcome::Pass)
+    );
+}
+
+use fixtester_desktop::{
+    counterparty::Command,
+    engine::{Engine, ProfileInput},
+};
+use std::{
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    thread,
+    time::{Duration, Instant},
+};
+
+fn wait(mut ready: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !ready() {
+        assert!(start.elapsed() < Duration::from_secs(6), "worker timeout");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+fn receive(stream: &mut TcpStream) -> Vec<u8> {
+    let mut out = Vec::new();
+    while fix_codec::frame(&out, 16384).unwrap().is_none() {
+        let mut b = [0];
+        stream.read_exact(&mut b).unwrap();
+        out.push(b[0]);
+    }
+    out
+}
+
+#[test]
+fn preview_is_offline_and_active_test_is_exclusive_and_replayable() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&dir.path().join("tests.db")).unwrap();
+    let lab = engine.counterparty_lab();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let profile = test_profile(&engine, &listener);
+    verify_previews(&engine, profile);
+    let scenario = Scenario::TestRequest;
+    let preview = engine.preview_test(profile, scenario, 500).unwrap();
+    assert!(
+        engine
+            .counterparty(Command::Run {
+                profile,
+                scenario: Scenario::Reset,
+                target: preview.target.clone(),
+                reply_ms: 500
+            })
+            .is_err()
+    );
+    assert!(listener.accept().is_err());
+    engine
+        .counterparty(Command::Run {
+            profile,
+            scenario,
+            target: preview.target,
+            reply_ms: 500,
+        })
+        .unwrap();
+    wait(|| lab.status().message.contains("Waiting") || !lab.status().busy);
+    let (mut stream, _) = listener.accept().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    assert!(engine.start_session(profile, false).is_err());
+    assert!(engine.clean_start_session(profile).is_err());
+    assert!(engine.delete_profile(profile).is_err());
+    assert!(receive(&mut stream).windows(4).any(|w| w == b"35=A"));
+    stream
+        .write_all(&frame(
+            "35=A|49=BROKER|56=CLIENT|34=1|52=20261213-10:00:00|98=0|108=30|",
+        ))
+        .unwrap();
+    assert!(receive(&mut stream).windows(4).any(|w| w == b"35=1"));
+    stream
+        .write_all(&frame(
+            "35=0|49=BROKER|56=CLIENT|34=2|52=20261213-10:00:00|112=WRONG|",
+        ))
+        .unwrap();
+    wait(|| !lab.status().busy);
+    let generation = lab.status().generation;
+    let report = lab.report().unwrap();
+    assert!(
+        report
+            .cases
+            .iter()
+            .any(|c| c.spec.scenario == scenario && c.outcome == Outcome::Fail),
+        "{:?}",
+        lab.status()
+    );
+    assert_eq!(report.rows.len(), 4);
+    let bytes = lab.save(generation).unwrap();
+    engine.counterparty(Command::Replay { generation }).unwrap();
+    wait(|| !lab.status().busy);
+    assert!(lab.save(generation).is_err());
+    assert_eq!(lab.save(lab.status().generation).unwrap(), bytes);
+    assert!(listener.accept().is_err());
+    let session = &engine.profiles().unwrap()[0];
+    assert_eq!((session.next_sender, session.next_target), (1, 1));
+}
+
+#[test]
+fn observation_captures_real_writes_and_leaves_workstation_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&dir.path().join("observe.db")).unwrap();
+    let pair = engine.create_loopback_pair().unwrap();
+    let profile = pair.initiator_id;
+    engine.start_session(pair.acceptor_id, false).unwrap();
+    wait(|| {
+        engine
+            .profiles()
+            .unwrap()
+            .iter()
+            .any(|p| p.phase == "Listening")
+    });
+    engine.start_session(profile, false).unwrap();
+    wait(|| {
+        engine
+            .profiles()
+            .unwrap()
+            .iter()
+            .any(|p| p.id == profile && p.active)
+    });
+    let lab = engine.counterparty_lab();
+    engine.counterparty(Command::Observe { profile }).unwrap();
+    wait(|| lab.status().message.starts_with("Observing"));
+    engine.send_test_request(profile).unwrap();
+    wait(|| {
+        lab.report().is_some_and(|r| {
+            r.cases
+                .iter()
+                .any(|c| c.spec.scenario == Scenario::TestRequest && c.outcome == Outcome::Pass)
+        })
+    });
+    engine.counterparty(Command::Stop).unwrap();
+    wait(|| !lab.status().busy);
+    let live = lab.report().unwrap();
+    assert!(live.rows.iter().any(|r| r.flow == "Sent" && r.kind == "1"));
+    let before = engine.profiles().unwrap();
+    engine
+        .counterparty(Command::History {
+            profile,
+            focus: None,
+        })
+        .unwrap();
+    wait(|| !lab.status().busy);
+    let r = lab.report().unwrap();
+    assert!(r.rows.iter().any(|r| r.kind == "0"));
+    assert!(
+        !r.cases
+            .iter()
+            .any(|c| c.spec.scenario == Scenario::PeerLogon && c.outcome == Outcome::Pass)
+    );
+    assert!(
+        !r.cases
+            .iter()
+            .any(|c| c.spec.scenario == Scenario::TestRequest && c.outcome == Outcome::Fail)
+    );
+    let after = engine.profiles().unwrap();
+    for (a, b) in before.iter().zip(&after) {
+        assert!(b.active);
+        assert_eq!(
+            (a.next_sender, a.next_target),
+            (b.next_sender, b.next_target)
+        );
+    }
+    engine.shutdown();
+}
+
+#[test]
+fn untrusted_logs_stay_diagnostic_and_masked() {
+    let log = import(b"35=D|54=Z|554=private-test|\n", Version::Fix44).unwrap();
+    let r = analyze(log, Source::Import).unwrap();
+    assert!(r.cases.iter().all(|c| c.outcome == Outcome::Skipped));
+    assert!(!serde_json::to_string(&r).unwrap().contains("private-test"));
+    assert!(
+        !r.inspect(1, None, false)
+            .unwrap()
+            .raw
+            .contains("private-test")
+    );
+    assert!(
+        r.inspect(1, None, true)
+            .unwrap()
+            .raw
+            .contains("private-test")
+    );
+    assert!(import(b"not a log", Version::Fix44).is_err());
+    let mut log = ping();
+    log.events[0].elapsed_ms = 501;
+    assert!(analyze(log, Source::Import).is_err());
+}
+
+fn test_profile(engine: &Engine, listener: &TcpListener) -> i64 {
+    engine
+        .save_profile(&ProfileInput {
+            id: None,
+            name: "Lab".into(),
+            version: "FIX.4.4".into(),
+            sender: "CLIENT".into(),
+            target: "BROKER".into(),
+            role: "initiator".into(),
+            address: listener.local_addr().unwrap().to_string(),
+            heartbeat: 30,
+        })
+        .unwrap()
+}
+fn verify_previews(engine: &Engine, profile: i64) {
+    for spec in fixreagent::catalogue() {
+        let preview = engine.preview_test(profile, spec.scenario, 500);
+        assert_eq!(
+            preview.is_ok(),
+            spec.mode != fixreagent::Mode::Observe,
+            "{:?}",
+            spec.scenario
+        );
+        if let Ok(p) = preview {
+            assert_eq!(p.isolated, spec.mode == fixreagent::Mode::Isolated);
+            assert_ne!(p.frames, Vec::<String>::new());
+        }
+    }
+}
+
+// Negative tests deliberately violate length and checksum. Inspect the original
+// scalar templates up to tag 10 instead of discarding the damaged stimulus.
+fn stimulus(stream: &mut TcpStream) -> String {
+    let mut bytes = vec![];
+    while !bytes.ends_with(b"\x0110=") {
+        let mut b = [0];
+        stream.read_exact(&mut b).unwrap();
+        bytes.push(b[0]);
+        assert!(bytes.len() < 16384);
+    }
+    stream.read_exact(&mut [0; 4]).unwrap();
+    String::from_utf8(bytes).unwrap()
+}
+
+fn reply_to(stream: &mut TcpStream, scenario: Scenario) {
+    let first = stimulus(stream);
+    let (seq, kind, fields) = match scenario {
+        Scenario::Logout => (2, "5", String::new()),
+        Scenario::TestRequest | Scenario::GapFill | Scenario::Reset => {
+            let ping = if scenario == Scenario::TestRequest {
+                first
+            } else {
+                stimulus(stream)
+            };
+            let id = ping.split('\x01').find(|v| v.starts_with("112=")).unwrap();
+            (2, "0", format!("{id}|"))
+        }
+        Scenario::SequenceGap | Scenario::BadChecksum | Scenario::BadLength => {
+            if scenario != Scenario::SequenceGap {
+                assert!(stimulus(stream).contains("34=3\x01"));
+            }
+            (2, "2", "7=2|16=0|".into())
+        }
+        Scenario::MissingTestReqId => (2, "3", "45=2|371=112|372=1|373=1|".into()),
+        Scenario::Resend => (1, "4", "43=Y|122=20261213-09:59:59|123=Y|36=2|".into()),
+        _ => panic!("Unexpected scenario {scenario:?}"),
+    };
+    stream
+        .write_all(&frame(&format!(
+            "35={kind}|49=BROKER|56=CLIENT|34={seq}|52=20261213-10:00:00|{fields}"
+        )))
+        .unwrap();
+}
+
+#[test]
+fn all_active_scenarios_run_on_fresh_loopback_connections_and_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&dir.path().join("plans.db")).unwrap();
+    let lab = engine.counterparty_lab();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let profile = test_profile(&engine, &listener);
+    for spec in fixreagent::catalogue().filter(|s| s.mode != fixreagent::Mode::Observe) {
+        let scenario = spec.scenario;
+        let target = engine.preview_test(profile, scenario, 2000).unwrap().target;
+        engine
+            .counterparty(Command::Run {
+                profile,
+                scenario,
+                target,
+                reply_ms: 2000,
+            })
+            .unwrap();
+        wait(|| lab.status().message.contains("Waiting") || !lab.status().busy);
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        assert!(stimulus(&mut stream).contains("34=1\x01"));
+        stream
+            .write_all(&frame(
+                "35=A|49=BROKER|56=CLIENT|34=1|52=20261213-10:00:00|98=0|108=30|",
+            ))
+            .unwrap();
+        if scenario != Scenario::Logon {
+            reply_to(&mut stream, scenario);
+        }
+        wait(|| !lab.status().busy);
+        let status = lab.status();
+        assert!(status.message.ends_with("Pass"), "{scenario:?} {status:?}");
+        let bytes = lab.save(status.generation).unwrap();
+        let r = analyze(import(&bytes, Version::Fix44).unwrap(), Source::Replay).unwrap();
+        assert!(
+            r.cases
+                .iter()
+                .any(|c| c.spec.scenario == scenario && c.outcome == Outcome::Pass),
+            "{scenario:?}"
+        );
+        assert!(
+            !r.cases.iter().any(|c| c.outcome == Outcome::Fail),
+            "{scenario:?}"
+        );
+    }
+}
+
+#[test]
+fn lost_evidence_never_establishes_a_peer_timeout() {
+    let mut log = ping();
+    log.events[1].kind = fixreagent::EventKind::Gap;
+    let r = analyze(log, Source::Replay).unwrap();
+    assert!(r.cases.iter().any(|c|c.spec.scenario==Scenario::TestRequest&&c.outcome==Outcome::Inconclusive));
+    for flow in [Flow::Failed, Flow::Unconfirmed, Flow::Partial] {
+        let mut log = ping();
+        let fixreagent::EventKind::Message(m) = &mut log.events[0].kind else {
+            unreachable!()
+        };
+        m.flow = flow;
+        let r = analyze(log, Source::Replay).unwrap();
+        let expected = if flow == Flow::Failed {
+            Outcome::TestError
+        } else {
+            Outcome::Inconclusive
+        };
+        assert!(
+            r.checks
+                .iter()
+                .any(|c| c.finding.rule == "session.test_request" && c.finding.outcome == expected)
+        );
+        assert!(!r.cases.iter().any(|c| c.outcome == Outcome::Fail));
+    }
+}

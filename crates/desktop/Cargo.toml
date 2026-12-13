@@ -1,6 +1,6 @@
 [package]
 name = "fixtester-desktop"
-version = "0.10.0"
+version = "0.11.0"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
@@ -24,6 +24,7 @@ web = [
 tui = ["dep:crossterm", "dep:ratatui"]
 
 [dependencies]
+fixreagent = { git = "https://github.com/breakbadsp/FIXReagent.git", rev = "d24bb05500ae331417adbd07658871467ef2e31d" }
 axum = { version = "0.8", optional = true, default-features = false, features = [
   "http1",
   "json",

@@ -1,0 +1,161 @@
+<style>
+  #tests-view {
+    display: grid;
+    min-height: 0;
+    grid-template-columns: 250px minmax(320px, 1fr) minmax(310px, 32%);
+    gap: 1px;
+    background: var(--border);
+    overflow: auto;
+  }
+  #tests-view section {
+    background: var(--bg);
+    min-width: 0;
+    overflow: auto;
+    padding: 14px;
+  }
+  #tests-view h3 {
+    margin: 0 0 8px;
+    font-size: 14px;
+  }
+  #tests-view h4 {
+    color: var(--muted);
+    margin: 14px 0 6px;
+    text-transform: uppercase;
+    font-size: 11px;
+    letter-spacing: 1px;
+  }
+  #tests-view .stack {
+    display: grid;
+    gap: 7px;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  #tests-view pre,
+  #tests-view .wrap {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  #tests-view .rule {
+    text-align: left;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    margin: 3px 0;
+  }
+  #tests-view .rule span:last-child {
+    margin-left: auto;
+  }
+  #tests-view .chosen {
+    border-color: var(--accent);
+    background: var(--accent-bg);
+  }
+  #tests-view .important {
+    color: var(--accent-hi);
+    background: var(--accent-bg);
+  }
+  #tests-view .danger-text {
+    color: var(--warn);
+  }
+  #tests-view td {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  #tests-view details {
+    margin: 10px 0;
+  }
+  #tests-view summary {
+    cursor: pointer;
+  }
+  #tests-view hr {
+    border: 0;
+    border-top: 1px solid var(--border);
+    margin: 16px 0;
+  }
+  #ct-overview {
+    line-height: 1.75;
+  }
+  @media (max-width: 920px) {
+    #tests-view {
+      grid-template-columns: 220px 1fr;
+    }
+    #tests-view section:last-child {
+      grid-column: 1/-1;
+    }
+  }
+</style>
+<div id="tests-view" style="display: none">
+  <section>
+    <h3>FIX Conformance</h3>
+    <div class="stack">
+      <span class="muted">Choose a session or import a file.</span>
+      <select aria-label="Evidence session" id="ct-profile"></select>
+      <button class="primary" id="ct-history">Analyze history</button>
+      <button id="ct-live">Observe live session</button>
+      <label
+        >Raw log version
+        <select id="ct-version">
+          <option>FIX.4.4</option>
+          <option>FIX.4.3</option>
+          <option>FIX.4.2</option>
+        </select></label
+      >
+      <button id="ct-import">Import recording</button>
+      <input hidden type="file" id="ct-file" />
+      <small class="muted"
+        >JSONL, .fix or pipe-delimited lines. Files go to this FIXTester host for analysis.</small
+      >
+      <button id="ct-replay">Replay offline</button>
+      <button id="ct-baseline">Set comparison baseline</button>
+      <button id="ct-save">Save recording</button>
+      <button id="ct-clear">Clear results</button>
+      <small class="muted"
+        >Results are shared in memory on this host until replaced or cleared. Saved files include raw
+        credentials and order data.</small
+      >
+    </div>
+    <hr />
+    <details id="ct-active">
+      <summary class="danger-text">Active tests · sends FIX</summary>
+      <div class="stack">
+        <p>
+          Use a dedicated initiator. Each test opens a new TCP connection at sequence 1. The peer sequence can
+          change.
+        </p>
+        <select id="ct-case" aria-label="Test scenario"></select>
+        <label
+          >Deadline (ms) <input id="ct-ms" type="number" value="2000" min="1" max="60000" style="width: 85px"
+        /></label>
+        <button id="ct-preview">Preview test</button>
+        <div id="ct-plan" class="wrap"></div>
+        <button id="ct-run" class="danger" hidden>Run test</button>
+      </div>
+    </details>
+    <button id="ct-stop" class="warn" hidden>Stop</button>
+  </section>
+  <section>
+    <div class="row">
+      <h3>Results</h3>
+      <span id="ct-status" role="status" class="muted"></span>
+    </div>
+    <div class="wrap" id="ct-comparison"></div>
+    <div id="ct-overview"></div>
+    <div class="row" style="margin: 10px 0; flex-wrap: wrap" id="ct-tabs">
+      <button data-tab="findings">Findings</button>
+      <button data-tab="coverage">Coverage</button>
+      <button data-tab="untested">Untested</button>
+      <button data-tab="events">Timeline</button>
+    </div>
+    <input
+      id="ct-search"
+      placeholder="Filter by rule, verdict, 35=, 34=, tag, direction or time"
+      style="width: 100%; margin-bottom: 8px"
+    />
+    <div id="ct-list"></div>
+  </section>
+  <section>
+    <h3>Evidence</h3>
+    <div id="ct-explain" class="wrap"></div>
+    <div id="ct-links"></div>
+    <div id="ct-inspect"></div>
+  </section>
+</div>

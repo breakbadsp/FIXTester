@@ -253,6 +253,20 @@ fn spawn_background_tasks(
 pub(crate) fn build_router(state: WebState) -> Router {
     let protected = Router::new()
         .route("/api/events", get(sse_events))
+        .route(
+            "/api/tests",
+            get(api::tests_status).post(api::tests_command),
+        )
+        .route("/api/tests/results", get(api::tests_results))
+        .route("/api/tests/detail", get(api::tests_detail))
+        .route("/api/tests/preview", get(api::tests_preview))
+        .route(
+            "/api/tests/import/{version}",
+            post(api::tests_import).layer(axum::extract::DefaultBodyLimit::max(
+                crate::counterparty::MAX_BYTES,
+            )),
+        )
+        .route("/api/tests/recording", get(api::tests_save))
         .route("/api/snapshot", get(api::get_snapshot))
         .route("/api/profiles", post(api::save_profile))
         .route("/api/profiles/{id}", delete(api::delete_profile))
@@ -438,7 +452,9 @@ async fn index_handler(State(state): State<WebState>, Query(query): Query<IndexQ
     Html(
         APP_HTML
             .replace("<!--VERSION-->", crate::VERSION)
-            .replace("<!--LOAD_GUIDE-->", &guide),
+            .replace("<!--LOAD_GUIDE-->", &guide)
+            .replace("<!--TESTS-->", include_str!("web/tests.html"))
+            .replace("/*TESTS*/", include_str!("web/tests.js")),
     )
     .into_response()
 }

@@ -23,6 +23,13 @@ impl Workspace {
     fn timeline_toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.strong("Timeline");
+            if ui
+                .small_button("Analyze history")
+                .on_hover_text("Analyze in FIX Conformance")
+                .clicked()
+            {
+                self.analyze_history(self.selected_row);
+            }
             let search = ui
                 .add(
                     egui::TextEdit::singleline(&mut self.filter.text)
