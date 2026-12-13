@@ -1,0 +1,13 @@
+[package]
+name = "mex-benchmark-adapter"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+fix-codec = { git = "https://github.com/breakbadsp/fixsim.git", rev = "7048468e8ed07129023d8b61f9a616b9aa896e14" }
+fix-session = { git = "https://github.com/breakbadsp/fixsim.git", rev = "7048468e8ed07129023d8b61f9a616b9aa896e14" }
+hdrhistogram = { version = "7", default-features = false }
+serde_json = "1"
