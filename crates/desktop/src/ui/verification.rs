@@ -247,10 +247,12 @@ fn load_guide_preserves_the_run_setup() {
     ui.enter("Search guide", "histogram");
     ui.wait_for(accesskit::Role::Label, "Reading the report");
     assert!(ui.find(accesskit::Role::Label, "Getting started").is_none());
+    ui.enter("Search guide", "backpressure");
+    ui.wait_for(accesskit::Role::Label, "Per-Session Telemetry");
     ui.key(Key::Escape, Modifiers::NONE);
     ui.wait_for(accesskit::Role::TextInput, "Morning run");
     assert!(
-        ui.find(accesskit::Role::Label, "Reading the report")
+        ui.find(accesskit::Role::Label, "Per-Session Telemetry")
             .is_none()
     );
 }
