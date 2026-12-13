@@ -484,14 +484,15 @@ fn run_active_and_drain(
         if !stop.load(Ordering::Relaxed) && !plan.finished {
             let mut sent_batch = 0usize;
             while sent_batch < st.config.batching.batch_size.max(8) {
+                // Ladder deadlines still advance when the in-flight limit blocks new orders.
+                let Some((scheduled_at, step_idx)) = plan.next_due(Instant::now()) else {
+                    break;
+                };
                 if let InjectionMode::ClosedLoop { max_inflight } = st.config.injection
                     && st.open_count >= max_inflight as u64
                 {
                     break;
                 }
-                let Some((scheduled_at, step_idx)) = plan.next_due(Instant::now()) else {
-                    break;
-                };
                 st.send_new_order(link, scheduled_at, step_idx)?;
                 plan.record_sent(step_idx);
                 sent_batch += 1;
