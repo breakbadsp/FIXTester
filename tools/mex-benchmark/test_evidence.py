@@ -59,11 +59,19 @@ class EvidenceChecks(unittest.TestCase):
     def test_missing_report_and_timeout_remain_failed_attempts(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory); options = SimpleNamespace(out=root)
-            with patch("run.measure_inner", side_effect=TimeoutError("timeout")):
-                result = measure(options, 100, 1, 2)
-            self.assertFalse(result["valid"])
+            for index, error in enumerate([TimeoutError("timeout"), RuntimeError("startup failed")], 1):
+                with patch("run.measure_inner", side_effect=error):
+                    result = measure(options, 100, index, 2)
+                self.assertFalse(result["valid"])
             (root / "runs.jsonl").write_text(json.dumps(result) + "\n")
             self.assertEqual(summarize(root)[0]["failures"], 1)
+
+    def test_duplicate_runs_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            entry = dict(run="failed-1", target=100, valid=False)
+            (root / "runs.jsonl").write_text((json.dumps(entry) + "\n") * 2)
+            with self.assertRaises(ValueError): summarize(root)
 
     def test_script_injection_in_numeric_field_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:

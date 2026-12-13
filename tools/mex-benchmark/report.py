@@ -14,8 +14,12 @@ from native import summarize as summarize_native
 
 def summarize(directory):
     groups = {}
+    seen = set()
     for line in (directory / "runs.jsonl").read_text().splitlines():
         saved = json.loads(line)
+        if saved["run"] in seen:
+            raise ValueError(f"Duplicate run ID: {saved['run']}")
+        seen.add(saved["run"])
         path = directory / saved["run"]
         if saved.get("valid") is False:
             groups.setdefault(saved["target"], []).append((saved, None))

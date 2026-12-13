@@ -221,7 +221,7 @@ def measure_inner(options, rate, repeat, seconds, count=0):
 def measure(options, rate, repeat, seconds, count=0):
     try:
         return measure_inner(options, rate, repeat, seconds, count)
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
         name = f"{'burst' if count else rate}-{repeat}"
         destination = options.out / name
         destination.mkdir(exist_ok=True)
