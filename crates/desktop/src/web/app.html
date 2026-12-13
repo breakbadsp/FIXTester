@@ -136,6 +136,7 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
     <nav class="view-nav">
       <button id="nav-workstation" class="view-btn active" data-view="workstation">Workstation</button>
       <button id="nav-load" class="view-btn" data-view="load">⚡ Load &amp; Benchmark <span id="nav-load-badge" class="pill buy" style="display:none;margin-left:4px">RUN</span></button>
+      <button class="view-btn" data-view="tests">Counterparty Tests</button>
     </nav>
     <span id="conn-label" class="muted mono" style="font-size:11px">Connecting…</span>
     <div class="spacer"></div>
@@ -182,6 +183,7 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
       </div>
       <div class="card" style="flex:1;display:flex;flex-direction:column;min-height:0">
         <div class="row" style="margin-bottom:6px">
+          <button class="sm" id="tests-history" title="Analyze in Counterparty Tests">Analyze history</button>
           <input id="f-q" placeholder="Search tags, values, ClOrdID, summary… (/)" style="flex:1;min-width:160px">
           <select id="f-dir"><option value="">All Dir</option><option value="tx">TX Only</option><option value="rx">RX Only</option></select>
           <label><input type="checkbox" id="f-app"> App</label>
@@ -211,6 +213,7 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
   </div>
 
   <!-- Load & Benchmark Studio View -->
+  <!--TESTS-->
   <div id="load-view" class="load-main" style="display:none">
     <aside class="load-side">
       <div class="pad" style="border-bottom:1px solid var(--border);background:var(--recessed)">
@@ -1342,6 +1345,7 @@ $('btn-logout').onclick = async () => {
 document.addEventListener('keydown', (e) => {
   if ($('lt-guide').open) return;
   if (e.key === 'Escape') closeModal();
+  if (S.view === 'tests') return;
   if (e.key === '/' && document.activeElement.tagName !== 'INPUT' && document.activeElement.tagName !== 'TEXTAREA') {
     e.preventDefault(); $('f-q').focus();
   }
@@ -1381,9 +1385,12 @@ $('lt-guide-open').onclick = () => {
 };
 $('lt-guide-close').onclick = () => $('lt-guide').close();
 
+/*TESTS*/
 function setView(v) {
+  $('tests-view').style.display = v === 'tests' ? '' : 'none';
   $('lt-guide-open').hidden = v !== 'load';
   S.view = v;
+  if (v === 'tests') refreshTests();
   document.querySelector('.main').style.display = v === 'workstation' ? '' : 'none';
   $('load-view').style.display = v === 'load' ? '' : 'none';
   document.querySelectorAll('[data-view]').forEach((b) => b.classList.toggle('active', b.dataset.view === v));

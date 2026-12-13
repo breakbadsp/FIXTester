@@ -155,6 +155,13 @@ impl LoadCoordinator {
 
     #[allow(clippy::too_many_lines)]
     pub fn start(&mut self, store: &Store, config: LoadConfig) -> Result<()> {
+        for &id in config
+            .initiator_profile_ids
+            .iter()
+            .chain(&config.acceptor_profile_ids)
+        {
+            store.lab.available(id)?;
+        }
         if self.is_running() {
             return Err(invalid("A load test is already running. Stop it first."));
         }

@@ -37,6 +37,7 @@ struct AutoMatchState {
 }
 
 struct Peer<'a> {
+    capture: crate::counterparty::Connection,
     stream: TcpStream,
     epoch: Instant,
     session: Session,
@@ -79,6 +80,7 @@ pub(super) fn connect(
         checkpoint.seq.next_sender
     });
     let mut peer = Peer {
+        capture: store.lab.tap.connect(saved.id),
         stream,
         epoch: Instant::now(),
         session: Session::new(config, checkpoint.seq),
@@ -113,6 +115,7 @@ pub(super) fn connect(
     let result = peer.run();
     if !peer.input.is_empty() && !matches!(result, Err(Error::Database(_))) {
         let raw = std::mem::take(&mut peer.input);
+        peer.capture.incomplete(&raw);
         peer.commit(now(), Some((&raw, "Incomplete frame")), None)?;
     }
     if let Some(expected) = peer.sync.retry_with_sender {
@@ -187,6 +190,7 @@ impl Peer<'_> {
                 }
                 Ok(count) => {
                     self.input.extend_from_slice(&chunk[..count]);
+                    self.capture.read(&self.input);
                     if self.receive()? || self.input.is_empty() {
                         partial_since = None;
                     }
@@ -198,7 +202,12 @@ impl Peer<'_> {
                     if matches!(
                         error.kind(),
                         ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
-                    ) => {}
+                    ) =>
+                {
+                    if self.input.is_empty() {
+                        self.capture.tick();
+                    }
+                }
                 Err(error) => return Err(error.into()),
             }
             if partial_since.is_some_and(|start| start.elapsed() > FRAME_TIMEOUT) {
@@ -513,6 +522,7 @@ impl Peer<'_> {
                 &mut self.stream,
                 self.store,
                 outgoing.into_iter().zip(pending.ids().iter().copied()),
+                Some(&self.capture),
             );
             drop(pending);
             self.control.update(|status| {
@@ -688,9 +698,13 @@ fn write_outgoing<'a>(
     stream: &mut impl Write,
     store: &Store,
     frames: impl IntoIterator<Item = (&'a [u8], i64)>,
+    capture: Option<&crate::counterparty::Connection>,
 ) -> Result<()> {
     for (raw, id) in frames {
         let (count, result) = write_frame(stream, raw);
+        if let Some(c) = capture {
+            c.write(raw, count);
+        }
         store.finish_write(id, count, result.is_ok())?;
         result?;
     }
@@ -874,7 +888,9 @@ mod tests {
         let mut wire = BrokenWire {
             written: Vec::new(),
         };
-        assert!(write_outgoing(&mut wire, &store, [(raw.as_slice(), rows.ids()[0])]).is_err());
+        assert!(
+            write_outgoing(&mut wire, &store, [(raw.as_slice(), rows.ids()[0])], None).is_err()
+        );
         drop(rows);
         drop(store);
 

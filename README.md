@@ -343,6 +343,39 @@ with MsgType `8`. For an acknowledgement, paste these fields and replace
 Select the initiator to inspect the report. Send Replace and Cancel
 from the sent rows as described above.
 
+## Counterparty Tests
+
+Open **Counterparty Tests** on desktop or web. Select **Analyze history** in
+the Timeline to include the selected row and nearby messages, even when a
+filter hides Heartbeats. History lacks connection IDs and write completion
+times. FIXTester checks each saved row separately. Use **Observe live session**
+on a running Workstation session to capture conversations and reply times.
+Stopping observation leaves the connection running.
+
+Use **Import recording** for FIXReagent JSONL with the original standard
+dictionary. For a raw FIX stream or one pipe-delimited message per line,
+select the FIX version. Raw logs lack direction and timing. Use their
+diagnostics to inspect individual messages. Imports accept up to 20,000
+events, 16 MiB of JSONL or 6 MiB of raw input. History and live capture
+use a 6 MiB window. The frame limit is 16 KiB.
+
+Select a finding to inspect its evidence. **Coverage** scores the peer.
+Diagnostics include both directions. A timeout requires continuous observation
+through the reply deadline. **Set comparison baseline** keeps scenario
+verdicts for comparison with the next recording. Use the same dictionary
+and deadline. **Replay offline** sends no messages.
+
+**Run test** opens a new plain TCP connection at sequence 1. Use a dedicated
+test initiator and a peer that expects a fresh session without credentials.
+Review the endpoint and templates in **Preview test**. Isolated scenarios
+can send invalid frames and change peer sequences. The runner closes its
+connection at the end. It does not reset the peer or update Workstation
+sequence numbers. Coordinate a fresh peer session before repeating a test.
+
+A new analysis replaces the current in-memory recording. Web clients on the
+same host share it. **Save recording** includes original bytes, even when
+the Inspector masks values. Protect the file as you would a FIX session log.
+
 ## History and storage
 
 The timeline searches the selected profile for tags, values, summaries,
@@ -396,6 +429,9 @@ that session. The frame limit is 16 KiB and the decoder limit is 256
 fields per message.
 
 ## Build and verify
+
+Cargo needs read access to the pinned FIXReagent Git revision on the first
+build. The executable runs without a separate FIXReagent installation.
 
 The original protocol crates came from FIXSim commit
 `ccf9fc1d997df840ea1f2fe9cc6066a7c6d61690`. The pinned Rust toolchain and

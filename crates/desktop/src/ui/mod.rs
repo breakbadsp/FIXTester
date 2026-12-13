@@ -4,6 +4,7 @@ mod inspector;
 mod load;
 mod session_controls;
 mod sidebar;
+mod tests;
 mod theme;
 mod timeline;
 
@@ -139,6 +140,13 @@ impl SmokeConfig {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkspaceView {
+    Workstation,
+    Load,
+    Tests,
+}
+
 pub struct Workspace {
     store: Store,
     sessions: Sessions,
@@ -173,7 +181,8 @@ pub struct Workspace {
     smoke: Option<SmokeConfig>,
     exporting: Option<Receiver<Result<usize>>>,
     close_started: Option<Instant>,
-    load_mode: bool,
+    view: WorkspaceView,
+    tests: tests::Panel,
     load_panel: load::LoadPanelState,
 }
 
@@ -234,7 +243,8 @@ impl Workspace {
             smoke,
             exporting: None,
             close_started: None,
-            load_mode: false,
+            view: WorkspaceView::Workstation,
+            tests: tests::Panel::default(),
             load_panel: load::LoadPanelState::default(),
         })
     }
@@ -770,7 +780,7 @@ impl Workspace {
     }
 
     fn keyboard(&mut self, ctx: &egui::Context) {
-        if self.dialog.is_some() || self.load_mode {
+        if self.dialog.is_some() || self.view != WorkspaceView::Workstation {
             return;
         }
         let command = |key| ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, key));
@@ -856,6 +866,7 @@ impl Workspace {
 
     fn close(&mut self, ctx: &egui::Context) {
         if ctx.input(|input| input.viewport().close_requested()) {
+            self.store.lab.stop();
             self.load_panel.coordinator.shutdown();
         }
         if self.sessions.count() == 0 {
@@ -910,12 +921,13 @@ impl Workspace {
         self.layout.left_width = left_resp.response.rect.width();
 
         let selected = self.selected().cloned();
-        if !self.load_mode
+        if self.view == WorkspaceView::Workstation
             && let Some(saved) = selected.as_ref()
         {
             self.draw_inspector_panel(ui, panel_frame, saved.profile.version);
         }
 
+        self.draw_test_inspector(ui, panel_frame);
         // Column 2: Active session workspace OR Load & Benchmark Studio
         egui::CentralPanel::default()
             .frame(
@@ -924,7 +936,9 @@ impl Workspace {
                     .inner_margin(egui::Margin::symmetric(12, 10)),
             )
             .show(ui, |ui| {
-                if self.load_mode {
+                if self.view == WorkspaceView::Tests {
+                    self.tests.results(ui, &self.store.lab);
+                } else if self.view == WorkspaceView::Load {
                     self.load_panel
                         .show(ui, &self.store, &self.sessions, &mut self.profiles, &p);
                     if self.selected.is_none()
@@ -951,6 +965,17 @@ impl Workspace {
         ctx.request_repaint_after(Duration::from_millis(if animating { 28 } else { 125 }));
     }
 
+    fn draw_test_inspector(&mut self, ui: &mut egui::Ui, panel_frame: egui::Frame) {
+        if self.view == WorkspaceView::Tests {
+            self.tests.sync(&self.store.lab);
+            egui::Panel::right("test_evidence")
+                .frame(panel_frame)
+                .resizable(true)
+                .default_size(355.)
+                .size_range(235.0..=540.)
+                .show(ui, |ui| self.tests.evidence(ui, &self.store.lab));
+        }
+    }
     fn draw_inspector_panel(
         &mut self,
         ui: &mut egui::Ui,

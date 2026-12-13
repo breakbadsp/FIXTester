@@ -15,7 +15,6 @@ impl Workspace {
     pub(super) fn sidebar(&mut self, ui: &mut egui::Ui) {
         let p = self.palette();
         self.sidebar_heading(ui);
-        ui.add_space(6.0);
         let load_running = self.load_panel.coordinator.is_running();
         let load_label = if load_running {
             "⚡ Load (RUN)"
@@ -23,17 +22,35 @@ impl Workspace {
             "⚡ Load Test"
         };
         ui.horizontal(|ui| {
-            let ws_btn = ui.selectable_label(!self.load_mode, "Workstation");
+            let ws_btn = ui.selectable_label(
+                self.view == super::WorkspaceView::Workstation,
+                "Workstation",
+            );
             if ws_btn.clicked() {
-                self.load_mode = false;
+                self.view = super::WorkspaceView::Workstation;
             }
-            let lt_btn =
-                ui.selectable_label(self.load_mode, RichText::new(load_label).color(p.accent));
+            let lt_btn = ui.selectable_label(
+                self.view == super::WorkspaceView::Load,
+                RichText::new(load_label).color(p.accent),
+            );
             if lt_btn.clicked() {
-                self.load_mode = true;
+                self.view = super::WorkspaceView::Load;
                 self.load_panel.refresh_lists(&self.store);
             }
         });
+        if ui
+            .selectable_label(
+                self.view == super::WorkspaceView::Tests,
+                "Counterparty Tests",
+            )
+            .clicked()
+        {
+            self.view = super::WorkspaceView::Tests;
+        }
+        if self.view == super::WorkspaceView::Tests {
+            self.test_sources(ui);
+            return;
+        }
         ui.add_space(4.0);
         if ui
             .add_enabled(

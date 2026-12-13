@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,26 @@ def check_workstation(page):
     expect(page.locator(".brand")).to_contain_text(version)
     expect(page.locator("#conn-label")).to_have_text("Live SSE")
     expect(page.locator("#auth-modal")).to_be_hidden()
+    page.get_by_role("button", name="Counterparty Tests").click()
+    page.locator("#ct-file").set_input_files({
+        "name": "messages.log", "mimeType": "text/plain",
+        "buffer": b"35=D|54=Z|38=ABC|554=private-test|",
+    })
+    expect(page.locator("#ct-status")).to_have_text("Imported offline")
+    page.locator("#ct-tabs [data-tab=events]").click()
+    page.locator("#ct-list button").first.click()
+    expect(page.locator("#ct-inspect")).to_contain_text("554")
+    expect(page.locator("#ct-inspect")).not_to_contain_text("private-test")
+    page.locator("#ct-reveal").click()
+    expect(page.locator("#ct-inspect")).to_contain_text("private-test")
+    with page.expect_download() as download:
+        page.locator("#ct-save").click()
+    saved = download.value.path().read_bytes()
+    assert len(saved.splitlines()) == 2
+    page.locator("#ct-replay").click()
+    expect(page.locator("#ct-status")).to_have_text("Replayed offline")
+    page.locator("#ct-clear").click()
+    expect(page.locator("#ct-save")).to_be_disabled()
     page.locator("#nav-load").click()
     expect(page.locator("#lt-flush-us")).to_have_value("0")
     expect(page.locator("#lt-busy-poll")).to_be_checked()
@@ -108,6 +129,62 @@ def check_workstation(page):
     return broker_id
 
 
+def peer_frame(body):
+    data = body.replace("|", "\x01").encode()
+    raw = f"8=FIX.4.4\x019={len(data)}\x01".encode() + data
+    return raw + f"10={sum(raw) % 256:03}\x01".encode()
+
+
+def read_frame(stream):
+    data = b""
+    while b"\x0110=" not in data or not data.endswith(b"\x01"):
+        chunk = stream.recv(4096)
+        assert chunk
+        data += chunk
+    return data
+
+
+def check_counterparty(page):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(4)
+        profile = page.request.post(url + "/api/profiles", data={
+            "name": "Browser probe", "version": "FIX.4.4", "sender": "CLIENT",
+            "target": "BROKER", "role": "initiator", "heartbeat": 30,
+            "address": f"127.0.0.1:{listener.getsockname()[1]}",
+        }).json()["id"]
+        page.get_by_role("button", name="Counterparty Tests").click()
+        page.locator("#ct-profile").select_option(str(profile))
+        page.locator("#ct-active summary").click()
+        page.locator("#ct-case").select_option("test_request")
+        page.locator("#ct-ms").fill("750")
+        page.locator("#ct-preview").click()
+        expect(page.locator("#ct-plan")).to_contain_text("112=FXR-")
+        page.locator("#ct-run").click()
+        stream, _ = listener.accept()
+        with stream:
+            stream.settimeout(3)
+            assert b"35=A" in read_frame(stream)
+            stream.sendall(peer_frame("35=A|49=BROKER|56=CLIENT|34=1|52=20261213-10:00:00|98=0|108=30|"))
+            assert b"35=1" in read_frame(stream)
+            stream.sendall(peer_frame("35=0|49=BROKER|56=CLIENT|34=2|52=20261213-10:00:00|112=WRONG|"))
+            expect(page.locator("#ct-status")).to_contain_text("TestRequest plan · Fail")
+        page.locator("#ct-tabs [data-tab=findings]").click()
+        page.locator("#ct-list button").filter(has_text="test request").first.click()
+        expect(page.locator("#ct-inspect")).to_contain_text("FXR-")
+        page.locator("#ct-links button").filter(has_text="WRONG").click()
+        expect(page.locator("#ct-inspect .important")).to_contain_text("WRONG")
+        page.locator("#ct-baseline").click()
+        expect(page.locator("#ct-comparison")).to_contain_text("Baseline set")
+        page.locator("#ct-replay").click()
+        expect(page.locator("#ct-comparison")).to_contain_text("No scenario verdict changed")
+        page.locator("#ct-file").set_input_files({
+            "name": "other.log", "mimeType": "text/plain", "buffer": b"35=0|",
+        })
+        expect(page.locator("#ct-comparison")).to_contain_text("matching profiles and response deadlines")
+
+
 def check_web(directory):
     app = subprocess.Popen([binary, "--web", "--data-dir", directory], env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -124,6 +201,7 @@ def check_web(directory):
             errors = []
             page.on("pageerror", lambda error: errors.append(str(error)))
             broker_id = check_workstation(page)
+            check_counterparty(page)
             assert not errors, errors
             with urllib.request.urlopen(url + "/api/events", timeout=3):
                 app.terminate()

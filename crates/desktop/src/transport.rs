@@ -212,6 +212,7 @@ impl Sessions {
         saved: SavedProfile,
         options: &StartOptions,
     ) -> Result<()> {
+        store.lab.available(saved.id)?;
         self.require_stopped(saved.id)?;
         let rules = if saved.profile.role == Role::Acceptor {
             options.automation.compile()?

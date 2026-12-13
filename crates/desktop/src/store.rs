@@ -63,6 +63,7 @@ const LIMITS: HistoryLimits = HistoryLimits {
 
 #[derive(Debug)]
 pub struct Store {
+    pub lab: crate::counterparty::Lab,
     connection: Connection,
     database: PathBuf,
     wal: PathBuf,
@@ -213,7 +214,12 @@ impl Store {
         let path = self.database.clone();
         let limits = self.limits;
         let pins = Arc::clone(&self.pins);
-        move || Self::connect(&path, limits, pins)
+        let lab = self.lab.clone();
+        move || {
+            let mut s = Self::connect(&path, limits, pins)?;
+            s.lab = lab;
+            Ok(s)
+        }
     }
 
     fn connect(
@@ -244,6 +250,7 @@ impl Store {
         let mut wal = database.as_os_str().to_os_string();
         wal.push("-wal");
         let store = Self {
+            lab: crate::counterparty::Lab::default(),
             connection,
             database,
             wal: PathBuf::from(wal),
@@ -375,6 +382,9 @@ impl Store {
     }
 
     pub fn save_profile(&mut self, id: Option<i64>, profile: &Profile) -> Result<i64> {
+        if let Some(id) = id {
+            self.lab.available(id)?;
+        }
         let tx = self.write_transaction()?;
         let id = Self::save_profile_in(&tx, id, profile)?;
         tx.commit()?;
@@ -489,6 +499,7 @@ impl Store {
     }
 
     pub(crate) fn arm_reset(&self, id: i64) -> Result<()> {
+        self.lab.available(id)?;
         let tx = self.write_transaction()?;
         let updated = tx.execute(
             "UPDATE profile SET next_send=1,next_receive=1,reset=?1 WHERE id=?2",
@@ -504,6 +515,7 @@ impl Store {
     /// Records the operator decision that the peer applied an unconfirmed
     /// reset. The session keeps the reserved sequence numbers.
     pub(crate) fn keep_reset_numbers(&self, id: i64) -> Result<()> {
+        self.lab.available(id)?;
         let tx = self.write_transaction()?;
         let updated = tx.execute(
             "UPDATE profile SET reset=?1 WHERE id=?2 AND reset=?3",
@@ -520,6 +532,7 @@ impl Store {
     /// any armed/unconfirmed reset flag. A value of `0` resets to the start of
     /// a session (next MsgSeqNum = 1).
     pub fn set_sequences(&self, id: i64, outbound: u64, inbound: u64) -> Result<SequenceNumbers> {
+        self.lab.available(id)?;
         let seq = SequenceNumbers {
             next_sender: normalize_sequence(outbound)?,
             next_target: normalize_sequence(inbound)?,
@@ -545,6 +558,7 @@ impl Store {
     /// Clears any armed or unconfirmed reset state while keeping the stored
     /// sequence numbers intact.
     pub(crate) fn clear_reset_state(&self, id: i64) -> Result<()> {
+        self.lab.available(id)?;
         let tx = self.write_transaction()?;
         let updated = tx.execute(
             "UPDATE profile SET reset=?1 WHERE id=?2",
@@ -560,6 +574,7 @@ impl Store {
     /// Removes stored history rows for a profile while respecting in-flight
     /// write pins. Sequence checkpoints and profile settings are untouched.
     pub fn clear_history(&self, id: i64) -> Result<usize> {
+        self.lab.available(id)?;
         let tx = self.write_transaction()?;
         let removed = tx.execute(
             "DELETE FROM history WHERE profile=?1
@@ -760,6 +775,30 @@ impl Store {
             read_entry,
         )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn evidence_rows(
+        &self,
+        profile: i64,
+        focus: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<Entry>> {
+        // One read snapshot, independent of the displayed page and its filters.
+        let mut stmt=self.connection.prepare(
+            "SELECT id,time_ms,direction,kind,seq,summary,status,transferred,raw FROM history
+             WHERE profile=?1 ORDER BY abs(id-coalesce(?2,(SELECT max(id) FROM history WHERE profile=?1))),id LIMIT ?3")?;
+        let mut rows = Vec::new();
+        let mut bytes = 0;
+        for row in stmt.query_map(params![profile, focus, limit], read_entry)? {
+            let row = row?;
+            bytes += row.raw.len();
+            if bytes > 6 * MIB {
+                break;
+            }
+            rows.push(row);
+        }
+        rows.sort_unstable_by_key(|e| e.id);
+        Ok(rows)
     }
 
     pub fn entry_by_id(&self, profile_id: i64, entry_id: i64) -> Result<Option<Entry>> {

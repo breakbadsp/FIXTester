@@ -1,0 +1,277 @@
+use super::{Results, Source, Tap, active, analyze, input, live};
+use crate::{
+    Result, invalid,
+    load::LoadCoordinator,
+    store::{SavedProfile, Store},
+    transport::Sessions,
+};
+use fixreagent::{Recording, Scenario, Version};
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Command {
+    History {
+        profile: i64,
+        focus: Option<i64>,
+    },
+    Observe {
+        profile: i64,
+    },
+    Run {
+        profile: i64,
+        scenario: Scenario,
+        target: String,
+        reply_ms: u64,
+    },
+    Replay {
+        generation: u64,
+    },
+    Baseline {
+        generation: u64,
+    },
+    Stop,
+    Clear,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Status {
+    pub busy: bool,
+    pub message: String,
+    pub generation: u64,
+    pub active: Option<i64>,
+    pub comparison: String,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    status: Status,
+    stop: bool,
+    report: Option<Arc<Results>>,
+    baseline: Option<fixreagent::Coverage>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct Lab {
+    inner: Arc<Mutex<State>>,
+    pub(crate) tap: Arc<Tap>,
+}
+
+fn profile(store: &Store, id: i64) -> Result<SavedProfile> {
+    store
+        .profiles()?
+        .into_iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| invalid("Select a saved profile."))
+}
+
+impl Lab {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    pub fn status(&self) -> Status {
+        self.state().status.clone()
+    }
+    pub fn report(&self) -> Option<Arc<Results>> {
+        self.state().report.clone()
+    }
+    pub fn stop(&self) {
+        self.state().stop = true;
+    }
+    pub(super) fn stopped(&self) -> bool {
+        self.state().stop
+    }
+    pub(super) fn progress(&self, text: &str) {
+        text.clone_into(&mut self.state().status.message);
+    }
+    pub(super) fn publish(&self, results: Results) {
+        let mut s = self.state();
+        if let Some(baseline) = &s.baseline {
+            let current = results.scores();
+            s.status.comparison = match baseline.differences(&current) {
+                Ok(changes) if changes.is_empty() => {
+                    "No scenario verdict changed from the baseline.".into()
+                }
+                Ok(changes) => changes
+                    .iter()
+                    .map(|&scenario| {
+                        format!(
+                            "{scenario:?} · {} → {}",
+                            super::verdict(baseline.outcome(scenario)),
+                            super::verdict(current.outcome(scenario))
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                Err(reason) => reason,
+            };
+        }
+        s.report = Some(Arc::new(results));
+        s.status.generation += 1;
+    }
+    pub(crate) fn available(&self, id: i64) -> Result<()> {
+        if self.state().status.active == Some(id) {
+            return Err(invalid("This profile is running a counterparty test."));
+        }
+        Ok(())
+    }
+    pub fn snapshot(&self) -> (u64, Option<Arc<Results>>) {
+        let state = self.state();
+        (state.status.generation, state.report.clone())
+    }
+    pub fn report_at(&self, generation: u64) -> Result<Arc<Results>> {
+        let (current, r) = self.snapshot();
+        if current != generation {
+            return Err(invalid("The recording changed. Select it again."));
+        }
+        r.ok_or_else(|| invalid("No recording."))
+    }
+    pub fn save(&self, generation: u64) -> Result<Vec<u8>> {
+        let r = self.report_at(generation)?;
+        let mut data = vec![];
+        r.recording.write(&mut data)?;
+        Ok(data)
+    }
+    pub fn import(&self, data: Vec<u8>, version: Version) -> Result<()> {
+        self.start(Source::Import, None, move |_| {
+            Ok((input::import(&data, version)?, "Imported offline".into()))
+        })
+    }
+    fn baseline(&self, generation: u64) -> Result<()> {
+        let mut s = self.state();
+        if s.status.busy || s.status.generation != generation {
+            return Err(invalid("Select a completed recording."));
+        }
+        s.baseline = Some(
+            s.report
+                .as_ref()
+                .ok_or_else(|| invalid("No results."))?
+                .scores(),
+        );
+        s.status.comparison =
+            "Baseline set. Analyze another recording with the same profile and deadline.".into();
+        Ok(())
+    }
+
+    fn start(
+        &self,
+        source: Source,
+        active: Option<i64>,
+        work: impl FnOnce(&Self) -> Result<(Recording, String)> + Send + 'static,
+    ) -> Result<()> {
+        let mut s = self.state();
+        if s.status.busy {
+            return Err(invalid("Stop the current counterparty task first."));
+        }
+        let lab = self.clone();
+        std::thread::Builder::new()
+            .name("counterparty".into())
+            .spawn(move || {
+                let result =
+                    work(&lab).and_then(|(log, message)| Ok((analyze(log, source)?, message)));
+                let message = match result {
+                    Ok((report, message)) => {
+                        lab.publish(report);
+                        message
+                    }
+                    Err(e) => format!("Test error · {e}"),
+                };
+                let mut state = lab.state();
+                state.status.busy = false;
+                state.status.active = None;
+                state.status.message = message;
+            })?;
+        s.report = None;
+        s.status.generation += 1;
+        s.status.comparison.clear();
+        s.stop = false;
+        s.status.busy = true;
+        s.status.active = active;
+        s.status.message = format!("{source:?} in progress");
+        Ok(())
+    }
+}
+
+impl Store {
+    pub fn preview_test(
+        &self,
+        id: i64,
+        scenario: Scenario,
+        reply_ms: u64,
+    ) -> Result<active::Preview> {
+        active::preview(self, &profile(self, id)?, scenario, reply_ms)
+    }
+    pub fn counterparty(
+        &self,
+        sessions: &Sessions,
+        load: &LoadCoordinator,
+        command: Command,
+    ) -> Result<()> {
+        let lab = &self.lab;
+        match command {
+            Command::History { profile: id, focus } => {
+                let saved = profile(self, id)?;
+                let open = self.connector();
+                lab.start(Source::History, None, move |_| {
+                    Ok((
+                        input::history(&open()?, &saved, focus)?,
+                        "Saved history · offline".into(),
+                    ))
+                })
+            }
+            Command::Observe { profile: id } => {
+                let saved = profile(self, id)?;
+                if !sessions.is_running(id) {
+                    return Err(invalid("Start this session in Workstation first."));
+                }
+                lab.start(Source::Live, None, move |lab| {
+                    Ok(live::observe(lab, &saved))
+                })
+            }
+            Command::Run {
+                profile: id,
+                scenario,
+                target,
+                reply_ms,
+            } => {
+                let saved = profile(self, id)?;
+                sessions.require_stopped(id)?;
+                if load.uses_profile(id) {
+                    return Err(invalid("Stop the load test first."));
+                }
+                if active::preview(self, &saved, scenario, reply_ms)?.target != target {
+                    return Err(invalid("Profile changed. Preview the test again."));
+                }
+                lab.start(Source::Active, Some(id), move |lab| {
+                    active::run(lab, &saved, scenario, reply_ms)
+                })
+            }
+            Command::Replay { generation } => {
+                let r = lab.report_at(generation)?;
+                lab.start(Source::Replay, None, move |_| {
+                    Ok((r.recording.clone(), "Replayed offline".into()))
+                })
+            }
+            Command::Baseline { generation } => lab.baseline(generation),
+            Command::Stop => {
+                lab.stop();
+                Ok(())
+            }
+            Command::Clear => {
+                let mut s = lab.state();
+                if s.status.busy {
+                    return Err(invalid("Stop the current task first."));
+                }
+                s.report = None;
+                s.status.generation += 1;
+                s.status.message.clear();
+                s.baseline = None;
+                s.status.comparison.clear();
+                Ok(())
+            }
+        }
+    }
+}

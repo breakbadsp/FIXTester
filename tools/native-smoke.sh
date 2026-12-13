@@ -43,7 +43,7 @@ build_image=localhost/fixtester-smoke-build:8
 display_image=localhost/fixtester-smoke-display:8
 bare_image=localhost/fixtester-smoke-bare:8
 weston_image=localhost/fixtester-smoke-weston:latest
-mkdir -p "$cargo_cache/registry" "$tmp/tests"
+mkdir -p "$cargo_cache/registry" "$cargo_cache/git" "$tmp/tests"
 
 "$container" build -t "$build_image" -f - "$tmp" <<'DOCKERFILE'
 FROM docker.io/library/almalinux:8
@@ -53,7 +53,7 @@ DOCKERFILE
 if [[ "$mode" == alma ]]; then
     toolchain=$(dirname "$(dirname "$(rustup which rustc)")")
     "$container" run --rm --network=host \
-        -v "$PWD:/src:ro" -v "$toolchain:/rust:ro" -v "$cargo_cache/registry:/cargo/registry" \
+        -v "$PWD:/src:ro" -v "$toolchain:/rust:ro" -v "$cargo_cache/registry:/cargo/registry" -v "$cargo_cache/git:/cargo/git" \
         -v "$tmp:/output" -w /src -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/output -e TMPDIR=/output/tests \
         -e PATH=/rust/bin:/usr/bin:/bin "$build_image" \
         bash -ec 'cargo build --locked --release -p fixtester-desktop --bin fixtester
@@ -83,7 +83,7 @@ else
     echo "Using nightly toolchain for AddressSanitizer: $nightly"
     toolchain=$(dirname "$(dirname "$(rustup which rustc --toolchain "$nightly")")")
     "$container" run --rm --network=host \
-        -v "$PWD:/src:ro" -v "$toolchain:/rust:ro" -v "$cargo_cache/registry:/cargo/registry" \
+        -v "$PWD:/src:ro" -v "$toolchain:/rust:ro" -v "$cargo_cache/registry:/cargo/registry" -v "$cargo_cache/git:/cargo/git" \
         -v "$tmp:/output" -w /src -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/output -e TMPDIR=/output/tests \
         -e RUSTFLAGS="-Z sanitizer=address -C force-frame-pointers=yes" \
         -e ASAN_OPTIONS="detect_leaks=0:abort_on_error=1" \

@@ -636,6 +636,7 @@ impl Engine {
 
     pub fn shutdown(&self) {
         let mut guard = self.lock();
+        guard.store.lab.stop();
         guard.load.shutdown();
         if let Ok(profiles) = guard.store.profiles() {
             for saved in profiles {
@@ -803,6 +804,26 @@ fn build_quick_report(
 fn set_report_field(report: &mut Report, tag: u32, value: &str) {
     if let Some(field) = report.fields_mut().iter_mut().find(|f| f.tag == tag) {
         value.clone_into(&mut field.value);
+    }
+}
+
+impl Engine {
+    pub fn counterparty_lab(&self) -> crate::counterparty::Lab {
+        self.lock().store.lab.clone()
+    }
+    pub fn counterparty(&self, command: crate::counterparty::Command) -> Result<()> {
+        let state = self.lock();
+        state
+            .store
+            .counterparty(&state.sessions, &state.load, command)
+    }
+    pub fn preview_test(
+        &self,
+        id: i64,
+        scenario: fixreagent::Scenario,
+        reply_ms: u64,
+    ) -> Result<crate::counterparty::Preview> {
+        self.lock().store.preview_test(id, scenario, reply_ms)
     }
 }
 
