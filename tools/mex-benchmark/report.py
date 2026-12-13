@@ -4,6 +4,7 @@ import argparse
 import collections
 import csv
 import json
+import math
 from pathlib import Path
 import statistics
 
@@ -16,18 +17,38 @@ def summarize(directory):
     for line in (directory / "runs.jsonl").read_text().splitlines():
         saved = json.loads(line)
         path = directory / saved["run"]
-        report = json.loads((path / "report.json").read_text())
         if saved.get("valid") is False:
-            groups.setdefault(saved["target"], []).append((saved, report))
+            groups.setdefault(saved["target"], []).append((saved, None))
             continue
+        report = json.loads((path / "report.json").read_text())
         adapter = json.loads((path / "adapter.json").read_text())
+        schedule = report["config"]["schedule"]
+        target = schedule.get("rate_per_sec", 0)
+        expected = round(target * schedule["duration_secs"]) if schedule["type"] == "target_rate" else schedule["count"]
+        if type(target) is not int or type(expected) is not int or target != saved["target"] or expected != saved["expected"]:
+            raise ValueError("Saved schedule does not match report configuration")
+        if saved["sent"] != report["funnel"]["orders_sent"] or saved["acked"] != report["funnel"]["acked"]:
+            raise ValueError("Saved order counts do not match report")
+        for key in ("service_p50_us", "service_p99_us", "corrected_p99_us", "corrected_max_us", "pacing_slips", "backpressure"):
+            if type(saved[key]) not in (int, float) or not math.isfinite(saved[key]) or saved[key] < 0:
+                raise ValueError(f"Invalid numeric field {key}")
+        if type(saved["orders_per_sec"]) not in (int, float) or not math.isfinite(saved["orders_per_sec"]) or saved["orders_per_sec"] <= 0:
+            raise ValueError("Invalid throughput")
+        if saved["pacing_slips"] != sum(session["pacing_slips"] for session in report["sessions"]) or saved["backpressure"] != sum(session["backpressure_events"] for session in report["sessions"]):
+            raise ValueError("Saved session counts do not match report")
         check(report, adapter, saved["expected"])
-        assert report["sustained_orders_per_sec"] == saved["orders_per_sec"]
-        assert report["ack_service"]["p50_us"] == saved["service_p50_us"]
-        assert report["ack_service"]["p99_us"] == saved["service_p99_us"]
-        assert report["ack_corrected"]["p99_us"] == saved["corrected_p99_us"]
-        assert report["ack_corrected"]["max_us"] == saved["corrected_max_us"]
-        assert len(report["sessions"]) == 1 and not report["config"]["acceptor_profile_ids"]
+        if not (report["sustained_orders_per_sec"] == saved["orders_per_sec"]):
+            raise ValueError('Check failed: report["sustained_orders_per_sec"] == saved["orders_per_sec"]')
+        if not (report["ack_service"]["p50_us"] == saved["service_p50_us"]):
+            raise ValueError('Check failed: report["ack_service"]["p50_us"] == saved["service_p50_us"]')
+        if not (report["ack_service"]["p99_us"] == saved["service_p99_us"]):
+            raise ValueError('Check failed: report["ack_service"]["p99_us"] == saved["service_p99_us"]')
+        if not (report["ack_corrected"]["p99_us"] == saved["corrected_p99_us"]):
+            raise ValueError('Check failed: report["ack_corrected"]["p99_us"] == saved["corrected_p99_us"]')
+        if not (report["ack_corrected"]["max_us"] == saved["corrected_max_us"]):
+            raise ValueError('Check failed: report["ack_corrected"]["max_us"] == saved["corrected_max_us"]')
+        if not (len(report["sessions"]) == 1 and not report["config"]["acceptor_profile_ids"]):
+            raise ValueError('Check failed: len(report["sessions"]) == 1 and not report["config"]["acceptor_profile_ids"]')
         groups.setdefault(saved["target"], []).append((saved, report))
     rows = []
     for target, attempts in sorted(groups.items(), key=lambda item: (item[0] == 0, item[0])):
@@ -65,7 +86,8 @@ def write(directory):
         summarize_native(directory)
         return
     rows = summarize(directory)
-    assert rows, "No completed runs"
+    if not (rows):
+        raise ValueError("No completed runs")
     (directory / "summary.json").write_text(json.dumps(rows, indent=2) + "\n")
     with (directory / "summary.csv").open("w") as output:
         writer = csv.DictWriter(output, fieldnames=list(dict.fromkeys(key for row in rows for key in row)), lineterminator="\n")
@@ -147,7 +169,7 @@ function chart(title,key,cls){
 }
 chart('Delivered orders/s; dashed line = offered rate','median_orders_per_sec','rate');
 chart('Scheduled-send-to-Ack p99 (µs)','median_corrected_p99_us','latency');
-</script>""".replace("DATA", json.dumps(rows))
+</script>""".replace("DATA", json.dumps(rows).replace("<", "\\u003c"))
     (directory / "chart.html").write_text(html)
     print(f"Reconciled {sum(r['repeats'] for r in rows)} of {sum(r['attempts'] for r in rows)} attempts and {sum(r['orders'] for r in rows):,} orders")
 

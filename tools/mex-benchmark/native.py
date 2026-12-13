@@ -20,10 +20,14 @@ def check_log(text, expected):
     reports = dict((key, int(value)) for key, value in re.findall(
         r"(\w+) (\d+)", next(line for line in text.splitlines() if line.startswith("reports:")),
     ))
-    assert sent == expected == new + cancel + replace
-    assert reports["Ack"] == new and reports["Reject"] == reports["SystemBusy"] == 0
-    assert reports["CancelAck"] + reports["CancelReject"] == cancel
-    assert reports["ReplaceAck"] + reports["ReplaceReject"] == replace
+    if not (sent == expected == new + cancel + replace):
+        raise ValueError('Check failed: sent == expected == new + cancel + replace')
+    if not (reports["Ack"] == new and reports["Reject"] == reports["SystemBusy"] == 0):
+        raise ValueError('Check failed: reports["Ack"] == new and reports["Reject"] == reports["SystemBusy"] == 0')
+    if not (reports["CancelAck"] + reports["CancelReject"] == cancel):
+        raise ValueError('Check failed: reports["CancelAck"] + reports["CancelReject"] == cancel')
+    if not (reports["ReplaceAck"] + reports["ReplaceReject"] == replace):
+        raise ValueError('Check failed: reports["ReplaceAck"] + reports["ReplaceReject"] == replace')
 
 
 def summarize(directory):
@@ -39,7 +43,8 @@ def summarize(directory):
         ).groups())
         rows.append(dict(run=path.parent.name, operations=count, operations_per_second=rate,
                          p50_us=p50, p99_us=p99, max_us=maximum))
-    assert rows, "No native load generator logs"
+    if not (rows):
+        raise ValueError("No native load generator logs")
     with (directory / "summary.csv").open("w") as output:
         writer = csv.DictWriter(output, fieldnames=list(rows[0]), lineterminator="\n")
         writer.writeheader()

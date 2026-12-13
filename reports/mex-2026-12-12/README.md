@@ -108,7 +108,8 @@ latency tail prevents a claim that every order completed within 1 ms.
 | 600,000/s repeat 5 | 3,671,034 / 3,657,617 | 19,622 |
 | 200,000/s long test | 7,056,921 / 7,045,123 | 10,302 |
 
-The adapter reported a reset on its MEX TCP connection in these failures.
+FIXTester reported a connection reset in these failures. The adapter reported
+`BrokenPipe` in three attempts and `ConnectionReset` in two attempts.
 MEX's [gateway](https://github.com/breakbadsp/modern_exchng_cpp/blob/f20af19b14c6383f0c3106c8347a9a8594570cd9/src/gateway.cpp#L490)
 closes a client when a report cannot fit after a send-buffer space attempt.
 It counts subsequent reports for a disconnected session as dropped. This

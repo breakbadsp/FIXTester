@@ -96,20 +96,31 @@ def proc_sample(process):
 
 def check(report, adapter, expected):
     funnel = report["funnel"]
-    assert funnel["orders_sent"] == expected, funnel
-    assert funnel["acked"] == expected, funnel
-    assert funnel["full_fills"] == expected, funnel
-    assert funnel["rejected"] == funnel["unacked_or_orphan"] == 0, funnel
-    assert adapter["requests"] == adapter["acks"] == adapter["fill_reports"] == expected, adapter
-    assert adapter["rejects"] == adapter["resting_orders"] == 0, adapter
-    assert adapter["mex_sequence"] == 1 + 2 * expected, adapter
-    assert all(s["seq_gaps"] == s["disconnects"] == 0 and s["error"] is None for s in report["sessions"]), report["sessions"]
-    assert adapter.get("completed", True), adapter
-    assert sum(point["tx_orders"] for point in report["time_series"]) == expected
-    assert 0 < report["ack_service"]["count"] == report["ack_corrected"]["count"] <= expected
+    if not (funnel["orders_sent"] == expected):
+        raise ValueError(funnel)
+    if not (funnel["acked"] == expected):
+        raise ValueError(funnel)
+    if not (funnel["full_fills"] == expected):
+        raise ValueError(funnel)
+    if not (funnel["rejected"] == funnel["unacked_or_orphan"] == 0):
+        raise ValueError(funnel)
+    if not (adapter["requests"] == adapter["acks"] == adapter["fill_reports"] == expected):
+        raise ValueError(adapter)
+    if not (adapter["rejects"] == adapter["resting_orders"] == 0):
+        raise ValueError(adapter)
+    if not (adapter["mex_sequence"] == 1 + 2 * expected):
+        raise ValueError(adapter)
+    if not (all(s["seq_gaps"] == s["disconnects"] == 0 and s["error"] is None for s in report["sessions"])):
+        raise ValueError(report["sessions"])
+    if not (adapter.get("completed", True)):
+        raise ValueError(adapter)
+    if not (sum(point["tx_orders"] for point in report["time_series"]) == expected):
+        raise ValueError('Check failed: sum(point["tx_orders"] for point in report["time_series"]) == expected')
+    if not (0 < report["ack_service"]["count"] == report["ack_corrected"]["count"] == expected - funnel["warmup_orders"]):
+        raise ValueError('Check failed: 0 < report["ack_service"]["count"] == report["ack_corrected"]["count"] <= expected')
 
 
-def measure(options, rate, repeat, seconds, count=0):
+def measure_inner(options, rate, repeat, seconds, count=0):
     name = f"{'burst' if count else rate}-{repeat}"
     destination = options.out / name
     destination.mkdir()
@@ -157,7 +168,8 @@ def measure(options, rate, repeat, seconds, count=0):
             stack, [options.adapter, f"127.0.0.1:{fix_port}", f"127.0.0.1:{mex_port}"],
             options.cpus[3], stdout=subprocess.PIPE, stderr=adapter_log, text=True,
         )
-        assert line(adapter).startswith("Listening ")
+        if not (line(adapter).startswith("Listening ")):
+            raise ValueError('Check failed: line(adapter).startswith("Listening ")')
         load_log = stack.enter_context((destination / "fixtester.log").open("w"))
         runner = launch(
             stack, [options.fixtester, "--data-dir", directory, "--load-config", source,
@@ -183,9 +195,10 @@ def measure(options, rate, repeat, seconds, count=0):
         expected = count or round(rate * seconds)
         (destination / "adapter.json").write_text(json.dumps(adapter_result, indent=2) + "\n")
         try:
-            assert runner.returncode == adapter.returncode == 0, dict(fixtester_exit=runner.returncode, adapter_exit=adapter.returncode)
+            if not (runner.returncode == adapter.returncode == 0):
+                raise ValueError(dict(fixtester_exit=runner.returncode, adapter_exit=adapter.returncode))
             check(report, adapter_result, expected)
-        except AssertionError as error:
+        except (ValueError, AssertionError) as error:
             summary = dict(run=name, target=rate, seconds=seconds, expected=expected,
                            valid=False, error=str(error), fixtester_status=report["status"])
             (destination / "failure.json").write_text(json.dumps(summary, indent=2) + "\n")
@@ -205,6 +218,20 @@ def measure(options, rate, repeat, seconds, count=0):
         return summary
 
 
+def measure(options, rate, repeat, seconds, count=0):
+    try:
+        return measure_inner(options, rate, repeat, seconds, count)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        name = f"{'burst' if count else rate}-{repeat}"
+        destination = options.out / name
+        destination.mkdir(exist_ok=True)
+        summary = dict(run=name, target=rate, seconds=seconds, expected=count or round(rate * seconds),
+                       valid=False, error=f"{type(error).__name__}: {error}")
+        (destination / "failure.json").write_text(json.dumps(summary, indent=2) + "\n")
+        print(json.dumps(summary), flush=True)
+        return summary
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixtester", required=True, type=Path)
@@ -217,9 +244,12 @@ def main():
     parser.add_argument("--burst", type=int, default=0)
     parser.add_argument("--cpus", type=int, nargs=4, default=[2, 3, 4, 5], metavar=("GATEWAY", "ENGINE", "FIXTESTER", "ADAPTER"))
     options = parser.parse_args()
-    assert options.seconds > 0 and options.repeat > 0 and all(rate > 0 and rate * options.seconds % 2 == 0 for rate in options.rates)
-    assert options.burst >= 0 and options.burst % 2 == 0
-    assert len(set(options.cpus)) == 4 and set(options.cpus) <= os.sched_getaffinity(0)
+    if not (options.seconds > 0 and options.repeat > 0 and all(rate > 0 and rate * options.seconds % 2 == 0 for rate in options.rates)):
+        raise ValueError('Check failed: options.seconds > 0 and options.repeat > 0 and all(rate > 0 and rate * options.seconds % 2 == 0 for rate in options.rates)')
+    if not (options.burst >= 0 and options.burst % 2 == 0):
+        raise ValueError('Check failed: options.burst >= 0 and options.burst % 2 == 0')
+    if not (len(set(options.cpus)) == 4 and set(options.cpus) <= os.sched_getaffinity(0)):
+        raise ValueError('Check failed: len(set(options.cpus)) == 4 and set(options.cpus) <= os.sched_getaffinity(0)')
     options.fixtester, options.mex, options.adapter = (p.resolve(strict=True) for p in (options.fixtester, options.mex, options.adapter))
     options.out.mkdir(parents=True, exist_ok=False)
     metadata = dict(

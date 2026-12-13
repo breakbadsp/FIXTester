@@ -53,6 +53,7 @@ Run these checks after an adapter change:
 cargo fmt --manifest-path tools/mex-benchmark/Cargo.toml --check
 cargo clippy --locked --all-targets --manifest-path tools/mex-benchmark/Cargo.toml -- -D warnings
 cargo test --locked --manifest-path tools/mex-benchmark/Cargo.toml
+(cd tools/mex-benchmark && python -B -m unittest test_evidence)
 python -B tools/mex-benchmark/run.py \
   --fixtester target/release/fixtester --mex /path/to/mex/build/mex_exchange \
   --out /tmp/mex-smoke --rates 100 --seconds 2 --repeat 1
