@@ -39,11 +39,78 @@ Reject % simulates rejected new orders. Reject Text explains the rejection to th
 Leave optional service level agreement (SLA) fields blank to skip them. Set limits for p99 acknowledgement time in µs, reject percentage and unresolved orders (Max Unacked). Minimum Rate is the percentage of the target to achieve. At 1,000 orders/s, 95% means at least 950 orders/s.
 
 Reading the report
-Compare sustained rate with the target. Peak rate shows the busiest second. Check warnings and open orders before drawing conclusions. If pacing slips, repeat at a lower rate. If orders remain open, check broker rules and drain time.
-p50 is the median. A p99 of 5 ms means about 99% of samples took 5 ms or less. Service latency starts at submission. Corrected latency starts at the scheduled time and includes late submissions.
-The histogram groups similar response times. The tail curve shows slow responses. Use the time series to locate spikes and the ladder to compare rates. Choose a baseline run with similar settings to compare results. Export HTML for charts, CSV for a spreadsheet or JSON for analysis.
+Check the run status and order counts first. Did you reach the target rate? Did the expected replies arrive? Then check latency and use the histogram to see how often slow replies occurred.
+Search for a report label to jump to its explanation. Available sections vary by interface, schedule and export format.
+
+Run status and warnings
+Failed means a session error or incomplete DMA correlation. Check the session error or correlation counters first. SLA Failed means at least one measured result missed its target.
+Completed with Warnings means the run finished with a possible problem. Use the warning to decide what to check. For example, a latency spike alone cannot identify its cause.
+Passed means all evaluated checks passed and no warnings appeared. Verify that the report contains the checks and samples you expected.
+
+SLA Verification and SLA Verdict
+Compare Actual with Target for each check. The p99 Ack limit uses service latency. Reject Rate equals rejects divided by new orders sent, as a percentage. Max Unacked limits orders still open at the end.
+Minimum Rate compares Sustained Rate with the combined target for Count in Duration or Target Rate. A missing row means the test did not evaluate that check. For example, without Ack samples there is no p99 check.
+
+Sustained Rate and Peak 1s Rate
+Sustained Rate divides new orders sent by the full run duration, including startup, warmup and drain. For example, 10,000 orders in 11 seconds give about 909 orders/s. A long drain can lower this rate.
+Peak 1s Rate counts orders in the busiest one-second interval. A short burst can reach the target for one second and still miss it over the full run.
+Steady measures time from the first order after warmup through drain. The report uses the longest initiator interval, or the full duration if no such interval exists.
+
+Order Funnel and Unacked
+Sent includes warmup orders. Acked counts new orders the peer accepted. Partials counts individual partial fills. One order can have an Ack, several partial fills and one full fill. Do not add these counts.
+Compare Replaces and Cancels with their own acknowledgements. A fill can complete an order before a planned action.
+Unacked (Orphan) counts orders still open when the run ends. For example, 100 Acks and 90 full fills can leave 10 open orders. Check Full Fill Remainder, cancellations and Drain Timeout before assuming a reply was lost.
+
+Reject Reasons Breakdown
+The web report groups rejects by FIX Text (tag 58). Counts can include session, business and cancel rejects. If you see an unexpected reason, check the order fields and the broker's Reject % setting.
+
+Ack latency and p99 Corrected (CO)
+Service measures time from order submission to acknowledgement. Corrected measures from the scheduled send time. It includes time the generator spent running late.
+If an order starts 3 ms late and the Ack takes 1 ms, Service is 1 ms and Corrected is 4 ms. Looking only at Service can hide delays during a stall. This is the risk of coordinated omission (CO).
+If only Corrected rises, check generator CPU use and pacing slips. Compare the two distributions. Subtracting their p99 values does not give the p99 send delay.
+
+HdrHistogram Latency Quantiles
+Count is the number of timing samples after warmup. A zero count means there is no measurement. Min and Max are the shortest and longest recorded times. Mean is the average. StdDev (jitter) measures how widely times vary around the mean.
+The number after p is a percentile. p50 is the median. A p99 of 5 ms means about 99% of samples took 5 ms or less. Check Count before relying on p99.9 or p99.99. With only 100 samples, both can show the slowest reply.
+
+Lifecycle Hop
+Each row measures one interval. New → Ack ends at acceptance. New → First Fill ends at the first execution. New → Full Fill ends when the order fills completely. Both fill times start at the original submission.
+If Acks are fast but fills are slow, check Venue Delay and partial fill rules. Replace → Ack and Cancel → Ack start at the respective request. Check that the action occurred if its row has no samples.
+
+Ack Latency Distribution
+Each histogram bar counts service samples in a time range. The ranges get wider as latency increases. A second group of bars at higher times can indicate a recurring delay. Check whether the delay matches the batch flush interval.
+
+Tail Latency Curve
+The tail curve plots Service and Corrected times from p50 to Max. A steep rise near the right edge means a small share of replies took much longer. Look for the same delays in the time series.
+
+1-Second Time-Series
+Read orders/s and p99 Ack latency against their separate axes. A drop in sends and a rise in latency in the same second can help you locate a stall. Check the session counters and compare that interval with peer logs.
+With multiple initiators, the chart adds order counts and shows the highest initiator p99 each second. The overall p99 uses all recorded Ack samples together.
+
+Capacity Ladder
+The web chart shows p50 and p99 Ack time at each Step Ladder target rate. If p99 rises sharply between 5,000 and 6,000 orders/s, repeat with smaller steps in that range.
+Check the achieved rate and rejects for each step in the JSON report. A target on the chart does not prove the system sustained that rate.
+
+Per-Session Telemetry and Total FIX Frames
+TX counts FIX messages sent. RX counts messages received. Total FIX Frames adds both across sessions, including session messages. On loopback, one message can count once at each end.
+Pacing Slips count new orders submitted more than 1 ms late. Try a lower rate or check CPU contention on the generator.
+Backpressure counts times a socket write had to wait for space. Check whether the peer reads fast enough and whether the network is congested.
+Seq Gaps count FIX sequence gaps. Check the affected session's sequence numbers, disconnects and Error field before comparing latency.
+
+Finding the source of a slowdown
+Repeat the same schedule with a local loopback pair. If sends are late there too, check the generator first. Keep the batch size, busy poll setting and order mix the same.
+If only the remote run slows down, compare network round-trip time with the order management system (OMS) logs. Stable network time and longer processing in the OMS point to the OMS. A slow Ack alone cannot separate the two.
+
+Baseline comparison and exports
+Choose a baseline with the same sessions, schedule, warmup and transport settings. The percentage next to “vs base” is the change divided by the baseline value. A p99 change from 5 ms to 4 ms shows −20%. Lower latency and higher throughput are usually better.
+Export HTML for charts, CSV for latency and one-second data, or JSON for the full report and run settings.
 
 DMA timing
 Enable DMA timing with one Initiator and one Fast-Broker Acceptor in the same run. Set Replace % and Cancel % to 0. Connect the Initiator to the OMS inbound endpoint and configure the OMS outbound connection to the Acceptor. The OMS must preserve ClOrdID (11) and ExecID (17). This version does not map changed IDs or combine clocks from separate FIXTester processes.
 DMA order forward measures sender submission to acceptor receipt. DMA Ack return and DMA fill return measure broker submission to sender receipt. Each partial and full fill has its own sample. Return measurements exclude the configured broker delay. All three include FIXTester buffering and decoding, network transit, and OMS handling; they do not isolate OMS CPU time. Warmup orders are excluded in both directions.
-The tracker holds at most 65,536 active orders and 65,536 response identities. Terminal orders release their entries. A bounded history detects recent duplicate orders; older duplicates are unmatched. A missing ID, duplicate event, capacity limit, or unmatched event makes DMA correlation incomplete and the run fails. The report retains matched samples and the error counters. An acknowledged order that remains open still uses an active-order slot.
+
+DMA correlation counters
+Any nonzero counter makes correlation incomplete and the run fails. The latency rows include only matched samples.
+Unmatched sends or receives mean one side of a transfer has no matching event. Check both IDs and the order of events. Missing IDs and IDs longer than 128 bytes are invalid. Invalid timestamps mean receipt preceded submission.
+The tracker holds up to 65,536 active orders and 65,536 response identities. An acknowledged order still uses a slot until it closes. If you exceed capacity, check open orders and reduce the number in flight.
+The tracker detects recent duplicate events. Older duplicates can appear as unmatched events.
