@@ -378,17 +378,7 @@ fn run_headless_load(database: &Path, cli: &CliArgs) -> Result<()> {
         report.funnel.full_fills,
         report.funnel.rejected,
     );
-    println!(
-        "  Ack Latency (Service):   p50={} | p95={} | p99={} | p99.9={} | max={}",
-        fixtester_desktop::load::fmt_us(report.ack_service.p50_us),
-        fixtester_desktop::load::fmt_us(report.ack_service.p95_us),
-        fixtester_desktop::load::fmt_us(report.ack_service.p99_us),
-        fixtester_desktop::load::fmt_us(report.ack_service.p99_9_us),
-        fixtester_desktop::load::fmt_us(report.ack_service.max_us),
-    );
-    if let Some(dma) = &report.dma {
-        print_dma_summary(dma);
-    }
+    print_latency_summary(&report);
     for w in &report.warnings {
         println!("  [WARN {:?}] {}: {}", w.severity, w.title, w.detail);
     }
@@ -408,13 +398,42 @@ fn run_headless_load(database: &Path, cli: &CliArgs) -> Result<()> {
     Ok(())
 }
 
+fn print_latency_summary(report: &fixtester_desktop::load::BenchmarkReport) {
+    if let Some(dma) = &report.dma {
+        print_dma_summary(dma);
+        for check in &report.sla_checks {
+            println!(
+                "  {} {} · {} (target {})",
+                if check.passed { "PASS" } else { "FAIL" },
+                check.name,
+                check.actual,
+                check.target
+            );
+        }
+    }
+    let q = &report.ack_service;
+    let value = |us, n| q.display(us, if report.dma.is_some() { n } else { 1 });
+    println!(
+        "  End-to-end Ack latency (service):   p50={} | p95={} | p99={} | p99.9={} | max={}",
+        value(q.p50_us, 2),
+        value(q.p95_us, 20),
+        value(q.p99_us, 100),
+        value(q.p99_9_us, 1000),
+        value(q.max_us, 1),
+    );
+}
+
 fn print_dma_summary(dma: &fixtester_desktop::load::DmaReport) {
     for (name, q) in dma.latencies() {
         println!(
-            "  {name}: count={} p50={} µs p99={} µs max={} µs",
-            q.count, q.p50_us, q.p99_us, q.max_us
+            "  {name}: count={} p50={} p99={} max={}",
+            q.count,
+            q.display(q.p50_us, 2),
+            q.display(q.p99_us, 100),
+            q.display(q.max_us, 1)
         );
     }
+    println!("  {}", dma.coverage());
     println!("  DMA correlation: {}", dma.diagnostics.summary());
 }
 

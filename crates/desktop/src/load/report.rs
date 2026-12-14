@@ -173,11 +173,7 @@ pub fn render_csv_report(report: &BenchmarkReport) -> String {
     );
     append_csv_quantiles(&mut out, report);
     if let Some(dma) = &report.dma {
-        let _ = writeln!(
-            out,
-            "\n# DMA correlation,{}",
-            csv_esc(&dma.diagnostics.summary())
-        );
+        append_csv_dma(&mut out, report, dma);
     }
     out.push_str("\n# Time Series (1-second buckets)\n");
     out.push_str("second,tx_orders,tx_replaces,tx_cancels,rx_acks,rx_fills,rx_rejects,inflight,p50_us,p99_us,p99_9_us,target_rate\n");
@@ -202,25 +198,112 @@ pub fn render_csv_report(report: &BenchmarkReport) -> String {
     out
 }
 
+fn append_csv_dma(out: &mut String, report: &BenchmarkReport, dma: &super::DmaReport) {
+    let _ = writeln!(
+        out,
+        "\n# DMA correlation,{}",
+        csv_esc(&dma.diagnostics.summary())
+    );
+    let _ = writeln!(out, "# {}", csv_esc(&dma.coverage()));
+    out.push_str(
+        "# DMA interval p99 (microseconds)\npath,interval,index,orders_per_second,samples,p99_us\n",
+    );
+    for chart in &dma.charts {
+        for point in &chart.seconds {
+            let rate = report
+                .time_series
+                .binary_search_by_key(&point.index, |p| p.second)
+                .map_or(0, |i| report.time_series[i].tx_orders);
+            let _ = writeln!(
+                out,
+                "{},second,{},{},{},{}",
+                csv_esc(&chart.name),
+                point.index,
+                rate,
+                point.count,
+                point.p99_us
+            );
+        }
+        for point in &chart.steps {
+            if let Some(step) = report
+                .capacity_ladder
+                .iter()
+                .find(|s| s.step_index as u64 == point.index)
+            {
+                let _ = writeln!(
+                    out,
+                    "{},step,{},{:.1},{},{}",
+                    csv_esc(&chart.name),
+                    point.index,
+                    step.achieved_rate,
+                    point.count,
+                    point.p99_us
+                );
+            }
+        }
+    }
+    out.push_str("# DMA distribution\npath,bucket,count\n");
+    for chart in &dma.charts {
+        for b in &chart.histogram {
+            let _ = writeln!(
+                out,
+                "{},{},{}",
+                csv_esc(&chart.name),
+                csv_esc(&b.label),
+                b.count
+            );
+        }
+    }
+    out.push_str("# SLA checks\ncheck,target,actual,passed\n");
+    for c in &report.sla_checks {
+        let _ = writeln!(
+            out,
+            "{},{},{},{}",
+            csv_esc(&c.name),
+            csv_esc(&c.target),
+            csv_esc(&c.actual),
+            c.passed
+        );
+    }
+}
+
 fn append_csv_quantiles(out: &mut String, report: &BenchmarkReport) {
     out.push_str("\n# Latency Quantiles (microseconds)\n");
     out.push_str("metric,count,min_us,mean_us,stddev_us,p50_us,p90_us,p95_us,p99_us,p99_9_us,p99_99_us,max_us\n");
-    for (label, q) in [
+    let mut rows = Vec::new();
+    if let Some(dma) = &report.dma {
+        rows.extend([
+            ("dma_order_forward", &dma.order_forward),
+            ("dma_ack_return", &dma.ack_return),
+            ("dma_fill_return", &dma.fill_return),
+        ]);
+        if !dma.charts.is_empty() {
+            rows.extend([
+                ("dma_partial_fill_return", &dma.partial_fill_return),
+                ("dma_full_fill_return", &dma.full_fill_return),
+                ("dma_combined_ack", &dma.combined_ack),
+                ("broker_ack", &dma.broker_ack),
+                ("broker_first_fill", &dma.broker_first_fill),
+                ("broker_full_fill", &dma.broker_full_fill),
+            ]);
+        }
+        if let Some(q) = &dma.pending_new {
+            rows.push(("dma_pending_new", q));
+        }
+    }
+    rows.extend([
         ("new_to_ack_service", &report.ack_service),
         ("new_to_ack_corrected", &report.ack_corrected),
         ("new_to_first_fill", &report.first_fill),
         ("new_to_full_fill", &report.full_fill),
-        ("replace_to_ack", &report.replace_ack),
-        ("cancel_to_ack", &report.cancel_ack),
-    ]
-    .into_iter()
-    .chain(report.dma.iter().flat_map(|dma| {
-        [
-            ("dma_order_forward", &dma.order_forward),
-            ("dma_ack_return", &dma.ack_return),
-            ("dma_fill_return", &dma.fill_return),
-        ]
-    })) {
+    ]);
+    if report.dma.is_none() {
+        rows.extend([
+            ("replace_to_ack", &report.replace_ack),
+            ("cancel_to_ack", &report.cancel_ack),
+        ]);
+    }
+    for (label, q) in rows {
         let _ = writeln!(
             out,
             "{label},{},{},{:.2},{:.2},{},{},{},{},{},{},{}",
@@ -299,11 +382,16 @@ fn render_html(r: &BenchmarkReport, data: Option<&Measurements>) -> String {
     append_kpis(&mut h, r);
     append_warnings(&mut h, r);
     append_sla_table(&mut h, r);
+    if r.dma.is_some() {
+        append_quantile_table(&mut h, r);
+    }
     if let Some(data) = data {
         super::advanced::append_analysis(&mut h, r, data);
     }
-    append_quantile_table(&mut h, r);
-    append_svg_charts(&mut h, r);
+    if r.dma.is_none() {
+        append_quantile_table(&mut h, r);
+        append_svg_charts(&mut h, r);
+    }
     append_sessions_table(&mut h, r);
 
     h.push_str("</div></body></html>");
@@ -319,7 +407,7 @@ fn append_kpis(h: &mut String, r: &BenchmarkReport) {
             fmt_us(us)
         }
     };
-    for (label, val) in [
+    let mut cards = vec![
         (
             "Sustained Rate",
             format!("{:.0} ord/s", r.sustained_orders_per_sec),
@@ -327,13 +415,22 @@ fn append_kpis(h: &mut String, r: &BenchmarkReport) {
         ("Peak 1s Rate", format!("{} ord/s", r.peak_orders_per_sec)),
         ("Orders Sent", r.funnel.orders_sent.to_string()),
         ("Full Fills", r.funnel.full_fills.to_string()),
-        ("Ack p50", ack_time(r.ack_service.p50_us)),
-        ("Ack p99", ack_time(r.ack_service.p99_us)),
-        ("Ack p99.9", ack_time(r.ack_service.p99_9_us)),
-        ("Ack Max", ack_time(r.ack_service.max_us)),
         ("Rejected", r.funnel.rejected.to_string()),
-        ("Orphan / Unacked", r.funnel.unacked_or_orphan.to_string()),
-    ] {
+        ("Open after drain", r.funnel.unacked_or_orphan.to_string()),
+    ];
+    if let Some(dma) = &r.dma {
+        for (name, q) in dma.paths() {
+            cards.push((name, format!("p99 {}", q.display(q.p99_us, 100))));
+        }
+    } else {
+        cards.extend([
+            ("Ack p50", ack_time(r.ack_service.p50_us)),
+            ("Ack p99", ack_time(r.ack_service.p99_us)),
+            ("Ack p99.9", ack_time(r.ack_service.p99_9_us)),
+            ("Ack Max", ack_time(r.ack_service.max_us)),
+        ]);
+    }
+    for (label, val) in cards {
         let _ = write!(
             h,
             "<div class=\"kpi\"><div class=\"l\">{label}</div><div class=\"v\">{}</div></div>",
@@ -385,41 +482,56 @@ fn append_sla_table(h: &mut String, r: &BenchmarkReport) {
 }
 
 fn append_quantile_table(h: &mut String, r: &BenchmarkReport) {
-    h.push_str(
-        "<h2>HdrHistogram Latency Distribution</h2><table><thead><tr>\
-        <th>Metric</th><th>Count</th><th>Min</th><th>Mean</th><th>Jitter (σ)</th>\
-        <th>p50</th><th>p90</th><th>p95</th><th>p99</th><th>p99.9</th><th>p99.99</th><th>Max</th>\
-        </tr></thead><tbody>",
-    );
-    for (name, q) in [
-        ("New → Ack (Service)", &r.ack_service),
-        ("New → Ack (Open-Loop Corrected)", &r.ack_corrected),
-        ("New → First Fill", &r.first_fill),
-        ("New → Full Fill", &r.full_fill),
-        ("Replace → Ack", &r.replace_ack),
-        ("Cancel → Ack", &r.cancel_ack),
-    ]
-    .into_iter()
-    .chain(r.dma.iter().flat_map(super::DmaReport::latencies))
-    {
-        append_quantile_row(h, name, q);
-    }
-    h.push_str("</tbody></table>");
     if let Some(dma) = &r.dma {
         let _ = write!(
             h,
-            "<h2>DMA correlation: {}</h2><p>{}</p>",
+            "<h2>DMA correlation: {}</h2><p>{}</p><p>{}</p>",
             if dma.diagnostics.has_errors() {
                 "incomplete"
             } else {
                 "complete"
             },
+            html_esc(&dma.coverage()),
             html_esc(&dma.diagnostics.summary())
         );
+        h.push_str("<p>DMA times exclude broker processing. Forward + Ack return pairs the two intervals for each order. Latency excludes warmup. A dash means too few samples. Displayed p99, p99.9 and p99.99 require 100, 1,000 and 10,000 samples. Interval charts and SLA checks use all available samples.</p>");
+        quantile_group(h, "DMA · HdrHistogram latency", dma.paths(), true);
+        append_dma_charts(h, r, dma);
+        if !dma.charts.is_empty() {
+            quantile_group(
+                h,
+                "Broker processing · receipt to submission",
+                dma.broker(),
+                true,
+            );
+        }
+        let mut rows = r.lifecycle();
+        if let Some(q) = &dma.pending_new {
+            rows.insert(0, ("New → OMS Pending New", q));
+        }
+        quantile_group(h, "End-to-end latency · initiator", rows, true);
+    } else {
+        quantile_group(h, "HdrHistogram Latency Distribution", r.lifecycle(), false);
     }
 }
 
-fn append_quantile_row(h: &mut String, name: &str, q: &Quantiles) {
+fn quantile_group<'a>(
+    h: &mut String,
+    title: &str,
+    rows: impl IntoIterator<Item = (&'a str, &'a Quantiles)>,
+    dma: bool,
+) {
+    let _ = write!(
+        h,
+        "<h2>{title}</h2><div style='overflow:auto'><table><thead><tr>        <th>Metric</th><th>Count</th><th>Min</th><th>Mean</th><th>Jitter (σ)</th>        <th>p50</th><th>p90</th><th>p95</th><th>p99</th><th>p99.9</th><th>p99.99</th><th>Max</th>        </tr></thead><tbody>"
+    );
+    for (name, q) in rows {
+        append_quantile_row(h, name, q, dma);
+    }
+    h.push_str("</tbody></table></div>");
+}
+
+fn append_quantile_row(h: &mut String, name: &str, q: &Quantiles, dma: bool) {
     if q.count == 0 {
         let _ = write!(
             h,
@@ -438,12 +550,12 @@ fn append_quantile_row(h: &mut String, name: &str, q: &Quantiles) {
         fmt_us(q.min_us),
         fmt_us(mean_u),
         fmt_us(std_u),
-        fmt_us(q.p50_us),
-        fmt_us(q.p90_us),
-        fmt_us(q.p95_us),
-        fmt_us(q.p99_us),
-        fmt_us(q.p99_9_us),
-        fmt_us(q.p99_99_us),
+        q.display(q.p50_us, if dma { 2 } else { 1 }),
+        q.display(q.p90_us, if dma { 10 } else { 1 }),
+        q.display(q.p95_us, if dma { 20 } else { 1 }),
+        q.display(q.p99_us, if dma { 100 } else { 1 }),
+        q.display(q.p99_9_us, if dma { 1000 } else { 1 }),
+        q.display(q.p99_99_us, if dma { 10000 } else { 1 }),
         fmt_us(q.max_us),
     );
 }
@@ -451,7 +563,7 @@ fn append_quantile_row(h: &mut String, name: &str, q: &Quantiles) {
 fn append_svg_charts(h: &mut String, r: &BenchmarkReport) {
     if !r.ack_histogram.is_empty() {
         h.push_str("<h2>New → Ack Latency Histogram</h2><div class=\"card\">");
-        h.push_str(&svg_histogram(r));
+        h.push_str(&svg_histogram(&r.ack_histogram));
         h.push_str("</div>");
     }
     if !r.tail_curve.is_empty() {
@@ -480,22 +592,21 @@ fn y_axis(max: u64, top: usize, unit: &str) -> String {
     axis
 }
 
-fn svg_histogram(report: &BenchmarkReport) -> String {
+fn svg_histogram(buckets: &[super::HistogramBucket]) -> String {
     let width = 920usize;
     let height = 210usize;
-    let max_count = report
-        .ack_histogram
+    let max_count = buckets
         .iter()
         .map(|bucket| bucket.count)
         .max()
         .unwrap_or(1)
         .max(1);
-    let bucket_count = report.ack_histogram.len().max(1);
+    let bucket_count = buckets.len().max(1);
     let bar_width = (width - 60) / bucket_count;
     let mut svg =
         format!("<svg viewBox=\"-90 0 1010 {height}\" width=\"100%\" style=\"max-height:220px\">");
     svg.push_str(&y_axis(max_count, 20, "Samples"));
-    for (idx, bucket) in report.ack_histogram.iter().enumerate() {
+    for (idx, bucket) in buckets.iter().enumerate() {
         #[allow(
             clippy::cast_precision_loss,
             clippy::cast_possible_truncation,
@@ -610,4 +721,68 @@ pub(crate) fn html_esc(s: &str) -> String {
         }
     }
     out
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn append_dma_charts(h: &mut String, r: &BenchmarkReport, dma: &super::DmaReport) {
+    h.push_str("<div class='card'>");
+    for ((name, q), color) in dma.paths().into_iter().zip(super::DMA_COLORS) {
+        if q.count > 0 {
+            let _ = write!(
+                h,
+                "<span style='color:{color};margin-right:16px'>● {name}</span>"
+            );
+        }
+    }
+    for plot in dma.plots(r) {
+        if plot.series.iter().all(Vec::is_empty) {
+            continue;
+        }
+        let _ = write!(
+            h,
+            "<h3>{}</h3><svg viewBox='-90 0 1000 194' width='100%' style='max-height:225px'>{}",
+            plot.title,
+            y_axis(plot.max_y, 20, "µs")
+        );
+        let x = |n: u64| 32.0 + n as f64 / plot.max_x as f64 * 825.0;
+        for (i, label) in plot.labels {
+            let _ = write!(
+                h,
+                "<text x='{}' y='187' fill='#9ca3af' text-anchor='middle' font-size='12'>{label}</text>",
+                x(i)
+            );
+        }
+        for ((points, color), (name, _)) in
+            plot.series.iter().zip(super::DMA_COLORS).zip(dma.paths())
+        {
+            let mut line = String::new();
+            for &(index, us) in points {
+                let px = x(index);
+                let py = 165.0 - us as f64 / plot.max_y as f64 * 145.0;
+                let _ = write!(line, "{px:.1},{py:.1} ");
+                let _ = write!(
+                    h,
+                    "<circle cx='{px:.1}' cy='{py:.1}' r='3' fill='{color}'><title>{name} · {us} µs</title></circle>"
+                );
+            }
+            if !plot.scatter {
+                let _ = write!(
+                    h,
+                    "<polyline fill='none' stroke='{color}' stroke-width='1.8' points='{line}'/>"
+                );
+            }
+        }
+        h.push_str("</svg>");
+    }
+    h.push_str("</div>");
+    for chart in &dma.charts {
+        if !chart.histogram.is_empty() {
+            let _ = write!(
+                h,
+                "<details class='card'><summary>{} · latency distribution</summary>{}</details>",
+                html_esc(&chart.name),
+                svg_histogram(&chart.histogram)
+            );
+        }
+    }
 }

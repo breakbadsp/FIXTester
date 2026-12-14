@@ -278,6 +278,10 @@ impl Default for FastBrokerConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct SlaTargets {
+    pub dma_forward_p99_us: Option<u64>,
+    pub dma_ack_p99_us: Option<u64>,
+    pub dma_fill_p99_us: Option<u64>,
+    pub dma_combined_p99_us: Option<u64>,
     /// Optional max allowed p99 New→Ack latency in microseconds.
     pub max_p99_ack_us: Option<u64>,
     /// Optional max allowed reject percentage (`0.0..=100.0`).
@@ -293,6 +297,8 @@ pub struct LoadConfig {
     pub name: String,
     #[serde(default)]
     pub dma: bool,
+    #[serde(default)]
+    pub dma_pending_new: bool,
     pub initiator_profile_ids: Vec<i64>,
     pub acceptor_profile_ids: Vec<i64>,
     pub schedule: ScheduleKind,
@@ -313,6 +319,7 @@ impl Default for LoadConfig {
         Self {
             name: "OMS Throughput & Tail-Latency Run".into(),
             dma: false,
+            dma_pending_new: false,
             initiator_profile_ids: Vec::new(),
             acceptor_profile_ids: Vec::new(),
             schedule: ScheduleKind::default(),
@@ -327,6 +334,7 @@ impl Default for LoadConfig {
                 max_reject_pct: Some(0.5),
                 max_unacked: Some(0),
                 min_sustained_rate_pct: Some(90.0),
+                ..SlaTargets::default()
             },
         }
     }

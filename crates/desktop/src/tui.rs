@@ -90,6 +90,8 @@ pub(crate) struct TuiApp {
     pub(crate) load_config: LoadConfig,
     pub(crate) load_status: LoadStatus,
     pub(crate) load_report: Option<BenchmarkReport>,
+    pub(crate) load_scroll: u16,
+    pub(crate) load_chart: usize,
     last_fp: u64,
     preset_idx: usize,
 }
@@ -134,6 +136,8 @@ impl TuiApp {
             load_config,
             load_status,
             load_report,
+            load_scroll: 0,
+            load_chart: 0,
             last_fp,
             preset_idx: 0,
         };
@@ -650,6 +654,21 @@ impl TuiApp {
                 self.load_mode = false;
                 self.set_ok("Returned to Workstation view.");
             }
+            KeyCode::Up => self.load_scroll = self.load_scroll.saturating_sub(1),
+            KeyCode::Down => self.load_scroll = self.load_scroll.saturating_add(1),
+            KeyCode::Home => self.load_scroll = 0,
+            KeyCode::Left | KeyCode::Right => {
+                if let Some(dma) = self.load_report.as_ref().and_then(|r| r.dma.as_ref()) {
+                    let count = dma.charts.len().max(1);
+                    let step = if key.code == KeyCode::Left {
+                        count - 1
+                    } else {
+                        1
+                    };
+                    self.load_chart = (self.load_chart + step) % count;
+                    self.load_scroll = 0;
+                }
+            }
             KeyCode::Char('c') => self.open_load_config_modal(),
             KeyCode::Char('s') | KeyCode::Enter => {
                 self.load_status = self.engine.load_status();
@@ -661,6 +680,8 @@ impl TuiApp {
                     match self.engine.start_load_test(self.load_config.clone()) {
                         Ok(()) => {
                             self.load_status = self.engine.load_status();
+                            self.load_scroll = 0;
+                            self.load_chart = 0;
                             self.set_ok("Load benchmark started!");
                         }
                         Err(err) => self.set_err(err.to_string()),
@@ -688,8 +709,8 @@ impl TuiApp {
         }
     }
 
-    fn open_load_config_modal(&mut self) {
-        let (cnt, dur) = match self.load_config.schedule {
+    fn load_count_and_duration(&self) -> (u64, f64) {
+        match self.load_config.schedule {
             ScheduleKind::CountInDuration {
                 count,
                 duration_secs,
@@ -715,7 +736,13 @@ impl TuiApp {
                 step_secs,
                 ..
             } => (end_rate, step_secs),
-        };
+        }
+    }
+
+    fn open_load_config_modal(&mut self) {
+        let limit = |v: Option<u64>| v.map_or_else(String::new, |n| n.to_string());
+        let sla = &self.load_config.sla;
+        let (cnt, dur) = self.load_count_and_duration();
         self.modal = Some(FormModal {
             kind: ModalKind::LoadConfig,
             title: "Configure Load Test (Tab next · Enter Save · Esc Cancel)".into(),
@@ -753,6 +780,15 @@ impl TuiApp {
                     "DMA timing (1/0)",
                     u8::from(self.load_config.dma).to_string(),
                 ),
+                (
+                    "DMA Pending New (1/0)",
+                    u8::from(self.load_config.dma_pending_new).to_string(),
+                ),
+                ("Forward p99 µs", limit(sla.dma_forward_p99_us)),
+                ("Ack return p99 µs", limit(sla.dma_ack_p99_us)),
+                ("Fill return p99 µs", limit(sla.dma_fill_p99_us)),
+                ("Forward + Ack p99 µs", limit(sla.dma_combined_p99_us)),
+                ("End-to-end Ack p99 µs", limit(sla.max_p99_ack_us)),
             ],
             active: 0,
         });
@@ -820,6 +856,13 @@ impl TuiApp {
             "0" => false,
             _ => self.load_config.dma,
         };
+        self.load_config.dma_pending_new = modal_field(modal, 12).trim() == "1";
+        let sla = &mut self.load_config.sla;
+        sla.dma_forward_p99_us = modal_field(modal, 13).trim().parse().ok();
+        sla.dma_ack_p99_us = modal_field(modal, 14).trim().parse().ok();
+        sla.dma_fill_p99_us = modal_field(modal, 15).trim().parse().ok();
+        sla.dma_combined_p99_us = modal_field(modal, 16).trim().parse().ok();
+        sla.max_p99_ack_us = modal_field(modal, 17).trim().parse().ok();
         self.set_ok("Load configuration updated. Press 's' or Enter to start.");
     }
 

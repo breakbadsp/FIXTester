@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use hdrhistogram::Histogram;
 use serde::{Deserialize, Serialize};
 
+use super::dma_chart::{DmaChart, PathTiming};
 use super::metrics::{Quantiles, extract_quantiles, new_hist, record_us};
 
 pub(super) const DMA_CAPACITY: usize = 65_536;
@@ -22,7 +23,21 @@ pub struct DmaDiagnostics {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DmaReport {
+    pub partial_fill_return: Quantiles,
+    pub full_fill_return: Quantiles,
+    pub combined_ack: Quantiles,
+    pub broker_ack: Quantiles,
+    pub broker_first_fill: Quantiles,
+    pub broker_full_fill: Quantiles,
+    pub pending_new: Option<Quantiles>,
+    pub charts: Vec<DmaChart>,
+    pub matched: u64,
+    pub submitted: u64,
+    pub open_acked: u64,
+    pub awaiting_ack: u64,
+    pub injection_secs: f64,
     pub order_forward: Quantiles,
     pub ack_return: Quantiles,
     pub fill_return: Quantiles,
@@ -61,26 +76,71 @@ impl DmaDiagnostics {
 }
 
 impl DmaReport {
-    pub fn latencies(&self) -> [(&'static str, &Quantiles); 3] {
-        [
+    pub fn paths(&self) -> Vec<(&'static str, &Quantiles)> {
+        let mut rows = vec![
             ("DMA order forward", &self.order_forward),
             ("DMA Ack return", &self.ack_return),
             ("DMA fill return", &self.fill_return),
+        ];
+        if !self.charts.is_empty() {
+            rows.extend([
+                ("DMA partial fill return", &self.partial_fill_return),
+                ("DMA full fill return", &self.full_fill_return),
+                ("DMA forward + Ack return", &self.combined_ack),
+            ]);
+        }
+        rows
+    }
+
+    pub fn broker(&self) -> [(&'static str, &Quantiles); 3] {
+        [
+            ("Broker receipt → Ack", &self.broker_ack),
+            ("Broker receipt → first fill", &self.broker_first_fill),
+            ("Broker receipt → full fill", &self.broker_full_fill),
         ]
+    }
+
+    pub fn latencies(&self) -> Vec<(&'static str, &Quantiles)> {
+        let mut rows = self.paths();
+        if !self.charts.is_empty() {
+            rows.extend(self.broker());
+        }
+        if let Some(q) = &self.pending_new {
+            rows.push(("New → OMS Pending New", q));
+        }
+        rows
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    pub fn coverage(&self) -> String {
+        if self.submitted == 0 {
+            return "No correlation totals".into();
+        }
+        format!(
+            "Matched {}/{} sends ({:.2}%, including warmup) · Open with Ack {} · Awaiting Ack {}",
+            self.matched,
+            self.submitted,
+            100.0 * self.matched as f64 / self.submitted as f64,
+            self.open_acked,
+            self.awaiting_ack
+        )
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReplyKind {
     Ack,
-    Fill,
+    PartialFill,
+    FullFill,
 }
 
 impl ReplyKind {
-    pub fn from_exec_type(value: &[u8]) -> Option<Self> {
+    pub fn from_report(value: &[u8], status: &[u8]) -> Option<Self> {
         match value {
             b"0" => Some(Self::Ack),
-            b"1" | b"2" | b"F" => Some(Self::Fill),
+            b"2" => Some(Self::FullFill),
+            b"F" if status == b"2" => Some(Self::FullFill),
+            b"1" | b"F" => Some(Self::PartialFill),
             _ => None,
         }
     }
@@ -97,7 +157,10 @@ struct ReplyTiming {
 struct OrderTiming {
     sent: Instant,
     warmup: bool,
-    received: bool,
+    received: Option<Instant>,
+    first_fill_sent: bool,
+    pending_start: Option<Instant>,
+    step: Option<u64>,
     terminal: bool,
     pending_responses: usize,
     replies: HashMap<String, ReplyTiming>,
@@ -110,9 +173,19 @@ pub(super) struct DmaTracker {
     completed: HashSet<String>,
     completed_order: VecDeque<String>,
     response_count: usize,
-    forward: Histogram<u64>,
-    ack: Histogram<u64>,
-    fill: Histogram<u64>,
+    forward: PathTiming,
+    ack: PathTiming,
+    fill: PathTiming,
+    partial: PathTiming,
+    full: PathTiming,
+    combined: PathTiming,
+    broker_ack: Histogram<u64>,
+    broker_first: Histogram<u64>,
+    broker_full: Histogram<u64>,
+    pending: Option<Histogram<u64>>,
+    start: Instant,
+    submitted: u64,
+    matched: u64,
     diagnostics: DmaDiagnostics,
 }
 
@@ -125,11 +198,36 @@ impl DmaTracker {
             completed: HashSet::new(),
             completed_order: VecDeque::new(),
             response_count: 0,
-            forward: new_hist()?,
-            ack: new_hist()?,
-            fill: new_hist()?,
+            forward: PathTiming::new()?,
+            ack: PathTiming::new()?,
+            fill: PathTiming::new()?,
+            partial: PathTiming::new()?,
+            full: PathTiming::new()?,
+            combined: PathTiming::new()?,
+            broker_ack: new_hist()?,
+            broker_first: new_hist()?,
+            broker_full: new_hist()?,
+            pending: None,
+            start: Instant::now(),
+            submitted: 0,
+            matched: 0,
             diagnostics: DmaDiagnostics::default(),
         })
+    }
+
+    pub fn start(&mut self, start: Instant, pending: bool) -> crate::Result<()> {
+        self.start = start;
+        self.pending = pending.then(new_hist).transpose()?;
+        Ok(())
+    }
+
+    pub fn pending_new(&mut self, id: &str, at: Instant) {
+        if let (Some(hist), Some(order)) = (&mut self.pending, self.orders.get_mut(id))
+            && let Some(start) = order.pending_start.take()
+            && let Some(elapsed) = at.checked_duration_since(start)
+        {
+            record(hist, elapsed);
+        }
     }
 
     fn valid_id(&mut self, id: &str) -> bool {
@@ -140,7 +238,8 @@ impl DmaTracker {
         true
     }
 
-    pub fn order_sent(&mut self, id: &str, at: Instant, warmup: bool) {
+    pub fn order_sent(&mut self, id: &str, at: Instant, warmup: bool, step: Option<u64>) {
+        self.submitted += 1;
         if !self.valid_id(id) {
             return;
         }
@@ -154,7 +253,10 @@ impl DmaTracker {
                 OrderTiming {
                     sent: at,
                     warmup,
-                    received: false,
+                    received: None,
+                    step,
+                    first_fill_sent: false,
+                    pending_start: (self.pending.is_some() && !warmup).then_some(at),
                     terminal: false,
                     pending_responses: 0,
                     replies: HashMap::new(),
@@ -175,14 +277,15 @@ impl DmaTracker {
             }
             return;
         };
-        if order.received {
+        if order.received.is_some() {
             self.diagnostics.duplicate_events += 1;
             return;
         }
-        order.received = true;
+        order.received = Some(at);
         if let Some(elapsed) = at.checked_duration_since(order.sent) {
+            self.matched += 1;
             if !order.warmup {
-                record(&mut self.forward, elapsed);
+                self.forward.record(elapsed, at, self.start, order.step);
             }
         } else {
             self.diagnostics.invalid_timestamps += 1;
@@ -190,6 +293,7 @@ impl DmaTracker {
     }
 
     pub fn response_sent(&mut self, id: &str, exec: &str, kind: ReplyKind, at: Instant) {
+        self.submitted += 1;
         if !self.valid_id(id) || !self.valid_id(exec) {
             return;
         }
@@ -206,6 +310,26 @@ impl DmaTracker {
         } else if self.response_count == self.capacity {
             self.diagnostics.capacity_exceeded += 1;
         } else {
+            if let Some(received) = order.received
+                && !order.warmup
+                && received >= order.sent
+            {
+                if let Some(elapsed) = at.checked_duration_since(received) {
+                    if kind == ReplyKind::Ack {
+                        record(&mut self.broker_ack, elapsed);
+                    } else {
+                        if !order.first_fill_sent {
+                            record(&mut self.broker_first, elapsed);
+                            order.first_fill_sent = true;
+                        }
+                        if kind == ReplyKind::FullFill {
+                            record(&mut self.broker_full, elapsed);
+                        }
+                    }
+                } else {
+                    self.diagnostics.invalid_timestamps += 1;
+                }
+            }
             order.replies.insert(
                 exec.into(),
                 ReplyTiming {
@@ -226,15 +350,16 @@ impl DmaTracker {
         kind: Option<ReplyKind>,
         at: Instant,
         terminal: bool,
-    ) {
+    ) -> bool {
+        let mut matched = false;
         if kind.is_none() && !terminal {
-            return;
+            return false;
         }
         if !self.valid_id(id) {
-            return;
+            return false;
         }
         if kind.is_some() && !self.valid_id(exec) {
-            return;
+            return false;
         }
         let Some(order) = self.orders.get_mut(id) else {
             if self.completed.contains(id) {
@@ -242,7 +367,7 @@ impl DmaTracker {
             } else if kind.is_some() {
                 self.diagnostics.unmatched_response_receives += 1;
             }
-            return;
+            return false;
         };
         order.terminal |= terminal;
         if let Some(kind) = kind {
@@ -251,14 +376,29 @@ impl DmaTracker {
                     reply.received = true;
                     order.pending_responses -= 1;
                     if let Some(elapsed) = at.checked_duration_since(reply.sent) {
+                        self.matched += 1;
+                        matched = true;
                         if !order.warmup {
-                            record(
-                                match kind {
-                                    ReplyKind::Ack => &mut self.ack,
-                                    ReplyKind::Fill => &mut self.fill,
-                                },
-                                elapsed,
-                            );
+                            let step = order.step;
+                            if kind == ReplyKind::Ack {
+                                self.ack.record(elapsed, at, self.start, step);
+                                if let Some(received) = order.received
+                                    && received <= reply.sent
+                                    && let Some(forward) =
+                                        received.checked_duration_since(order.sent)
+                                {
+                                    self.combined
+                                        .record(forward + elapsed, at, self.start, step);
+                                }
+                            } else {
+                                self.fill.record(elapsed, at, self.start, step);
+                                let split = if kind == ReplyKind::FullFill {
+                                    &mut self.full
+                                } else {
+                                    &mut self.partial
+                                };
+                                split.record(elapsed, at, self.start, step);
+                            }
                         }
                     } else {
                         self.diagnostics.invalid_timestamps += 1;
@@ -268,9 +408,10 @@ impl DmaTracker {
                 _ => self.diagnostics.unmatched_response_receives += 1,
             }
         }
-        if order.terminal && order.received && order.pending_responses == 0 {
+        if order.terminal && order.received.is_some() && order.pending_responses == 0 {
             self.retire(id);
         }
+        matched
     }
 
     fn retire(&mut self, id: &str) {
@@ -288,26 +429,54 @@ impl DmaTracker {
 
     pub(super) fn measurements(&self) -> super::measurements::DmaData {
         super::measurements::DmaData {
-            order_forward: (&self.forward).into(),
-            ack_return: (&self.ack).into(),
-            fill_return: (&self.fill).into(),
+            order_forward: (&self.forward.total).into(),
+            ack_return: (&self.ack.total).into(),
+            fill_return: (&self.fill.total).into(),
+            partial_fill_return: (&self.partial.total).into(),
+            full_fill_return: (&self.full.total).into(),
+            combined_ack: (&self.combined.total).into(),
+            broker_ack: (&self.broker_ack).into(),
+            broker_first_fill: (&self.broker_first).into(),
+            broker_full_fill: (&self.broker_full).into(),
+            pending_new: self.pending.as_ref().map(Into::into),
         }
     }
 
     pub fn report(&self) -> DmaReport {
         let mut diagnostics = self.diagnostics.clone();
-        diagnostics.unmatched_order_sends +=
-            self.orders.values().filter(|order| !order.received).count() as u64;
+        diagnostics.unmatched_order_sends += self
+            .orders
+            .values()
+            .filter(|order| order.received.is_none())
+            .count() as u64;
         diagnostics.unmatched_response_sends += self
             .orders
             .values()
             .map(|order| order.pending_responses as u64)
             .sum::<u64>();
         DmaReport {
-            order_forward: extract_quantiles(&self.forward),
-            ack_return: extract_quantiles(&self.ack),
-            fill_return: extract_quantiles(&self.fill),
+            order_forward: extract_quantiles(&self.forward.total),
+            ack_return: extract_quantiles(&self.ack.total),
+            fill_return: extract_quantiles(&self.fill.total),
+            partial_fill_return: extract_quantiles(&self.partial.total),
+            full_fill_return: extract_quantiles(&self.full.total),
+            combined_ack: extract_quantiles(&self.combined.total),
+            broker_ack: extract_quantiles(&self.broker_ack),
+            broker_first_fill: extract_quantiles(&self.broker_first),
+            broker_full_fill: extract_quantiles(&self.broker_full),
+            pending_new: self.pending.as_ref().map(extract_quantiles),
+            charts: vec![
+                self.forward.chart("Order forward"),
+                self.ack.chart("Ack return"),
+                self.fill.chart("Fill return"),
+                self.partial.chart("Partial fill return"),
+                self.full.chart("Full fill return"),
+                self.combined.chart("Forward + Ack return"),
+            ],
+            submitted: self.submitted,
+            matched: self.matched,
             diagnostics,
+            ..DmaReport::default()
         }
     }
 }
@@ -327,7 +496,7 @@ mod tests {
     fn dma_measures_each_direction_and_excludes_broker_delay() {
         let mut tracker = DmaTracker::new(16).unwrap();
         let t = Instant::now();
-        tracker.order_sent("N1", t, false);
+        tracker.order_sent("N1", t, false, None);
         tracker.order_received("N1", t + Duration::from_micros(10));
         tracker.response_sent("N1", "ACK1", ReplyKind::Ack, t + Duration::from_millis(2));
         tracker.response_received(
@@ -337,19 +506,29 @@ mod tests {
             t + Duration::from_micros(2020),
             false,
         );
-        tracker.response_sent("N1", "FILL1", ReplyKind::Fill, t + Duration::from_millis(3));
+        tracker.response_sent(
+            "N1",
+            "FILL1",
+            ReplyKind::PartialFill,
+            t + Duration::from_millis(3),
+        );
         tracker.response_received(
             "N1",
             "FILL1",
-            Some(ReplyKind::Fill),
+            Some(ReplyKind::PartialFill),
             t + Duration::from_micros(3030),
             false,
         );
-        tracker.response_sent("N1", "FILL2", ReplyKind::Fill, t + Duration::from_millis(4));
+        tracker.response_sent(
+            "N1",
+            "FILL2",
+            ReplyKind::FullFill,
+            t + Duration::from_millis(4),
+        );
         tracker.response_received(
             "N1",
             "FILL2",
-            Some(ReplyKind::Fill),
+            Some(ReplyKind::FullFill),
             t + Duration::from_micros(4040),
             true,
         );
@@ -360,6 +539,12 @@ mod tests {
         assert_eq!(report.ack_return.p99_us, 20);
         assert_eq!(report.fill_return.count, 2);
         assert_eq!(report.fill_return.min_us, 30);
+        assert_eq!(report.broker_ack.min_us, 1990);
+        assert_eq!(report.partial_fill_return.min_us, 30);
+        assert_eq!(report.full_fill_return.min_us, 40);
+        assert_eq!(report.combined_ack.min_us, 30);
+        assert_eq!(report.broker_first_fill.min_us, 2990);
+        assert_eq!(report.broker_full_fill.min_us, 3990);
         assert_eq!(report.fill_return.max_us, 40);
         assert_eq!(report.diagnostics.unmatched_order_sends, 0);
         assert_eq!(report.diagnostics.unmatched_response_sends, 0);
@@ -367,16 +552,64 @@ mod tests {
     }
 
     #[test]
+    fn pending_new_is_optional_and_independent_of_forwarding_and_ack() {
+        let t = Instant::now();
+        for enabled in [true, false] {
+            let mut tracker = DmaTracker::new(4).unwrap();
+            tracker.start(t, enabled).unwrap();
+            tracker.order_sent("N", t, false, Some(1));
+            tracker.pending_new("N", t + Duration::from_micros(5));
+            tracker.pending_new("N", t + Duration::from_micros(7));
+            tracker.order_received("N", t + Duration::from_micros(80));
+            tracker.response_sent("N", "A", ReplyKind::Ack, t + Duration::from_micros(180));
+            tracker.response_received(
+                "N",
+                "A",
+                Some(ReplyKind::Ack),
+                t + Duration::from_micros(200),
+                false,
+            );
+            tracker.order_sent("B", t, false, Some(2));
+            tracker.order_received("B", t + Duration::from_micros(20));
+            tracker.response_sent("B", "B1", ReplyKind::Ack, t + Duration::from_secs(1));
+            tracker.response_received(
+                "B",
+                "B1",
+                Some(ReplyKind::Ack),
+                t + Duration::from_micros(1_000_080),
+                false,
+            );
+            let r = tracker.report();
+            assert_eq!(
+                r.pending_new.map(|q| (q.count, q.max_us)),
+                enabled.then_some((1, 5))
+            );
+            assert_eq!((r.matched, r.submitted), (4, 4));
+            assert_eq!(r.ack_return.count, 2);
+            assert_eq!((r.combined_ack.min_us, r.combined_ack.max_us), (100, 100));
+            assert_eq!(r.broker_ack.min_us, 100);
+            assert_eq!(r.charts[1].seconds[1].index, 1);
+            assert_eq!(r.charts[1].steps[1].p99_us, 80);
+            assert!(!r.diagnostics.has_errors());
+        }
+    }
+
+    #[test]
     fn warmup_excludes_all_three_dma_histograms() {
         let t = Instant::now();
         let mut tracker = DmaTracker::new(4).unwrap();
-        tracker.order_sent("N1", t, true);
+        tracker.order_sent("N1", t, true, None);
         tracker.order_received("N1", t + Duration::from_micros(10));
-        tracker.response_sent("N1", "F1", ReplyKind::Fill, t + Duration::from_micros(20));
+        tracker.response_sent(
+            "N1",
+            "F1",
+            ReplyKind::FullFill,
+            t + Duration::from_micros(20),
+        );
         tracker.response_received(
             "N1",
             "F1",
-            Some(ReplyKind::Fill),
+            Some(ReplyKind::FullFill),
             t + Duration::from_micros(30),
             true,
         );
@@ -389,7 +622,7 @@ mod tests {
     fn rewritten_ids_never_create_latency_samples() {
         let t = Instant::now();
         let mut tracker = DmaTracker::new(4).unwrap();
-        tracker.order_sent("CLIENT-ID", t, false);
+        tracker.order_sent("CLIENT-ID", t, false, None);
         tracker.order_received("OMS-ID", t);
         tracker.response_sent("OMS-ID", "BROKER-EXEC", ReplyKind::Ack, t);
         tracker.response_received("CLIENT-ID", "OMS-EXEC", Some(ReplyKind::Ack), t, false);
@@ -405,17 +638,17 @@ mod tests {
     fn duplicates_do_not_change_sample_counts() {
         let t = Instant::now();
         let mut tracker = DmaTracker::new(4).unwrap();
-        tracker.order_sent("N1", t, false);
-        tracker.order_sent("N1", t, false);
+        tracker.order_sent("N1", t, false, None);
+        tracker.order_sent("N1", t, false, None);
         tracker.order_received("N1", t);
         tracker.order_received("N1", t);
         tracker.response_sent("N1", "A1", ReplyKind::Ack, t);
         tracker.response_sent("N1", "A1", ReplyKind::Ack, t);
         tracker.response_received("N1", "A1", Some(ReplyKind::Ack), t, false);
         tracker.response_received("N1", "A1", Some(ReplyKind::Ack), t, false);
-        tracker.response_sent("N1", "F1", ReplyKind::Fill, t);
-        tracker.response_received("N1", "F1", Some(ReplyKind::Fill), t, true);
-        tracker.response_received("N1", "F1", Some(ReplyKind::Fill), t, true);
+        tracker.response_sent("N1", "F1", ReplyKind::FullFill, t);
+        tracker.response_received("N1", "F1", Some(ReplyKind::FullFill), t, true);
+        tracker.response_received("N1", "F1", Some(ReplyKind::FullFill), t, true);
         let report = tracker.report();
         assert_eq!(report.order_forward.count, 1);
         assert_eq!(report.ack_return.count, 1);
@@ -435,12 +668,12 @@ mod tests {
         ] {
             let mut tracker = DmaTracker::new(4).unwrap();
             let t = Instant::now();
-            tracker.order_sent("N1", t, false);
+            tracker.order_sent("N1", t, false, None);
             tracker.order_received("N1", t);
             let replies = [
                 ("A", ReplyKind::Ack),
-                ("P", ReplyKind::Fill),
-                ("F", ReplyKind::Fill),
+                ("P", ReplyKind::PartialFill),
+                ("F", ReplyKind::FullFill),
             ];
             for (id, kind) in replies {
                 tracker.response_sent("N1", id, kind, t);
@@ -467,13 +700,13 @@ mod tests {
         let mut tracker = DmaTracker::new(4).unwrap();
         let t = Instant::now();
         for (order, us) in [("N1", 10), ("N2", 20)] {
-            tracker.order_sent(order, t, false);
+            tracker.order_sent(order, t, false, None);
             tracker.order_received(order, t);
-            tracker.response_sent(order, "EX-1", ReplyKind::Fill, t);
+            tracker.response_sent(order, "EX-1", ReplyKind::FullFill, t);
             tracker.response_received(
                 order,
                 "EX-1",
-                Some(ReplyKind::Fill),
+                Some(ReplyKind::FullFill),
                 t + Duration::from_micros(us),
                 true,
             );
@@ -489,9 +722,9 @@ mod tests {
     fn pending_events_are_not_evicted_at_capacity() {
         let mut tracker = DmaTracker::new(2).unwrap();
         let t = Instant::now();
-        tracker.order_sent("N1", t, false);
-        tracker.order_sent("N2", t, false);
-        tracker.order_sent("N3", t, false);
+        tracker.order_sent("N1", t, false, None);
+        tracker.order_sent("N2", t, false, None);
+        tracker.order_sent("N3", t, false, None);
         tracker.order_received("N3", t);
         let report = tracker.report();
         assert_eq!(report.diagnostics.capacity_exceeded, 1);
@@ -505,19 +738,19 @@ mod tests {
     fn response_capacity_is_released_and_completed_history_is_bounded() {
         let mut tracker = DmaTracker::new(2).unwrap();
         let t = Instant::now();
-        tracker.order_sent("N1", t, false);
+        tracker.order_sent("N1", t, false, None);
         tracker.order_received("N1", t);
         tracker.response_sent("N1", "A", ReplyKind::Ack, t);
-        tracker.response_sent("N1", "F", ReplyKind::Fill, t);
-        tracker.response_sent("N1", "OVERFLOW", ReplyKind::Fill, t);
+        tracker.response_sent("N1", "F", ReplyKind::FullFill, t);
+        tracker.response_sent("N1", "OVERFLOW", ReplyKind::FullFill, t);
         tracker.response_received("N1", "A", Some(ReplyKind::Ack), t, false);
-        tracker.response_received("N1", "F", Some(ReplyKind::Fill), t, true);
+        tracker.response_received("N1", "F", Some(ReplyKind::FullFill), t, true);
         for index in 2..10 {
             let id = format!("N{index}");
-            tracker.order_sent(&id, t, false);
+            tracker.order_sent(&id, t, false, None);
             tracker.order_received(&id, t);
-            tracker.response_sent(&id, "F", ReplyKind::Fill, t);
-            tracker.response_received(&id, "F", Some(ReplyKind::Fill), t, true);
+            tracker.response_sent(&id, "F", ReplyKind::FullFill, t);
+            tracker.response_received(&id, "F", Some(ReplyKind::FullFill), t, true);
         }
         assert_eq!(tracker.report().fill_return.count, 9);
         assert_eq!(tracker.report().diagnostics.capacity_exceeded, 1);
@@ -525,7 +758,7 @@ mod tests {
         assert_eq!(tracker.response_count, 0);
         assert_eq!(tracker.completed.len(), 2);
         assert_eq!(tracker.completed_order.len(), 2);
-        tracker.response_received("N1", "F", Some(ReplyKind::Fill), t, true);
+        tracker.response_received("N1", "F", Some(ReplyKind::FullFill), t, true);
         assert_eq!(tracker.report().fill_return.count, 9);
         assert_eq!(tracker.report().diagnostics.unmatched_response_receives, 1);
     }
@@ -534,13 +767,13 @@ mod tests {
     fn missing_ids_and_invalid_time_order_are_reported() {
         let mut tracker = DmaTracker::new(4).unwrap();
         let t = Instant::now();
-        tracker.order_sent("", t, false);
-        tracker.order_sent(&"X".repeat(ID_BYTES_MAX + 1), t, false);
-        tracker.order_sent("N1", t + Duration::from_micros(10), false);
+        tracker.order_sent("", t, false, None);
+        tracker.order_sent(&"X".repeat(ID_BYTES_MAX + 1), t, false, None);
+        tracker.order_sent("N1", t + Duration::from_micros(10), false, None);
         tracker.order_received("N1", t);
         tracker.response_sent("N1", "A", ReplyKind::Ack, t + Duration::from_micros(10));
         tracker.response_received("N1", "", Some(ReplyKind::Ack), t, false);
-        tracker.response_received("N1", "A", Some(ReplyKind::Fill), t, false);
+        tracker.response_received("N1", "A", Some(ReplyKind::FullFill), t, false);
         tracker.response_received("N1", "A", Some(ReplyKind::Ack), t, false);
         let report = tracker.report();
         assert!(report.latencies().iter().all(|(_, q)| q.count == 0));

@@ -4,6 +4,7 @@ mod advanced;
 pub mod broker;
 pub mod config;
 mod dma;
+mod dma_chart;
 pub mod initiator;
 mod measurements;
 pub mod metrics;
@@ -31,6 +32,7 @@ pub use config::{
     ScheduleKind, SideMix, SlaTargets, builtin_load_presets,
 };
 pub use dma::{DmaDiagnostics, DmaReport};
+pub use dma_chart::{DMA_COLORS, DmaChart, DmaPlot, DmaPoint};
 pub use metrics::{
     BenchmarkReport, BenchmarkWarning, HistogramBucket, OrderFunnel, Quantiles, SessionStats,
     SlaCheck, StepSummary, TailPoint, TimeSeriesPoint, WarningSeverity, fmt_us,
@@ -477,33 +479,41 @@ fn execute_coordinated_run(
     }
 
     let duration_secs = wall_start.elapsed().as_secs_f64().max(0.001);
+    let mut dma_us = None;
+    let timing = live.dma.as_ref().map(|dma| {
+        let tracker = dma
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut timing = tracker.report();
+        if let Some(init) = init_outcomes.first() {
+            timing.open_acked = init.open_acked;
+            timing.awaiting_ack = init.stats.unacked.saturating_sub(init.open_acked);
+            timing.injection_secs = init.injection_secs;
+        }
+        dma_us = Some(tracker.measurements());
+        timing
+    });
     let mut report = assemble_report(
         started_ms,
         duration_secs,
         config,
         &init_outcomes,
         &broker_outcomes,
+        timing,
     )?;
-    let mut dma_us = None;
-    if let Some(dma) = &live.dma {
-        let tracker = dma
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let timing = tracker.report();
-        dma_us = Some(tracker.measurements());
-        if timing.diagnostics.has_errors() {
-            report.warnings.push(BenchmarkWarning {
-                severity: WarningSeverity::Critical,
-                code: "dma_correlation".into(),
-                title: "DMA correlation is incomplete".into(),
-                detail: format!(
-                    "{} Only matched events contribute to DMA latency.",
-                    timing.diagnostics.summary()
-                ),
-            });
-            report.status = "Failed".into();
-        }
-        report.dma = Some(timing);
+    if let Some(timing) = &report.dma
+        && timing.diagnostics.has_errors()
+    {
+        report.warnings.push(BenchmarkWarning {
+            severity: WarningSeverity::Critical,
+            code: "dma_correlation".into(),
+            title: "DMA correlation is incomplete".into(),
+            detail: format!(
+                "{} Only matched events contribute to DMA latency.",
+                timing.diagnostics.summary()
+            ),
+        });
+        report.status = "Failed".into();
     }
 
     // Checkpoint final sequence numbers & persist benchmark report in SQLite.
@@ -540,6 +550,7 @@ fn assemble_report(
     config: &LoadConfig,
     inits: &[InitiatorOutcome],
     brokers: &[BrokerOutcome],
+    dma: Option<DmaReport>,
 ) -> Result<BenchmarkReport> {
     let mut merged = WorkerHistograms::new()?;
     let mut funnel = OrderFunnel::default();
@@ -618,8 +629,15 @@ fn assemble_report(
 
     let time_series: Vec<TimeSeriesPoint> = series_map.into_values().collect();
     let peak_orders_per_sec = time_series.iter().map(|p| p.tx_orders).max().unwrap_or(0);
+    let rate_secs = if config.dma {
+        inits
+            .first()
+            .map_or(duration_secs, |o| o.injection_secs.max(0.000_001))
+    } else {
+        duration_secs
+    };
     #[allow(clippy::cast_precision_loss)]
-    let sustained_orders_per_sec = funnel.orders_sent as f64 / duration_secs;
+    let sustained_orders_per_sec = funnel.orders_sent as f64 / rate_secs;
     let sent_msgs: u64 = sessions.iter().map(|s| s.tx_msgs).sum();
     let recv_msgs: u64 = sessions.iter().map(|s| s.rx_msgs).sum();
 
@@ -639,6 +657,7 @@ fn assemble_report(
         sustained_orders_per_sec,
         &funnel,
         &ack_service,
+        dma.as_ref(),
     );
     let warnings = detect_warnings(
         config,
@@ -695,7 +714,7 @@ fn assemble_report(
         sessions,
         reject_reasons,
         warnings,
-        dma: None,
+        dma,
     })
 }
 
@@ -729,7 +748,7 @@ mod tests {
     fn legacy_run_keeps_standard_exports_without_inventing_samples() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("legacy.db")).unwrap();
-        let mut old = assemble_report(123, 1.0, &LoadConfig::default(), &[], &[]).unwrap();
+        let mut old = assemble_report(123, 1.0, &LoadConfig::default(), &[], &[], None).unwrap();
         old.measurement_version = None;
         store
             .put_kv(
@@ -857,6 +876,7 @@ mod tests {
         let cfg = LoadConfig {
             name: "Loopback 500-order Turbo Test".into(),
             dma: false,
+            dma_pending_new: false,
             initiator_profile_ids: vec![init],
             acceptor_profile_ids: vec![acc],
             schedule: ScheduleKind::MaxBurst { count: 500 },
@@ -974,6 +994,44 @@ mod tests {
     }
 
     #[test]
+    fn dma_sla_checks_each_path_and_fails_missing_samples() {
+        let mut dma = DmaReport::default();
+        dma.order_forward = Quantiles {
+            count: 100,
+            p99_us: 10,
+            ..Quantiles::default()
+        };
+        dma.ack_return = dma.order_forward.clone();
+        dma.combined_ack = Quantiles {
+            count: 100,
+            p99_us: 20,
+            ..Quantiles::default()
+        };
+        let sla = SlaTargets {
+            max_p99_ack_us: Some(1),
+            dma_forward_p99_us: Some(10),
+            dma_ack_p99_us: Some(9),
+            dma_fill_p99_us: Some(100),
+            dma_combined_p99_us: Some(20),
+            ..SlaTargets::default()
+        };
+        let (pass, checks) = evaluate_sla(
+            &sla,
+            None,
+            0.0,
+            &OrderFunnel::default(),
+            &dma.ack_return,
+            Some(&dma),
+        );
+        assert!(!pass);
+        assert_eq!(
+            checks.iter().map(|c| c.passed).collect::<Vec<_>>(),
+            [true, false, false, true, false]
+        );
+        assert_eq!(checks[2].actual, "No samples");
+    }
+
+    #[test]
     fn dma_loopback_records_ack_and_each_fill_and_exports_the_results() {
         for version in [Version::Fix42, Version::Fix43, Version::Fix44] {
             let dir = tempfile::tempdir().unwrap();
@@ -1014,6 +1072,7 @@ mod tests {
                 ..LoadConfig::default()
             };
             config.broker.partial_fills = 2;
+            config.dma_pending_new = true;
             let mut coord = LoadCoordinator::default();
             coord.start(&store, config).unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -1024,15 +1083,6 @@ mod tests {
             let rep = coord.status().latest_report.unwrap();
             assert_eq!(rep.funnel.acked, 30);
             assert_eq!(rep.funnel.full_fills, 30);
-            let dma = rep.dma.as_ref().unwrap();
-            assert_eq!(dma.order_forward.count, 30);
-            assert_eq!(dma.ack_return.count, 30);
-            assert_eq!(dma.fill_return.count, 90);
-            assert!(
-                !dma.diagnostics.has_errors(),
-                "{}",
-                dma.diagnostics.summary()
-            );
             assert_dma_exports(&rep);
             let (_, _, bytes) = report::export_report(&store, &rep.id, "advanced").unwrap();
             assert!(
@@ -1047,7 +1097,36 @@ mod tests {
 
     fn assert_dma_exports(rep: &BenchmarkReport) {
         let dma = rep.dma.as_ref().unwrap();
+        assert_eq!(dma.order_forward.count, 30);
+        assert_eq!(dma.ack_return.count, 30);
+        assert_eq!(dma.fill_return.count, 90);
+        assert_eq!(dma.pending_new.as_ref().unwrap().count, 0);
+        assert_eq!((dma.matched, dma.submitted), (150, 150));
+        assert_eq!(
+            dma.charts[2].seconds.iter().map(|p| p.count).sum::<u64>(),
+            90
+        );
+        let json = serde_json::to_value(dma).unwrap();
+        for (key, count) in [
+            ("partial_fill_return", 60),
+            ("full_fill_return", 30),
+            ("combined_ack", 30),
+            ("broker_ack", 30),
+            ("broker_first_fill", 30),
+            ("broker_full_fill", 30),
+        ] {
+            assert_eq!(json[key]["count"], count, "{key}");
+        }
+        assert!(
+            !dma.diagnostics.has_errors(),
+            "{}",
+            dma.diagnostics.summary()
+        );
         let csv = report::render_csv_report(rep);
+        assert!(csv.contains("dma_partial_fill_return,60,"));
+        assert!(csv.contains("dma_combined_ack,30,"));
+        assert!(csv.contains("broker_first_fill,30,"));
+        assert!(!csv.contains("replace_to_ack"));
         assert!(csv.contains("dma_order_forward,30,"));
         assert!(csv.contains("dma_ack_return,30,"));
         assert!(csv.contains("dma_fill_return,90,"));
@@ -1056,6 +1135,10 @@ mod tests {
             assert!(html.contains(name));
         }
         assert!(html.contains("DMA correlation: complete"));
+        assert!(html.contains("Matched 150/150"));
+        assert!(html.contains("DMA p99 (µs) by receipt second"));
+        assert!(!html.contains("Replace → Ack"));
+        assert!(html.find("DMA order forward").unwrap() < html.find("New → Ack").unwrap());
         let mut legacy = serde_json::to_value(rep).unwrap();
         legacy.as_object_mut().unwrap().remove("dma");
         assert!(
