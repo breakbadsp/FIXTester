@@ -2,6 +2,7 @@ mod additional;
 pub mod execution;
 pub mod grouped;
 pub mod inspect;
+pub mod raw;
 pub mod templates;
 
 pub use additional::ADDITIONAL_TAGS_ERROR_PREFIX;

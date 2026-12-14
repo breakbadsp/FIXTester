@@ -561,6 +561,10 @@ const S = {
   orderReplaceEntryId: null,
   orderCarried: [],
   orderExtraOptional: {},
+  rawModalProfileId: null,
+  rawAnalysis: null,
+  rawValidateTimer: null,
+  rawValidateSeq: 0,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -604,6 +608,9 @@ function closeModal(saveDraft = true) {
   S.orderModalMode = null;
   S.orderReplaceEntryId = null;
   S.orderCarried = [];
+  S.rawModalProfileId = null;
+  S.rawAnalysis = null;
+  clearTimeout(S.rawValidateTimer);
   $('modal-bg').classList.remove('open');
   const box = document.querySelector('#modal-bg .modal');
   if (box) box.classList.remove('wide');
@@ -613,6 +620,9 @@ function openModal(title, html, wide = false) {
   S.orderModalMode = null;
   S.orderReplaceEntryId = null;
   S.orderCarried = [];
+  S.rawModalProfileId = null;
+  S.rawAnalysis = null;
+  clearTimeout(S.rawValidateTimer);
   const box = document.querySelector('#modal-bg .modal');
   if (box) box.classList.toggle('wide', !!wide);
   $('modal-title').textContent = title;
@@ -802,7 +812,7 @@ function renderSessionBar(p) {
       <button class="${startCls} sm" onclick="toggleSession(${p.id}, ${p.running})">${startLabel}</button>
       <button class="sm primary" ${p.active ? '' : 'disabled'} onclick="openOrderModal()">+ New Order</button>
       <button class="sm rx" ${p.active ? '' : 'disabled'} onclick="openManualReplaceModal()">Replace (35=G)</button>
-      <button class="sm" ${p.active ? '' : 'disabled'} onclick="openTagsModal()">Raw Tags</button>
+      <button class="sm" ${p.active ? '' : 'disabled'} onclick="openTagsModal()" title="Send raw delimited FIX message (Ctrl+T)">Raw FIX</button>
       <button class="sm warn" onclick="sessionPost(${p.id}, 'clean-start')">Clean Start</button>
       <button class="sm rx" ${p.running ? 'disabled' : ''} onclick="sessionPost(${p.id}, 'start', {auto_match_once:true})">Match Peer</button>
       <label style="font-size:12px"><input type="checkbox" ${p.auto_match ? 'checked' : ''} onchange="sessionPost(${p.id}, 'auto-match', {enabled:this.checked})"> Auto-Match</label>
@@ -1875,23 +1885,289 @@ async function delTemplate(name) {
   } catch (e) { toast(e.message, true); }
 }
 
+function rawSampleFor(version, kind) {
+  if (kind === 'G') return '35=G|11=RAW-RPL-1|41=ORIG-CLORD-1|21=1|55=AAPL|54=1|38=100|40=2|44=196.00|59=0';
+  if (kind === 'F') return '35=F|11=RAW-CXL-1|41=ORIG-CLORD-1|55=AAPL|54=1|38=100';
+  if (kind === '8') {
+    if (version === 'FIX.4.2') {
+      return '35=8|37=ORD-1|17=EX-1|20=0|11=RAW-ORD-1|150=0|39=0|55=AAPL|54=1|38=100|40=2|44=195.50|151=100|14=0|6=0|32=0|31=0';
+    }
+    return '35=8|37=ORD-1|17=EX-1|11=RAW-ORD-1|150=0|39=0|55=AAPL|54=1|38=100|40=2|44=195.50|151=100|14=0|6=0';
+  }
+  return '35=D|11=RAW-ORD-1|21=1|55=AAPL|54=1|38=100|40=2|44=195.50|59=0';
+}
+
+function rawDelimiterLabel(key) {
+  return ({ pipe: 'Pipe (|)', soh: 'SOH (^A / \\x01)', semicolon: 'Semicolon (;)', newline: 'Newline (\\n)', tab: 'Tab (\\t)', custom: 'Custom' })[key] || key;
+}
+
+function rawDelimiterToken(key, custom) {
+  if (key === 'pipe') return '|';
+  if (key === 'soh') return '^A';
+  if (key === 'semicolon') return ';';
+  if (key === 'newline') return '\\n';
+  if (key === 'tab') return '\\t';
+  return custom || '(custom)';
+}
+
 function openTagsModal() {
   const p = currentProfile();
   if (!p) return;
-  openModal('Raw FIX Tag Editor', `
-    <div class="form-grid">
-      <label>MsgType (35)</label><input id="t-kind" value="8" placeholder="D, 8, G, F…">
-      <label>Fields (Tag=Val)</label><textarea id="t-tags" rows="8" class="mono" placeholder="37=ORD-1&#10;17=EX-1&#10;11=CL-1&#10;150=0&#10;39=0"></textarea>
+  const hasSelected = S.selectedEntry != null;
+  openModal('Send Raw FIX Message', `
+    <div class="ot-split">
+      <div class="ot-inline">
+        <span class="pill">${esc(p.version)}</span>
+        <span id="raw-msg-pill" class="pill">35=? · Missing</span>
+        <span id="raw-status-pill" class="pill">Enter FIX message</span>
+      </div>
+      <div class="ot-inline">
+        <button type="button" class="sm" onclick="loadRawSample('D')">Sample D</button>
+        <button type="button" class="sm" onclick="loadRawSample('G')">Sample G</button>
+        <button type="button" class="sm" onclick="loadRawSample('F')">Sample F</button>
+        <button type="button" class="sm" onclick="loadRawSample('8')">Sample 8</button>
+        <button type="button" class="sm" id="raw-from-sel" ${hasSelected ? '' : 'disabled'} onclick="loadRawFromSelected()" title="Load selected timeline message into raw editor">From Selected</button>
+      </div>
     </div>
-    <div class="modal-foot">
-      <button onclick="closeModal()">Cancel</button>
-      <button class="primary" onclick="submitTags(${p.id})">Send Message</button>
+
+    <div class="ot-sec">
+      <div class="ot-split">
+        <div class="ot-inline">
+          <label for="raw-delim" class="muted" style="font-size:12px">Delimiter</label>
+          <select id="raw-delim" onchange="onRawDelimChange()">
+            <option value="pipe" selected>Pipe (|)</option>
+            <option value="soh">SOH (^A / \\x01)</option>
+            <option value="semicolon">Semicolon (;)</option>
+            <option value="newline">Newline (\\n)</option>
+            <option value="tab">Tab (\\t)</option>
+            <option value="custom">Custom…</option>
+          </select>
+          <input id="raw-custom-delim" placeholder="e.g. ~" maxlength="8" style="width:76px;display:none" oninput="scheduleRawValidate()">
+          <span id="raw-suggest-wrap"></span>
+        </div>
+        <div class="ot-inline" style="font-size:12px">
+          <label title="Generate a fresh unique ClOrdID (tag 11) on every send"><input type="checkbox" id="raw-auto-11" onchange="validateRawNow()"> Fresh 11 (ClOrdID)</label>
+          <label title="Stamp tag 60 (TransactTime) with current UTC time when required or present"><input type="checkbox" id="raw-auto-60" checked onchange="validateRawNow()"> Auto 60 (UTC)</label>
+          <label title="Downgrade dictionary &amp; order validation errors to warnings for negative OMS testing"><input type="checkbox" id="raw-skip-dict" onchange="validateRawNow()"> Skip FIX validation</label>
+        </div>
+      </div>
     </div>
-  `);
+
+    <div class="ot-field">
+      <label id="raw-input-lbl" for="raw-input">Raw FIX message (delimiter: | · session auto-fills 8, 9, 49, 56, 34, 52, 10)</label>
+      <textarea id="raw-input" rows="5" class="mono" placeholder="35=D|11=RAW-ORD-1|21=1|55=AAPL|54=1|38=100|40=2|44=195.50|59=0" oninput="scheduleRawValidate()"></textarea>
+    </div>
+
+    <div id="raw-issues"></div>
+
+    <details id="raw-fields-details" class="lt-collapse" open style="display:none">
+      <summary id="raw-fields-summary">Parsed body fields (0)</summary>
+      <div style="max-height:160px;overflow:auto;margin-top:6px">
+        <table>
+          <thead><tr><th>Tag</th><th>Field</th><th>Value</th><th>Status</th></tr></thead>
+          <tbody id="raw-fields-body"></tbody>
+        </table>
+      </div>
+    </details>
+
+    <div class="ot-sec" style="padding:7px 9px">
+      <div class="ot-sec-hdr"><span>Outbound Wire Preview</span></div>
+      <div id="raw-wire-preview" class="mono muted" style="font-size:11.5px;word-break:break-all">8=${esc(p.version)} | 9=&lt;len&gt; | 35=? | 49=${esc(p.sender)} | 56=${esc(p.target)} | 34=&lt;seq&gt; | 52=&lt;now&gt; | 10=&lt;chk&gt;</div>
+    </div>
+
+    <div class="modal-foot" style="align-items:center">
+      <label style="margin-right:auto;font-size:12px"><input type="checkbox" id="raw-keep-open"> Keep open</label>
+      <button type="button" onclick="clearRawInput()">Clear</button>
+      <button type="button" onclick="closeModal()">Cancel</button>
+      <button type="button" id="raw-send-btn" class="primary" disabled onclick="submitRawFix(${p.id})">Send Raw FIX</button>
+    </div>
+  `, true);
+  S.rawModalProfileId = p.id;
+  setTimeout(() => { if ($('raw-input')) $('raw-input').focus(); }, 30);
+  validateRawNow();
 }
-async function submitTags(id) {
-  await sessionPost(id, 'tags', { kind: $('t-kind').value, tags: $('t-tags').value });
-  closeModal();
+
+function readRawRequest() {
+  return {
+    raw: $('raw-input') ? $('raw-input').value : '',
+    delimiter: $('raw-delim') ? $('raw-delim').value : 'pipe',
+    custom_delimiter: $('raw-custom-delim') ? $('raw-custom-delim').value : '',
+    auto_cl_ord_id: $('raw-auto-11') ? $('raw-auto-11').checked : false,
+    auto_transact_time: $('raw-auto-60') ? $('raw-auto-60').checked : true,
+    skip_dict_validation: $('raw-skip-dict') ? $('raw-skip-dict').checked : false,
+  };
+}
+
+function updateRawDelimiterUi() {
+  const delim = $('raw-delim')?.value || 'pipe';
+  const custom = $('raw-custom-delim');
+  if (custom) custom.style.display = delim === 'custom' ? '' : 'none';
+  const lbl = $('raw-input-lbl');
+  if (lbl) {
+    const tok = rawDelimiterToken(delim, custom ? custom.value : '');
+    lbl.textContent = `Raw FIX message (delimiter: ${tok} · session auto-fills 8, 9, 49, 56, 34, 52, 10)`;
+  }
+}
+
+function onRawDelimChange() {
+  updateRawDelimiterUi();
+  validateRawNow();
+}
+
+function switchRawDelimiter(key) {
+  if ($('raw-delim')) $('raw-delim').value = key;
+  onRawDelimChange();
+}
+
+function loadRawSample(kind) {
+  const p = currentProfile();
+  if (!p || !$('raw-input')) return;
+  if ($('raw-delim')) $('raw-delim').value = 'pipe';
+  updateRawDelimiterUi();
+  $('raw-input').value = rawSampleFor(p.version, kind);
+  validateRawNow();
+}
+
+async function loadRawFromSelected() {
+  const p = currentProfile();
+  if (!p || S.selectedEntry == null || !$('raw-input')) return;
+  try {
+    const ins = (S.inspection && S.inspection.entry && S.inspection.entry.id === S.selectedEntry)
+      ? S.inspection
+      : await api(`/api/sessions/${p.id}/entries/${S.selectedEntry}`);
+    const delim = $('raw-delim')?.value || 'pipe';
+    const custom = $('raw-custom-delim')?.value || '';
+    const sep = delim === 'pipe' ? '|' : delim === 'soh' ? '^A' : delim === 'semicolon' ? ';' : delim === 'newline' ? '\n' : delim === 'tab' ? '\t' : (custom || '|');
+    let text = (ins.pipe_text || '').replace(/\|/g, sep);
+    if (delim === 'newline') text = text.replace(/\n+$/, '');
+    $('raw-input').value = text;
+    validateRawNow();
+  } catch (e) { toast(e.message, true); }
+}
+
+function clearRawInput() {
+  if ($('raw-input')) {
+    $('raw-input').value = '';
+    $('raw-input').focus();
+  }
+  validateRawNow();
+}
+
+function scheduleRawValidate() {
+  updateRawDelimiterUi();
+  if ($('raw-send-btn')) $('raw-send-btn').disabled = true;
+  clearTimeout(S.rawValidateTimer);
+  S.rawValidateTimer = setTimeout(validateRawNow, 110);
+}
+
+async function validateRawNow() {
+  clearTimeout(S.rawValidateTimer);
+  const pid = S.rawModalProfileId;
+  if (pid == null || !$('raw-input')) return;
+  const seq = ++S.rawValidateSeq;
+  try {
+    const analysis = await api(`/api/sessions/${pid}/raw/validate`, {
+      method: 'POST',
+      body: JSON.stringify(readRawRequest()),
+    });
+    if (seq !== S.rawValidateSeq || S.rawModalProfileId !== pid || !$('raw-input')) return;
+    S.rawAnalysis = analysis;
+    renderRawAnalysis(analysis);
+  } catch (e) {
+    if (seq !== S.rawValidateSeq || !$('raw-issues')) return;
+    $('raw-issues').innerHTML = `<div class="warn-box critical">${esc(e.message)}</div>`;
+    if ($('raw-send-btn')) $('raw-send-btn').disabled = true;
+  }
+}
+
+function renderRawAnalysis(a) {
+  const msgPill = $('raw-msg-pill');
+  if (msgPill) {
+    if (a.msg_type) {
+      msgPill.className = 'pill rx';
+      msgPill.textContent = a.msg_name ? `35=${a.msg_type} · ${a.msg_name}` : `35=${a.msg_type} · Custom`;
+    } else {
+      msgPill.className = 'pill sell';
+      msgPill.textContent = '35=? · Missing';
+    }
+  }
+  const stPill = $('raw-status-pill');
+  if (stPill) {
+    if (a.error_count > 0) {
+      stPill.className = 'pill sell';
+      stPill.textContent = `✕ ${a.error_count} ${a.error_count === 1 ? 'error' : 'errors'}`;
+    } else if (a.warning_count > 0) {
+      stPill.className = 'pill warn';
+      stPill.textContent = `✓ Valid · ${a.warning_count} ${a.warning_count === 1 ? 'warning' : 'warnings'}`;
+    } else {
+      stPill.className = 'pill buy';
+      stPill.textContent = `✓ Valid · ${a.fields.length} tags`;
+    }
+  }
+  const sugWrap = $('raw-suggest-wrap');
+  if (sugWrap) {
+    sugWrap.innerHTML = a.suggested_delimiter
+      ? `<button type="button" class="sm warn" onclick="switchRawDelimiter('${esc(a.suggested_delimiter)}')">Switch to ${esc(rawDelimiterLabel(a.suggested_delimiter))}</button>`
+      : '';
+  }
+  const issuesEl = $('raw-issues');
+  if (issuesEl) {
+    if (!a.issues || !a.issues.length) {
+      issuesEl.innerHTML = '';
+    } else {
+      issuesEl.innerHTML = a.issues.map((i) => {
+        const cls = i.severity === 'error' ? 'warn-box critical' : i.severity === 'warning' ? 'warn-box' : 'warn-box info';
+        const icon = i.severity === 'error' ? '✕' : i.severity === 'warning' ? '⚠' : 'ℹ';
+        return `<div class="${cls}" style="padding:5px 8px;margin-bottom:4px"><strong>${icon}</strong> ${esc(i.message)}</div>`;
+      }).join('');
+    }
+  }
+  const det = $('raw-fields-details');
+  const tbody = $('raw-fields-body');
+  const sum = $('raw-fields-summary');
+  if (det && tbody && sum) {
+    if (a.fields && a.fields.length) {
+      det.style.display = '';
+      sum.textContent = `Parsed body fields (${a.fields.length})`;
+      tbody.innerHTML = a.fields.map((f) => {
+        const val = f.enum_label ? `${f.value} (${f.enum_label})` : f.value;
+        const badge = f.status === 'error'
+          ? '<span class="pill sell">ERR</span>'
+          : f.status === 'warning'
+            ? '<span class="pill warn">WARN</span>'
+            : f.auto_generated
+              ? '<span class="pill rx">AUTO</span>'
+              : '<span class="pill buy">OK</span>';
+        return `<tr><td class="mono">${f.tag}</td><td class="muted">${esc(f.name)}</td><td class="mono">${esc(val)}</td><td>${badge}</td></tr>`;
+      }).join('');
+    } else {
+      det.style.display = 'none';
+      tbody.innerHTML = '';
+    }
+  }
+  const wire = $('raw-wire-preview');
+  if (wire) wire.textContent = a.wire_preview || '';
+  const sendBtn = $('raw-send-btn');
+  if (sendBtn) {
+    sendBtn.disabled = !a.can_send;
+    const firstErr = (a.issues || []).find((i) => i.severity === 'error');
+    sendBtn.title = a.can_send ? 'Send validated raw FIX message' : (firstErr ? firstErr.message : 'Fix validation errors before sending');
+  }
+}
+
+async function submitRawFix(id) {
+  const keepOpen = $('raw-keep-open')?.checked || false;
+  try {
+    const res = await api(`/api/sessions/${id}/raw/send`, {
+      method: 'POST',
+      body: JSON.stringify(readRawRequest()),
+    });
+    toast((res && res.message) || 'Raw FIX message sent.');
+    await refresh();
+    if (!keepOpen) closeModal();
+  } catch (e) {
+    toast(e.message, true);
+  }
 }
 
 function openSeqModal() {

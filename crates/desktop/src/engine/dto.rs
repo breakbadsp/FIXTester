@@ -12,6 +12,7 @@ use crate::model::execution::automation::{Response, Rule, Settings};
 use crate::model::inspect::{
     BlotterOrder, Diagnosis, DiffKind, DiffRow, FieldNode, Severity, entry_badge, entry_severity,
 };
+use crate::model::raw::{RawDelimiter, RawFixOptions};
 use crate::model::templates::{AutomationPreset, LastOrderDraft, OrderTemplate};
 use crate::model::{OrderKind, Profile};
 use crate::store::{Direction, Entry};
@@ -508,6 +509,60 @@ pub struct ReplaceOverrides {
     pub optional: Option<BTreeMap<u32, String>>,
     pub additional: String,
     pub keep_open: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RawFixRequest {
+    #[serde(default)]
+    pub raw: String,
+    #[serde(default)]
+    pub delimiter: String,
+    #[serde(default)]
+    pub custom_delimiter: String,
+    #[serde(default)]
+    pub auto_cl_ord_id: bool,
+    #[serde(default = "default_raw_true")]
+    pub auto_transact_time: bool,
+    #[serde(default)]
+    pub skip_dict_validation: bool,
+}
+
+const fn default_raw_true() -> bool {
+    true
+}
+
+impl Default for RawFixRequest {
+    fn default() -> Self {
+        Self {
+            raw: String::new(),
+            delimiter: "pipe".into(),
+            custom_delimiter: String::new(),
+            auto_cl_ord_id: false,
+            auto_transact_time: true,
+            skip_dict_validation: false,
+        }
+    }
+}
+
+impl RawFixRequest {
+    pub fn to_options(&self) -> RawFixOptions {
+        let delimiter = RawDelimiter::parse_name(&self.delimiter);
+        let custom_delimiter = if delimiter == RawDelimiter::Custom
+            && self.custom_delimiter.is_empty()
+            && !self.delimiter.trim().eq_ignore_ascii_case("custom")
+        {
+            self.delimiter.clone()
+        } else {
+            self.custom_delimiter.clone()
+        };
+        RawFixOptions {
+            delimiter,
+            custom_delimiter,
+            auto_cl_ord_id: self.auto_cl_ord_id,
+            auto_transact_time: self.auto_transact_time,
+            skip_dict_validation: self.skip_dict_validation,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -13,10 +13,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::{
     AutomationSettingsDto, Engine, EngineSnapshot, EntryInspection, OrderRequest, ProfileInput,
-    QuickExecutionRequest, ReplaceOrderDraftDto, ReplaceOverrides, TemplateInput,
+    QuickExecutionRequest, RawFixRequest, ReplaceOrderDraftDto, ReplaceOverrides, TemplateInput,
 };
 use crate::load::{BenchmarkReport, LoadConfig, LoadPreset, LoadStatus};
 use crate::model::OrderKind;
+use crate::model::raw::RawFixAnalysis;
 use crate::model::templates::LastOrderDraft;
 use crate::store::{Direction, Filter};
 use crate::{Error, invalid};
@@ -409,6 +410,25 @@ pub async fn send_tags(
         e.send_tags(id, &body.kind, &body.tags)
     })
     .await?;
+    Ok(ok_msg("Raw FIX message sent."))
+}
+
+pub async fn validate_raw_fix(
+    State(state): State<WebState>,
+    Path(id): Path<i64>,
+    Json(body): Json<RawFixRequest>,
+) -> std::result::Result<Json<RawFixAnalysis>, ApiError> {
+    run_blocking(&state.engine, move |e| e.validate_raw_fix(id, &body))
+        .await
+        .map(Json)
+}
+
+pub async fn send_raw_fix(
+    State(state): State<WebState>,
+    Path(id): Path<i64>,
+    Json(body): Json<RawFixRequest>,
+) -> std::result::Result<Json<OkResponse>, ApiError> {
+    run_blocking(&state.engine, move |e| e.send_raw_fix(id, &body)).await?;
     Ok(ok_msg("Raw FIX message sent."))
 }
 

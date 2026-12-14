@@ -3,6 +3,7 @@ mod automation;
 pub(super) mod execution;
 mod grouped;
 mod order;
+mod raw;
 mod templates;
 
 use std::path::PathBuf;
@@ -12,10 +13,9 @@ use egui::{self, Key, Modifiers, RichText};
 use fix_codec::Decoder;
 use fix_dict::Version;
 use fix_session::Role;
+use fixtester_desktop::model::raw::RawFixOptions;
 use fixtester_desktop::model::templates::{LastOrderDraft, OrderTemplate};
-use fixtester_desktop::model::{
-    Application, FIELDS_MAX, MESSAGE_MAX, Order, OrderKind, OrderValues, Profile,
-};
+use fixtester_desktop::model::{FIELDS_MAX, Order, OrderKind, OrderValues, Profile};
 use fixtester_desktop::store::{Direction, Reset, SavedProfile};
 use fixtester_desktop::transport::Send;
 use fixtester_desktop::{Result, invalid};
@@ -26,7 +26,7 @@ use super::theme::{self, Palette};
 pub(super) enum Dialog {
     Profile(ProfileDraft),
     Order(Box<OrderDraft>),
-    Tags(TagDraft),
+    Raw(Box<raw::RawDraft>),
     Grouped(grouped::GroupedDraft),
     Execution(Box<execution::ExecutionDraft>),
     Automation(i64),
@@ -133,14 +133,6 @@ pub(super) fn id_source_input(values: &OrderValues) -> PresetInput {
     } else {
         PresetInput::Preset
     }
-}
-
-pub(super) struct TagDraft {
-    id: i64,
-    version: Version,
-    kind: String,
-    text: String,
-    waiting: Option<u64>,
 }
 
 impl Workspace {
@@ -281,15 +273,19 @@ impl Workspace {
         Order::from_sent(kind, saved.profile.version, message).map(Some)
     }
 
-    pub(super) fn open_tags(&mut self) {
+    pub(super) fn open_raw(&mut self) {
         if let Some(saved) = self.selected() {
-            self.open_dialog(Dialog::Tags(TagDraft {
+            self.open_dialog(Dialog::Raw(Box::new(raw::RawDraft {
                 id: saved.id,
                 version: saved.profile.version,
-                kind: String::new(),
+                sender: saved.profile.sender.clone(),
+                target: saved.profile.target.clone(),
                 text: String::new(),
+                options: RawFixOptions::default(),
+                keep_open: false,
+                focus: true,
                 waiting: None,
-            }));
+            })));
             self.notice.clear();
         }
     }
@@ -303,7 +299,8 @@ impl Workspace {
             if let Dialog::Order(draft) = &dialog {
                 self.persist_order_draft(draft);
             }
-            let keep_open = matches!(&dialog, Dialog::Order(draft) if draft.keep_open);
+            let keep_open = matches!(&dialog, Dialog::Order(draft) if draft.keep_open)
+                || matches!(&dialog, Dialog::Raw(draft) if draft.keep_open);
             if !keep_open {
                 return;
             }
@@ -358,7 +355,7 @@ impl Workspace {
     fn render_dialog_body(&mut self, ui: &mut egui::Ui, dialog: &mut Dialog) -> bool {
         match dialog {
             Dialog::Order(draft) => self.order_dialog(ui, draft),
-            Dialog::Tags(draft) => self.tags_dialog(ui, draft),
+            Dialog::Raw(draft) => self.raw_dialog(ui, draft),
             Dialog::Grouped(draft) => self.grouped_dialog(ui, draft),
             Dialog::Execution(draft) => self.execution_dialog(ui, draft),
             Dialog::Profile(draft) => self.profile_dialog(ui, draft),
@@ -374,7 +371,7 @@ impl Workspace {
     fn send_finished(&mut self, dialog: &mut Dialog) -> bool {
         let (id, waiting) = match dialog {
             Dialog::Order(draft) => (draft.id, &mut draft.waiting),
-            Dialog::Tags(draft) => (draft.id, &mut draft.waiting),
+            Dialog::Raw(draft) => (draft.id, &mut draft.waiting),
             Dialog::Grouped(draft) => (draft.id, &mut draft.waiting),
             Dialog::Execution(draft) => (draft.id, &mut draft.waiting),
             _ => return false,
@@ -396,41 +393,6 @@ impl Workspace {
             self.notice = status.notice;
         }
         false
-    }
-
-    fn tags_dialog(&mut self, ui: &mut egui::Ui, draft: &mut TagDraft) -> bool {
-        let p = self.palette();
-        egui::Grid::new("tag-header").show(ui, |ui| {
-            field(ui, "MsgType", &mut draft.kind, 16);
-        });
-        let tag_label = ui.label(
-            RichText::new("One Tag=Value pair per line. FIXTester adds the header and checksum.")
-                .color(p.muted),
-        );
-        ui.add(
-            egui::TextEdit::multiline(&mut draft.text)
-                .code_editor()
-                .desired_width(380.0)
-                .desired_rows(9)
-                .char_limit(MESSAGE_MAX)
-                .hint_text("11=DEMO-1\n9001=Example"),
-        )
-        .labelled_by(tag_label.id);
-        if let Some(confirm) = submit(ui, "Send") {
-            if !confirm {
-                return false;
-            }
-            let result = Application::tags(draft.version, &draft.kind, &draft.text)
-                .and_then(|message| self.queue(draft.id, Send::Tags(message), ""));
-            match result {
-                Ok(epoch) => {
-                    draft.waiting = Some(epoch);
-                    self.notice.clear();
-                }
-                Err(error) => self.notice = error.to_string(),
-            }
-        }
-        true
     }
 
     pub(super) fn queue(&self, id: i64, message: Send, additional: &str) -> Result<u64> {
@@ -563,7 +525,7 @@ impl Workspace {
 fn is_pending(dialog: &Dialog) -> bool {
     match dialog {
         Dialog::Order(draft) => draft.waiting.is_some(),
-        Dialog::Tags(draft) => draft.waiting.is_some(),
+        Dialog::Raw(draft) => draft.waiting.is_some(),
         Dialog::Grouped(draft) => draft.waiting.is_some(),
         Dialog::Execution(draft) => draft.waiting.is_some(),
         _ => false,
@@ -577,7 +539,7 @@ fn dialog_title(dialog: &Dialog) -> &'static str {
             OrderKind::Replace => "Replace order (35=G)",
             OrderKind::Cancel => "Cancel order (35=F)",
         },
-        Dialog::Tags(_) => "Send application message",
+        Dialog::Raw(_) => "Send Raw FIX message",
         Dialog::Grouped(_) => "Grouped order",
         Dialog::Execution(_) => "Execution report",
         Dialog::Profile(draft) => {
@@ -598,9 +560,10 @@ fn dialog_title(dialog: &Dialog) -> &'static str {
 
 fn dialog_width(dialog: &Dialog) -> f32 {
     match dialog {
+        Dialog::Raw(_) => 680.0,
         Dialog::Order(draft) if draft.order.kind != OrderKind::Cancel => 620.0,
         Dialog::Order(_) => 460.0,
-        Dialog::Tags(_) | Dialog::Grouped(_) | Dialog::Execution(_) => 410.0,
+        Dialog::Grouped(_) | Dialog::Execution(_) => 410.0,
         _ => 380.0,
     }
 }

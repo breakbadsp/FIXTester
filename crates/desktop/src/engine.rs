@@ -27,8 +27,9 @@ use crate::model::execution::{Action, Context, ExecutionDefaults, Report};
 use crate::model::inspect::{
     build_blotter, decode_tree, diagnose, diff_against_chain, format_pipe,
 };
+use crate::model::raw::{RawFixAnalysis, analyze_raw_fix, build_raw_application};
 use crate::model::templates::{LastOrderDraft, OrderTemplate, builtin_automation_presets};
-use crate::model::{Application, FIELDS_MAX, Order, OrderKind, OrderValues};
+use crate::model::{Application, FIELDS_MAX, Order, OrderKind, OrderValues, now};
 use crate::store::{Entry, Filter, Reset, SavedProfile, Store, escape};
 use crate::transport::{Phase, Send as WireSend, Sessions, StartOptions};
 use crate::{Result, invalid};
@@ -36,8 +37,8 @@ use crate::{Result, invalid};
 pub use dto::{
     AutomationPresetDto, AutomationRuleDto, AutomationSettingsDto, BlotterOrderDto, DiagnosisDto,
     DiffRowDto, EngineSnapshot, EntryInspection, FieldNodeDto, OrderRequest, ProfileInput,
-    ProfileSnapshot, QuickExecutionRequest, ReplaceOrderDraftDto, ReplaceOverrides, TemplateInput,
-    TimelineEntryDto, parse_role, parse_version,
+    ProfileSnapshot, QuickExecutionRequest, RawFixRequest, ReplaceOrderDraftDto, ReplaceOverrides,
+    TemplateInput, TimelineEntryDto, parse_role, parse_version,
 };
 
 #[derive(Debug)]
@@ -451,6 +452,38 @@ impl Engine {
             let guard = self.lock();
             let saved = find_profile(&guard.store, id)?;
             Application::tags(saved.profile.version, kind.trim(), tags_text)?
+        };
+        self.lock().sessions.send(id, WireSend::Tags(app))?;
+        self.bump();
+        Ok(())
+    }
+
+    pub fn validate_raw_fix(&self, id: i64, req: &RawFixRequest) -> Result<RawFixAnalysis> {
+        let guard = self.lock();
+        let saved = find_profile(&guard.store, id)?;
+        let options = req.to_options();
+        Ok(analyze_raw_fix(
+            saved.profile.version,
+            &saved.profile.sender,
+            &saved.profile.target,
+            &req.raw,
+            &options,
+        ))
+    }
+
+    pub fn send_raw_fix(&self, id: i64, req: &RawFixRequest) -> Result<()> {
+        let app = {
+            let guard = self.lock();
+            let saved = find_profile(&guard.store, id)?;
+            let options = req.to_options();
+            build_raw_application(
+                saved.profile.version,
+                &saved.profile.sender,
+                &saved.profile.target,
+                &req.raw,
+                &options,
+                now(),
+            )?
         };
         self.lock().sessions.send(id, WireSend::Tags(app))?;
         self.bump();

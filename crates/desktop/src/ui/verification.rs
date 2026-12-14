@@ -475,14 +475,13 @@ fn order_flow(from_tags: bool) {
 
     if from_tags {
         ui.key(Key::T, Modifiers::CTRL);
-        ui.enter("MsgType", "D");
         let editor = ui.wait_for(
             accesskit::Role::MultilineTextInput,
-            "One Tag=Value pair per line.",
+            "Raw FIX message (delimiter: |",
         );
         ui.action(editor, accesskit::Action::Focus);
         ui.frame(vec![Event::Paste(
-            "11=TAG-ORDER\n55=WIDGET\n54=1\n38=40\n40=2\n44=19.50\n18=6\n59=1\n22=8\n48=SEC-DEMO\n60=20260101-00:00:00.000\n453=1\n448=DEMO-PARTY\n447=D\n452=1".into(),
+            "35=D|11=TAG-ORDER|55=WIDGET|54=1|38=40|40=2|44=19.50|18=6|59=1|22=8|48=SEC-DEMO|60=20260101-00:00:00.000|453=1|448=DEMO-PARTY|447=D|452=1".into(),
         )], Modifiers::NONE);
     } else {
         ui.key(Key::N, Modifiers::CTRL);
@@ -1399,6 +1398,92 @@ fn new_order_handling_instructions_templates_and_last_draft_persistence() {
     let custom_raw = peer.receive(b"D", 6);
     let custom_fields = decoder.decode(&custom_raw).unwrap().fields();
     assert_eq!(custom_fields.get(21), Some(&b"4"[..]));
+}
+
+#[test]
+fn raw_fix_dialog_validates_delimiters_and_sends_orders() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ui, mut peer) = connected_workspace(&dir.path().join("raw-fix.db"));
+
+    // Open Raw FIX dialog (default delimiter is `|`).
+    ui.click("Raw FIX");
+    let editor = ui.wait_for(
+        accesskit::Role::MultilineTextInput,
+        "Raw FIX message (delimiter: |",
+    );
+    ui.action(editor, accesskit::Action::Focus);
+
+    // Invalid message: bad Side (54=Z) and Limit order (40=2) missing Price (44).
+    ui.frame(
+        vec![Event::Paste(
+            "35=D|11=BAD-1|55=AAPL|54=Z|38=100|40=2".into(),
+        )],
+        Modifiers::NONE,
+    );
+    ui.wait_for(
+        accesskit::Role::Label,
+        "Invalid value 'Z' for tag 54 (Side)",
+    );
+    ui.wait_for(accesskit::Role::Label, "Price (44) is required");
+
+    // Clear and paste a full SOH-delimited FIX message -> auto-detect suggests SOH (^A).
+    ui.click("Clear");
+    let editor = ui.wait_for(
+        accesskit::Role::MultilineTextInput,
+        "Raw FIX message (delimiter: |",
+    );
+    ui.action(editor, accesskit::Action::Focus);
+    ui.frame(
+        vec![Event::Paste(
+            "8=FIX.4.4^A9=112^A35=D^A49=OLD^A56=PEER^A34=9^A52=20250101-00:00:00.000^A11=SOH-1^A55=NVDA^A54=1^A38=25^A40=2^A44=130.00^A59=0^A10=000^A".into(),
+        )],
+        Modifiers::NONE,
+    );
+    ui.click("Switch to SOH (^A / \\x01)");
+    ui.wait_for(accesskit::Role::Label, "✓ Valid");
+    ui.click("Send");
+
+    let wire1 = peer.receive(b"D", 2);
+    ui.wait_for_workspace();
+    let mut decoder = Decoder::new(256);
+    let fields1 = decoder.decode(&wire1).unwrap().fields();
+    assert_eq!(fields1.get(11), Some(&b"SOH-1"[..]));
+    assert_eq!(fields1.get(55), Some(&b"NVDA"[..]));
+    assert_eq!(fields1.get(44), Some(&b"130.00"[..]));
+    assert_eq!(fields1.get(49), Some(&b"TRAINER"[..]));
+    assert_eq!(fields1.get(56), Some(&b"VENUE"[..]));
+    assert!(fields1.get(60).is_some());
+
+    // Reopen, use Sample D + Fresh 11 + Keep open to send two distinct orders back-to-back.
+    ui.key(Key::T, Modifiers::CTRL);
+    ui.click("Sample D");
+    let fresh11 = ui.wait_for(accesskit::Role::CheckBox, "Fresh 11 (ClOrdID)");
+    ui.action(fresh11, accesskit::Action::Click);
+    let keep = ui.wait_for(accesskit::Role::CheckBox, "Keep open");
+    ui.action(keep, accesskit::Action::Click);
+    ui.click("Send");
+    let wire2 = peer.receive(b"D", 3);
+    ui.wait_for(accesskit::Role::Label, "✓ Valid");
+    ui.click("Send");
+    let wire3 = peer.receive(b"D", 4);
+    ui.click("Close");
+    ui.wait_for_workspace();
+
+    let id2 = decoder
+        .decode(&wire2)
+        .unwrap()
+        .fields()
+        .get(11)
+        .unwrap()
+        .to_vec();
+    let id3 = decoder
+        .decode(&wire3)
+        .unwrap()
+        .fields()
+        .get(11)
+        .unwrap()
+        .to_vec();
+    assert_ne!(id2, id3);
 }
 
 #[test]
