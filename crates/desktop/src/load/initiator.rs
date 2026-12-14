@@ -56,6 +56,8 @@ pub struct InitiatorOutcome {
     pub replaces_acked: u64,
     pub cancels_acked: u64,
     pub steady_secs: f64,
+    pub injection_secs: f64,
+    pub open_acked: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -252,6 +254,16 @@ impl SchedulePlan {
         None
     }
 
+    fn injection_secs(&self, elapsed: Duration) -> f64 {
+        if self.finished {
+            elapsed
+                .as_secs_f64()
+                .max(self.steps.iter().map(|s| s.step_secs).sum())
+        } else {
+            elapsed.as_secs_f64()
+        }
+    }
+
     fn finalize_current_step(&mut self, now: Instant) {
         if let Some(step) = self.steps.get_mut(self.cur_step)
             && step.actual_elapsed_secs <= 0.0
@@ -304,6 +316,7 @@ struct InitiatorState {
     time_series: Vec<TimeSeriesPoint>,
     cur_sec_point: TimeSeriesPoint,
     run_start: Instant,
+    injection_secs: Option<f64>,
     warmup_end: Instant,
     steady_start: Option<Instant>,
     reject_reasons: BTreeMap<String, u64>,
@@ -342,6 +355,8 @@ pub fn run_initiator_worker(
             replaces_acked: 0,
             cancels_acked: 0,
             steady_secs: 0.0,
+            injection_secs: 0.0,
+            open_acked: 0,
         },
     }
 }
@@ -386,6 +401,11 @@ fn run_initiator_inner(
     let sec_hist = new_hist()?;
     let mut plan = SchedulePlan::from_kind(&config.schedule, Instant::now())?;
     let run_start = Instant::now();
+    if let Some(dma) = &live.dma {
+        dma.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .start(run_start, config.dma_pending_new)?;
+    }
     plan.step_start = run_start;
     let warmup_end = run_start + Duration::from_secs_f64(config.warmup_secs.max(0.0));
     let seed = now().0 ^ saved.id.cast_unsigned().wrapping_mul(0x517c_c1b7);
@@ -405,6 +425,7 @@ fn run_initiator_inner(
         time_series: Vec::new(),
         cur_sec_point: TimeSeriesPoint::default(),
         run_start,
+        injection_secs: None,
         warmup_end,
         steady_start: None,
         reject_reasons: BTreeMap::new(),
@@ -448,6 +469,10 @@ fn run_initiator_inner(
         replaces_acked: st.replaces_acked,
         cancels_acked: st.cancels_acked,
         steady_secs,
+        injection_secs: st
+            .injection_secs
+            .unwrap_or_else(|| run_start.elapsed().as_secs_f64()),
+        open_acked: st.orders.values().filter(|o| o.acked).count() as u64,
     })
 }
 
@@ -505,6 +530,8 @@ fn run_active_and_drain(
         // Check transition into Drain phase.
         if (stop.load(Ordering::Relaxed) || plan.finished) && drain_deadline.is_none() {
             link.flush_tx()?;
+            st.injection_secs = Some(plan.injection_secs(st.run_start.elapsed()));
+            plan.finalize_current_step(Instant::now());
             drain_deadline = Some(
                 Instant::now() + Duration::from_secs_f64(st.config.drain_timeout_secs.max(0.0)),
             );
@@ -593,7 +620,13 @@ impl InitiatorState {
         if let Some(dma) = &self.live.dma {
             dma.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .order_sent(&cl_ord_id, sent_at, warmup);
+                .order_sent(
+                    &cl_ord_id,
+                    sent_at,
+                    warmup,
+                    matches!(self.config.schedule, ScheduleKind::StepLadder { .. })
+                        .then_some(step_idx as u64 + 1),
+                );
         }
 
         link.queue_app_frame(b"D", |body, ts| {
@@ -795,17 +828,27 @@ impl InitiatorState {
         plan: &mut SchedulePlan,
     ) -> Result<()> {
         let cl_id = tag_str(fields, 11).unwrap_or_default();
-        if let Some(dma) = &self.live.dma {
-            dma.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .response_received(
-                    cl_id,
-                    tag_str(fields, 17).unwrap_or_default(),
-                    ReplyKind::from_exec_type(fields.get(150).unwrap_or_default()),
-                    recv_at,
-                    matches!(fields.get(39).unwrap_or_default(), b"2" | b"4" | b"8"),
-                );
-        }
+        let exec_type = fields.get(150).unwrap_or_default();
+        let ord_status = fields.get(39).unwrap_or_default();
+        let timed = if let Some(dma) = &self.live.dma {
+            let mut tracker = dma
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if exec_type == b"A" || (exec_type.is_empty() && ord_status == b"A") {
+                tracker.pending_new(cl_id, recv_at);
+                return Ok(());
+            }
+            let kind = ReplyKind::from_report(exec_type, ord_status);
+            tracker.response_received(
+                cl_id,
+                tag_str(fields, 17).unwrap_or_default(),
+                kind,
+                recv_at,
+                matches!(ord_status, b"2" | b"4" | b"8"),
+            )
+        } else {
+            true
+        };
         let root_key = if self.orders.contains_key(cl_id) {
             std::borrow::Cow::Borrowed(cl_id)
         } else if let Some(r) = self.orig_to_root.get(cl_id) {
@@ -821,8 +864,6 @@ impl InitiatorState {
             }
         };
 
-        let exec_type = fields.get(150).unwrap_or_default();
-        let ord_status = fields.get(39).unwrap_or_default();
         let mut trigger_replace = false;
         let mut trigger_cancel = false;
         let mut became_terminal = false;
@@ -843,7 +884,7 @@ impl InitiatorState {
                 self.stats.acks += 1;
                 self.cur_sec_point.rx_acks += 1;
                 self.live.acked.fetch_add(1, Ordering::Relaxed);
-                if !order.warmup {
+                if timed && !order.warmup {
                     record_us(&mut self.hists.ack_service, svc_us);
                     record_us(&mut self.hists.ack_corrected, corr_us);
                     record_us(&mut self.sec_hist, svc_us);
@@ -911,7 +952,7 @@ impl InitiatorState {
             } else if matches!(ord_status, b"1" | b"2") || matches!(exec_type, b"1" | b"2" | b"F") {
                 if !order.first_fill_seen {
                     order.first_fill_seen = true;
-                    if !order.warmup {
+                    if timed && !order.warmup {
                         record_us(&mut self.hists.first_fill, svc_us);
                     }
                     if order.want_cancel
@@ -925,7 +966,7 @@ impl InitiatorState {
                     self.stats.full_fills += 1;
                     self.cur_sec_point.rx_fills += 1;
                     self.live.full_fills.fetch_add(1, Ordering::Relaxed);
-                    if !order.warmup {
+                    if timed && !order.warmup {
                         record_us(&mut self.hists.full_fill, svc_us);
                     }
                     mark_terminal(order, &mut self.open_count, &self.live);
@@ -1148,6 +1189,23 @@ mod tests {
         let mut plan = SchedulePlan::from_kind(&ScheduleKind::MaxBurst { count: 100 }, now)?;
         plan.record_sent(0);
         assert_eq!(plan.time_until_next(now), Duration::ZERO);
+        Ok(())
+    }
+
+    #[test]
+    fn dma_rate_includes_the_last_pacing_interval_but_excludes_drain() -> Result<()> {
+        let mut plan = SchedulePlan::from_kind(
+            &ScheduleKind::CountInDuration {
+                count: 2,
+                duration_secs: 1.0,
+            },
+            Instant::now(),
+        )?;
+        plan.record_sent(0);
+        assert_eq!(plan.injection_secs(Duration::from_millis(250)), 0.25);
+        plan.record_sent(0);
+        assert_eq!(plan.injection_secs(Duration::from_millis(500)), 1.0);
+        assert_eq!(plan.injection_secs(Duration::from_millis(1500)), 1.5);
         Ok(())
     }
 

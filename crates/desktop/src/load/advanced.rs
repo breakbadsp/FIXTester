@@ -40,6 +40,9 @@ pub(super) fn append_analysis(h: &mut String, r: &BenchmarkReport, data: &Measur
         );
     }
     h.push_str("</table>");
+    if let Some(dma) = &data.dma_us {
+        append_dma(h, dma, r.dma.as_ref().is_some_and(|d| !d.charts.is_empty()));
+    }
     if data.initiators.is_empty() {
         h.push_str("<p>No initiator recorded order latency in this run.</p>");
         return;
@@ -56,18 +59,39 @@ pub(super) fn append_analysis(h: &mut String, r: &BenchmarkReport, data: &Measur
         else {
             continue;
         };
-        append_initiator(h, session, s, r.config.sla.max_p99_ack_us);
+        append_initiator(h, session, s, r.config.sla.max_p99_ack_us, r.dma.is_some());
     }
-    if let Some(dma) = &data.dma_us {
-        h.push_str("<h2>DMA · matched events</h2>");
+}
+
+fn append_dma(h: &mut String, dma: &super::measurements::DmaData, detailed: bool) {
+    h.push_str("<h2>DMA · matched events</h2>");
+    let mut rows = vec![
+        ("Order forward", &dma.order_forward),
+        ("Ack return", &dma.ack_return),
+        ("Fill return", &dma.fill_return),
+    ];
+    if detailed {
+        rows.extend([
+            ("Partial fill return", &dma.partial_fill_return),
+            ("Full fill return", &dma.full_fill_return),
+            ("Forward + Ack return", &dma.combined_ack),
+        ]);
+    }
+    append_tails(h, &rows);
+    if detailed {
+        h.push_str("<h2>Broker processing thresholds</h2>");
         append_tails(
             h,
             &[
-                ("Order forward", &dma.order_forward),
-                ("Ack return", &dma.ack_return),
-                ("Fill return", &dma.fill_return),
+                ("Ack", &dma.broker_ack),
+                ("First fill", &dma.broker_first_fill),
+                ("Full fill", &dma.broker_full_fill),
             ],
         );
+    }
+    h.push_str("<h2>End-to-end timing detail</h2>");
+    if let Some(q) = &dma.pending_new {
+        append_tails(h, &[("New → OMS Pending New", q)]);
     }
 }
 
@@ -76,12 +100,21 @@ fn append_initiator(
     session: &InitiatorData,
     s: &super::SessionStats,
     ack_limit: Option<u64>,
+    dma: bool,
 ) {
+    let actions = if dma {
+        String::new()
+    } else {
+        format!(
+            "Replace Acks {}/{} · Cancel Acks {}/{} · ",
+            session.replaces_acked, s.replaces, session.cancels_acked, s.cancels
+        )
+    };
     let _ = write!(
         h,
         "<section class=\"card\"><h2>Initiator · {} #{}</h2>\
             <p>{} orders ({} warmup) · {} Acks · {} partial fills · {} full fills · {} open at end<br>\
-            Replace Acks {}/{} · Cancel Acks {}/{} · {} rejects</p>",
+            {actions}{} rejects</p>",
         html_esc(&s.name),
         s.profile_id,
         s.orders_sent,
@@ -90,10 +123,6 @@ fn append_initiator(
         s.partial_fills,
         s.full_fills,
         s.unacked,
-        session.replaces_acked,
-        s.replaces,
-        session.cancels_acked,
-        s.cancels,
         s.rejects
     );
     for (reason, count) in &session.reject_reasons {
@@ -112,7 +141,7 @@ fn append_initiator(
             ("Replace → Ack", &l.replace_ack),
             ("Cancel → Ack", &l.cancel_ack),
         ];
-        append_tails(h, &metrics);
+        append_tails(h, if dma { &metrics[..4] } else { &metrics });
         if let Some(limit) = ack_limit
             && !l.ack_service.0.is_empty()
         {

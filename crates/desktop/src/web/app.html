@@ -310,6 +310,7 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
             </div>
           </div>
           <label class="lt-chk"><input type="checkbox" id="lt-dma"> DMA timing (one sender and one acceptor; preserve ClOrdID and ExecID)</label>
+          <label class="lt-chk"><input type="checkbox" id="lt-pending-new"> DMA · Measure optional OMS Pending New (150=A)</label>
           <div class="muted" style="font-size:11px">For DMA timing, set Replace % and Cancel % to 0.</div>
         </div>
 
@@ -425,10 +426,14 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
         <details class="lt-collapse" style="margin-bottom:8px">
           <summary>6. Optional SLA Pass/Fail Thresholds</summary>
           <div class="lt-grid" style="margin-top:6px">
-            <div class="lt-field"><label>Max p99 Ack (µs)</label><input id="lt-sla-p99" type="number" placeholder="e.g. 25000"></div>
+            <div class="lt-field"><label>End-to-end Ack p99 (µs)</label><input id="lt-sla-p99" type="number" placeholder="e.g. 25000"></div>
+            <div class="lt-field"><label>DMA order forward p99 (µs)</label><input id="lt-dma-forward" type="number" min="0" placeholder="Off"></div>
+            <div class="lt-field"><label>DMA Ack return p99 (µs)</label><input id="lt-dma-ack" type="number" min="0" placeholder="Off"></div>
+            <div class="lt-field"><label>DMA all fill returns p99 (µs)</label><input id="lt-dma-fill" type="number" min="0" placeholder="Off"></div>
+            <div class="lt-field"><label>DMA forward + Ack return p99 (µs)</label><input id="lt-dma-combined" type="number" min="0" placeholder="Off"></div>
             <div class="lt-field"><label>Min Rate Achieved (%)</label><input id="lt-sla-rate" type="number" step="0.5" placeholder="e.g. 90"></div>
             <div class="lt-field"><label>Max Reject Rate (%)</label><input id="lt-sla-rej" type="number" step="0.1" placeholder="e.g. 0.5"></div>
-            <div class="lt-field"><label>Max Unacked Orders</label><input id="lt-sla-unacked" type="number" placeholder="e.g. 0"></div>
+            <div class="lt-field"><label>Max Open Orders</label><input id="lt-sla-unacked" type="number" placeholder="e.g. 0"></div>
           </div>
         </details>
       </div>
@@ -1507,6 +1512,7 @@ function readLoadConfig() {
     injection,
     warmup_secs: Math.max(0, Number($('lt-warmup').value) || 0),
     dma: $('lt-dma').checked,
+    dma_pending_new: $('lt-pending-new').checked,
     drain_timeout_secs: Math.max(0, Number($('lt-drain').value) || 0),
     batching: {
       batch_size: Math.max(1, Number($('lt-batch-size').value) || 1),
@@ -1549,6 +1555,10 @@ function readLoadConfig() {
     },
     sla: {
       max_p99_ack_us: optNum('lt-sla-p99'),
+      dma_forward_p99_us: optNum('lt-dma-forward'),
+      dma_ack_p99_us: optNum('lt-dma-ack'),
+      dma_fill_p99_us: optNum('lt-dma-fill'),
+      dma_combined_p99_us: optNum('lt-dma-combined'),
       max_reject_pct: optNum('lt-sla-rej'),
       max_unacked: optNum('lt-sla-unacked'),
       min_sustained_rate_pct: optNum('lt-sla-rate'),
@@ -1575,6 +1585,7 @@ function applyLoadConfig(c) {
   }
   $('lt-warmup').value = c.warmup_secs ?? 1;
   $('lt-dma').checked = !!c.dma;
+  $('lt-pending-new').checked = !!c.dma_pending_new;
   $('lt-drain').value = c.drain_timeout_secs ?? 5;
   if (c.batching) {
     $('lt-batch-size').value = c.batching.batch_size ?? 16;
@@ -1628,6 +1639,10 @@ function applyLoadConfig(c) {
   }
   if (c.sla) {
     $('lt-sla-p99').value = c.sla.max_p99_ack_us ?? '';
+    $('lt-dma-forward').value = c.sla.dma_forward_p99_us ?? '';
+    $('lt-dma-ack').value = c.sla.dma_ack_p99_us ?? '';
+    $('lt-dma-fill').value = c.sla.dma_fill_p99_us ?? '';
+    $('lt-dma-combined').value = c.sla.dma_combined_p99_us ?? '';
     $('lt-sla-rej').value = c.sla.max_reject_pct ?? '';
     $('lt-sla-unacked').value = c.sla.max_unacked ?? '';
     $('lt-sla-rate').value = c.sla.min_sustained_rate_pct ?? '';
@@ -1838,6 +1853,40 @@ function svgLadderChart(steps) {
     </svg></div>`;
 }
 
+function dmaCharts(r, paths) {
+  const d = r.dma, charts = d.charts || [];
+  const colors = ['#34d399','#60a5fa','#fbbf24','#c084fc','#fb7185','#22d3ee'];
+  const legend = paths.map(([name,key],i) => d[key].count ? `<span style="color:${colors[i]}">● ${name}</span>` : '').join(' ');
+  const plot = (title,series,labels,scatter=false) => {
+    let maxX = labels ? labels.length - 1 : 1, maxY = 0;
+    for (const rows of series) for (const [x,y] of rows) {
+      maxX = Math.max(maxX,x); maxY = Math.max(maxY,y);
+    }
+    if (!maxY) return '';
+    const x = n => (36 + 440*n/maxX).toFixed(1);
+    const axis = labels ? labels.map((label,i) => [i,label]) : [[0,0],[maxX,maxX]];
+    return `<div class="chart-box"><h4>${title}</h4><svg viewBox="-55 0 590 185" width="100%">
+      ${yAxis(maxY,'µs',20,155)}
+      ${axis.map(([i,label]) => `<text x="${x(i)}" y="176" text-anchor="middle" font-size="10" fill="var(--muted)">${label}</text>`).join('')}
+      ${series.map((rows,i) => {
+        const pts = rows.map(([n,us]) => [x(n),(155-135*us/maxY).toFixed(1),us]);
+        const line = scatter ? '' : `<polyline fill="none" stroke="${colors[i]}" stroke-width="1.5" points="${pts.map(([a,b]) => a+','+b).join(' ')}"/>`;
+        return line + pts.map(([a,b,us]) => `<circle cx="${a}" cy="${b}" r="2.6" fill="${colors[i]}"><title>${esc(paths[i][0])} · ${fmtUs(us)}</title></circle>`).join('');
+      }).join('')}</svg></div>`;
+  };
+  const rates = new Map(r.time_series.map(p => [p.second,p.tx_orders]));
+  const steps = new Map(r.capacity_ladder.map(p => [p.step_index,p.target_rate]));
+  const tails = paths.map(([,key]) => ['p50','p90','p95','p99','p99_9','p99_99','max']
+    .flatMap((p,i) => d[key].count >= [2,10,20,100,1000,10000,1][i] ? [[i,d[key][p+'_us']]] : []));
+  return `<div class="card">${legend}<div class="chart-grid">
+    ${plot('DMA latency by percentile',tails,['p50','p90','p95','p99','p99.9','p99.99','Max'])}
+    ${plot('DMA p99 by receipt second',charts.map(c => c.seconds.map(p => [p.index,p.p99_us])))}
+    ${plot('DMA p99 by orders sent per second',charts.map(c => c.seconds.map(p => [rates.get(p.index) || 0,p.p99_us])),null,true)}
+    ${plot('DMA p99 by send step target (orders/s)',charts.map(c => c.steps.filter(p => steps.has(p.index)).map(p => [steps.get(p.index),p.p99_us])))}
+    ${charts.filter(c => c.histogram.length).map(c => `<div class="chart-box"><h4>${esc(c.name)} · latency distribution</h4>${svgHistChart(c.histogram)}</div>`).join('')}
+    </div></div>`;
+}
+
 function renderLoadReport() {
   const el = $('lt-report-body');
   const r = S.loadReports.find((x) => x.id === S.selectedReportId);
@@ -1857,26 +1906,30 @@ function renderLoadReport() {
       ${r.sla_checks.map((c) => `<tr><td>${esc(c.name)}</td><td class="mono">${esc(c.target)}</td><td class="mono">${esc(c.actual)}</td><td><span class="pill ${c.passed ? 'buy' : 'sell'}">${c.passed ? 'PASS' : 'FAIL'}</span></td></tr>`).join('')}
       </tbody></table>
     </div>` : '';
-  const qRows = [
-    ['New → Ack (Service)', r.ack_service],
-    ['New → Ack (Open-Loop Corrected)', r.ack_corrected],
-    ['New → 1st Fill', r.first_fill],
-    ['New → Full Fill', r.full_fill],
-    ['Replace → Ack', r.replace_ack],
-    ['Cancel → Ack', r.cancel_ack],
-    ...(r.dma ? [
-      ['DMA order forward', r.dma.order_forward],
-      ['DMA Ack return', r.dma.ack_return],
-      ['DMA fill return', r.dma.fill_return],
-    ] : []),
-  ].map(([lbl, q]) => `<tr>
-    <td>${esc(lbl)}</td><td class="mono">${q.count.toLocaleString()}</td>
-    <td class="mono">${fmtUs(q.min_us)}</td><td class="mono">${fmtUs(Math.round(q.mean_us))}</td>
-    <td class="mono">${fmtUs(Math.round(q.stddev_us))}</td><td class="mono">${fmtUs(q.p50_us)}</td>
-    <td class="mono">${fmtUs(q.p90_us)}</td><td class="mono">${fmtUs(q.p95_us)}</td>
-    <td class="mono" style="color:var(--accent-hi);font-weight:600">${fmtUs(q.p99_us)}</td>
-    <td class="mono">${fmtUs(q.p99_9_us)}</td><td class="mono">${fmtUs(q.p99_99_us)}</td><td class="mono">${fmtUs(q.max_us)}</td>
-  </tr>`).join('');
+  const d = r.dma;
+  const paths = d ? [
+    ['DMA order forward', 'order_forward'], ['DMA Ack return', 'ack_return'], ['DMA fill return', 'fill_return'],
+    ...(d.charts?.length ? [['DMA partial fill return', 'partial_fill_return'], ['DMA full fill return', 'full_fill_return'],
+      ['DMA forward + Ack return', 'combined_ack']] : []),
+  ] : [];
+  const lifecycle = [
+    ...(d?.pending_new ? [['New → OMS Pending New', d.pending_new]] : []),
+    ['New → Ack (Service)', r.ack_service], ['New → Ack (Scheduled)', r.ack_corrected],
+    ['New → First Fill', r.first_fill], ['New → Full Fill', r.full_fill],
+    ...(d ? [] : [['Replace → Ack', r.replace_ack], ['Cancel → Ack', r.cancel_ack]]),
+  ];
+  const timingTable = (title, rows) => `<div class="card">
+    <strong style="color:var(--accent-hi)">${title}</strong><div style="overflow:auto;margin-top:6px"><table>
+    <thead><tr><th>Lifecycle Hop</th><th>Count</th><th>Min</th><th>Mean</th><th>StdDev</th><th>p50</th><th>p90</th><th>p95</th><th>p99</th><th>p99.9</th><th>p99.99</th><th>Max</th></tr></thead>
+    <tbody>${rows.map(([name,q]) => `<tr><td>${esc(name)}</td><td>${q.count.toLocaleString()}</td>${
+      ['min_us','mean_us','stddev_us','p50_us','p90_us','p95_us','p99_us','p99_9_us','p99_99_us','max_us'].map((key,i) =>
+        `<td class="mono">${q.count < (d ? [1,1,1,2,10,20,100,1000,10000,1][i] : 1) ? '—' : fmtUs(Math.round(q[key]))}</td>`).join('')
+    }</tr>`).join('')}</tbody></table></div></div>`;
+  const dmaCards = paths.map(([name,key]) => {
+    const q = d[key], prev = base?.dma?.[key];
+    return `<div class="kpi-card"><div class="kl">${name} p99</div><div class="kv">${q.count >= 100 ? fmtUs(q.p99_us) : '—'}</div>
+      ${q.count >= 100 && prev?.count >= 100 ? deltaBadge(q.p99_us, prev.p99_us, true) : ''}</div>`;
+  }).join('');
   const rejEntries = Object.entries(r.reject_reasons || {});
   const rejHtml = rejEntries.length ? `<div class="card"><strong style="color:var(--sell)">Reject Reasons Breakdown</strong>
     <table style="margin-top:6px"><thead><tr><th>Reason (Tag 58)</th><th>Count</th></tr></thead><tbody>
@@ -1896,28 +1949,31 @@ function renderLoadReport() {
     <div class="kpi-grid">
       <div class="kpi-card"><div class="kl">Sustained Rate</div><div class="kv">${Math.round(r.sustained_orders_per_sec).toLocaleString()}/s</div>${base ? deltaBadge(r.sustained_orders_per_sec, base.sustained_orders_per_sec, false) : ''}</div>
       <div class="kpi-card"><div class="kl">Peak 1s Rate</div><div class="kv">${r.peak_orders_per_sec.toLocaleString()}/s</div>${base ? deltaBadge(r.peak_orders_per_sec, base.peak_orders_per_sec, false) : ''}</div>
+      ${d ? dmaCards : `
       <div class="kpi-card"><div class="kl">p50 Ack Latency</div><div class="kv">${fmtUs(r.ack_service.p50_us)}</div>${base ? deltaBadge(r.ack_service.p50_us, base.ack_service.p50_us, true) : ''}</div>
       <div class="kpi-card"><div class="kl">p99 Ack Latency</div><div class="kv">${fmtUs(r.ack_service.p99_us)}</div>${base ? deltaBadge(r.ack_service.p99_us, base.ack_service.p99_us, true) : ''}</div>
       <div class="kpi-card"><div class="kl">p99.9 Ack Latency</div><div class="kv">${fmtUs(r.ack_service.p99_9_us)}</div>${base ? deltaBadge(r.ack_service.p99_9_us, base.ack_service.p99_9_us, true) : ''}</div>
       <div class="kpi-card"><div class="kl">p99 Corrected (CO)</div><div class="kv">${fmtUs(r.ack_corrected.p99_us)}</div>${base ? deltaBadge(r.ack_corrected.p99_us, base.ack_corrected.p99_us, true) : ''}</div>
+      `}
       <div class="kpi-card"><div class="kl">Total FIX Frames</div><div class="kv">${(r.total_tx_msgs + r.total_rx_msgs).toLocaleString()}</div><div class="kd muted">TX ${r.total_tx_msgs.toLocaleString()} · RX ${r.total_rx_msgs.toLocaleString()}</div></div>
       <div class="kpi-card"><div class="kl">Order Funnel</div><div class="kv">${r.funnel.orders_sent.toLocaleString()}</div><div class="kd muted">Ack ${r.funnel.acked} · Fill ${r.funnel.full_fills} · Rej ${r.funnel.rejected}</div></div>
     </div>
-    <div class="card">
-      <strong style="color:var(--accent-hi)">HdrHistogram Latency Quantiles (3 sig-figs)</strong>
-      <div style="overflow:auto;margin-top:6px">
-        <table>
-          <thead><tr><th>Lifecycle Hop</th><th>Count</th><th>Min</th><th>Mean</th><th>StdDev</th><th>p50</th><th>p90</th><th>p95</th><th>p99</th><th>p99.9</th><th>p99.99</th><th>Max</th></tr></thead>
-          <tbody>${qRows}</tbody>
-        </table>
-      </div>
-    </div>
+    ${d ? `<div class="card">
+      ${d.submitted ? `Matched ${d.matched}/${d.submitted} sends (${(100*d.matched/d.submitted).toFixed(2)}%, including warmup) · Open with Ack ${d.open_acked} · Awaiting Ack ${d.awaiting_ack}` : ''}
+      <p>DMA times exclude broker processing. A dash means too few samples. Interval p99 and SLA checks use all available samples.</p></div>
+      ${timingTable('DMA · HdrHistogram latency', paths.map(([name,key]) => [name,d[key]]))}
+      ${dmaCharts(r,paths)}
+      ${d.charts?.length ? timingTable('Broker processing · receipt to submission', [
+        ['Ack', d.broker_ack], ['First fill', d.broker_first_fill], ['Full fill', d.broker_full_fill]]) : ''}` : ''}
+    ${timingTable(d ? 'End-to-end latency · initiator' : 'HdrHistogram Latency Quantiles (3 sig-figs)', lifecycle)}
+    ${d ? '' : `
     <div class="chart-grid">
       <div class="chart-box"><h4>Ack Latency Distribution (Log Buckets)</h4>${svgHistChart(r.ack_histogram)}</div>
       <div class="chart-box"><h4>Gil Tene Tail Latency Curve (Service vs Corrected)</h4>${svgTailChart(r.tail_curve)}</div>
       <div class="chart-box"><h4>1-Second Throughput &amp; p99 Latency Time-Series</h4>${svgTimeSeriesChart(r.time_series)}</div>
       ${svgLadderChart(r.capacity_ladder)}
     </div>
+    `}
     <div class="card">
       <strong style="color:var(--accent-hi)">Order Lifecycle Funnel &amp; Per-Session Telemetry</strong>
       <div class="row mono" style="font-size:11.5px;margin:6px 0;gap:12px">
@@ -1925,10 +1981,10 @@ function renderLoadReport() {
         <span>Acked: <b>${r.funnel.acked}</b></span>
         <span>Partials: <b>${r.funnel.partial_fills}</b></span>
         <span>Full Fills: <b>${r.funnel.full_fills}</b></span>
-        <span>Replaces: <b>${r.funnel.replaces_sent}</b> (ack ${r.funnel.replaces_acked})</span>
-        <span>Cancels: <b>${r.funnel.cancels_sent}</b> (ack ${r.funnel.cancels_acked})</span>
+        ${d ? '' : `<span>Replaces: <b>${r.funnel.replaces_sent}</b> (ack ${r.funnel.replaces_acked})</span>
+        <span>Cancels: <b>${r.funnel.cancels_sent}</b> (ack ${r.funnel.cancels_acked})</span>`}
         <span>Rejected: <b>${r.funnel.rejected}</b></span>
-        <span>Unacked: <b>${r.funnel.unacked_or_orphan}</b></span>
+        <span>Open after drain: <b>${r.funnel.unacked_or_orphan}</b></span>
       </div>
       <div style="overflow:auto">
         <table>

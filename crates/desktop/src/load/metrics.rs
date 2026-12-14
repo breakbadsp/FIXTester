@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::config::{LoadConfig, SlaTargets};
 
-const MAX_HIST_US: u64 = 60_000_000; // 60 seconds in microseconds
+pub(super) const MAX_HIST_US: u64 = 60_000_000; // 60 seconds in microseconds
 const HIST_SIGFIGS: u8 = 3;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -195,6 +195,46 @@ pub struct BenchmarkReport {
     pub warnings: Vec<BenchmarkWarning>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dma: Option<super::dma::DmaReport>,
+}
+
+impl BenchmarkReport {
+    pub fn lifecycle(&self) -> Vec<(&'static str, &Quantiles)> {
+        let mut rows = vec![
+            ("New → Ack (Service)", &self.ack_service),
+            ("New → Ack (Scheduled)", &self.ack_corrected),
+            ("New → First Fill", &self.first_fill),
+            ("New → Full Fill", &self.full_fill),
+        ];
+        if self.dma.is_none() {
+            rows.extend([
+                ("Replace → Ack", &self.replace_ack),
+                ("Cancel → Ack", &self.cancel_ack),
+            ]);
+        }
+        rows
+    }
+}
+
+impl Quantiles {
+    pub fn display(&self, us: u64, minimum: u64) -> String {
+        if self.count < minimum {
+            "—".into()
+        } else {
+            fmt_us(us)
+        }
+    }
+
+    pub fn tail(&self) -> [(u64, u64); 7] {
+        [
+            (self.p50_us, 2),
+            (self.p90_us, 10),
+            (self.p95_us, 20),
+            (self.p99_us, 100),
+            (self.p99_9_us, 1000),
+            (self.p99_99_us, 10_000),
+            (self.max_us, 1),
+        ]
+    }
 }
 
 /// Pre-allocated HdrHistogram bundle for a single load worker (zero hot-path allocs).
@@ -457,7 +497,7 @@ fn detect_order_warnings(
             code: "ORPHAN_ORDERS".into(),
             title: "Unreconciled / orphan orders after drain".into(),
             detail: format!(
-                "{} of {} orders received no Ack or terminal state within the {:.1}s drain window.",
+                "{} of {} orders remained open after the {:.1}s drain window.",
                 funnel.unacked_or_orphan, funnel.orders_sent, config.drain_timeout_secs
             ),
         });
@@ -524,6 +564,54 @@ fn detect_latency_warnings(
     }
 }
 
+fn latency_checks(
+    sla: &SlaTargets,
+    ack_service: &Quantiles,
+    dma: Option<&super::DmaReport>,
+) -> Vec<SlaCheck> {
+    let mut checks = Vec::new();
+    if let Some(dma) = dma {
+        for (name, limit, q) in [
+            ("Order forward", sla.dma_forward_p99_us, &dma.order_forward),
+            ("Ack return", sla.dma_ack_p99_us, &dma.ack_return),
+            ("All fill returns", sla.dma_fill_p99_us, &dma.fill_return),
+            (
+                "Forward + Ack return",
+                sla.dma_combined_p99_us,
+                &dma.combined_ack,
+            ),
+        ] {
+            if let Some(limit) = limit {
+                checks.push(SlaCheck {
+                    name: format!("DMA p99 · {name}"),
+                    target: format!("<= {}", fmt_us(limit)),
+                    actual: if q.count == 0 {
+                        "No samples".into()
+                    } else {
+                        format!("{} (n={})", fmt_us(q.p99_us), q.count)
+                    },
+                    passed: q.count > 0 && q.p99_us <= limit,
+                });
+            }
+        }
+    }
+    if let Some(limit) = sla.max_p99_ack_us
+        && (ack_service.count > 0 || dma.is_some())
+    {
+        checks.push(SlaCheck {
+            name: "End-to-end p99 Ack Latency".into(),
+            target: format!("<= {}", fmt_us(limit)),
+            actual: if ack_service.count == 0 {
+                "No samples".into()
+            } else {
+                fmt_us(ack_service.p99_us)
+            },
+            passed: ack_service.count > 0 && ack_service.p99_us <= limit,
+        });
+    }
+    checks
+}
+
 /// Evaluates user-defined SLA targets against measured results.
 pub fn evaluate_sla(
     sla: &SlaTargets,
@@ -531,18 +619,9 @@ pub fn evaluate_sla(
     sustained_rate: f64,
     funnel: &OrderFunnel,
     ack_service: &Quantiles,
+    dma: Option<&super::DmaReport>,
 ) -> (bool, Vec<SlaCheck>) {
-    let mut checks = Vec::new();
-    if let Some(limit) = sla.max_p99_ack_us
-        && ack_service.count > 0
-    {
-        checks.push(SlaCheck {
-            name: "p99 Ack Latency".into(),
-            target: format!("<= {}", fmt_us(limit)),
-            actual: fmt_us(ack_service.p99_us),
-            passed: ack_service.p99_us <= limit,
-        });
-    }
+    let mut checks = latency_checks(sla, ack_service, dma);
     if let Some(max_rej) = sla.max_reject_pct
         && funnel.orders_sent > 0
     {
@@ -557,7 +636,7 @@ pub fn evaluate_sla(
     }
     if let Some(max_unacked) = sla.max_unacked {
         checks.push(SlaCheck {
-            name: "Unreconciled / Orphan Orders".into(),
+            name: "Open orders after drain".into(),
             target: format!("<= {max_unacked}"),
             actual: funnel.unacked_or_orphan.to_string(),
             passed: funnel.unacked_or_orphan <= max_unacked,

@@ -444,7 +444,8 @@ fn draw_modal(frame: &mut Frame<'_>, modal: &FormModal, area: Rect) {
             lines.push(Line::raw(format!(" {help}")));
         }
     } else {
-        for (i, (label, val)) in modal.fields.iter().enumerate() {
+        let offset = (modal.active + 1).saturating_sub(usize::from(height.saturating_sub(2)));
+        for (i, (label, val)) in modal.fields.iter().enumerate().skip(offset) {
             let active = i == modal.active;
             let cursor = if active { "█" } else { "" };
             let style = if active {
@@ -550,6 +551,7 @@ fn draw_load_config_pane(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
         Line::raw(" [s / Enter] Start / Stop (Drain)"),
         Line::raw(" [x] Abort run immediately"),
         Line::raw(" [w] Export standalone HTML report"),
+        Line::raw(" [↑↓] Scroll report · [←→] DMA hop"),
         Line::raw(" [L / Esc] Return to Workstation"),
     ];
     let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
@@ -619,8 +621,8 @@ fn draw_load_results_pane(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
 
     // Quantiles + Warnings
     if let Some(rep) = &app.load_report {
-        draw_load_quantiles_and_warnings(frame, rep, rows[1]);
-        draw_ascii_histogram(frame, rep, rows[2]);
+        draw_load_quantiles_and_warnings(frame, rep, rows[1], app.load_scroll, app.load_chart);
+        draw_ascii_histogram(frame, rep, rows[2], app.load_chart);
     } else {
         let empty = Paragraph::new(" No benchmark report yet. Press [c] to tune or [s] to start.")
             .style(Style::default().fg(MUTED))
@@ -634,10 +636,99 @@ fn draw_load_results_pane(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
     }
 }
 
+fn load_timing_rows(lines: &mut Vec<Line<'_>>, rep: &crate::load::BenchmarkReport) {
+    let row = |label: &str, q: &crate::load::Quantiles| {
+        let value = |us, n| q.display(us, if rep.dma.is_some() { n } else { 1 });
+        Line::raw(format!(
+            " {label:<27} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9}",
+            q.count,
+            value(q.p50_us, 2),
+            value(q.p95_us, 20),
+            value(q.p99_us, 100),
+            value(q.p99_9_us, 1000),
+            value(q.max_us, 1)
+        ))
+    };
+    lines.push(Line::styled(
+        " Hop                           Count       p50       p95       p99     p99.9       Max",
+        Style::default().fg(MUTED),
+    ));
+    if let Some(dma) = &rep.dma {
+        for (name, q) in dma.paths() {
+            lines.push(row(name, q));
+        }
+        lines.push(Line::raw(dma.coverage()));
+        lines.push(Line::raw(dma.diagnostics.summary()));
+        for c in &rep.sla_checks {
+            lines.push(Line::raw(format!(
+                " {} {} · {} (target {})",
+                if c.passed { "PASS" } else { "FAIL" },
+                c.name,
+                c.actual,
+                c.target
+            )));
+        }
+        if !dma.charts.is_empty() {
+            for (name, q) in dma.broker() {
+                lines.push(row(name, q));
+            }
+        }
+        lines.push(Line::styled(
+            " End-to-end latency",
+            Style::default().fg(ACCENT),
+        ));
+        if let Some(q) = &dma.pending_new {
+            lines.push(row("New → OMS Pending New", q));
+        }
+    }
+    for (label, q) in rep.lifecycle() {
+        lines.push(row(label, q));
+    }
+}
+
+fn load_interval_rows(lines: &mut Vec<Line<'_>>, rep: &crate::load::BenchmarkReport, chart: usize) {
+    if let Some(path) = rep.dma.as_ref().and_then(|d| d.charts.get(chart)) {
+        lines.push(Line::raw(format!(
+            " {} · interval p99 (all sample counts)",
+            path.name
+        )));
+        for p in &path.steps {
+            if let Some(step) = rep
+                .capacity_ladder
+                .iter()
+                .find(|s| s.step_index as u64 == p.index)
+            {
+                lines.push(Line::raw(format!(
+                    " Step {} · {:.1}/s · n={} · {}",
+                    p.index,
+                    step.achieved_rate,
+                    p.count,
+                    fmt_us(p.p99_us)
+                )));
+            }
+        }
+        for p in &path.seconds {
+            let tx = rep
+                .time_series
+                .binary_search_by_key(&p.index, |s| s.second)
+                .map_or(0, |i| rep.time_series[i].tx_orders);
+            lines.push(Line::raw(format!(
+                " Second {} · {} orders · n={} · {}",
+                p.index,
+                tx,
+                p.count,
+                fmt_us(p.p99_us)
+            )));
+        }
+    }
+}
+
 fn draw_load_quantiles_and_warnings(
     frame: &mut Frame<'_>,
     rep: &crate::load::BenchmarkReport,
     area: Rect,
+    scroll: u16,
+    chart: usize,
 ) {
     let mut lines = Vec::new();
     lines.push(Line::from(vec![
@@ -668,40 +759,19 @@ fn draw_load_quantiles_and_warnings(
             Style::default().fg(col),
         ));
     }
-    lines.push(Line::styled(
-        " Hop               Count     p50       p95       p99       p99.9     Max",
-        Style::default().fg(MUTED),
-    ));
-    for (lbl, q) in [
-        ("New->Ack (Svc)", &rep.ack_service),
-        ("New->Ack (CO) ", &rep.ack_corrected),
-        ("New->1st Fill ", &rep.first_fill),
-        ("New->Full Fill", &rep.full_fill),
-        ("Replace->Ack  ", &rep.replace_ack),
-        ("Cancel->Ack   ", &rep.cancel_ack),
-    ]
-    .into_iter()
-    .chain(rep.dma.iter().flat_map(crate::load::DmaReport::latencies))
-    {
-        lines.push(Line::raw(format!(
-            " {lbl:<16} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9}",
-            q.count,
-            fmt_us(q.p50_us),
-            fmt_us(q.p95_us),
-            fmt_us(q.p99_us),
-            fmt_us(q.p99_9_us),
-            fmt_us(q.max_us),
-        )));
-    }
-    if let Some(dma) = &rep.dma {
-        lines.push(Line::raw(dma.diagnostics.summary()));
-    }
-    let widget = Paragraph::new(lines).block(
-        Block::default()
-            .title(" HdrHistogram Quantiles & Warnings ")
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(ACCENT_HI)),
-    );
+    load_timing_rows(&mut lines, rep);
+    load_interval_rows(&mut lines, rep, chart);
+    let max_scroll = u16::try_from(lines.len())
+        .unwrap_or(u16::MAX)
+        .saturating_sub(area.height.saturating_sub(2));
+    let widget = Paragraph::new(lines)
+        .scroll((scroll.min(max_scroll), 0))
+        .block(
+            Block::default()
+                .title(" HdrHistogram · ↑↓ scroll · Home reset ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(ACCENT_HI)),
+        );
     frame.render_widget(widget, area);
 }
 
@@ -710,17 +780,23 @@ fn draw_load_quantiles_and_warnings(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss
 )]
-fn draw_ascii_histogram(frame: &mut Frame<'_>, rep: &crate::load::BenchmarkReport, area: Rect) {
-    let max_c = rep
-        .ack_histogram
-        .iter()
-        .map(|b| b.count)
-        .max()
-        .unwrap_or(1)
-        .max(1);
+fn draw_ascii_histogram(
+    frame: &mut Frame<'_>,
+    rep: &crate::load::BenchmarkReport,
+    area: Rect,
+    chart: usize,
+) {
+    let (name, buckets) = rep
+        .dma
+        .as_ref()
+        .and_then(|d| d.charts.get(chart))
+        .map_or(("End-to-end Ack", &rep.ack_histogram), |c| {
+            (c.name.as_str(), &c.histogram)
+        });
+    let max_c = buckets.iter().map(|b| b.count).max().unwrap_or(1).max(1);
     let max_bar = usize::from(area.width.saturating_sub(28)).clamp(6, 48);
     let mut lines = Vec::new();
-    for b in &rep.ack_histogram {
+    for b in buckets {
         if b.count == 0 {
             continue;
         }
@@ -734,7 +810,7 @@ fn draw_ascii_histogram(frame: &mut Frame<'_>, rep: &crate::load::BenchmarkRepor
     }
     let widget = Paragraph::new(lines).block(
         Block::default()
-            .title(" Ack Latency Histogram (ASCII) ")
+            .title(format!(" {name} histogram · ←→ DMA hop "))
             .borders(Borders::ALL)
             .border_style(Style::default().fg(ACCENT)),
     );

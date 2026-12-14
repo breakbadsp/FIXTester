@@ -78,8 +78,16 @@ impl From<InitiatorOutcome> for InitiatorData {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub(super) struct DmaData {
+    pub partial_fill_return: Bins,
+    pub full_fill_return: Bins,
+    pub combined_ack: Bins,
+    pub broker_ack: Bins,
+    pub broker_first_fill: Bins,
+    pub broker_full_fill: Bins,
+    pub pending_new: Option<Bins>,
     pub order_forward: Bins,
     pub ack_return: Bins,
     pub fill_return: Bins,

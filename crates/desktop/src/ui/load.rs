@@ -5,9 +5,9 @@ use egui::{self, Color32, Pos2, Rect, RichText, Stroke, Vec2};
 use fix_session::Role;
 use fixtester_desktop::load::{
     BatchingConfig, BenchmarkReport, BrokerCancelPolicy, BrokerReplacePolicy, CaptureMode,
-    FastBrokerConfig, InjectionMode, LifecycleTrigger, LoadConfig, LoadCoordinator, LoadPreset,
-    LoadStatus, OrderMixConfig, PartialSplit, ScheduleKind, SideMix, WarningSeverity, fmt_us,
-    report as load_report,
+    DMA_COLORS, DmaReport, FastBrokerConfig, HistogramBucket, InjectionMode, LifecycleTrigger,
+    LoadConfig, LoadCoordinator, LoadPreset, LoadStatus, OrderMixConfig, PartialSplit, Quantiles,
+    ScheduleKind, SideMix, WarningSeverity, fmt_us, report as load_report,
 };
 use fixtester_desktop::store::{SavedProfile, Store};
 use fixtester_desktop::transport::Sessions;
@@ -597,6 +597,15 @@ impl LoadPanelState {
             });
             ui.checkbox(&mut self.config.dma, "DMA timing (one sender and one acceptor)")
                 .on_hover_text("Measures order forwarding and Ack/fill returns. Preserve ClOrdID and ExecID; set Replace % and Cancel % to 0.");
+            if self.config.dma {
+                ui.checkbox(
+                    &mut self.config.dma_pending_new,
+                    "Measure OMS Pending New (150=A)",
+                )
+                .on_hover_text(
+                    "Time the first Pending New per order. A missing Pending New is allowed.",
+                );
+            }
         });
     }
 
@@ -802,8 +811,28 @@ impl LoadPanelState {
         egui::CollapsingHeader::new(RichText::new("6. Optional SLA Thresholds").color(p.accent))
             .id_salt("lt_sla_hdr")
             .show(ui, |ui| {
+                if self.config.dma {
+                    ui.small("DMA p99 limits (µs). Enable each limit separately.");
+                    let sla = &mut self.config.sla;
+                    for (name, limit) in [
+                        ("Order forward", &mut sla.dma_forward_p99_us),
+                        ("Ack return", &mut sla.dma_ack_p99_us),
+                        ("All fill returns", &mut sla.dma_fill_p99_us),
+                        ("Forward + Ack return", &mut sla.dma_combined_p99_us),
+                    ] {
+                        ui.horizontal(|ui| {
+                            let mut enabled = limit.is_some();
+                            if ui.checkbox(&mut enabled, name).changed() {
+                                *limit = enabled.then_some(1000);
+                            }
+                            if let Some(us) = limit {
+                                ui.add(egui::DragValue::new(us));
+                            }
+                        });
+                    }
+                }
                 ui.horizontal(|ui| {
-                    ui.label("Max p99 µs:");
+                    ui.label("End-to-end Ack p99 µs:");
                     ui.add(egui::TextEdit::singleline(&mut self.sla_p99_text).desired_width(70.0));
                     ui.label("Min Rate %:");
                     ui.add(egui::TextEdit::singleline(&mut self.sla_rate_text).desired_width(50.0));
@@ -811,7 +840,7 @@ impl LoadPanelState {
                 ui.horizontal(|ui| {
                     ui.label("Max Rej %:");
                     ui.add(egui::TextEdit::singleline(&mut self.sla_rej_text).desired_width(55.0));
-                    ui.label("Max Unacked:");
+                    ui.label("Max open:");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.sla_unacked_text).desired_width(55.0),
                     );
@@ -1206,34 +1235,51 @@ fn draw_report_body(
             &format!("{}/s", report.peak_orders_per_sec),
             None,
         );
-        kpi_box(
-            ui,
-            p,
-            "p50 Ack",
-            &fmt_us(report.ack_service.p50_us),
-            baseline.map(|b| pct_delta_u64(report.ack_service.p50_us, b.ack_service.p50_us)),
-        );
-        kpi_box(
-            ui,
-            p,
-            "p99 Ack",
-            &fmt_us(report.ack_service.p99_us),
-            baseline.map(|b| pct_delta_u64(report.ack_service.p99_us, b.ack_service.p99_us)),
-        );
-        kpi_box(
-            ui,
-            p,
-            "p99.9 Ack",
-            &fmt_us(report.ack_service.p99_9_us),
-            None,
-        );
-        kpi_box(
-            ui,
-            p,
-            "p99 Corrected",
-            &fmt_us(report.ack_corrected.p99_us),
-            None,
-        );
+        if let Some(dma) = &report.dma {
+            for (label, q) in dma.paths() {
+                let delta = baseline
+                    .and_then(|b| b.dma.as_ref())
+                    .and_then(|base| base.paths().into_iter().find(|(name, _)| *name == label))
+                    .filter(|(_, other)| q.count >= 100 && other.count >= 100)
+                    .map(|(_, other)| pct_delta_u64(q.p99_us, other.p99_us));
+                kpi_box(
+                    ui,
+                    p,
+                    &format!("{label} p99"),
+                    &q.display(q.p99_us, 100),
+                    delta,
+                );
+            }
+        } else {
+            kpi_box(
+                ui,
+                p,
+                "p50 Ack",
+                &fmt_us(report.ack_service.p50_us),
+                baseline.map(|b| pct_delta_u64(report.ack_service.p50_us, b.ack_service.p50_us)),
+            );
+            kpi_box(
+                ui,
+                p,
+                "p99 Ack",
+                &fmt_us(report.ack_service.p99_us),
+                baseline.map(|b| pct_delta_u64(report.ack_service.p99_us, b.ack_service.p99_us)),
+            );
+            kpi_box(
+                ui,
+                p,
+                "p99.9 Ack",
+                &fmt_us(report.ack_service.p99_9_us),
+                None,
+            );
+            kpi_box(
+                ui,
+                p,
+                "p99 Corrected",
+                &fmt_us(report.ack_corrected.p99_us),
+                None,
+            );
+        }
     });
 
     // 3. SLA Checks
@@ -1256,82 +1302,43 @@ fn draw_report_body(
         });
     }
 
-    // 4. HdrHistogram Quantiles Table
-    ui.add_space(6.0);
-    ui.label(
-        RichText::new("HdrHistogram Latency Quantiles")
-            .strong()
-            .color(p.accent),
-    );
-    egui::Grid::new("lt_q_grid")
-        .striped(true)
-        .spacing([10.0, 3.0])
-        .show(ui, |ui| {
-            for hdr in [
-                "Hop", "Count", "Min", "Mean", "p50", "p90", "p95", "p99", "p99.9", "Max",
-            ] {
-                ui.label(RichText::new(hdr).small().color(p.muted));
-            }
-            ui.end_row();
-            for (lbl, q) in [
-                ("New→Ack (Svc)", &report.ack_service),
-                ("New→Ack (CO)", &report.ack_corrected),
-                ("New→1st Fill", &report.first_fill),
-                ("New→Full Fill", &report.full_fill),
-                ("Replace→Ack", &report.replace_ack),
-                ("Cancel→Ack", &report.cancel_ack),
-            ]
-            .into_iter()
-            .chain(
-                report
-                    .dma
-                    .iter()
-                    .flat_map(fixtester_desktop::load::DmaReport::latencies),
-            ) {
-                ui.label(lbl);
-                ui.monospace(q.count.to_string());
-                ui.monospace(fmt_us(q.min_us));
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                ui.monospace(fmt_us(q.mean_us.round() as u64));
-                ui.monospace(fmt_us(q.p50_us));
-                ui.monospace(fmt_us(q.p90_us));
-                ui.monospace(fmt_us(q.p95_us));
-                ui.label(
-                    RichText::new(fmt_us(q.p99_us))
-                        .monospace()
-                        .strong()
-                        .color(p.accent),
-                );
-                ui.monospace(fmt_us(q.p99_9_us));
-                ui.monospace(fmt_us(q.max_us));
-                ui.end_row();
-            }
-        });
-
     if let Some(dma) = &report.dma {
-        ui.label(format!(
-            "DMA correlation: {}",
-            if dma.diagnostics.has_errors() {
-                "incomplete"
-            } else {
-                "complete"
-            }
-        ));
-        ui.label(
-            RichText::new(dma.diagnostics.summary())
-                .small()
-                .color(p.muted),
+        ui.strong(if dma.diagnostics.has_errors() {
+            "DMA correlation incomplete"
+        } else {
+            "DMA correlation complete"
+        });
+        ui.label(dma.coverage());
+        ui.small(dma.diagnostics.summary());
+        ui.small("DMA excludes broker processing. A dash means too few samples. Interval p99 and SLA checks use all available samples.");
+        draw_quantiles(ui, p, "DMA · HdrHistogram latency", dma.paths(), true);
+        paint_dma_charts(ui, report, dma, p);
+        if !dma.charts.is_empty() {
+            draw_quantiles(ui, p, "Broker processing", dma.broker(), true);
+        }
+        let mut rows = report.lifecycle();
+        if let Some(q) = &dma.pending_new {
+            rows.insert(0, ("New → OMS Pending New", q));
+        }
+        draw_quantiles(ui, p, "End-to-end latency", rows, true);
+    } else {
+        draw_quantiles(
+            ui,
+            p,
+            "HdrHistogram Latency Quantiles",
+            report.lifecycle(),
+            false,
         );
-    }
-
-    // 5. Painter Charts
-    ui.add_space(8.0);
-    paint_histogram_chart(ui, report, p);
-    ui.add_space(6.0);
-    paint_tail_chart(ui, report, p);
-    if !report.time_series.is_empty() {
-        ui.add_space(6.0);
-        paint_timeseries_chart(ui, report, p);
+        paint_histogram_chart(
+            ui,
+            &report.ack_histogram,
+            "Ack Latency Distribution (Y = Samples)",
+            p,
+        );
+        paint_tail_chart(ui, report, p);
+        if !report.time_series.is_empty() {
+            paint_timeseries_chart(ui, report, p);
+        }
     }
 
     // 6. Per-Session Table
@@ -1367,6 +1374,112 @@ fn draw_report_body(
                 ui.end_row();
             }
         });
+}
+
+fn draw_quantiles<'a>(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    title: &str,
+    rows: impl IntoIterator<Item = (&'a str, &'a Quantiles)>,
+    dma: bool,
+) {
+    ui.add_space(6.0);
+    ui.label(RichText::new(title).strong().color(p.accent));
+    egui::ScrollArea::horizontal()
+        .id_salt(title)
+        .show(ui, |ui| {
+            egui::Grid::new(("lt_q_grid", title))
+                .striped(true)
+                .spacing([10.0, 3.0])
+                .show(ui, |ui| {
+                    for hdr in [
+                        "Hop", "Count", "Min", "Mean", "p50", "p90", "p95", "p99", "p99.9",
+                        "p99.99", "Max",
+                    ] {
+                        ui.label(RichText::new(hdr).small().color(p.muted));
+                    }
+                    ui.end_row();
+                    for (label, q) in rows {
+                        ui.label(label);
+                        ui.monospace(q.count.to_string());
+                        ui.monospace(q.display(q.min_us, 1));
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        ui.monospace(q.display(q.mean_us.round() as u64, 1));
+                        for (us, n) in q.tail() {
+                            let text =
+                                RichText::new(q.display(us, if dma { n } else { 1 })).monospace();
+                            ui.label(if n == 100 {
+                                text.strong().color(p.accent)
+                            } else {
+                                text
+                            });
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn paint_dma_charts(ui: &mut egui::Ui, report: &BenchmarkReport, dma: &DmaReport, p: &Palette) {
+    let colors = DMA_COLORS.map(|c| Color32::from_hex(c).unwrap_or(p.accent));
+    ui.horizontal_wrapped(|ui| {
+        for ((name, q), color) in dma.paths().into_iter().zip(colors) {
+            if q.count > 0 {
+                ui.colored_label(color, name);
+            }
+        }
+    });
+    for plot in dma.plots(report) {
+        if plot.series.iter().all(Vec::is_empty) {
+            continue;
+        }
+        ui.strong(plot.title);
+        let (rect, _) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width().max(260.0), 145.0),
+            egui::Sense::hover(),
+        );
+        let painter = ui.painter();
+        painter.rect_filled(rect, 5.0, p.surface_recessed);
+        let bounds = Rect::from_min_max(
+            rect.left_top() + Vec2::new(58.0, 20.0),
+            rect.right_bottom() - Vec2::new(30.0, 20.0),
+        );
+        paint_y_axis(painter, bounds, plot.max_y as f32, "µs", p.muted, false);
+        let x = |i| bounds.left() + bounds.width() * i as f32 / plot.max_x as f32;
+        for (i, label) in plot.labels {
+            painter.text(
+                Pos2::new(x(i), rect.bottom() - 10.0),
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::monospace(9.0),
+                p.muted,
+            );
+        }
+        for (series, color) in plot.series.iter().zip(colors) {
+            let mut prev = None;
+            for &(i, us) in series {
+                let pos = Pos2::new(
+                    x(i),
+                    bounds.bottom() - bounds.height() * us as f32 / plot.max_y as f32,
+                );
+                painter.circle_filled(pos, 2.6, color);
+                if !plot.scatter
+                    && let Some(start) = prev
+                {
+                    painter.line_segment([start, pos], Stroke::new(1.5, color));
+                }
+                prev = Some(pos);
+            }
+        }
+    }
+    for chart in &dma.charts {
+        if !chart.histogram.is_empty() {
+            ui.collapsing(format!("{} · latency distribution", chart.name), |ui| {
+                paint_histogram_chart(ui, &chart.histogram, "Samples by latency", p);
+            });
+        }
+    }
 }
 
 fn kpi_box(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str, delta: Option<String>) {
@@ -1441,13 +1554,8 @@ fn paint_y_axis(
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn paint_histogram_chart(ui: &mut egui::Ui, report: &BenchmarkReport, p: &Palette) {
-    ui.label(
-        RichText::new("Ack Latency Distribution (Y = Samples)")
-            .strong()
-            .small()
-            .color(p.accent),
-    );
+fn paint_histogram_chart(ui: &mut egui::Ui, buckets: &[HistogramBucket], title: &str, p: &Palette) {
+    ui.label(RichText::new(title).strong().small().color(p.accent));
     let desired = Vec2::new(ui.available_width().max(260.0), 130.0);
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
     let painter = ui.painter();
@@ -1458,14 +1566,8 @@ fn paint_histogram_chart(ui: &mut egui::Ui, report: &BenchmarkReport, p: &Palett
         Stroke::new(1.0, p.border),
         egui::StrokeKind::Inside,
     );
-    let max_c = report
-        .ack_histogram
-        .iter()
-        .map(|b| b.count)
-        .max()
-        .unwrap_or(1)
-        .max(1) as f32;
-    let count = report.ack_histogram.len().max(1) as f32;
+    let max_c = buckets.iter().map(|b| b.count).max().unwrap_or(1).max(1) as f32;
+    let count = buckets.len().max(1) as f32;
     let pad = 52.0;
     let plot = Rect::from_min_max(
         rect.left_top() + Vec2::new(pad, 18.0),
@@ -1473,7 +1575,7 @@ fn paint_histogram_chart(ui: &mut egui::Ui, report: &BenchmarkReport, p: &Palett
     );
     paint_y_axis(painter, plot, max_c, "Samples", p.muted, false);
     let bar_w = plot.width() / count;
-    for (idx, bucket) in report.ack_histogram.iter().enumerate() {
+    for (idx, bucket) in buckets.iter().enumerate() {
         let h = (bucket.count as f32 / max_c) * plot.height();
         let x0 = rect.left() + pad + idx as f32 * bar_w + 2.0;
         let x1 = (x0 + bar_w - 4.0).max(x0 + 2.0);

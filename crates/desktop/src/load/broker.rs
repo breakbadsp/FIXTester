@@ -578,7 +578,7 @@ impl BrokerOutput {
         exec_id[3..3 + seq.len()].copy_from_slice(seq);
         let exec_id = &exec_id[..3 + seq.len()];
         if let Some(dma) = &self.live.dma
-            && let Some(kind) = ReplyKind::from_exec_type(exec_type.as_bytes())
+            && let Some(kind) = ReplyKind::from_report(exec_type.as_bytes(), ord_status.as_bytes())
         {
             let submitted = Instant::now();
             dma.lock()

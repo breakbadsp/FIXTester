@@ -36,7 +36,7 @@ Drain Timeout (s) or Drain(s)
 Set the maximum time in seconds that each initiator waits for open orders to close. The timer starts when the schedule ends or you choose Stop (Drain). The initiator stops sending new orders and continues to process replies.
 The wait ends as soon as all orders close. For example, set the timeout to 5 seconds. If the last fill arrives after 1 second, the initiator skips the remaining 4 seconds.
 At timeout, the report counts open orders as Unacked (Orphan), even if they received an Ack. The timeout does not cancel orders at the peer.
-Set the timeout to 0 to skip the wait. Abort ends the run without waiting. Allow enough time for the last expected fill. Time spent waiting reduces Sustained Rate.
+Set the timeout to 0 to skip the wait. Abort ends the run without waiting. Allow enough time for the last expected fill. Outside DMA mode, time spent waiting reduces Sustained Rate.
 
 3. Batching & Transport
 Batch Size (frames) sets how many FIX messages trigger a write. Flush Interval (µs) sets how long a smaller batch can wait. On desktop, use Flush µs. Set it to 0 to flush at the next opportunity. 1,000 µs equals 1 ms.
@@ -86,10 +86,11 @@ Reject % (0-100) sets the chance that the broker rejects a new order instead of 
 
 6. Optional SLA Pass/Fail Thresholds
 Leave a service level agreement (SLA) field blank to skip that check. A limit of 0 is an active limit.
-Max p99 Ack (µs) limits the 99th percentile of acknowledgement service time in microseconds (Max p99 µs). The check requires Ack samples.
+End-to-end Ack p99 (µs) limits the 99th percentile from order submission to Ack receipt. It includes broker processing.
+In DMA mode, set independent limits with DMA order forward p99 (µs), DMA Ack return p99 (µs), DMA all fill returns p99 (µs), and DMA forward + Ack return p99 (µs). Leave a limit blank or disabled to omit that check. A configured latency check fails if it has no samples. Clear the end-to-end limit if the broker does not send Acks.
 Min Rate Achieved (%) sets the minimum Sustained Rate as a percentage of the combined target (Min Rate %). At 1,000 orders/s, 95% means at least 950 orders/s. This check applies to Count in Duration and Target Rate.
 Max Reject Rate (%) limits rejects as a percentage of new orders sent (Max Rej %).
-Max Unacked Orders limits the number of orders still open at the end of the run. Set Max Unacked to 0 to require all orders to close.
+Max Open Orders limits the number of orders still open at the end of the run. Set Max Open to 0 to require all orders to close.
 
 Live Benchmark Engine
 Sent shows new orders sent against the planned count. The progress bar tracks sends. It can reach 100% while replies are still due. The live rate divides orders sent by elapsed seconds.
@@ -106,11 +107,11 @@ Completed with Warnings means the run finished with a possible problem. Use the 
 Passed means all evaluated checks passed and no warnings appeared. Verify that the report contains the checks and samples you expected.
 
 SLA Verification and SLA Verdict
-Check names the measurement. Compare Actual with Target. Result shows PASS or FAIL. The p99 Ack limit uses service latency. Reject Rate equals rejects divided by new orders sent, as a percentage. Max Unacked limits orders still open at the end.
-Minimum Rate compares Sustained Rate with the combined target for Count in Duration or Target Rate. A missing row means the test did not evaluate that check. For example, without Ack samples there is no p99 check.
+Check names the measurement. Compare Actual with Target. Result shows PASS or FAIL. The p99 Ack limit uses service latency. Reject Rate equals rejects divided by new orders sent, as a percentage. Max Open limits orders still open at the end.
+Minimum Rate compares Sustained Rate with the combined target for Count in Duration or Target Rate. A missing row means the test did not evaluate that check. Outside DMA mode, the report skips the Ack check if it has no samples.
 
 Sustained Rate and Peak 1s Rate
-Sustained Rate divides new orders sent by the full run duration, including startup, warmup and drain. For example, 10,000 orders in 11 seconds give about 909 orders/s. A long drain can lower this rate.
+Outside DMA mode, Sustained Rate divides new orders sent by the full run duration, including startup, warmup and drain. For example, 10,000 orders in 11 seconds give about 909 orders/s. A long drain can lower this rate.
 Peak 1s Rate counts orders in the busiest one-second interval. A short burst can reach the target for one second and still miss it over the full run.
 Steady measures time from the first order after warmup through drain. The report uses the longest initiator interval, or the full duration if no such interval exists.
 
@@ -178,7 +179,14 @@ Enable DMA timing (one sender and one acceptor) to measure order and reply times
 Connect the Initiator to the OMS inbound endpoint and configure the OMS outbound connection to the Acceptor. The OMS must preserve ClOrdID (11) and ExecID (17). This version does not map changed IDs or combine clocks from separate FIXTester processes.
 DMA order forward measures sender submission to acceptor receipt. DMA Ack return and DMA fill return measure broker submission to sender receipt. Each partial and full fill has its own sample. Return measurements exclude the configured broker delay. All three include FIXTester buffering and decoding, network transit, and OMS handling. Warmup orders are excluded in both directions.
 
+Forward + Ack return adds the two times for each matched order before calculating percentiles. It excludes the time from broker receipt to Ack submission. Broker processing shows that time and the times to first and full fill submission. These times include broker delay. A single full fill is also the first fill.
+Enable DMA · Measure optional OMS Pending New (150=A) (desktop: Measure OMS Pending New (150=A)) to time the first Pending New (150=A) from order submission. It uses ClOrdID only. It can arrive before the broker receives the order. It is optional and cannot replace the broker Ack. FIXTester uses its own clock for all measurements.
+The end-to-end section includes broker processing. Scheduled Ack also includes late submission. On new runs, replies that fail DMA matching do not contribute to these latency samples.
+DMA Sustained Rate includes warmup orders and excludes startup and drain. For a completed paced run, FIXTester uses at least the scheduled duration. Time charts group samples by receipt second. Rate charts use the number of orders sent in that second. Ladder steps use the original send step, even for late replies.
+The tables show p99 from 100 samples, p99.9 from 1,000 and p99.99 from 10,000. Interval charts, SLA checks, CSV and JSON use all available samples. With fewer than 100 samples, p99 can equal the slowest sample.
+
 DMA correlation counters
+Matched sends include new orders, broker Acks and fill reports, including warmup. Extra receives and duplicate events can still fail a run with 100% of sends matched. Open orders with an Ack and orders awaiting an Ack are separate counts.
 Any nonzero counter makes correlation incomplete and the run fails. The latency rows include only matched samples.
 Unmatched order sends count orders the initiator sent without a matching receipt at the acceptor. Unmatched order receives count orders the acceptor received without a matching send. Check ClOrdID (11).
 Unmatched response sends count broker replies without a matching receipt at the initiator. Unmatched response receives count replies without a matching broker send. Check ClOrdID (11) and ExecID (17).
