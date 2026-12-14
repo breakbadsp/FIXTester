@@ -1,6 +1,7 @@
 //! High-speed non-blocking `mio` FIX wire transport with batch coalescing and cached timestamps.
 
 use std::io::{ErrorKind, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use fix_codec::{Body, Decoder, Fields, UtcMillis, frame, write_utc_timestamp};
@@ -336,6 +337,33 @@ impl FastLink {
             self.session.logout_at(t, b"Load test complete");
             self.drain_session_output();
             let _ = self.flush_tx();
+        }
+    }
+
+    pub(super) fn logout_and_wait(&mut self, receiver: &mut Receiver, abort: &AtomicBool) {
+        self.send_logout_and_flush();
+        if abort.load(Ordering::Relaxed) || self.is_disconnected() {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !abort.load(Ordering::Relaxed) && !self.is_disconnected() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            if self
+                .poll_once(remaining.min(Duration::from_millis(10)))
+                .is_err()
+            {
+                break;
+            }
+            match receiver.read_and_process(self, |_, _, _| Ok(())) {
+                Ok(true) | Err(_) => break,
+                Ok(false) => {}
+            }
+            if self.flush_tx().is_err() {
+                break;
+            }
         }
     }
 }

@@ -613,7 +613,7 @@ impl Store {
             .optional()?)
     }
 
-    pub(crate) fn next_order_id(&self, time: UtcMillis) -> Result<String> {
+    pub(crate) fn next_serial(&self) -> Result<u64> {
         let tx = self.write_transaction()?;
         let number: u64 = tx.query_row(
             "UPDATE serial SET value=value+1 RETURNING value",
@@ -621,6 +621,11 @@ impl Store {
             |row| row.get(0),
         )?;
         tx.commit()?;
+        Ok(number)
+    }
+
+    pub(crate) fn next_order_id(&self, time: UtcMillis) -> Result<String> {
+        let number = self.next_serial()?;
         Ok(format!("FT-{}-{number}", time.0))
     }
 

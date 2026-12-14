@@ -219,6 +219,9 @@ impl LoadCoordinator {
             res.latest_report = None;
         }
 
+        let started_ms = now().0;
+        let run_serial = store.next_serial()?;
+        let run = RunIdentity::new(started_ms, run_serial);
         let live_c = Arc::clone(&live);
         let stop_c = Arc::clone(&stop);
         let abort_c = Arc::clone(&abort);
@@ -233,7 +236,7 @@ impl LoadCoordinator {
                     acc_pairs.len()
                 ));
                 let outcome = execute_coordinated_run(
-                    connector, &config, init_pairs, acc_pairs, &live_c, &stop_c, &abort_c,
+                    connector, &run, &config, init_pairs, acc_pairs, &live_c, &stop_c, &abort_c,
                 );
                 let mut res = result_slot
                     .lock()
@@ -397,9 +400,55 @@ fn collect_profiles(
     Ok(out)
 }
 
-#[allow(clippy::too_many_lines)]
+#[derive(Debug, Clone)]
+struct RunIdentity {
+    started_ms: u64,
+    serial: u64,
+    tag: String,
+}
+
+impl RunIdentity {
+    fn new(started_ms: u64, serial: u64) -> Self {
+        Self {
+            started_ms,
+            serial,
+            tag: make_run_tag(started_ms, serial),
+        }
+    }
+
+    fn report_id(&self) -> String {
+        format!("run-{:013}-{}", self.started_ms, self.serial)
+    }
+}
+
+fn encode_base36(mut value: u64) -> String {
+    const DIGITS: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    if value == 0 {
+        return String::from("0");
+    }
+    let mut chars = [0u8; 13];
+    let mut idx = chars.len();
+    while value > 0 {
+        idx -= 1;
+        let digit = usize::try_from(value % 36).unwrap_or(0);
+        chars[idx] = DIGITS[digit];
+        value /= 36;
+    }
+    chars[idx..].iter().map(|&b| char::from(b)).collect()
+}
+
+fn make_run_tag(started_ms: u64, run_serial: u64) -> String {
+    format!(
+        "{}-{}",
+        encode_base36(started_ms),
+        encode_base36(run_serial)
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn execute_coordinated_run(
     open_store: impl FnOnce() -> Result<Store>,
+    run: &RunIdentity,
     config: &LoadConfig,
     init_pairs: Vec<(SavedProfile, fix_session::SequenceNumbers)>,
     acc_pairs: Vec<(SavedProfile, fix_session::SequenceNumbers)>,
@@ -407,7 +456,6 @@ fn execute_coordinated_run(
     stop: &Arc<AtomicBool>,
     abort: &Arc<AtomicBool>,
 ) -> Result<BenchmarkReport> {
-    let started_ms = now().0;
     let wall_start = Instant::now();
     let broker_stop = Arc::new(AtomicBool::new(false));
 
@@ -417,6 +465,7 @@ fn execute_coordinated_run(
     for (saved, seq) in acc_pairs {
         let (ready, receiver) = std::sync::mpsc::channel();
         broker_ready.push(receiver);
+        let run_tag = run.tag.clone();
         let b_cfg = config.broker.clone();
         let batch = config.batching.clone();
         let live_c = Arc::clone(live);
@@ -430,7 +479,7 @@ fn execute_coordinated_run(
             .name(format!("fix-broker-{}", saved.id))
             .spawn(move || {
                 run_broker_worker(
-                    &saved, seq, b_cfg, &batch, live_c, &ready, &b_stop, &b_abort,
+                    &saved, seq, &run_tag, b_cfg, &batch, live_c, &ready, &b_stop, &b_abort,
                 )
             })?;
         broker_handles.push(h);
@@ -449,13 +498,16 @@ fn execute_coordinated_run(
     // 2. Spawn all Initiator load workers.
     let mut init_handles = Vec::with_capacity(init_pairs.len());
     for (saved, seq) in init_pairs {
+        let run_tag = run.tag.clone();
         let cfg_c = config.clone();
         let live_c = Arc::clone(live);
         let stop_c = Arc::clone(stop);
         let abort_c = Arc::clone(abort);
         let h = thread::Builder::new()
             .name(format!("fix-load-{}", saved.id))
-            .spawn(move || run_initiator_worker(saved, seq, cfg_c, live_c, &stop_c, &abort_c))?;
+            .spawn(move || {
+                run_initiator_worker(saved, seq, &run_tag, cfg_c, live_c, &stop_c, &abort_c)
+            })?;
         init_handles.push(h);
     }
 
@@ -494,7 +546,7 @@ fn execute_coordinated_run(
         timing
     });
     let mut report = assemble_report(
-        started_ms,
+        run,
         duration_secs,
         config,
         &init_outcomes,
@@ -545,7 +597,7 @@ fn execute_coordinated_run(
 
 #[allow(clippy::too_many_lines)]
 fn assemble_report(
-    started_ms: u64,
+    run: &RunIdentity,
     duration_secs: f64,
     config: &LoadConfig,
     inits: &[InitiatorOutcome],
@@ -679,13 +731,13 @@ fn assemble_report(
 
     Ok(BenchmarkReport {
         measurement_version: Some(measurements::VERSION),
-        id: format!("run-{started_ms}"),
+        id: run.report_id(),
         name: if config.name.trim().is_empty() {
             "Load Benchmark".into()
         } else {
             config.name.clone()
         },
-        started_ms,
+        started_ms: run.started_ms,
         duration_secs,
         steady_secs: if steady_secs > 0.0 {
             steady_secs
@@ -748,7 +800,15 @@ mod tests {
     fn legacy_run_keeps_standard_exports_without_inventing_samples() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("legacy.db")).unwrap();
-        let mut old = assemble_report(123, 1.0, &LoadConfig::default(), &[], &[], None).unwrap();
+        let mut old = assemble_report(
+            &RunIdentity::new(123, 1),
+            1.0,
+            &LoadConfig::default(),
+            &[],
+            &[],
+            None,
+        )
+        .unwrap();
         old.measurement_version = None;
         store
             .put_kv(
@@ -1213,5 +1273,403 @@ mod tests {
         assert_eq!(rep.funnel.orders_sent, 40);
         assert_eq!(rep.funnel.unacked_or_orphan, 0);
         assert!(rep.funnel.replaces_acked > 0);
+    }
+
+    #[test]
+    fn run_identity_tags_are_unique_compact_and_monotonic() {
+        assert_eq!(encode_base36(0), "0");
+        assert_eq!(encode_base36(35), "Z");
+        assert_eq!(encode_base36(36), "10");
+        let max_b36 = encode_base36(u64::MAX);
+        assert!(max_b36.len() <= 13);
+        assert!(
+            max_b36
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+        );
+
+        let same_ms_1 = RunIdentity::new(1_797_233_488_000, 1);
+        let same_ms_2 = RunIdentity::new(1_797_233_488_000, 2);
+        let next_ms_1 = RunIdentity::new(1_797_233_488_001, 1);
+        assert_ne!(same_ms_1.tag, same_ms_2.tag);
+        assert_ne!(same_ms_1.tag, next_ms_1.tag);
+        assert_ne!(same_ms_1.report_id(), same_ms_2.report_id());
+        assert!(same_ms_1.report_id() < same_ms_2.report_id());
+        assert!(same_ms_2.report_id() < next_ms_1.report_id());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn sequential_runs_never_reuse_cl_ord_ids_against_persistent_counterparty() {
+        use std::collections::HashSet;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer_profile = Profile {
+            name: "PersistentOMS".into(),
+            version: Version::Fix44,
+            sender: "OMS".into(),
+            target: "LOADCLI".into(),
+            role: Role::Acceptor,
+            address: addr,
+            heartbeat: 30,
+        };
+
+        // Persistent opposite system that stays up across all 3 runs and rejects duplicate ClOrdIDs.
+        let peer_handle = thread::spawn(move || {
+            let mut seq = fix_session::SequenceNumbers::default();
+            let mut seen_cl_ord_ids: HashSet<String> = HashSet::new();
+            let mut total_requests = 0usize;
+            let mut duplicate_ids = 0usize;
+            let mut exec_seq = 0u64;
+            let mut order_seq = 0u64;
+
+            for _ in 0..3 {
+                let (std_stream, _) = listener.accept().unwrap();
+                std_stream.set_nonblocking(true).unwrap();
+                let stream = mio::net::TcpStream::from_std(std_stream);
+                let mut link = wire::FastLink::new(
+                    stream,
+                    &peer_profile,
+                    seq,
+                    BatchingConfig {
+                        batch_size: 1,
+                        busy_poll: false,
+                        ..BatchingConfig::default()
+                    },
+                )
+                .unwrap();
+                let mut receiver = wire::Receiver::new();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !link.is_disconnected() && Instant::now() < deadline {
+                    let closed = receiver
+                        .read_and_process(&mut link, |msg_type, fields, link_ref| {
+                            if !matches!(msg_type, b"D" | b"G" | b"F") {
+                                return Ok(());
+                            }
+                            total_requests += 1;
+                            let cl_id = wire::tag_str(fields, 11).unwrap_or_default().to_owned();
+                            let orig_id = wire::tag_str(fields, 41).unwrap_or_default().to_owned();
+                            let sym = wire::tag_str(fields, 55).unwrap_or("AAPL").to_owned();
+                            let side = wire::tag_str(fields, 54).unwrap_or("1").to_owned();
+                            let qty = wire::tag_str(fields, 38).unwrap_or("100").to_owned();
+
+                            exec_seq += 1;
+                            let exec_id = format!("OMS-EX-{exec_seq}");
+                            if !seen_cl_ord_ids.insert(cl_id.clone()) {
+                                duplicate_ids += 1;
+                                link_ref.queue_app_frame(b"8", |body, _| {
+                                    body.field(37, b"NONE");
+                                    body.field(11, cl_id.as_bytes());
+                                    body.field(17, exec_id.as_bytes());
+                                    body.field(150, b"8");
+                                    body.field(39, b"8");
+                                    body.field(103, b"6");
+                                    body.field(55, sym.as_bytes());
+                                    body.field(54, side.as_bytes());
+                                    body.field(38, qty.as_bytes());
+                                    body.field(151, b"0");
+                                    body.field(14, b"0");
+                                    body.field(6, b"0");
+                                    body.field(58, b"Duplicate ClOrdID");
+                                })?;
+                                return Ok(());
+                            }
+
+                            order_seq += 1;
+                            let ord_id = format!("OMS-ORD-{order_seq}");
+                            let (exec_type, ord_status, leaves) = match msg_type {
+                                b"D" => (b"0".as_slice(), b"0".as_slice(), qty.as_bytes()),
+                                b"G" => (b"5".as_slice(), b"5".as_slice(), qty.as_bytes()),
+                                _ => (b"4".as_slice(), b"4".as_slice(), b"0".as_slice()),
+                            };
+                            link_ref.queue_app_frame(b"8", |body, _| {
+                                body.field(37, ord_id.as_bytes());
+                                body.field(11, cl_id.as_bytes());
+                                if !orig_id.is_empty() {
+                                    body.field(41, orig_id.as_bytes());
+                                }
+                                body.field(17, exec_id.as_bytes());
+                                body.field(150, exec_type);
+                                body.field(39, ord_status);
+                                body.field(55, sym.as_bytes());
+                                body.field(54, side.as_bytes());
+                                body.field(38, qty.as_bytes());
+                                body.field(151, leaves);
+                                body.field(14, b"0");
+                                body.field(6, b"0");
+                            })?;
+                            Ok(())
+                        })
+                        .unwrap();
+                    let _ = link.flush_tx();
+                    if closed {
+                        break;
+                    }
+                    link.poll_once(Duration::from_millis(5)).unwrap();
+                }
+                let _ = link.flush_tx();
+                seq = link.session.sequence_numbers();
+            }
+            (seen_cl_ord_ids, total_requests, duplicate_ids)
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("seq_runs.sqlite3");
+        let mut store = Store::open(&db_path).unwrap();
+        let init_id = store
+            .save_profile(
+                None,
+                &Profile {
+                    name: "LoadClient".into(),
+                    version: Version::Fix44,
+                    sender: "LOADCLI".into(),
+                    target: "OMS".into(),
+                    role: Role::Initiator,
+                    address: addr,
+                    heartbeat: 30,
+                },
+            )
+            .unwrap();
+
+        let cfg = LoadConfig {
+            name: "Sequential Idempotency Check".into(),
+            initiator_profile_ids: vec![init_id],
+            acceptor_profile_ids: Vec::new(),
+            schedule: ScheduleKind::MaxBurst { count: 20 },
+            warmup_secs: 0.0,
+            drain_timeout_secs: 5.0,
+            batching: BatchingConfig {
+                batch_size: 8,
+                busy_poll: false,
+                ..BatchingConfig::default()
+            },
+            orders: OrderMixConfig {
+                replace_pct: 50,
+                cancel_pct: 100,
+                replace_trigger: LifecycleTrigger::OnAck,
+                cancel_trigger: LifecycleTrigger::OnAck,
+                ..OrderMixConfig::default()
+            },
+            sla: SlaTargets::default(),
+            ..LoadConfig::default()
+        };
+
+        let mut coord = LoadCoordinator::default();
+        for run_idx in 0..3 {
+            if run_idx == 2 {
+                // Reopen database and coordinator to simulate restarting FIXTester without restarting the OMS.
+                drop(coord);
+                drop(store);
+                store = Store::open(&db_path).unwrap();
+                coord = LoadCoordinator::default();
+            }
+            coord.start(&store, cfg.clone()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while coord.is_running() {
+                assert!(Instant::now() < deadline, "run {run_idx} timed out");
+                thread::sleep(Duration::from_millis(10));
+            }
+            let st = coord.status();
+            assert!(
+                st.last_error.is_none(),
+                "run {run_idx}: {:?}",
+                st.last_error
+            );
+            let rep = st.latest_report.expect("expected report");
+            assert_eq!(rep.funnel.orders_sent, 20, "run {run_idx}");
+            assert_eq!(rep.funnel.acked, 20, "run {run_idx}");
+            assert_eq!(rep.funnel.cancels_acked, 20, "run {run_idx}");
+            assert!(rep.funnel.replaces_acked > 0, "run {run_idx}");
+            assert_eq!(
+                rep.funnel.rejected, 0,
+                "run {run_idx}: {:?}",
+                rep.reject_reasons
+            );
+            assert_eq!(rep.funnel.unacked_or_orphan, 0, "run {run_idx}");
+            assert_eq!(rep.sessions[0].seq_gaps, 0, "run {run_idx}");
+        }
+
+        let (seen_ids, total_requests, duplicate_ids) = peer_handle.join().unwrap();
+        assert_eq!(duplicate_ids, 0);
+        assert_eq!(seen_ids.len(), total_requests);
+        assert!(
+            total_requests > 120,
+            "expected New + Replace + Cancel across 3 runs, got {total_requests}"
+        );
+        assert_eq!(report::list_reports(&store).unwrap().len(), 3);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn sequential_broker_runs_never_reuse_order_or_exec_ids() {
+        use std::collections::HashSet;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("broker_seq.sqlite3")).unwrap();
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let acc_id = store
+            .save_profile(
+                None,
+                &Profile {
+                    name: "PersistentBrokerProfile".into(),
+                    version: Version::Fix44,
+                    sender: "FASTBRK".into(),
+                    target: "EXTOMS".into(),
+                    role: Role::Acceptor,
+                    address: addr,
+                    heartbeat: 30,
+                },
+            )
+            .unwrap();
+
+        let client_profile = Profile {
+            name: "ExtOMS".into(),
+            version: Version::Fix44,
+            sender: "EXTOMS".into(),
+            target: "FASTBRK".into(),
+            role: Role::Initiator,
+            address: addr,
+            heartbeat: 30,
+        };
+
+        let cfg = LoadConfig {
+            name: "Broker Unique IDs".into(),
+            initiator_profile_ids: Vec::new(),
+            acceptor_profile_ids: vec![acc_id],
+            warmup_secs: 0.0,
+            drain_timeout_secs: 3.0,
+            batching: BatchingConfig {
+                batch_size: 1,
+                busy_poll: false,
+                ..BatchingConfig::default()
+            },
+            broker: FastBrokerConfig {
+                auto_ack: true,
+                partial_fills: 1,
+                full_fill_remainder: true,
+                ..FastBrokerConfig::default()
+            },
+            sla: SlaTargets::default(),
+            ..LoadConfig::default()
+        };
+
+        let mut coord = LoadCoordinator::default();
+        let mut client_seq = fix_session::SequenceNumbers::default();
+        let mut all_order_ids: HashSet<String> = HashSet::new();
+        let mut all_exec_ids: HashSet<String> = HashSet::new();
+
+        for run_idx in 0..2 {
+            coord.start(&store, cfg.clone()).unwrap();
+            let stream = {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    match wire::connect_nonblocking(addr, Duration::from_millis(200)) {
+                        Ok(s) => break s,
+                        Err(_) if Instant::now() < deadline => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(e) => panic!("failed to connect on run {run_idx}: {e}"),
+                    }
+                }
+            };
+            let mut link = wire::FastLink::new(
+                stream,
+                &client_profile,
+                client_seq,
+                BatchingConfig {
+                    batch_size: 1,
+                    busy_poll: false,
+                    ..BatchingConfig::default()
+                },
+            )
+            .unwrap();
+            let mut receiver = wire::Receiver::new();
+            let logon_deadline = Instant::now() + Duration::from_secs(5);
+            while !link.is_active() && Instant::now() < logon_deadline {
+                link.poll_once(Duration::from_millis(5)).unwrap();
+                receiver
+                    .read_and_process(&mut link, |_, _, _| Ok(()))
+                    .unwrap();
+                link.flush_tx().unwrap();
+            }
+            assert!(link.is_active(), "run {run_idx} did not reach Active");
+
+            for idx in 1..=10u64 {
+                let cl_id = format!("EXT-{run_idx}-{idx}");
+                link.queue_app_frame(b"D", |body, ts| {
+                    body.field(11, cl_id.as_bytes());
+                    body.field(55, b"AAPL");
+                    body.field(54, b"1");
+                    body.field(60, ts);
+                    body.field(38, b"100");
+                    body.field(40, b"2");
+                    body.field(44, b"190.00");
+                })
+                .unwrap();
+            }
+            link.flush_tx().unwrap();
+
+            let mut run_order_ids: HashSet<String> = HashSet::new();
+            let mut run_exec_count = 0usize;
+            let reply_deadline = Instant::now() + Duration::from_secs(5);
+            while run_exec_count < 30 && Instant::now() < reply_deadline {
+                link.poll_once(Duration::from_millis(5)).unwrap();
+                let closed = receiver
+                    .read_and_process(&mut link, |msg_type, fields, _| {
+                        if msg_type == b"8" {
+                            run_exec_count += 1;
+                            let ord_id = wire::tag_str(fields, 37).unwrap().to_owned();
+                            let exec_id = wire::tag_str(fields, 17).unwrap().to_owned();
+                            assert!(
+                                all_exec_ids.insert(exec_id.clone()),
+                                "duplicate ExecID across runs: {exec_id}"
+                            );
+                            run_order_ids.insert(ord_id);
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                assert!(!closed, "broker closed early on run {run_idx}");
+            }
+            assert_eq!(run_exec_count, 30, "run {run_idx}");
+            assert_eq!(run_order_ids.len(), 10, "run {run_idx}");
+            for ord_id in run_order_ids {
+                assert!(
+                    all_order_ids.insert(ord_id.clone()),
+                    "duplicate OrderID across runs: {ord_id}"
+                );
+            }
+
+            let no_abort = AtomicBool::new(false);
+            link.logout_and_wait(&mut receiver, &no_abort);
+            client_seq = link.session.sequence_numbers();
+            drop(link);
+
+            coord.stop(false);
+            let stop_deadline = Instant::now() + Duration::from_secs(5);
+            while coord.is_running() {
+                assert!(
+                    Instant::now() < stop_deadline,
+                    "broker run {run_idx} did not stop"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            let st = coord.status();
+            assert!(
+                st.last_error.is_none(),
+                "run {run_idx}: {:?}",
+                st.last_error
+            );
+            let rep = st.latest_report.expect("expected broker report");
+            assert_eq!(rep.sessions[0].seq_gaps, 0, "run {run_idx}");
+        }
+
+        assert_eq!(all_order_ids.len(), 20);
+        assert_eq!(all_exec_ids.len(), 60);
+        assert_eq!(report::list_reports(&store).unwrap().len(), 2);
     }
 }

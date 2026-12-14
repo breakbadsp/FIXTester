@@ -303,6 +303,7 @@ impl SchedulePlan {
 
 struct InitiatorState {
     saved: SavedProfile,
+    cl_id_prefix: String,
     config: LoadConfig,
     symbols: Vec<String>,
     extra_tags: Vec<(u32, String)>,
@@ -332,13 +333,14 @@ struct InitiatorState {
 pub fn run_initiator_worker(
     saved: SavedProfile,
     mut seq: SequenceNumbers,
+    run_tag: &str,
     config: LoadConfig,
     live: Arc<LiveCounters>,
     stop: &Arc<AtomicBool>,
     abort: &Arc<AtomicBool>,
 ) -> InitiatorOutcome {
     let stats = SessionStats::for_profile(&saved);
-    match run_initiator_inner(saved, &mut seq, config, live, stop, abort) {
+    match run_initiator_inner(saved, &mut seq, run_tag, config, live, stop, abort) {
         Ok(outcome) => outcome,
         Err(err) => InitiatorOutcome {
             stats: SessionStats {
@@ -365,6 +367,7 @@ pub fn run_initiator_worker(
 fn run_initiator_inner(
     saved: SavedProfile,
     seq: &mut SequenceNumbers,
+    run_tag: &str,
     config: LoadConfig,
     live: Arc<LiveCounters>,
     stop: &Arc<AtomicBool>,
@@ -408,10 +411,15 @@ fn run_initiator_inner(
     }
     plan.step_start = run_start;
     let warmup_end = run_start + Duration::from_secs_f64(config.warmup_secs.max(0.0));
-    let seed = now().0 ^ saved.id.cast_unsigned().wrapping_mul(0x517c_c1b7);
+    let tag_mix = run_tag
+        .bytes()
+        .fold(0u64, |acc, b| acc.wrapping_mul(0x0100_0193) ^ u64::from(b));
+    let seed = now().0 ^ saved.id.cast_unsigned().wrapping_mul(0x517c_c1b7) ^ tag_mix;
+    let cl_id_prefix = format!("L{}-{run_tag}-", saved.id);
     let mut st = InitiatorState {
         stats: SessionStats::for_profile(&saved),
         saved,
+        cl_id_prefix,
         config,
         symbols,
         extra_tags,
@@ -438,7 +446,7 @@ fn run_initiator_inner(
 
     let run_res = run_active_and_drain(&mut receiver, &mut link, &mut st, &mut plan, stop, abort);
     plan.finalize_current_step(Instant::now());
-    link.send_logout_and_flush();
+    link.logout_and_wait(&mut receiver, abort);
     *seq = link.session.sequence_numbers();
     st.stats.error = run_res.err().map(|err| err.to_string());
     st.flush_second_bucket(plan.current_target_rate());
@@ -565,7 +573,13 @@ fn run_active_and_drain(
 impl InitiatorState {
     fn next_cl_ord_id(&mut self, prefix: &str) -> String {
         self.id_counter += 1;
-        format!("L{}-{prefix}{}", self.saved.id, self.id_counter)
+        let mut digits = itoa::Buffer::new();
+        let seq = digits.format(self.id_counter);
+        let mut out = String::with_capacity(self.cl_id_prefix.len() + prefix.len() + seq.len());
+        out.push_str(&self.cl_id_prefix);
+        out.push_str(prefix);
+        out.push_str(seq);
+        out
     }
 
     #[allow(clippy::too_many_lines)]
