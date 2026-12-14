@@ -65,12 +65,14 @@ enum PlannedReply {
 }
 
 struct BrokerOutput {
+    exec_prefix: String,
     exec_seq: u64,
     live: Arc<LiveCounters>,
 }
 
 struct BrokerEngine {
     output: BrokerOutput,
+    order_id_prefix: String,
     cfg: FastBrokerConfig,
     rng: FastRng,
     orders: HashMap<u64, BrokerOrder>,
@@ -84,6 +86,7 @@ struct BrokerEngine {
 pub fn run_broker_worker(
     saved: &SavedProfile,
     mut seq: SequenceNumbers,
+    run_tag: &str,
     broker_cfg: FastBrokerConfig,
     batching: &BatchingConfig,
     live: Arc<LiveCounters>,
@@ -92,7 +95,7 @@ pub fn run_broker_worker(
     abort: &Arc<AtomicBool>,
 ) -> BrokerOutcome {
     match run_broker_inner(
-        saved, &mut seq, broker_cfg, batching, live, ready, stop, abort,
+        saved, &mut seq, run_tag, broker_cfg, batching, live, ready, stop, abort,
     ) {
         Ok(outcome) => outcome,
         Err(err) => BrokerOutcome {
@@ -109,6 +112,7 @@ pub fn run_broker_worker(
 fn run_broker_inner(
     saved: &SavedProfile,
     seq: &mut SequenceNumbers,
+    run_tag: &str,
     broker_cfg: FastBrokerConfig,
     batching: &BatchingConfig,
     live: Arc<LiveCounters>,
@@ -124,9 +128,17 @@ fn run_broker_inner(
         .register(&mut listener, LISTEN_TOKEN, Interest::READABLE)?;
     let _ = ready.send(mio::Waker::new(listen_poll.registry(), Token(1))?);
 
-    let seed = now().0 ^ saved.id.cast_unsigned().wrapping_mul(0x9e37_79b9);
+    let tag_mix = run_tag
+        .bytes()
+        .fold(0u64, |acc, b| acc.wrapping_mul(0x0100_0193) ^ u64::from(b));
+    let seed = now().0 ^ saved.id.cast_unsigned().wrapping_mul(0x9e37_79b9) ^ tag_mix;
     let mut engine = BrokerEngine {
-        output: BrokerOutput { live, exec_seq: 0 },
+        output: BrokerOutput {
+            exec_prefix: format!("EX{}-{run_tag}-", saved.id),
+            live,
+            exec_seq: 0,
+        },
+        order_id_prefix: format!("BRK{}-{run_tag}-", saved.id),
         cfg: broker_cfg,
         rng: FastRng::new(seed),
         orders: HashMap::with_capacity(16_384),
@@ -141,7 +153,6 @@ fn run_broker_inner(
             Ok((stream, _)) => {
                 let mut link = FastLink::new(stream, &saved.profile, *seq, batching.clone())?;
                 let conn_res = serve_connection(&mut link, &mut engine, stop, abort);
-                link.send_logout_and_flush();
                 *seq = link.session.sequence_numbers();
                 engine.stats.tx_msgs += link.tx_msgs;
                 engine.stats.rx_msgs += link.rx_msgs;
@@ -201,6 +212,7 @@ fn serve_connection(
         link.poll_once(wait)?;
     }
     let _ = link.flush_tx();
+    link.logout_and_wait(&mut receiver, abort);
     Ok(())
 }
 
@@ -255,7 +267,11 @@ impl BrokerEngine {
 
         self.order_seq += 1;
         let uid = self.order_seq;
-        let order_id = format!("BRK-{uid}");
+        let mut digits = itoa::Buffer::new();
+        let seq = digits.format(uid);
+        let mut order_id = String::with_capacity(self.order_id_prefix.len() + seq.len());
+        order_id.push_str(&self.order_id_prefix);
+        order_id.push_str(seq);
         self.stats.orders_received += 1;
         self.output
             .live
@@ -572,11 +588,20 @@ impl BrokerOutput {
         self.exec_seq += 1;
         let version = link.version;
         let mut ex_buf = itoa::Buffer::new();
-        let mut exec_id = [0; 23];
-        exec_id[..3].copy_from_slice(b"EX-");
         let seq = ex_buf.format(self.exec_seq).as_bytes();
-        exec_id[3..3 + seq.len()].copy_from_slice(seq);
-        let exec_id = &exec_id[..3 + seq.len()];
+        let prefix = self.exec_prefix.as_bytes();
+        let mut stack_buf = [0u8; 96];
+        let mut heap_buf = Vec::new();
+        let exec_id: &[u8] = if prefix.len() + seq.len() <= stack_buf.len() {
+            stack_buf[..prefix.len()].copy_from_slice(prefix);
+            stack_buf[prefix.len()..prefix.len() + seq.len()].copy_from_slice(seq);
+            &stack_buf[..prefix.len() + seq.len()]
+        } else {
+            heap_buf.reserve(prefix.len() + seq.len());
+            heap_buf.extend_from_slice(prefix);
+            heap_buf.extend_from_slice(seq);
+            &heap_buf
+        };
         if let Some(dma) = &self.live.dma
             && let Some(kind) = ReplyKind::from_report(exec_type.as_bytes(), ord_status.as_bytes())
         {
