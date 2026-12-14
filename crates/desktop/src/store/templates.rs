@@ -6,9 +6,9 @@ use crate::model::OrderValues;
 use crate::model::execution::ExecutionDefaults;
 use crate::model::execution::automation::Settings;
 use crate::model::templates::{
-    AutomationPreset, OrderTemplate, WorkspaceLayout, decode_automation_rules, decode_layout,
-    decode_optional_tags, encode_automation_rules, encode_layout, encode_optional_tags,
-    export_templates_json, import_templates_json,
+    AutomationPreset, LastOrderDraft, OrderTemplate, WorkspaceLayout, decode_automation_rules,
+    decode_layout, decode_optional_tags, encode_automation_rules, encode_layout,
+    encode_optional_tags, export_templates_json, import_templates_json,
 };
 use crate::{Result, invalid};
 
@@ -21,6 +21,8 @@ const KIND_PROFILE_AUTO_MATCH: &str = "profile_auto_match";
 const KIND_LAYOUT: &str = "workspace_layout";
 const KIND_UI_STATE: &str = "ui_state";
 const KIND_EXEC_DEFAULTS: &str = "execution_defaults";
+const KIND_ORDER_DRAFT: &str = "order_draft";
+const KIND_REPLACE_KEEP_OPEN: &str = "replace_keep_open";
 
 impl Store {
     pub(crate) fn delete_profile(&self, id: i64) -> Result<()> {
@@ -29,12 +31,14 @@ impl Store {
         tx.execute("DELETE FROM history WHERE profile=?1", [id])?;
         tx.execute("DELETE FROM order_values WHERE profile=?1", [id])?;
         tx.execute(
-            "DELETE FROM workstation_store WHERE name=?1 AND kind IN (?2,?3,?4)",
+            "DELETE FROM workstation_store WHERE name=?1 AND kind IN (?2,?3,?4,?5,?6)",
             params![
                 id.to_string(),
                 KIND_PROFILE_AUTO,
                 KIND_PROFILE_AUTO_MATCH,
-                KIND_EXEC_DEFAULTS
+                KIND_EXEC_DEFAULTS,
+                KIND_ORDER_DRAFT,
+                KIND_REPLACE_KEEP_OPEN
             ],
         )?;
         if tx.execute("DELETE FROM profile WHERE id=?1", [id])? != 1 {
@@ -210,6 +214,47 @@ impl Store {
         let payload = serde_json::to_string(defaults)
             .map_err(|err| invalid(format!("Cannot serialize execution defaults: {err}")))?;
         self.put_kv(KIND_EXEC_DEFAULTS, &profile.to_string(), &payload)
+    }
+
+    pub fn load_order_draft(&self, profile: i64) -> Result<Option<LastOrderDraft>> {
+        if let Some(raw) = self.get_kv(KIND_ORDER_DRAFT, &profile.to_string())
+            && let Ok(parsed) = serde_json::from_str::<LastOrderDraft>(&raw)
+        {
+            return Ok(Some(parsed));
+        }
+        Ok(self
+            .last_values(profile, None)?
+            .map(|values| LastOrderDraft::from_values(values, String::new(), String::new(), false)))
+    }
+
+    pub fn save_order_draft(&self, profile: i64, draft: &LastOrderDraft) -> Result<()> {
+        let normalized = LastOrderDraft {
+            optional: draft
+                .optional
+                .iter()
+                .filter_map(|(&tag, val)| {
+                    let trimmed = val.trim();
+                    (!trimmed.is_empty()).then(|| (tag, trimmed.to_owned()))
+                })
+                .collect(),
+            ..draft.clone()
+        };
+        let payload = serde_json::to_string(&normalized)
+            .map_err(|err| invalid(format!("Cannot serialize order draft: {err}")))?;
+        self.put_kv(KIND_ORDER_DRAFT, &profile.to_string(), &payload)
+    }
+
+    pub fn load_replace_keep_open(&self, profile: i64) -> bool {
+        self.get_kv(KIND_REPLACE_KEEP_OPEN, &profile.to_string())
+            .is_some_and(|raw| raw.trim() == "1")
+    }
+
+    pub fn save_replace_keep_open(&self, profile: i64, keep_open: bool) -> Result<()> {
+        self.put_kv(
+            KIND_REPLACE_KEEP_OPEN,
+            &profile.to_string(),
+            if keep_open { "1" } else { "0" },
+        )
     }
 
     pub fn automation_presets(&self) -> Result<Vec<AutomationPreset>> {

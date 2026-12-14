@@ -12,7 +12,7 @@ use crate::model::execution::automation::{Response, Rule, Settings};
 use crate::model::inspect::{
     BlotterOrder, Diagnosis, DiffKind, DiffRow, FieldNode, Severity, entry_badge, entry_severity,
 };
-use crate::model::templates::{AutomationPreset, OrderTemplate};
+use crate::model::templates::{AutomationPreset, LastOrderDraft, OrderTemplate};
 use crate::model::{OrderKind, Profile};
 use crate::store::{Direction, Entry};
 use crate::{Result, invalid};
@@ -191,6 +191,10 @@ pub struct OrderRequest {
     pub optional: BTreeMap<u32, String>,
     #[serde(default)]
     pub additional: String,
+    #[serde(default)]
+    pub template_name: String,
+    #[serde(default)]
+    pub keep_open: bool,
 }
 
 fn default_order_kind() -> String {
@@ -476,6 +480,37 @@ pub struct EntryInspection {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ReplaceOrderDraftDto {
+    pub entry_id: i64,
+    pub original: String,
+    pub symbol: String,
+    pub side: String,
+    pub order_type: String,
+    pub quantity: String,
+    pub price: String,
+    pub stop_price: String,
+    pub time_in_force: String,
+    pub expire_date: String,
+    pub customer: String,
+    pub optional: BTreeMap<u32, String>,
+    pub carried: Vec<(u32, String)>,
+    pub keep_open: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReplaceOverrides {
+    pub order_type: Option<String>,
+    pub quantity: Option<String>,
+    pub price: Option<String>,
+    pub stop_price: Option<String>,
+    pub time_in_force: Option<String>,
+    pub expire_date: Option<String>,
+    pub optional: Option<BTreeMap<u32, String>>,
+    pub additional: String,
+    pub keep_open: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct EngineSnapshot {
     pub revision: u64,
     pub selected_profile: Option<i64>,
@@ -484,6 +519,7 @@ pub struct EngineSnapshot {
     pub blotter: Vec<BlotterOrderDto>,
     pub templates: Vec<TemplateInput>,
     pub automation_presets: Vec<AutomationPresetDto>,
+    pub last_order_draft: Option<LastOrderDraft>,
 }
 
 fn severity_str(s: Severity) -> &'static str {

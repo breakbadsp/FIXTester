@@ -846,3 +846,36 @@ fn execution_defaults_persist_per_profile_across_reopen() {
     let all = reopened.load_all_execution_defaults().unwrap();
     assert_eq!(all.get(&first), Some(&defaults));
 }
+
+#[test]
+fn order_draft_persists_handl_inst_additional_and_keep_open_across_reopen() {
+    use crate::model::templates::LastOrderDraft;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("order-draft.db");
+    let mut store = Store::open(&path).unwrap();
+    let first = store.save_profile(None, &profile(1)).unwrap();
+    let second = store.save_profile(None, &profile(2)).unwrap();
+
+    let mut draft = LastOrderDraft {
+        symbol: "NVDA".into(),
+        side: "2".into(),
+        order_type: "2".into(),
+        quantity: "250".into(),
+        price: "135.75".into(),
+        time_in_force: "0".into(),
+        customer: "DESK-CARE".into(),
+        additional: "58=Care order;9001=Desk".into(),
+        template_name: "NVDA Care".into(),
+        keep_open: true,
+        ..LastOrderDraft::default()
+    };
+    draft.optional.insert(21, "3".into());
+    draft.optional.insert(1, "ACC-07".into());
+    store.save_order_draft(first, &draft).unwrap();
+    drop(store);
+
+    let reopened = Store::open(&path).unwrap();
+    assert_eq!(reopened.load_order_draft(first).unwrap(), Some(draft));
+    assert_eq!(reopened.load_order_draft(second).unwrap(), None);
+}

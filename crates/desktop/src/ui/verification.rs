@@ -58,19 +58,26 @@ impl Driver {
     }
 
     fn find(&self, role: accesskit::Role, text: &str) -> Option<accesskit::NodeId> {
-        self.nodes.iter().find_map(|(id, node)| {
-            let matches = |node: &accesskit::Node| {
-                node.label()
-                    .or_else(|| node.value())
-                    .is_some_and(|value| value.contains(text))
-            };
-            let has_label = node.labelled_by().iter().any(|label| {
-                self.nodes
-                    .iter()
-                    .any(|(id, node)| id == label && matches(node))
-            });
-            (node.role() == role && (has_label || matches(node))).then_some(*id)
-        })
+        let lookup = |exact: bool| {
+            self.nodes.iter().find_map(|(id, node)| {
+                let matches = |node: &accesskit::Node| {
+                    node.label().or_else(|| node.value()).is_some_and(|value| {
+                        if exact {
+                            value == text
+                        } else {
+                            value.contains(text)
+                        }
+                    })
+                };
+                let has_label = node.labelled_by().iter().any(|label| {
+                    self.nodes
+                        .iter()
+                        .any(|(id, node)| id == label && matches(node))
+                });
+                (node.role() == role && (has_label || matches(node))).then_some(*id)
+            })
+        };
+        lookup(true).or_else(|| lookup(false))
     }
 
     fn wait_for(&mut self, role: accesskit::Role, text: &str) -> accesskit::NodeId {
@@ -1317,6 +1324,163 @@ fn customizable_order_dialog_templates_keep_open_and_market_ioc() {
     );
     assert_eq!(reopened.workspace.order_templates.len(), 1);
     assert_eq!(reopened.workspace.order_templates[0].name, "ESZ6 Sell");
+}
+
+#[test]
+fn new_order_handling_instructions_templates_and_last_draft_persistence() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("handl-persist.db");
+    let (mut ui, mut peer) = connected_workspace(&db);
+
+    // Send a DMA (21=1) order with additional tags, save as template, and keep dialog open.
+    ui.key(Key::N, Modifiers::CTRL);
+    ui.click("DMA");
+    ui.enter("Symbol", "MSFT");
+    ui.enter("Quantity", "200");
+    ui.enter("Limit price", "415.00");
+    ui.enter_additional_tags("9001=DeskA");
+    ui.click("Save template");
+    ui.click("Save");
+    let keep = ui.wait_for(accesskit::Role::CheckBox, "Keep open");
+    ui.action(keep, accesskit::Action::Click);
+    ui.click("Send");
+
+    let mut decoder = Decoder::new(256);
+    let dma_raw = peer.receive(b"D", 2);
+    let dma_fields = decoder.decode(&dma_raw).unwrap().fields();
+    assert_eq!(dma_fields.get(55), Some(&b"MSFT"[..]));
+    assert_eq!(dma_fields.get(38), Some(&b"200"[..]));
+    assert_eq!(dma_fields.get(21), Some(&b"1"[..]));
+    assert_eq!(dma_fields.get(9001), Some(&b"DeskA"[..]));
+
+    // Dialog stays open: switch to CARE (21=3) and send immediately.
+    ui.frame(Vec::new(), Modifiers::NONE);
+    assert!(ui.workspace.dialog.is_some());
+    ui.click("CARE");
+    ui.click("Send");
+    let care_raw = peer.receive(b"D", 3);
+    let care_fields = decoder.decode(&care_raw).unwrap().fields();
+    assert_eq!(care_fields.get(21), Some(&b"3"[..]));
+
+    // Edit to Algo (21=2) and Qty=350, then close without sending.
+    ui.frame(Vec::new(), Modifiers::NONE);
+    ui.click("Algo");
+    ui.enter("Quantity", "350");
+    ui.click("Close");
+    ui.wait_for_workspace();
+
+    // Reopen New Order: last data (Algo, Qty=350, 9001=DeskA, Keep open) persists as is.
+    ui.key(Key::N, Modifiers::CTRL);
+    ui.click("Send");
+    let algo_raw = peer.receive(b"D", 4);
+    let algo_fields = decoder.decode(&algo_raw).unwrap().fields();
+    assert_eq!(algo_fields.get(55), Some(&b"MSFT"[..]));
+    assert_eq!(algo_fields.get(38), Some(&b"350"[..]));
+    assert_eq!(algo_fields.get(21), Some(&b"2"[..]));
+    assert_eq!(algo_fields.get(9001), Some(&b"DeskA"[..]));
+
+    // Dialog remained open because Keep open preference persisted; now select saved template.
+    ui.frame(Vec::new(), Modifiers::NONE);
+    assert!(ui.workspace.dialog.is_some());
+    let picker = ui.wait_for(accesskit::Role::ComboBox, "MSFT Buy");
+    ui.action(picker, accesskit::Action::Click);
+    ui.click("MSFT Buy");
+    ui.click("Send");
+    let tpl_raw = peer.receive(b"D", 5);
+    let tpl_fields = decoder.decode(&tpl_raw).unwrap().fields();
+    assert_eq!(tpl_fields.get(38), Some(&b"200"[..]));
+    assert_eq!(tpl_fields.get(21), Some(&b"1"[..]));
+
+    // Custom HandlInst code works as well.
+    ui.frame(Vec::new(), Modifiers::NONE);
+    ui.click("Custom");
+    ui.enter("Custom HandlInst (21)", "4");
+    ui.click("Send");
+    let custom_raw = peer.receive(b"D", 6);
+    let custom_fields = decoder.decode(&custom_raw).unwrap().fields();
+    assert_eq!(custom_fields.get(21), Some(&b"4"[..]));
+}
+
+#[test]
+fn new_order_and_replace_support_22_48_defaults_common_tags_and_keep_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("replace-common-tags.db");
+    let (mut ui, mut peer) = connected_workspace(&db);
+
+    // New Order: click Fill defaults, switch to Short (54=5), set ISIN (22=4) & SecurityID (48).
+    ui.key(Key::N, Modifiers::CTRL);
+    ui.click("Fill defaults");
+    ui.click("Short");
+    ui.enter("SecurityID (48)", "US0378331005");
+    let id_src = ui.wait_for(accesskit::Role::ComboBox, "ExchSym (8)");
+    ui.action(id_src, accesskit::Action::Click);
+    ui.click("ISIN (4)");
+    ui.enter("ExecInst (18)", "6");
+    ui.click("Send");
+
+    let mut decoder = Decoder::new(256);
+    let new_raw = peer.receive(b"D", 2);
+    ui.wait_for_workspace();
+    let new_fields = decoder.decode(&new_raw).unwrap().fields();
+    assert_eq!(new_fields.get(55), Some(&b"AAPL"[..]));
+    assert_eq!(new_fields.get(54), Some(&b"5"[..]));
+    assert_eq!(new_fields.get(21), Some(&b"1"[..]));
+    assert_eq!(new_fields.get(22), Some(&b"4"[..]));
+    assert_eq!(new_fields.get(48), Some(&b"US0378331005"[..]));
+    assert_eq!(new_fields.get(1), Some(&b"ACCT1"[..]));
+    assert_eq!(new_fields.get(15), Some(&b"USD"[..]));
+    assert_eq!(new_fields.get(100), Some(&b"XNAS"[..]));
+    assert_eq!(new_fields.get(167), Some(&b"CS"[..]));
+    assert_eq!(new_fields.get(207), Some(&b"XNAS"[..]));
+    assert_eq!(new_fields.get(63), Some(&b"0"[..]));
+    assert_eq!(new_fields.get(528), Some(&b"A"[..]));
+    assert_eq!(new_fields.get(18), Some(&b"6"[..]));
+
+    // Replace the sent order: edit HandlInst to CARE (21=3), ExecInst (18) to 1, Price, and Keep open.
+    ui.click("NewOrderSingle");
+    ui.key(Key::R, Modifiers::CTRL);
+    ui.click("CARE");
+    ui.enter("Limit price", "192.00");
+    ui.enter("ExecInst (18)", "1");
+    let keep = ui.wait_for(accesskit::Role::CheckBox, "Keep open");
+    ui.action(keep, accesskit::Action::Click);
+    ui.click("Send");
+
+    let rpl_raw = peer.receive(b"G", 3);
+    let rpl_msg = decoder.decode(&rpl_raw).unwrap();
+    let rpl_fields = rpl_msg.fields();
+    assert_eq!(rpl_fields.get(21), Some(&b"3"[..]));
+    assert_eq!(rpl_fields.get(22), Some(&b"4"[..]));
+    assert_eq!(rpl_fields.get(48), Some(&b"US0378331005"[..]));
+    assert_eq!(rpl_fields.get(18), Some(&b"1"[..]));
+    assert_eq!(rpl_fields.get(44), Some(&b"192.00"[..]));
+    assert_eq!(rpl_fields.get(528), Some(&b"A"[..]));
+    // Verify zero duplicate tags on wire for 21, 22, 48, 18.
+    for tag in [21_u32, 22, 48, 18, 528] {
+        let count = rpl_fields.iter().filter(|(t, _)| *t == tag).count();
+        assert_eq!(count, 1, "expected tag {tag} once on 35=G, got {count}");
+    }
+
+    // Replace dialog stays open because Keep open is checked.
+    ui.frame(Vec::new(), Modifiers::NONE);
+    assert!(ui.workspace.dialog.is_some());
+    ui.click("Close");
+    ui.wait_for_workspace();
+
+    // Replace must preserve remembered optional tags (22, 48) in order_values.
+    let id = ui.workspace.selected.unwrap();
+    let recalled = ui
+        .workspace
+        .store
+        .last_values(id, Some("AAPL"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(recalled.optional.get(&22).map(String::as_str), Some("4"));
+    assert_eq!(
+        recalled.optional.get(&48).map(String::as_str),
+        Some("US0378331005")
+    );
+    assert!(ui.workspace.store.load_replace_keep_open(id));
 }
 
 #[test]

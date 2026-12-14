@@ -84,8 +84,27 @@ tr.sev-success td:first-child{border-left:2px solid var(--buy)}
 .modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.72);display:none;align-items:center;justify-content:center;z-index:50;padding:14px}
 .modal-bg.open{display:flex}
 .modal{background:var(--surface);border:1px solid var(--accent);border-radius:8px;width:min(540px,100%);max-height:90vh;overflow:auto;padding:14px;display:flex;flex-direction:column;gap:10px}
+.modal.wide{width:min(780px,100%)}
 .form-grid{display:grid;grid-template-columns:130px 1fr;gap:7px 10px;align-items:center}
 .form-grid label{color:var(--muted);font-size:12px}
+.ot-sec{background:var(--recessed);border:1px solid var(--border);border-radius:6px;padding:9px 10px;display:flex;flex-direction:column;gap:8px}
+.ot-sec-hdr{font-size:11px;text-transform:uppercase;letter-spacing:.45px;color:var(--muted);font-weight:600;display:flex;align-items:center;justify-content:space-between;gap:8px}
+.ot-row-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 10px;align-items:end}
+.ot-row-3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 10px;align-items:end}
+.ot-row-4{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px 10px;align-items:end}
+@media(max-width:680px){.ot-row-3,.ot-row-4{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.ot-field{display:flex;flex-direction:column;gap:3px;min-width:0}
+.ot-field label{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ot-field input,.ot-field select{width:100%;font-size:12.5px;padding:5px 7px}
+.seg-group{display:flex;flex-wrap:wrap;gap:4px}
+.seg-btn{padding:4px 9px;font-size:12px;border-radius:5px;border:1px solid var(--border);background:var(--surface);color:var(--muted);cursor:pointer;line-height:1.25}
+.seg-btn:hover{border-color:var(--accent);color:var(--text)}
+.seg-btn.active{border-color:var(--accent);background:var(--accent-bg);color:var(--accent-hi);font-weight:600}
+.seg-btn.buy.active{border-color:var(--buy);background:var(--buy-bg);color:var(--buy)}
+.seg-btn.sell.active{border-color:var(--sell);background:var(--sell-bg);color:var(--sell)}
+.seg-btn.warn.active{border-color:var(--warn);background:var(--warn-bg);color:var(--warn)}
+.ot-inline{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.ot-split{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
 .modal-foot{display:flex;justify-content:flex-end;gap:8px;padding-top:6px;border-top:1px solid var(--border)}
 .toast{position:fixed;right:14px;bottom:14px;z-index:80;max-width:420px;padding:8px 12px;border-radius:6px;border:1px solid var(--accent);background:var(--surface);box-shadow:0 8px 24px rgba(0,0,0,.5);display:none}
 .toast.show{display:block}
@@ -536,6 +555,12 @@ const S = {
   authRequired: false,
   sse: null,
   refreshTimer: null,
+  orderDrafts: {},
+  orderModalProfileId: null,
+  orderModalMode: null,
+  orderReplaceEntryId: null,
+  orderCarried: [],
+  orderExtraOptional: {},
 };
 
 const $ = (id) => document.getElementById(id);
@@ -571,8 +596,25 @@ function showAuthModal() {
   setTimeout(() => $('auth-token-input').focus(), 40);
 }
 
-function closeModal() { $('modal-bg').classList.remove('open'); }
-function openModal(title, html) {
+function closeModal(saveDraft = true) {
+  if (saveDraft && S.orderModalProfileId != null && S.orderModalMode === 'new' && $('o-sym')) {
+    persistOrderDraft(S.orderModalProfileId, true);
+  }
+  S.orderModalProfileId = null;
+  S.orderModalMode = null;
+  S.orderReplaceEntryId = null;
+  S.orderCarried = [];
+  $('modal-bg').classList.remove('open');
+  const box = document.querySelector('#modal-bg .modal');
+  if (box) box.classList.remove('wide');
+}
+function openModal(title, html, wide = false) {
+  S.orderModalProfileId = null;
+  S.orderModalMode = null;
+  S.orderReplaceEntryId = null;
+  S.orderCarried = [];
+  const box = document.querySelector('#modal-bg .modal');
+  if (box) box.classList.toggle('wide', !!wide);
   $('modal-title').textContent = title;
   $('modal-content').innerHTML = html;
   $('modal-bg').classList.add('open');
@@ -690,14 +732,28 @@ function renderProfiles() {
   });
 }
 
+function sideBadge(side) {
+  if (side === '2') return { cls: 'sell', text: 'SELL' };
+  if (side === '5') return { cls: 'warn', text: 'SHORT' };
+  if (side === '6') return { cls: 'warn', text: 'SHRT-EX' };
+  return { cls: 'buy', text: 'BUY' };
+}
+
 function renderTemplates() {
   const el = $('template-list');
   const list = S.snap.templates || [];
+  if ($('o-tpl-sel')) {
+    populateOrderTemplateSelect($('o-tpl-sel').value);
+  }
   if (!list.length) {
     el.innerHTML = '<div class="muted">No saved order templates yet. Save one from the New Order dialog.</div>';
     return;
   }
-  el.innerHTML = list.map((t, i) => `
+  el.innerHTML = list.map((t, i) => {
+    const hi = t.optional && t.optional['21'];
+    const hiLabel = hi === '1' ? ' · DMA' : (hi === '2' ? ' · Algo' : (hi === '3' ? ' · CARE' : (hi ? ` · 21=${hi}` : '')));
+    const sb = sideBadge(t.side);
+    return `
     <div class="profile-card">
       <div class="profile-row">
         <strong>${esc(t.name)}</strong>
@@ -706,9 +762,10 @@ function renderTemplates() {
           <button class="sm danger" data-tpl-del="${i}">✕</button>
         </div>
       </div>
-      <div class="muted mono" style="font-size:11px">${t.side === '2' ? 'SELL' : 'BUY'} ${esc(t.quantity)} ${esc(t.symbol)} @ ${esc(t.price || 'MKT')}</div>
+      <div class="muted mono" style="font-size:11px">${sb.text} ${esc(t.quantity)} ${esc(t.symbol)} @ ${esc(t.price || 'MKT')}${esc(hiLabel)}</div>
     </div>
-  `).join('');
+  `;
+  }).join('');
   el.querySelectorAll('[data-tpl-use]').forEach((btn) => {
     btn.onclick = () => openOrderModal(list[Number(btn.dataset.tplUse)]);
   });
@@ -744,6 +801,7 @@ function renderSessionBar(p) {
     <div class="row">
       <button class="${startCls} sm" onclick="toggleSession(${p.id}, ${p.running})">${startLabel}</button>
       <button class="sm primary" ${p.active ? '' : 'disabled'} onclick="openOrderModal()">+ New Order</button>
+      <button class="sm rx" ${p.active ? '' : 'disabled'} onclick="openManualReplaceModal()">Replace (35=G)</button>
       <button class="sm" ${p.active ? '' : 'disabled'} onclick="openTagsModal()">Raw Tags</button>
       <button class="sm warn" onclick="sessionPost(${p.id}, 'clean-start')">Clean Start</button>
       <button class="sm rx" ${p.running ? 'disabled' : ''} onclick="sessionPost(${p.id}, 'start', {auto_match_once:true})">Match Peer</button>
@@ -798,10 +856,12 @@ function renderBlotter(p) {
   const visible = rows.slice(0, 30);
   $('blotter-table').innerHTML = `
     <thead><tr><th>Symbol / ClOrdID</th><th>Side</th><th>Qty / Fill</th><th>Px</th><th>Status</th><th>Actions</th></tr></thead>
-    <tbody>${visible.map((o, idx) => `
+    <tbody>${visible.map((o, idx) => {
+      const sb = sideBadge(o.side);
+      return `
       <tr class="clickable ${S.selectedEntry === o.latest_entry_id ? 'selected' : ''}" data-blotter-row="${idx}">
         <td class="mono"><strong>${esc(o.symbol)}</strong> <span class="muted">${esc(o.latest_cl_ord_id)}</span></td>
-        <td><span class="pill ${o.side === '2' ? 'sell' : 'buy'}">${o.side === '2' ? 'SELL' : 'BUY'}</span></td>
+        <td><span class="pill ${sb.cls}">${sb.text}</span></td>
         <td class="mono">${esc(o.cum_qty)}/${esc(o.quantity)} <span class="muted">(lv ${esc(o.leaves_qty)})</span></td>
         <td class="mono">${esc(o.price)}</td>
         <td><span class="pill ${esc(o.severity)}">${esc(o.status_badge)}</span></td>
@@ -817,7 +877,8 @@ function renderBlotter(p) {
           `}
         </td>
       </tr>
-    `).join('')}</tbody>
+    `;
+    }).join('')}</tbody>
   `;
   const tbl = $('blotter-table');
   tbl.querySelectorAll('[data-blotter-row]').forEach((tr) => {
@@ -836,7 +897,7 @@ function renderBlotter(p) {
       if (act === 'ack' || act === 'reject') quickExec(p.id, o.latest_order_entry_id, act, '', '', o.symbol);
       else if (act === 'fill') quickExec(p.id, o.latest_order_entry_id, 'fill', '', px, o.symbol);
       else if (act === 'part') openPartModal(p.id, o.latest_order_entry_id, o.leaves_qty, o.price, o.symbol, o.cum_qty, o.quantity);
-      else if (act === 'replace') openReplaceModal(p.id, o.latest_order_entry_id, o.quantity, o.price);
+      else if (act === 'replace') openReplaceFromEntry(p.id, o.latest_order_entry_id);
       else if (act === 'cancel') orderAction(p.id, o.latest_order_entry_id, 'cancel');
     };
   });
@@ -964,6 +1025,8 @@ async function deleteSession(id) {
   if (!profile || !confirm(`Delete ${profile.name}, its history, and sequence numbers?`)) return;
   try {
     await api(`/api/profiles/${id}`, { method: 'DELETE' });
+    delete S.orderDrafts[id];
+    try { localStorage.removeItem(`ft_order_draft_${id}`); } catch {}
     if (id === S.selectedProfile) {
       S.selectedProfile = S.selectedEntry = S.inspection = null;
       localStorage.removeItem('ft_profile');
@@ -1073,25 +1136,24 @@ async function submitPart(id, entryId, symbol = '') {
   closeModal();
 }
 
-function openReplaceModal(id, entryId, qty, px) {
-  openModal('Replace Order (35=G)', `
-    <div class="form-grid">
-      <label>New Qty</label><input id="rp-qty" value="${esc(qty)}">
-      <label>New Price</label><input id="rp-px" value="${esc(px === 'MKT' ? '' : px)}">
-      <label>Extra Tags</label><input id="rp-add" placeholder="58=Amended;">
-    </div>
-    <div class="modal-foot">
-      <button onclick="closeModal()">Cancel</button>
-      <button class="primary" onclick="submitReplace(${id},${entryId})">Send Replace</button>
-    </div>
-  `);
+async function openReplaceFromEntry(id, entryId) {
+  try {
+    const draft = await api(`/api/sessions/${id}/entries/${entryId}/replace-draft`);
+    openOrderModal(null, draft);
+  } catch (e) {
+    toast(e.message, true);
+  }
 }
-async function submitReplace(id, entryId) {
-  await sessionPost(id, 'order-action', {
-    entry_id: entryId, kind: 'replace',
-    quantity: $('rp-qty').value, price: $('rp-px').value, additional: $('rp-add').value,
+function openManualReplaceModal() {
+  const p = currentProfile();
+  if (!p) return;
+  const saved = loadOrderDraft(p.id);
+  openOrderModal(null, {
+    entry_id: null,
+    original: '',
+    ...saved,
+    carried: [],
   });
-  closeModal();
 }
 async function orderAction(id, entryId, kind) {
   await sessionPost(id, 'order-action', { entry_id: entryId, kind });
@@ -1147,50 +1209,598 @@ async function submitProfile(id) {
   } catch (e) { toast(e.message, true); }
 }
 
-function openOrderModal(tpl = null) {
+const ORDER_OPT_INPUT_TAGS = ['1', '15', '100', '18', '110', '111', '167', '207', '200', '528', '47', '77', '63', '114', '211', '847', '126', '58', '48'];
+const ORDER_DRAWER_TAGS = ['18', '110', '111', '167', '207', '200', '528', '47', '77', '63', '114', '847', '58'];
+
+function defaultOrderDraft() {
+  return {
+    side: '1',
+    order_type: '2',
+    symbol: 'AAPL',
+    quantity: '100',
+    price: '190.50',
+    stop_price: '',
+    time_in_force: '',
+    expire_date: '',
+    customer: '',
+    optional: {},
+    additional: '',
+    template_name: '',
+    keep_open: false,
+  };
+}
+function loadOrderDraft(profileId) {
+  const base = defaultOrderDraft();
+  if (S.orderDrafts[profileId]) {
+    return { ...base, ...S.orderDrafts[profileId], optional: { ...(S.orderDrafts[profileId].optional || {}) } };
+  }
+  if (S.snap && S.snap.selected_profile === profileId && S.snap.last_order_draft) {
+    const srv = S.snap.last_order_draft;
+    return { ...base, ...srv, optional: { ...(srv.optional || {}) } };
+  }
+  try {
+    const raw = localStorage.getItem(`ft_order_draft_${profileId}`);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return { ...base, ...parsed, optional: { ...(parsed.optional || {}) } };
+    }
+  } catch {}
+  return base;
+}
+function splitPreset(val, allowed) {
+  const trimmed = String(val || '').trim();
+  if (trimmed === '' || allowed.includes(trimmed)) {
+    return { mode: trimmed, custom: '' };
+  }
+  return { mode: '__custom__', custom: trimmed };
+}
+function extractExtraOptional(opt) {
+  const known = new Set(['21', '22', ...ORDER_OPT_INPUT_TAGS]);
+  const out = {};
+  if (opt && typeof opt === 'object') {
+    for (const [k, v] of Object.entries(opt)) {
+      if (!known.has(String(k)) && String(v || '').trim() !== '') {
+        out[String(k)] = String(v).trim();
+      }
+    }
+  }
+  return out;
+}
+function populateOrderTemplateSelect(selectedName = '') {
+  const sel = $('o-tpl-sel');
+  if (!sel) return;
+  const list = (S.snap && S.snap.templates) || [];
+  const opts = [`<option value="">${list.length ? '— Last used / Custom —' : '— No saved templates —'}</option>`];
+  for (const t of list) {
+    opts.push(`<option value="${esc(t.name)}" ${t.name === selectedName ? 'selected' : ''}>${esc(t.name)}</option>`);
+  }
+  sel.innerHTML = opts.join('');
+  sel.value = (selectedName && list.some((t) => t.name === selectedName)) ? selectedName : '';
+}
+function setSegValue(groupId, inputId, val) {
+  const inp = $(inputId);
+  if (inp) inp.value = val;
+  const grp = $(groupId);
+  if (!grp) return;
+  grp.querySelectorAll('[data-val]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.val === val);
+  });
+}
+function applyOrderSourceToForm(src, templateName = '') {
+  const opt = src.optional || {};
+  setSegValue('o-side-grp', 'o-side', src.side || '1');
+  setSegValue('o-type-grp', 'o-type', src.order_type || '2');
+  const hi = splitPreset(opt['21'], ['1', '2', '3']);
+  setSegValue('o-handl-grp', 'o-handl', hi.mode);
+  if ($('o-handl-custom')) $('o-handl-custom').value = hi.custom;
+  const idSrc = splitPreset(opt['22'], ['1', '2', '4', '5', '8', 'A']);
+  if ($('o-idsrc')) $('o-idsrc').value = idSrc.mode;
+  if ($('o-idsrc-custom')) $('o-idsrc-custom').value = idSrc.custom;
+  $('o-sym').value = src.symbol ?? '';
+  $('o-qty').value = src.quantity ?? '';
+  $('o-px').value = src.price ?? '';
+  $('o-stop').value = src.stop_price ?? '';
+  setSegValue('o-tif-grp', 'o-tif', src.time_in_force ?? '');
+  if ($('o-exp')) $('o-exp').value = src.expire_date ?? '';
+  if ($('o-cust')) $('o-cust').value = src.customer ?? '';
+  if ($('o-add')) $('o-add').value = src.additional ?? '';
+  for (const tag of ORDER_OPT_INPUT_TAGS) {
+    const el = $(`o-tag-${tag}`);
+    if (el) el.value = opt[tag] ?? '';
+  }
+  S.orderExtraOptional = extractExtraOptional(opt);
+  if (templateName && $('o-tpl')) $('o-tpl').value = templateName;
+  if ($('o-common-details') && ORDER_DRAWER_TAGS.some((t) => String(opt[t] || '').trim() !== '')) {
+    $('o-common-details').open = true;
+  }
+  syncOrderFormUI();
+}
+function fillCommonOrderDefaults() {
+  const p = currentProfile();
+  if (!p || !$('o-sym')) return;
+  const setEmpty = (id, val) => { const el = $(id); if (el && !el.value.trim()) el.value = val; };
+  setEmpty('o-sym', 'AAPL');
+  setEmpty('o-qty', '100');
+  const ot = $('o-type').value || '2';
+  if (ot === '2' || ot === '4') setEmpty('o-px', '190.50');
+  if (!$('o-tif').value) setSegValue('o-tif-grp', 'o-tif', '0');
+  if (!$('o-handl').value) setSegValue('o-handl-grp', 'o-handl', '1');
+  if ($('o-idsrc') && !$('o-idsrc').value) $('o-idsrc').value = '8';
+  setEmpty('o-tag-48', $('o-sym').value.trim());
+  setEmpty('o-tag-1', 'ACCT1');
+  setEmpty('o-tag-15', 'USD');
+  setEmpty('o-tag-100', 'XNAS');
+  setEmpty('o-tag-167', 'CS');
+  setEmpty('o-tag-207', 'XNAS');
+  setEmpty('o-tag-63', '0');
+  if (p.version === 'FIX.4.2') setEmpty('o-tag-47', 'A');
+  else setEmpty('o-tag-528', 'A');
+  if ($('o-side').value === '5' || $('o-side').value === '6') setEmpty('o-tag-114', 'N');
+  if ($('o-common-details')) $('o-common-details').open = true;
+  syncOrderFormUI();
+  if (S.orderModalMode === 'new') persistOrderDraft(p.id, false);
+}
+function clearOptionalOrderTags() {
   const p = currentProfile();
   if (!p) return;
-  openModal('New Order Single (35=D)', `
-    <div class="form-grid">
-      <label>Side</label>
-      <select id="o-side">
-        <option value="1" ${!tpl || tpl.side === '1' ? 'selected' : ''}>Buy (1)</option>
-        <option value="2" ${tpl && tpl.side === '2' ? 'selected' : ''}>Sell (2)</option>
-      </select>
-      <label>Order Type</label>
-      <select id="o-type">
-        <option value="2" ${!tpl || tpl.order_type === '2' ? 'selected' : ''}>Limit (2)</option>
-        <option value="1" ${tpl && tpl.order_type === '1' ? 'selected' : ''}>Market (1)</option>
-        <option value="3" ${tpl && tpl.order_type === '3' ? 'selected' : ''}>Stop (3)</option>
-        <option value="4" ${tpl && tpl.order_type === '4' ? 'selected' : ''}>Stop-Limit (4)</option>
-      </select>
-      <label>Symbol (55)</label><input id="o-sym" value="${esc(tpl ? tpl.symbol : 'AAPL')}">
-      <label>Quantity (38)</label><input id="o-qty" value="${esc(tpl ? tpl.quantity : '100')}">
-      <label>Price (44)</label><input id="o-px" value="${esc(tpl ? tpl.price : '190.50')}">
-      <label>Stop Price (99)</label><input id="o-stop" value="${esc(tpl ? tpl.stop_price : '')}">
-      <label>Time In Force (59)</label>
-      <select id="o-tif">
-        <option value="">Auto</option>
-        <option value="0" ${tpl && tpl.time_in_force === '0' ? 'selected' : ''}>DAY (0)</option>
-        <option value="1" ${tpl && tpl.time_in_force === '1' ? 'selected' : ''}>GTC (1)</option>
-        <option value="3" ${tpl && tpl.time_in_force === '3' ? 'selected' : ''}>IOC (3)</option>
-        <option value="4" ${tpl && tpl.time_in_force === '4' ? 'selected' : ''}>FOK (4)</option>
-        <option value="6" ${tpl && tpl.time_in_force === '6' ? 'selected' : ''}>GTD (6)</option>
-      </select>
-      <label>Customer</label><input id="o-cust" value="${esc(tpl ? tpl.customer : '')}" placeholder="Tag 109 / Parties">
-      <label>Extra Tags</label><input id="o-add" value="${esc(tpl ? tpl.additional : '')}" placeholder="1=ACCT;58=Note;">
-      <label>Save as Template</label><input id="o-tpl" placeholder="Optional template name">
+  setSegValue('o-handl-grp', 'o-handl', '');
+  if ($('o-handl-custom')) $('o-handl-custom').value = '';
+  if ($('o-idsrc')) $('o-idsrc').value = '';
+  if ($('o-idsrc-custom')) $('o-idsrc-custom').value = '';
+  for (const tag of ORDER_OPT_INPUT_TAGS) {
+    const el = $(`o-tag-${tag}`);
+    if (el) el.value = '';
+  }
+  S.orderExtraOptional = {};
+  syncOrderFormUI();
+  if (S.orderModalMode === 'new') persistOrderDraft(p.id, false);
+}
+function updateOrderWirePreview() {
+  const el = $('o-preview');
+  const p = currentProfile();
+  if (!el || !p) return;
+  const req = readOrderForm();
+  const isReplace = S.orderModalMode === 'replace';
+  const parts = [`8=${p.version}`, isReplace ? '35=G' : '35=D', '11=<auto>'];
+  if (isReplace && req.original.trim()) parts.push(`41=${req.original.trim()}`);
+  if (req.symbol.trim()) parts.push(`55=${req.symbol.trim()}`);
+  parts.push(`54=${req.side}`);
+  const handl = (req.optional && req.optional['21']) || '';
+  if (handl) parts.push(`21=${handl}`);
+  else if (p.version !== 'FIX.4.4') parts.push('21=1');
+  const ot = req.order_type || '2';
+  parts.push(`40=${ot}`);
+  if ((ot === '2' || ot === '4' || ot === 'P') && req.price.trim()) parts.push(`44=${req.price.trim()}`);
+  if ((ot === '3' || ot === '4') && req.stop_price.trim()) parts.push(`99=${req.stop_price.trim()}`);
+  if (req.time_in_force) {
+    parts.push(`59=${req.time_in_force}`);
+    if (req.time_in_force === '6' && req.expire_date.trim()) parts.push(`432=${req.expire_date.trim()}`);
+  }
+  if (req.quantity.trim()) parts.push(`38=${req.quantity.trim()}`);
+  const carriedSet = new Set((S.orderCarried || []).map(([t]) => String(t)));
+  for (const [k, v] of Object.entries(req.optional || {})) {
+    if (k !== '21' && v && !carriedSet.has(String(k))) parts.push(`${k}=${v}`);
+  }
+  for (const [t, v] of (S.orderCarried || [])) {
+    parts.push(`${t}=${v}`);
+  }
+  const hasCarriedCust = carriedSet.has('109') || carriedSet.has('453');
+  if (!hasCarriedCust && req.customer.trim()) {
+    const c = req.customer.trim();
+    parts.push(p.version === 'FIX.4.2' ? `109=${c}` : `453=1|448=${c}|447=D|452=3`);
+  }
+  const extra = req.additional.trim().replace(/;$/, '');
+  if (extra) {
+    for (const pair of extra.split(';')) {
+      const t = pair.trim();
+      if (t) parts.push(t);
+    }
+  }
+  el.textContent = parts.join(' | ');
+}
+function syncOrderFormUI() {
+  const hiMode = $('o-handl')?.value || '';
+  if ($('o-handl-custom')) $('o-handl-custom').style.display = hiMode === '__custom__' ? '' : 'none';
+  const idMode = $('o-idsrc')?.value || '';
+  if ($('o-idsrc-custom')) $('o-idsrc-custom').style.display = idMode === '__custom__' ? '' : 'none';
+  const ot = $('o-type')?.value || '2';
+  if ($('o-px-wrap')) $('o-px-wrap').style.display = (ot === '2' || ot === '4' || ot === 'P') ? '' : 'none';
+  if ($('o-px-lbl')) $('o-px-lbl').textContent = ot === 'P' ? 'Cap Price (44 · Opt)' : 'Limit Price (44)';
+  if ($('o-stop-wrap')) $('o-stop-wrap').style.display = (ot === '3' || ot === '4') ? '' : 'none';
+  if ($('o-peg-wrap')) $('o-peg-wrap').style.display = ot === 'P' ? '' : 'none';
+  const isGtd = ($('o-tif')?.value || '') === '6';
+  if ($('o-gtd-row')) $('o-gtd-row').style.display = isGtd ? '' : 'none';
+  const sendBtn = $('o-send-btn');
+  if (sendBtn) {
+    const side = $('o-side')?.value || '1';
+    const isSell = side === '2' || side === '5' || side === '6';
+    sendBtn.className = isSell ? 'danger' : 'primary';
+  }
+  updateOrderWirePreview();
+}
+function persistOrderDraft(profileId, syncServer = false) {
+  if (profileId == null || S.orderModalMode !== 'new' || !$('o-sym')) return;
+  const form = readOrderForm();
+  const draft = {
+    symbol: form.symbol,
+    side: form.side,
+    order_type: form.order_type,
+    quantity: form.quantity,
+    price: form.price,
+    stop_price: form.stop_price,
+    time_in_force: form.time_in_force,
+    expire_date: form.expire_date,
+    customer: form.customer,
+    optional: form.optional,
+    additional: form.additional,
+    template_name: form.template_name,
+    keep_open: form.keep_open,
+  };
+  S.orderDrafts[profileId] = draft;
+  try { localStorage.setItem(`ft_order_draft_${profileId}`, JSON.stringify(draft)); } catch {}
+  if (syncServer) {
+    api(`/api/sessions/${profileId}/order-draft`, {
+      method: 'POST',
+      keepalive: true,
+      body: JSON.stringify(draft),
+    }).catch(() => {});
+  }
+}
+function openOrderModal(tpl = null, replaceCtx = null) {
+  const p = currentProfile();
+  if (!p) return;
+  const isReplace = !!replaceCtx;
+  const isRefReplace = isReplace && replaceCtx.entry_id != null;
+  const saved = loadOrderDraft(p.id);
+  const src = isReplace
+    ? { ...defaultOrderDraft(), ...replaceCtx, optional: { ...(replaceCtx.optional || {}) } }
+    : (tpl
+      ? {
+          ...defaultOrderDraft(),
+          ...tpl,
+          optional: { ...(tpl.optional || {}) },
+          template_name: tpl.name || '',
+          keep_open: !!saved.keep_open,
+        }
+      : saved);
+  const opt = src.optional || {};
+  const hi = splitPreset(opt['21'], ['1', '2', '3']);
+  const idSrc = splitPreset(opt['22'], ['1', '2', '4', '5', '8', 'A']);
+  const carried = isReplace ? (replaceCtx.carried || []) : [];
+  const hasCarriedCust = carried.some(([t]) => t === 109 || t === 453);
+  const drawerOpen = ORDER_DRAWER_TAGS.some((t) => String(opt[t] || '').trim() !== '');
+  const isFix42 = p.version === 'FIX.4.2';
+  const isFix44 = p.version === 'FIX.4.4';
+
+  const segButtons = (groupId, inputId, current, items) => `
+    <input type="hidden" id="${inputId}" value="${esc(current)}">
+    <div class="seg-group" id="${groupId}">
+      ${items.map(([v, label, cls, title]) => `<button type="button" class="seg-btn ${cls || ''} ${current === v ? 'active' : ''}" data-val="${esc(v)}" title="${esc(title || '')}">${esc(label)}</button>`).join('')}
+    </div>`;
+
+  openModal(isReplace ? 'Replace Order (35=G)' : 'New Order Single (35=D)', `
+    <div class="ot-split">
+      <div class="ot-inline">
+        <span class="pill buy">${esc(p.version)}</span>
+        <span class="pill rx">${isReplace ? '35=G' : '35=D'}</span>
+        ${isReplace
+          ? (isRefReplace
+            ? `<span class="muted" style="font-size:12px">OrigClOrdID (41):</span> <strong class="mono">${esc(src.original)}</strong> <button type="button" class="sm" id="o-manual-ref">Manual</button><input type="hidden" id="o-orig" value="${esc(src.original)}">`
+            : `<label for="o-orig" class="muted" style="font-size:12px">OrigClOrdID (41)</label><input id="o-orig" value="${esc(src.original || '')}" placeholder="Original ClOrdID" style="width:190px">`)
+          : `<select id="o-tpl-sel" aria-label="Saved Template" style="min-width:190px"></select>`}
+      </div>
+      <div class="ot-inline">
+        <button type="button" class="sm" onclick="fillCommonOrderDefaults()" title="Populate standard QA defaults for blank FIX fields">Fill Defaults</button>
+        <button type="button" class="sm" onclick="clearOptionalOrderTags()" title="Clear optional FIX tags">Clear Opt</button>
+      </div>
     </div>
-    <div class="modal-foot">
-      <button onclick="saveOrderTpl()">Save Template</button>
-      <button onclick="closeModal()">Cancel</button>
-      <button class="primary" onclick="submitOrder(${p.id})">Send Order</button>
+
+    <div class="ot-sec">
+      <div class="ot-sec-hdr"><span>Order Action, Handling &amp; Symbology</span></div>
+      <div class="ot-split">
+        <div class="ot-field">
+          <label>Side (54)</label>
+          ${segButtons('o-side-grp', 'o-side', src.side || '1', [
+            ['1', 'Buy (1)', 'buy', '54=1 Buy'],
+            ['2', 'Sell (2)', 'sell', '54=2 Sell'],
+            ['5', 'Short (5)', 'warn', '54=5 Sell Short'],
+            ['6', 'ShortEx (6)', 'warn', '54=6 Sell Short Exempt'],
+          ])}
+        </div>
+        <div class="ot-field">
+          <label>Order Type (40)</label>
+          ${segButtons('o-type-grp', 'o-type', src.order_type || '2', [
+            ['2', 'Limit (2)', '', '40=2 Limit'],
+            ['1', 'Market (1)', '', '40=1 Market'],
+            ['3', 'Stop (3)', '', '40=3 Stop'],
+            ['4', 'Stop-Lim (4)', '', '40=4 Stop-Limit'],
+            ['P', 'Pegged (P)', '', '40=P Pegged'],
+          ])}
+        </div>
+      </div>
+      <div class="ot-inline">
+        <span class="muted" style="font-size:11.5px;min-width:108px">Handling Inst (21)</span>
+        ${segButtons('o-handl-grp', 'o-handl', hi.mode, [
+          ['', 'Auto', '', 'FIX default (21=1 on 4.2/4.3, omitted on 4.4)'],
+          ['1', 'DMA (1)', '', '21=1 Automated, no broker intervention'],
+          ['2', 'Algo (2)', '', '21=2 Automated, broker intervention OK'],
+          ['3', 'CARE (3)', '', '21=3 Manual order, best execution'],
+          ['__custom__', 'Custom', '', 'Enter a custom tag 21 code'],
+        ])}
+        <input id="o-handl-custom" value="${esc(hi.custom)}" placeholder="Tag 21" maxlength="16" style="width:92px;${hi.mode === '__custom__' ? '' : 'display:none'}">
+      </div>
+      <div class="ot-row-3">
+        <div class="ot-field">
+          <label for="o-sym">Symbol (55)</label>
+          <input id="o-sym" value="${esc(src.symbol)}" placeholder="AAPL" ${isRefReplace ? 'readonly' : ''}>
+        </div>
+        <div class="ot-field">
+          <label for="o-tag-48">SecurityID (48)</label>
+          <input id="o-tag-48" value="${esc(opt['48'] || '')}" placeholder="US0378331005 / AAPL.OQ">
+        </div>
+        <div class="ot-field">
+          <label for="o-idsrc">${isFix42 ? 'IDSource (22)' : 'SecurityIDSource (22)'}</label>
+          <div class="row" style="gap:4px;flex-wrap:nowrap">
+            <select id="o-idsrc" style="flex:1;min-width:0">
+              <option value="" ${idSrc.mode === '' ? 'selected' : ''}>None</option>
+              <option value="4" ${idSrc.mode === '4' ? 'selected' : ''}>4 · ISIN</option>
+              <option value="5" ${idSrc.mode === '5' ? 'selected' : ''}>5 · RIC</option>
+              <option value="2" ${idSrc.mode === '2' ? 'selected' : ''}>2 · SEDOL</option>
+              <option value="1" ${idSrc.mode === '1' ? 'selected' : ''}>1 · CUSIP</option>
+              <option value="8" ${idSrc.mode === '8' ? 'selected' : ''}>8 · ExchSym</option>
+              ${isFix42 ? '' : `<option value="A" ${idSrc.mode === 'A' ? 'selected' : ''}>A · Bloomberg</option>`}
+              <option value="__custom__" ${idSrc.mode === '__custom__' ? 'selected' : ''}>Custom…</option>
+            </select>
+            <input id="o-idsrc-custom" value="${esc(idSrc.custom)}" placeholder="22" maxlength="16" style="width:62px;${idSrc.mode === '__custom__' ? '' : 'display:none'}">
+          </div>
+        </div>
+      </div>
     </div>
-  `);
+
+    <div class="ot-sec">
+      <div class="ot-sec-hdr"><span>Sizing, Pricing &amp; Time In Force</span></div>
+      <div class="ot-row-4">
+        <div class="ot-field">
+          <label for="o-qty">Quantity (38)</label>
+          <input id="o-qty" value="${esc(src.quantity)}" placeholder="100">
+        </div>
+        <div class="ot-field" id="o-px-wrap">
+          <label for="o-px" id="o-px-lbl">Limit Price (44)</label>
+          <input id="o-px" value="${esc(src.price)}" placeholder="190.50">
+        </div>
+        <div class="ot-field" id="o-stop-wrap">
+          <label for="o-stop">Stop Price (99)</label>
+          <input id="o-stop" value="${esc(src.stop_price)}" placeholder="StopPx">
+        </div>
+        <div class="ot-field" id="o-peg-wrap">
+          <label for="o-tag-211">Peg Offset (211)</label>
+          <input id="o-tag-211" value="${esc(opt['211'] || '')}" placeholder="0.01 / -0.01">
+        </div>
+      </div>
+      <div class="ot-inline">
+        <span class="muted" style="font-size:11.5px;min-width:108px">Time In Force (59)</span>
+        ${segButtons('o-tif-grp', 'o-tif', src.time_in_force || '', [
+          ['', 'Auto', '', 'Omit tag 59'],
+          ['0', 'DAY (0)', '', '59=0 Day'],
+          ['3', 'IOC (3)', '', '59=3 Immediate or Cancel'],
+          ['1', 'GTC (1)', '', '59=1 Good Till Cancel'],
+          ['4', 'FOK (4)', '', '59=4 Fill or Kill'],
+          ['2', 'OPG (2)', '', '59=2 At the Opening'],
+          ...(isFix42 ? [] : [['7', 'CLS (7)', '', '59=7 At the Close']]),
+          ['6', 'GTD (6)', '', '59=6 Good Till Date'],
+        ])}
+      </div>
+      <div class="ot-row-2" id="o-gtd-row" style="${src.time_in_force === '6' ? '' : 'display:none'}">
+        <div class="ot-field">
+          <label for="o-exp">Expire Date (432)</label>
+          <input id="o-exp" value="${esc(src.expire_date)}" placeholder="YYYYMMDD" maxlength="8">
+        </div>
+        <div class="ot-field">
+          <label for="o-tag-126">Expire Time (126 · UTC)</label>
+          <input id="o-tag-126" value="${esc(opt['126'] || '')}" placeholder="YYYYMMDD-HH:MM:SS" maxlength="24">
+        </div>
+      </div>
+    </div>
+
+    <div class="ot-sec">
+      <div class="ot-sec-hdr"><span>Account, Routing &amp; Common FIX Tags</span></div>
+      <div class="ot-row-4">
+        <div class="ot-field">
+          <label for="o-tag-1">Account (1)</label>
+          <input id="o-tag-1" value="${esc(opt['1'] || '')}" placeholder="ACCT1">
+        </div>
+        <div class="ot-field">
+          <label for="o-cust">${isFix42 ? 'Customer (109)' : 'Customer (448)'}</label>
+          <input id="o-cust" value="${esc(src.customer)}" placeholder="${hasCarriedCust ? 'Carried in 453' : 'Client / PartyID'}" ${hasCarriedCust ? 'disabled' : ''}>
+        </div>
+        <div class="ot-field">
+          <label for="o-tag-15">Currency (15)</label>
+          <input id="o-tag-15" list="dl-ccy" value="${esc(opt['15'] || '')}" placeholder="USD">
+        </div>
+        <div class="ot-field">
+          <label for="o-tag-100">ExDestination (100)</label>
+          <input id="o-tag-100" list="dl-mic" value="${esc(opt['100'] || '')}" placeholder="XNAS">
+        </div>
+      </div>
+      <details id="o-common-details" class="lt-collapse" style="margin-top:2px" ${drawerOpen ? 'open' : ''}>
+        <summary>Execution, Capacity &amp; Compliance Tags (18, 110, 111, 167, 207, ${isFix42 ? '47' : '528'}, 77, 63, 114${isFix44 ? ', 847' : ''}, 58)</summary>
+        <div class="ot-row-3" style="margin-top:8px">
+          <div class="ot-field">
+            <label for="o-tag-18">ExecInst (18)</label>
+            <input id="o-tag-18" list="dl-execinst" value="${esc(opt['18'] || '')}" placeholder="1=NotHeld, 6=PostOnly, G=AON">
+          </div>
+          <div class="ot-field">
+            <label for="o-tag-110">MinQty (110)</label>
+            <input id="o-tag-110" value="${esc(opt['110'] || '')}" placeholder="Min fill qty">
+          </div>
+          <div class="ot-field">
+            <label for="o-tag-111">MaxFloor / Iceberg (111)</label>
+            <input id="o-tag-111" value="${esc(opt['111'] || '')}" placeholder="Display qty">
+          </div>
+          <div class="ot-field">
+            <label for="o-tag-167">SecurityType (167)</label>
+            <input id="o-tag-167" list="dl-sectype" value="${esc(opt['167'] || '')}" placeholder="CS, FUT, OPT">
+          </div>
+          <div class="ot-field">
+            <label for="o-tag-207">SecurityExchange (207)</label>
+            <input id="o-tag-207" list="dl-mic" value="${esc(opt['207'] || '')}" placeholder="XNAS, XNYS">
+          </div>
+          <div class="ot-field">
+            <label for="o-tag-200">Maturity (200)</label>
+            <input id="o-tag-200" value="${esc(opt['200'] || '')}" placeholder="YYYYMM">
+          </div>
+          ${isFix42
+            ? `<div class="ot-field"><label for="o-tag-47">Rule80A (47)</label><input id="o-tag-47" list="dl-r80a" value="${esc(opt['47'] || '')}" placeholder="A=Agency, I=Indiv"></div>`
+            : `<div class="ot-field"><label for="o-tag-528">OrderCapacity (528)</label><input id="o-tag-528" list="dl-cap" value="${esc(opt['528'] || '')}" placeholder="A=Agency, P=Principal"></div>`}
+          <div class="ot-field">
+            <label for="o-tag-77">${isFix42 ? 'OpenClose (77)' : 'PositionEffect (77)'}</label>
+            <input id="o-tag-77" list="dl-pos" value="${esc(opt['77'] || '')}" placeholder="O=Open, C=Close">
+          </div>
+          <div class="ot-field">
+            <label for="o-tag-63">SettlType (63)</label>
+            <input id="o-tag-63" list="dl-settl" value="${esc(opt['63'] || '')}" placeholder="0=Reg, 2=T+1, 3=T+2">
+          </div>
+          <div class="ot-field">
+            <label for="o-tag-114">LocateReqd (114)</label>
+            <input id="o-tag-114" list="dl-locate" value="${esc(opt['114'] || '')}" placeholder="N=No, Y=Yes">
+          </div>
+          ${isFix44 ? `<div class="ot-field"><label for="o-tag-847">TargetStrategy (847)</label><input id="o-tag-847" list="dl-strat" value="${esc(opt['847'] || '')}" placeholder="1=VWAP, 2=POV, 3=IS"></div>` : ''}
+          <div class="ot-field" style="${isFix44 ? '' : 'grid-column:span 2'}">
+            <label for="o-tag-58">Text (58)</label>
+            <input id="o-tag-58" value="${esc(opt['58'] || '')}" placeholder="Order note / desk instruction">
+          </div>
+        </div>
+      </details>
+      <datalist id="dl-ccy"><option value="USD"><option value="EUR"><option value="GBP"><option value="JPY"><option value="HKD"><option value="CHF"></datalist>
+      <datalist id="dl-mic"><option value="XNAS"><option value="XNYS"><option value="BATS"><option value="IEXG"><option value="XLON"><option value="ARCX"><option value="XTKS"><option value="XCME"></datalist>
+      <datalist id="dl-execinst"><option value="1">Not Held</option><option value="2">Work</option><option value="5">Held</option><option value="6">Post-Only (DoNotInit)</option><option value="G">All or None (AON)</option><option value="M">Mid-Price Peg</option><option value="P">Market Peg</option><option value="R">Primary Peg</option><option value="W">Peg to VWAP</option></datalist>
+      <datalist id="dl-sectype"><option value="CS">${p.version === 'FIX.4.3' ? '' : '<option value="FUT"><option value="OPT">'}<option value="CORP"><option value="FOR">${isFix42 ? '' : '<option value="MLEG">'}</datalist>
+      <datalist id="dl-cap"><option value="A">Agency</option><option value="P">Principal</option><option value="R">Riskless Principal</option><option value="G">Proprietary</option><option value="I">Individual</option><option value="W">Agent Other</option></datalist>
+      <datalist id="dl-r80a"><option value="A">Agency Single</option><option value="I">Individual</option><option value="C">Prop Non-Algo</option><option value="J">Prop Algo</option><option value="K">Agency Algo</option></datalist>
+      <datalist id="dl-pos"><option value="O">Open</option><option value="C">Close</option>${isFix42 ? '' : '<option value="R">Rolled</option><option value="F">FIFO</option>'}</datalist>
+      <datalist id="dl-settl"><option value="0">Regular</option><option value="1">Cash (T+0)</option><option value="2">Next Day (T+1)</option><option value="3">T+2</option><option value="4">T+3</option></datalist>
+      <datalist id="dl-locate"><option value="N">No (Located)</option><option value="Y">Yes (Locate Reqd)</option></datalist>
+      <datalist id="dl-strat"><option value="1">VWAP</option><option value="2">Participate (POV)</option><option value="3">Minimize Impact (IS)</option></datalist>
+    </div>
+
+    <div class="${isReplace ? 'ot-field' : 'ot-row-2'}">
+      <div class="ot-field">
+        <label for="o-add">Additional FIX Tags (Tag=Val;)</label>
+        <input id="o-add" value="${esc(src.additional || '')}" placeholder="9001=Test;1094=1">
+      </div>
+      ${isReplace ? '' : `
+      <div class="ot-field">
+        <label for="o-tpl">Save as Template</label>
+        <input id="o-tpl" value="${esc(src.template_name || '')}" placeholder="Optional template name">
+      </div>`}
+    </div>
+
+    ${carried.length ? `
+    <details class="lt-collapse" style="margin-top:0">
+      <summary>Carried FIX Fields (${carried.length})</summary>
+      <div class="mono muted" style="font-size:11px;margin-top:4px;max-height:72px;overflow:auto">${carried.map(([t, v]) => `${esc(t)}=${esc(v)}`).join(' · ')}</div>
+    </details>` : ''}
+
+    <div id="o-preview" class="codebox" style="font-size:11px;padding:6px 8px"></div>
+
+    <div class="modal-foot" style="align-items:center">
+      <label class="lt-chk" style="margin-right:auto" title="Keep this dialog open after sending for rapid order entry">
+        <input type="checkbox" id="o-keep-open" ${src.keep_open ? 'checked' : ''}> Keep open
+      </label>
+      ${isReplace ? '' : '<button type="button" onclick="saveOrderTpl()">Save Template</button>'}
+      <button type="button" onclick="closeModal()">Close</button>
+      <button type="button" id="o-send-btn" class="primary" onclick="submitOrder(${p.id})">${isReplace ? 'Send Replace' : 'Send Order'}</button>
+    </div>
+  `, true);
+
+  S.orderModalProfileId = p.id;
+  S.orderModalMode = isReplace ? 'replace' : 'new';
+  S.orderReplaceEntryId = isRefReplace ? replaceCtx.entry_id : null;
+  S.orderCarried = carried;
+  S.orderExtraOptional = extractExtraOptional(opt);
+
+  if (!isReplace) {
+    populateOrderTemplateSelect(src.template_name || '');
+    $('o-tpl-sel').onchange = () => {
+      const name = $('o-tpl-sel').value;
+      if (!name) {
+        persistOrderDraft(p.id, false);
+        return;
+      }
+      const list = (S.snap && S.snap.templates) || [];
+      const chosen = list.find((t) => t.name === name);
+      if (chosen) {
+        applyOrderSourceToForm(chosen, chosen.name);
+        persistOrderDraft(p.id, false);
+      }
+    };
+  }
+  const manualBtn = $('o-manual-ref');
+  if (manualBtn) {
+    manualBtn.onclick = () => openManualReplaceModal();
+  }
+  const wireSeg = (groupId, inputId, allowWhenRef = true) => {
+    const grp = $(groupId);
+    if (!grp) return;
+    grp.querySelectorAll('[data-val]').forEach((btn) => {
+      if (!allowWhenRef && isRefReplace) {
+        btn.disabled = true;
+        return;
+      }
+      btn.onclick = () => {
+        setSegValue(groupId, inputId, btn.dataset.val);
+        syncOrderFormUI();
+        if (inputId === 'o-handl' && btn.dataset.val === '__custom__' && $('o-handl-custom')) {
+          $('o-handl-custom').focus();
+        }
+        if (!isReplace) persistOrderDraft(p.id, false);
+      };
+    });
+  };
+  wireSeg('o-side-grp', 'o-side', false);
+  wireSeg('o-type-grp', 'o-type', true);
+  wireSeg('o-handl-grp', 'o-handl', true);
+  wireSeg('o-tif-grp', 'o-tif', true);
+
+  const inputIds = [
+    'o-orig', 'o-handl-custom', 'o-idsrc', 'o-idsrc-custom', 'o-sym', 'o-qty', 'o-px', 'o-stop',
+    'o-exp', 'o-cust', 'o-add', 'o-keep-open', ...ORDER_OPT_INPUT_TAGS.map((t) => `o-tag-${t}`),
+  ];
+  for (const id of inputIds) {
+    const el = $(id);
+    if (!el) continue;
+    el.addEventListener('input', () => {
+      syncOrderFormUI();
+      if (!isReplace) persistOrderDraft(p.id, false);
+    });
+    el.addEventListener('change', () => {
+      syncOrderFormUI();
+      if (id === 'o-idsrc' && $('o-idsrc').value === '__custom__' && $('o-idsrc-custom')) {
+        $('o-idsrc-custom').focus();
+      }
+      if (!isReplace) persistOrderDraft(p.id, id === 'o-keep-open');
+    });
+  }
+  syncOrderFormUI();
 }
 function readOrderForm() {
+  const optional = { ...S.orderExtraOptional };
+  const hiMode = $('o-handl')?.value || '';
+  const hiVal = hiMode === '__custom__' ? ($('o-handl-custom')?.value || '').trim() : hiMode;
+  if (hiVal) optional['21'] = hiVal;
+  const idMode = $('o-idsrc')?.value || '';
+  const idVal = idMode === '__custom__' ? ($('o-idsrc-custom')?.value || '').trim() : idMode;
+  if (idVal) optional['22'] = idVal;
+  for (const tag of ORDER_OPT_INPUT_TAGS) {
+    const el = $(`o-tag-${tag}`);
+    if (el) {
+      const v = el.value.trim();
+      if (v) optional[tag] = v;
+    }
+  }
   return {
-    kind: 'new',
+    kind: S.orderModalMode === 'replace' ? 'replace' : 'new',
+    original: $('o-orig') ? $('o-orig').value : '',
     side: $('o-side').value,
     order_type: $('o-type').value,
     symbol: $('o-sym').value,
@@ -1198,21 +1808,63 @@ function readOrderForm() {
     price: $('o-px').value,
     stop_price: $('o-stop').value,
     time_in_force: $('o-tif').value,
-    customer: $('o-cust').value,
+    expire_date: $('o-exp') ? $('o-exp').value : '',
+    customer: $('o-cust') ? $('o-cust').value : '',
+    optional,
     additional: $('o-add').value,
+    template_name: $('o-tpl-sel') ? $('o-tpl-sel').value : '',
+    keep_open: $('o-keep-open') ? $('o-keep-open').checked : false,
   };
 }
 async function submitOrder(id) {
-  await sessionPost(id, 'order', readOrderForm());
-  closeModal();
+  const req = readOrderForm();
+  if (S.orderModalMode === 'new') persistOrderDraft(id, false);
+  try {
+    let res;
+    if (S.orderModalMode === 'replace' && S.orderReplaceEntryId != null) {
+      res = await api(`/api/sessions/${id}/order-action`, {
+        method: 'POST',
+        body: JSON.stringify({
+          entry_id: S.orderReplaceEntryId,
+          kind: 'replace',
+          order_type: req.order_type,
+          quantity: req.quantity,
+          price: req.price,
+          stop_price: req.stop_price,
+          time_in_force: req.time_in_force,
+          expire_date: req.expire_date,
+          optional: req.optional,
+          additional: req.additional,
+          keep_open: req.keep_open,
+        }),
+      });
+    } else {
+      res = await api(`/api/sessions/${id}/order`, {
+        method: 'POST',
+        body: JSON.stringify(req),
+      });
+    }
+    if (res && res.message) toast(res.message);
+    await refresh();
+    if (!$('o-keep-open') || !$('o-keep-open').checked) {
+      closeModal(false);
+    }
+  } catch (e) {
+    toast(e.message, true);
+  }
 }
 async function saveOrderTpl() {
   const name = $('o-tpl').value.trim();
   if (!name) return toast('Enter a template name first.', true);
   try {
-    await api('/api/templates', { method: 'POST', body: JSON.stringify({ name, ...readOrderForm() }) });
+    const form = readOrderForm();
+    await api('/api/templates', { method: 'POST', body: JSON.stringify({ ...form, name }) });
     toast('Template saved.');
     await refresh();
+    populateOrderTemplateSelect(name);
+    if (S.orderModalProfileId != null) {
+      persistOrderDraft(S.orderModalProfileId, true);
+    }
   } catch (e) { toast(e.message, true); }
 }
 async function delTemplate(name) {

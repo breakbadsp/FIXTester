@@ -1,23 +1,567 @@
 use std::collections::BTreeMap;
 
+use fix_dict::Version;
+use serde::{Deserialize, Serialize};
+
 use super::OrderValues;
 use super::execution::automation::{Response, Rule, Settings};
 use crate::{Result, invalid};
 
-/// Frequent optional FIX tags that the user can toggle on or off in the New Order dialog.
+/// Standard FIX tag 54 (Side) choices supported by New Order and Replace dialogs.
+pub const SIDE_OPTIONS: &[(&str, &str, &str)] = &[
+    ("1", "Buy", "54=1 · Buy"),
+    ("2", "Sell", "54=2 · Sell"),
+    ("5", "Short", "54=5 · Sell Short"),
+    ("6", "ShortEx", "54=6 · Sell Short Exempt"),
+];
+
+pub fn is_sell_side(side: &str) -> bool {
+    matches!(side, "2" | "5" | "6")
+}
+
+pub fn side_badge_label(side: &str) -> &'static str {
+    match side {
+        "2" => "SELL",
+        "5" => "SHORT",
+        "6" => "SHRT-EX",
+        _ => "BUY",
+    }
+}
+
+pub fn side_title_label(side: &str) -> &'static str {
+    match side {
+        "2" => "Sell",
+        "5" => "Short",
+        "6" => "ShortEx",
+        _ => "Buy",
+    }
+}
+
+/// Standard FIX tag 40 (OrdType) choices supported by New Order and Replace dialogs.
+pub const ORDER_TYPE_OPTIONS: &[(&str, &str, &str)] = &[
+    ("2", "Limit", "40=2 · Limit order (requires Price 44)"),
+    ("1", "Market", "40=1 · Market order"),
+    ("3", "Stop", "40=3 · Stop order (requires StopPx 99)"),
+    (
+        "4",
+        "Stop-Lim",
+        "40=4 · Stop-Limit order (requires Price 44 and StopPx 99)",
+    ),
+    (
+        "P",
+        "Pegged",
+        "40=P · Pegged order (optional cap Price 44 and PegOffset 211)",
+    ),
+];
+
+/// Standard FIX tag 59 (TimeInForce) choices.
+pub const TIF_OPTIONS: &[(&str, &str, &str)] = &[
+    ("", "Auto", "Omit TimeInForce (broker default Day)"),
+    ("0", "DAY", "59=0 · Day order"),
+    ("3", "IOC", "59=3 · Immediate or Cancel"),
+    ("1", "GTC", "59=1 · Good Till Cancel"),
+    ("4", "FOK", "59=4 · Fill or Kill"),
+    ("2", "OPG", "59=2 · At the Opening (OPG)"),
+    ("7", "CLS", "59=7 · At the Close (FIX 4.3/4.4)"),
+    (
+        "6",
+        "GTD",
+        "59=6 · Good Till Date (432 ExpireDate or 126 ExpireTime)",
+    ),
+];
+
+/// Standard FIX tag 21 (HandlInst) choices shown in New Order and Replace dialogs.
+pub const HANDL_INST_OPTIONS: &[(&str, &str, &str)] = &[
+    (
+        "",
+        "Auto",
+        "Default: sends 21=1 on FIX 4.2/4.3, omitted on FIX 4.4",
+    ),
+    (
+        "1",
+        "DMA",
+        "21=1 · Automated execution, private, no broker intervention (DMA)",
+    ),
+    (
+        "2",
+        "Algo",
+        "21=2 · Automated execution, public, broker intervention OK (Algo / Broker)",
+    ),
+    ("3", "CARE", "21=3 · Manual order, best execution (CARE)"),
+];
+
+/// Standard FIX tag 22 (SecurityIDSource / IDSource) choices.
+pub const SECURITY_ID_SOURCE_OPTIONS: &[(&str, &str, &str)] = &[
+    ("", "None", "Omit tag 22"),
+    ("4", "ISIN (4)", "22=4 · ISIN Number (e.g. US0378331005)"),
+    (
+        "5",
+        "RIC (5)",
+        "22=5 · Reuters Instrument Code (e.g. AAPL.OQ)",
+    ),
+    ("2", "SEDOL (2)", "22=2 · SEDOL (e.g. 2046251)"),
+    ("1", "CUSIP (1)", "22=1 · CUSIP (e.g. 037833100)"),
+    ("8", "ExchSym (8)", "22=8 · Exchange Symbol"),
+    ("A", "BBG (A)", "22=A · Bloomberg Symbol (FIX 4.3/4.4)"),
+];
+
+/// Metadata for common optional FIX order tags supported in 35=D and 35=G.
+#[derive(Debug, Clone, Copy)]
+pub struct OrderTagSpec {
+    pub tag: u32,
+    pub label: &'static str,
+    pub hint: &'static str,
+    pub default_value: &'static str,
+    pub presets: &'static [(&'static str, &'static str)],
+    pub fix42: bool,
+    pub fix43: bool,
+    pub fix44: bool,
+}
+
+impl OrderTagSpec {
+    pub const fn supported_in(self, version: Version) -> bool {
+        match version {
+            Version::Fix42 => self.fix42,
+            Version::Fix43 => self.fix43,
+            Version::Fix44 => self.fix44,
+        }
+    }
+}
+
+/// Complete catalog of common optional FIX tags on NewOrderSingle (35=D) and
+/// OrderCancelReplaceRequest (35=G), along with standard preset values and defaults.
+pub const COMMON_ORDER_TAG_SPECS: &[OrderTagSpec] = &[
+    OrderTagSpec {
+        tag: 1,
+        label: "Account",
+        hint: "Account ID (e.g. ACCT1)",
+        default_value: "ACCT1",
+        presets: &[],
+        fix42: true,
+        fix43: true,
+        fix44: true,
+    },
+    OrderTagSpec {
+        tag: 15,
+        label: "Currency",
+        hint: "ISO currency (USD, EUR, GBP)",
+        default_value: "USD",
+        presets: &[
+            ("USD", "USD"),
+            ("EUR", "EUR"),
+            ("GBP", "GBP"),
+            ("JPY", "JPY"),
+            ("HKD", "HKD"),
+            ("CHF", "CHF"),
+        ],
+        fix42: true,
+        fix43: true,
+        fix44: true,
+    },
+    OrderTagSpec {
+        tag: 100,
+        label: "ExDestination",
+        hint: "Execution venue MIC (e.g. XNAS)",
+        default_value: "XNAS",
+        presets: &[
+            ("XNAS", "XNAS (Nasdaq)"),
+            ("XNYS", "XNYS (NYSE)"),
+            ("BATS", "BATS (Cboe BZX)"),
+            ("IEXG", "IEXG (IEX)"),
+            ("XLON", "XLON (LSE)"),
+            ("ARCX", "ARCX (NYSE Arca)"),
+        ],
+        fix42: true,
+        fix43: true,
+        fix44: true,
+    },
+    OrderTagSpec {
+        tag: 18,
+        label: "ExecInst",
+        hint: "1=NotHeld, 6=PostOnly, G=AON, M=MidPeg",
+        default_value: "1",
+        presets: &[
+            ("1", "1 · Not Held"),
+            ("2", "2 · Work"),
+            ("5", "5 · Held"),
+            ("6", "6 · Post-Only (DoNotInit)"),
+            ("G", "G · All or None (AON)"),
+            ("M", "M · Mid-Price Peg"),
+            ("P", "P · Market Peg"),
+            ("R", "R · Primary Peg"),
+            ("W", "W · Peg to VWAP"),
+        ],
+        fix42: true,
+        fix43: true,
+        fix44: true,
+    },
+    OrderTagSpec {
+        tag: 110,
+        label: "MinQty",
+        hint: "Minimum fill qty",
+        default_value: "10",
+        presets: &[],
+        fix42: true,
+        fix43: true,
+        fix44: true,
+    },
+    OrderTagSpec {
+        tag: 111,
+        label: "MaxFloor",
+        hint: "Iceberg / display qty",
+        default_value: "100",
+        presets: &[],
+        fix42: true,
+        fix43: true,
+        fix44: true,
+    },
+    OrderTagSpec {
+        tag: 167,
+        label: "SecurityType",
+        hint: "CS, FUT, OPT, ETF, CORP, FOR",
+        default_value: "CS",
+        presets: &[
+            ("CS", "CS · Common Stock"),
+            ("FUT", "FUT · Future"),
+            ("OPT", "OPT · Option"),
+            ("CORP", "CORP · Corporate Bond"),
+            ("FOR", "FOR · FX"),
+            ("MLEG", "MLEG · Multileg"),
+        ],
+        fix42: true,
+        fix43: true,
+        fix44: true,
+    },
+    OrderTagSpec {
+        tag: 207,
+        label: "SecurityExchange",
+        hint: "Primary listing MIC (e.g. XNAS)",
+        default_value: "XNAS",
+        presets: &[
+            ("XNAS", "XNAS (Nasdaq)"),
+            ("XNYS", "XNYS (NYSE)"),
+            ("XLON", "XLON (LSE)"),
+            ("XTKS", "XTKS (Tokyo)"),
+            ("XHKG", "XHKG (Hong Kong)"),
+            ("XCME", "XCME (CME)"),
+        ],
+        fix42: true,
+        fix43: true,
+        fix44: true,
+    },
+    OrderTagSpec {
+        tag: 200,
+        label: "Maturity",
+        hint: "YYYYMM (for FUT/OPT)",
+        default_value: "",
+        presets: &[],
+        fix42: true,
+        fix43: true,
+        fix44: true,
+    },
+    OrderTagSpec {
+        tag: 528,
+        label: "OrderCapacity",
+        hint: "A=Agency, P=Principal, R=Riskless",
+        default_value: "A",
+        presets: &[
+            ("A", "A · Agency"),
+            ("P", "P · Principal"),
+            ("R", "R · Riskless Principal"),
+            ("G", "G · Proprietary"),
+            ("I", "I · Individual"),
+            ("W", "W · Agent for Other Member"),
+        ],
+        fix42: false,
+        fix43: true,
+        fix44: true,
+    },
+    OrderTagSpec {
+        tag: 47,
+        label: "Rule80A",
+        hint: "A=Agency, I=Individual, J=PropAlgo (4.2)",
+        default_value: "A",
+        presets: &[
+            ("A", "A · Agency Single"),
+            ("I", "I · Individual"),
+            ("C", "C · Proprietary Non-Algo"),
+            ("J", "J · Proprietary Algo"),
+            ("K", "K · Agency Algo"),
+        ],
+        fix42: true,
+        fix43: true,
+        fix44: false,
+    },
+    OrderTagSpec {
+        tag: 77,
+        label: "PositionEffect",
+        hint: "O=Open, C=Close, R=Rolled, F=FIFO",
+        default_value: "O",
+        presets: &[
+            ("O", "O · Open"),
+            ("C", "C · Close"),
+            ("R", "R · Rolled"),
+            ("F", "F · FIFO"),
+        ],
+        fix42: true,
+        fix43: true,
+        fix44: true,
+    },
+    OrderTagSpec {
+        tag: 63,
+        label: "SettlType",
+        hint: "0=Regular, 1=Cash, 2=T+1, 3=T+2",
+        default_value: "0",
+        presets: &[
+            ("0", "0 · Regular"),
+            ("1", "1 · Cash (T+0)"),
+            ("2", "2 · Next Day (T+1)"),
+            ("3", "3 · T+2"),
+            ("4", "4 · T+3"),
+        ],
+        fix42: true,
+        fix43: true,
+        fix44: true,
+    },
+    OrderTagSpec {
+        tag: 114,
+        label: "LocateReqd",
+        hint: "N=No (located), Y=Yes (short locate)",
+        default_value: "N",
+        presets: &[("N", "N · No (Located)"), ("Y", "Y · Yes (Locate Reqd)")],
+        fix42: true,
+        fix43: true,
+        fix44: true,
+    },
+    OrderTagSpec {
+        tag: 211,
+        label: "PegOffset",
+        hint: "Signed price offset (e.g. 0.01, -0.02)",
+        default_value: "0.01",
+        presets: &[("0", "0 · At Peg"), ("0.01", "+0.01"), ("-0.01", "-0.01")],
+        fix42: true,
+        fix43: true,
+        fix44: true,
+    },
+    OrderTagSpec {
+        tag: 847,
+        label: "TargetStrategy",
+        hint: "1=VWAP, 2=Participate, 3=MinImpact (4.4)",
+        default_value: "1",
+        presets: &[
+            ("1", "1 · VWAP"),
+            ("2", "2 · Participate (POV)"),
+            ("3", "3 · Minimize Impact (IS)"),
+        ],
+        fix42: false,
+        fix43: false,
+        fix44: true,
+    },
+    OrderTagSpec {
+        tag: 126,
+        label: "ExpireTime",
+        hint: "YYYYMMDD-HH:MM:SS (UTC)",
+        default_value: "",
+        presets: &[],
+        fix42: true,
+        fix43: true,
+        fix44: true,
+    },
+    OrderTagSpec {
+        tag: 58,
+        label: "Text",
+        hint: "Free-text order note",
+        default_value: "",
+        presets: &[],
+        fix42: true,
+        fix43: true,
+        fix44: true,
+    },
+];
+
+/// Frequent optional FIX tags that the user can toggle on or off in the Order dialog.
 pub const OPTIONAL_ORDER_FIELDS: &[(u32, &str, &str)] = &[
     (1, "Account", "Account ID"),
-    (110, "MinQty", "Minimum fill qty"),
-    (167, "SecurityType", "CS, FUT, OPT"),
-    (200, "Maturity", "YYYYMM"),
     (15, "Currency", "USD, EUR, GBP"),
     (100, "ExDestination", "Venue MIC / code"),
-    (21, "HandlInst", "1=Auto, 2=Broker, 3=Manual"),
+    (18, "ExecInst", "1=NotHeld, 6=PostOnly, G=AON"),
+    (110, "MinQty", "Minimum fill qty"),
+    (111, "MaxFloor", "Iceberg display qty"),
+    (167, "SecurityType", "CS, FUT, OPT"),
+    (207, "SecurityExchange", "Listing MIC (XNAS)"),
+    (200, "Maturity", "YYYYMM"),
+    (528, "OrderCapacity", "A=Agency, P=Principal (4.3/4.4)"),
+    (47, "Rule80A", "A=Agency, I=Indiv (4.2/4.3)"),
+    (77, "PositionEffect", "O=Open, C=Close"),
+    (63, "SettlType", "0=Regular, 2=T+1, 3=T+2"),
+    (114, "LocateReqd", "N=No, Y=Yes"),
+    (211, "PegOffset", "Peg price offset"),
+    (847, "TargetStrategy", "1=VWAP, 2=POV, 3=IS (4.4)"),
+    (126, "ExpireTime", "YYYYMMDD-HH:MM:SS"),
     (58, "Text", "Order note"),
 ];
 
+pub fn order_tag_spec(tag: u32) -> Option<&'static OrderTagSpec> {
+    COMMON_ORDER_TAG_SPECS.iter().find(|spec| spec.tag == tag)
+}
+
+/// Returns `true` if `tag` is edited directly in the New Order / Replace dialog
+/// via `OrderValues.optional` (and therefore extracted from `Order::carried` on Replace).
+pub fn is_editable_order_tag(tag: u32) -> bool {
+    matches!(tag, 21 | 22 | 48) || COMMON_ORDER_TAG_SPECS.iter().any(|spec| spec.tag == tag)
+}
+
+/// Populates standard institutional QA defaults for blank common fields on an order
+/// without overwriting values the user has already entered.
+pub fn apply_common_order_defaults(version: Version, values: &mut OrderValues) {
+    if values.symbol.trim().is_empty() {
+        values.symbol = "AAPL".into();
+    }
+    if values.quantity.trim().is_empty() {
+        values.quantity = "100".into();
+    }
+    if matches!(values.order_type.as_str(), "" | "2" | "4") && values.price.trim().is_empty() {
+        values.price = "190.50".into();
+    }
+    if values.time_in_force.is_empty() {
+        values.time_in_force = "0".into();
+    }
+    let set_if_empty = |map: &mut BTreeMap<u32, String>, tag: u32, val: &str| {
+        if map.get(&tag).is_none_or(|cur| cur.trim().is_empty()) {
+            map.insert(tag, val.to_owned());
+        }
+    };
+    set_if_empty(&mut values.optional, 21, "1");
+    set_if_empty(&mut values.optional, 22, "8");
+    let sym = values.symbol.trim().to_owned();
+    set_if_empty(&mut values.optional, 48, &sym);
+    set_if_empty(&mut values.optional, 1, "ACCT1");
+    set_if_empty(&mut values.optional, 15, "USD");
+    set_if_empty(&mut values.optional, 100, "XNAS");
+    set_if_empty(&mut values.optional, 167, "CS");
+    set_if_empty(&mut values.optional, 207, "XNAS");
+    set_if_empty(&mut values.optional, 63, "0");
+    if version == Version::Fix42 {
+        set_if_empty(&mut values.optional, 47, "A");
+    } else {
+        set_if_empty(&mut values.optional, 528, "A");
+    }
+    if matches!(values.side.as_str(), "5" | "6") {
+        set_if_empty(&mut values.optional, 114, "N");
+    }
+}
+
 pub fn default_visible_optional_tags() -> Vec<u32> {
-    vec![1]
+    vec![1, 15, 100, 18]
+}
+
+fn default_side() -> String {
+    "1".into()
+}
+
+fn default_order_type() -> String {
+    "2".into()
+}
+
+/// Persisted last-entered state of the New Order dialog for a profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastOrderDraft {
+    #[serde(default)]
+    pub symbol: String,
+    #[serde(default = "default_side")]
+    pub side: String,
+    #[serde(default = "default_order_type")]
+    pub order_type: String,
+    #[serde(default)]
+    pub quantity: String,
+    #[serde(default)]
+    pub price: String,
+    #[serde(default)]
+    pub stop_price: String,
+    #[serde(default)]
+    pub time_in_force: String,
+    #[serde(default)]
+    pub expire_date: String,
+    #[serde(default)]
+    pub customer: String,
+    #[serde(default)]
+    pub optional: BTreeMap<u32, String>,
+    #[serde(default)]
+    pub additional: String,
+    #[serde(default)]
+    pub template_name: String,
+    #[serde(default)]
+    pub keep_open: bool,
+}
+
+impl Default for LastOrderDraft {
+    fn default() -> Self {
+        Self::from_values(OrderValues::default(), String::new(), String::new(), false)
+    }
+}
+
+impl LastOrderDraft {
+    pub fn from_values(
+        values: OrderValues,
+        additional: String,
+        template_name: String,
+        keep_open: bool,
+    ) -> Self {
+        let optional = values
+            .optional
+            .into_iter()
+            .filter_map(|(tag, val)| {
+                let trimmed = val.trim();
+                (!trimmed.is_empty()).then(|| (tag, trimmed.to_owned()))
+            })
+            .collect();
+        Self {
+            symbol: values.symbol,
+            side: if values.side.is_empty() {
+                "1".into()
+            } else {
+                values.side
+            },
+            order_type: if values.order_type.is_empty() {
+                "2".into()
+            } else {
+                values.order_type
+            },
+            quantity: values.quantity,
+            price: values.price,
+            stop_price: values.stop_price,
+            time_in_force: values.time_in_force,
+            expire_date: values.expire_date,
+            customer: values.customer,
+            optional,
+            additional,
+            template_name,
+            keep_open,
+        }
+    }
+
+    pub fn into_values(self) -> OrderValues {
+        OrderValues {
+            symbol: self.symbol,
+            side: if self.side.is_empty() {
+                "1".into()
+            } else {
+                self.side
+            },
+            order_type: if self.order_type.is_empty() {
+                "2".into()
+            } else {
+                self.order_type
+            },
+            quantity: self.quantity,
+            price: self.price,
+            stop_price: self.stop_price,
+            time_in_force: self.time_in_force,
+            expire_date: self.expire_date,
+            customer: self.customer,
+            optional: self.optional,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

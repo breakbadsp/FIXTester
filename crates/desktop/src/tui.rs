@@ -5,6 +5,7 @@
 
 mod render;
 
+use std::collections::BTreeMap;
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,7 @@ use crate::engine::{
 };
 use crate::load::{BenchmarkReport, LoadConfig, LoadStatus, ScheduleKind};
 use crate::model::OrderKind;
+use crate::model::templates::LastOrderDraft;
 use crate::store::Filter;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -508,17 +510,60 @@ impl TuiApp {
     }
 
     fn open_new_order_modal(&mut self) {
+        let draft = self.snap.last_order_draft.clone();
+        let symbol = draft
+            .as_ref()
+            .filter(|d| !d.symbol.is_empty())
+            .map_or_else(|| "AAPL".into(), |d| d.symbol.clone());
+        let side = draft
+            .as_ref()
+            .filter(|d| !d.side.is_empty())
+            .map_or_else(|| "1".into(), |d| d.side.clone());
+        let order_type = draft
+            .as_ref()
+            .filter(|d| !d.order_type.is_empty())
+            .map_or_else(|| "2".into(), |d| d.order_type.clone());
+        let handl_inst = draft
+            .as_ref()
+            .and_then(|d| d.optional.get(&21).cloned())
+            .unwrap_or_default();
+        let sec_id = draft
+            .as_ref()
+            .and_then(|d| d.optional.get(&48).cloned())
+            .unwrap_or_default();
+        let id_source = draft
+            .as_ref()
+            .and_then(|d| d.optional.get(&22).cloned())
+            .unwrap_or_default();
+        let quantity = draft
+            .as_ref()
+            .filter(|d| !d.quantity.is_empty())
+            .map_or_else(|| "100".into(), |d| d.quantity.clone());
+        let price = draft
+            .as_ref()
+            .map_or_else(|| "190.50".into(), |d| d.price.clone());
+        let customer = draft.as_ref().map_or_default(|d| d.customer.clone());
+        let additional = draft.as_ref().map_or_default(|d| d.additional.clone());
+        let keep_open = if draft.as_ref().is_some_and(|d| d.keep_open) {
+            "y".into()
+        } else {
+            "n".into()
+        };
         self.modal = Some(FormModal {
             kind: ModalKind::NewOrder,
             title: "New Order Single (35=D) — Tab next, Enter send, Esc cancel".into(),
             fields: vec![
-                ("Symbol (55)", "AAPL".into()),
-                ("Side (1=Buy 2=Sell)", "1".into()),
-                ("Type (1=Mkt 2=Lmt)", "2".into()),
-                ("Quantity (38)", "100".into()),
-                ("Price (44)", "190.50".into()),
-                ("Customer", String::new()),
-                ("Extra Tags (Tag=Val;)", String::new()),
+                ("Symbol (55)", symbol),
+                ("SecurityID (48)", sec_id),
+                ("IDSource (22: 4=ISIN 5=RIC 8=Exch)", id_source),
+                ("Side (1=Buy 2=Sell 5=Short)", side),
+                ("Type (1=Mkt 2=Lmt P=Peg)", order_type),
+                ("HandlInst (21: 1=DMA 2=Algo 3=CARE)", handl_inst),
+                ("Quantity (38)", quantity),
+                ("Price (44)", price),
+                ("Customer", customer),
+                ("Extra Tags (Tag=Val;)", additional),
+                ("Keep open (y/n)", keep_open),
             ],
             active: 0,
         });
@@ -585,7 +630,13 @@ impl TuiApp {
             return;
         }
         match key.code {
-            KeyCode::Esc => self.modal = None,
+            KeyCode::Esc => {
+                if let Some(m) = self.modal.take()
+                    && m.kind == ModalKind::NewOrder
+                {
+                    self.persist_tui_order_draft(&m);
+                }
+            }
             KeyCode::Tab | KeyCode::Down => {
                 if !modal.fields.is_empty() {
                     modal.active = (modal.active + 1) % modal.fields.len();
@@ -887,28 +938,70 @@ impl TuiApp {
         }
     }
 
+    fn persist_tui_order_draft(&self, modal: &FormModal) {
+        let Some(pid) = self.selected_profile else {
+            return;
+        };
+        let mut optional = BTreeMap::new();
+        for (tag, idx) in [(48, 1), (22, 2), (21, 5)] {
+            let val = modal_field(modal, idx);
+            if !val.trim().is_empty() {
+                optional.insert(tag, val.trim().to_owned());
+            }
+        }
+        let draft = LastOrderDraft {
+            symbol: modal_field(modal, 0),
+            side: modal_field(modal, 3),
+            order_type: modal_field(modal, 4),
+            quantity: modal_field(modal, 6),
+            price: modal_field(modal, 7),
+            customer: modal_field(modal, 8),
+            additional: modal_field(modal, 9),
+            optional,
+            keep_open: parse_yes_no(&modal_field(modal, 10)),
+            ..LastOrderDraft::default()
+        };
+        let _ = self.engine.save_order_draft(pid, &draft);
+    }
+
     fn submit_order_modal(&mut self, modal: &FormModal) {
         let Some(pid) = self.selected_profile else {
             self.set_err("Select a profile first.");
             return;
         };
+        let mut optional = BTreeMap::new();
+        for (tag, idx) in [(48, 1), (22, 2), (21, 5)] {
+            let val = modal_field(modal, idx);
+            if !val.trim().is_empty() {
+                optional.insert(tag, val.trim().to_owned());
+            }
+        }
+        let keep_open = parse_yes_no(&modal_field(modal, 10));
         let req = OrderRequest {
             kind: "new".into(),
             symbol: modal_field(modal, 0),
-            side: modal_field(modal, 1),
-            order_type: modal_field(modal, 2),
-            quantity: modal_field(modal, 3),
-            price: modal_field(modal, 4),
-            customer: modal_field(modal, 5),
-            additional: modal_field(modal, 6),
+            side: modal_field(modal, 3),
+            order_type: modal_field(modal, 4),
+            quantity: modal_field(modal, 6),
+            price: modal_field(modal, 7),
+            customer: modal_field(modal, 8),
+            optional,
+            additional: modal_field(modal, 9),
+            keep_open,
             ..OrderRequest::default()
         };
         match self.engine.send_order(pid, req) {
             Ok(()) => {
                 self.set_ok("Order sent.");
+                if keep_open {
+                    self.modal = Some(modal.clone());
+                }
                 let _ = self.reload();
             }
-            Err(err) => self.set_err(err.to_string()),
+            Err(err) => {
+                self.set_err(err.to_string());
+                self.modal = Some(modal.clone());
+            }
         }
     }
 
@@ -935,6 +1028,13 @@ impl TuiApp {
 
 fn modal_field(modal: &FormModal, idx: usize) -> String {
     modal.fields.get(idx).map_or_default(|f| f.1.clone())
+}
+
+fn parse_yes_no(text: &str) -> bool {
+    matches!(
+        text.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes" | "1" | "true"
+    )
 }
 
 fn step_index(current: usize, len: usize, delta: isize) -> usize {
