@@ -24,6 +24,8 @@ pub fn side_badge_label(side: &str) -> &'static str {
         "2" => "SELL",
         "5" => "SHORT",
         "6" => "SHRT-EX",
+        "B" => "AS-DEF",
+        "C" => "OPP",
         _ => "BUY",
     }
 }
@@ -33,6 +35,8 @@ pub fn side_title_label(side: &str) -> &'static str {
         "2" => "Sell",
         "5" => "Short",
         "6" => "ShortEx",
+        "B" => "AsDefined",
+        "C" => "Opposite",
         _ => "Buy",
     }
 }

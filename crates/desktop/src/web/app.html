@@ -583,6 +583,7 @@ const S = {
   rawAnalysis: null,
   rawValidateTimer: null,
   rawValidateSeq: 0,
+  mlegState: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -628,6 +629,7 @@ function closeModal(saveDraft = true) {
   S.orderCarried = [];
   S.rawModalProfileId = null;
   S.rawAnalysis = null;
+  S.mlegState = null;
   clearTimeout(S.rawValidateTimer);
   $('modal-bg').classList.remove('open');
   const box = document.querySelector('#modal-bg .modal');
@@ -640,6 +642,7 @@ function openModal(title, html, wide = false) {
   S.orderCarried = [];
   S.rawModalProfileId = null;
   S.rawAnalysis = null;
+  S.mlegState = null;
   clearTimeout(S.rawValidateTimer);
   const box = document.querySelector('#modal-bg .modal');
   if (box) box.classList.toggle('wide', !!wide);
@@ -764,6 +767,8 @@ function sideBadge(side) {
   if (side === '2') return { cls: 'sell', text: 'SELL' };
   if (side === '5') return { cls: 'warn', text: 'SHORT' };
   if (side === '6') return { cls: 'warn', text: 'SHRT-EX' };
+  if (side === 'B') return { cls: 'rx', text: 'AS-DEF' };
+  if (side === 'C') return { cls: 'rx', text: 'OPP' };
   return { cls: 'buy', text: 'BUY' };
 }
 
@@ -830,6 +835,8 @@ function renderSessionBar(p) {
       <button class="${startCls} sm" onclick="toggleSession(${p.id}, ${p.running})">${startLabel}</button>
       <button class="sm primary" ${p.active ? '' : 'disabled'} onclick="openOrderModal()">+ New Order</button>
       <button class="sm rx" ${p.active ? '' : 'disabled'} onclick="openManualReplaceModal()">Replace (35=G)</button>
+      <button class="sm" ${p.active && p.version !== 'FIX.4.2' ? '' : 'disabled'} onclick="openMultilegModal('options', 'new')" title="${p.version === 'FIX.4.2' ? 'Multileg orders require FIX 4.3 or 4.4' : 'Send Options Multileg order (35=AB / 35=AC / 35=F)'}">MLEG Options</button>
+      <button class="sm" ${p.active && p.version !== 'FIX.4.2' ? '' : 'disabled'} onclick="openMultilegModal('futures', 'new')" title="${p.version === 'FIX.4.2' ? 'Multileg orders require FIX 4.3 or 4.4' : 'Send Futures Multileg spread (35=AB / 35=AC / 35=F)'}">MLEG Futures</button>
       <button class="sm" ${p.active ? '' : 'disabled'} onclick="openTagsModal()" title="Send raw delimited FIX message (Ctrl+T)">Raw FIX</button>
       <button class="sm warn" onclick="sessionPost(${p.id}, 'clean-start')">Clean Start</button>
       <button class="sm rx" ${p.running ? 'disabled' : ''} onclick="sessionPost(${p.id}, 'start', {auto_match_once:true})">Match Peer</button>
@@ -886,9 +893,10 @@ function renderBlotter(p) {
     <thead><tr><th>Symbol / ClOrdID</th><th>Side</th><th>Qty / Fill</th><th>Px</th><th>Status</th><th>Actions</th></tr></thead>
     <tbody>${visible.map((o, idx) => {
       const sb = sideBadge(o.side);
+      const mlegPill = o.multileg ? `<span class="pill rx" style="margin-right:4px">${o.mleg_asset === 'futures' ? 'MLEG-FUT' : 'MLEG-OPT'}</span>` : '';
       return `
       <tr class="clickable ${S.selectedEntry === o.latest_entry_id ? 'selected' : ''}" data-blotter-row="${idx}">
-        <td class="mono"><strong>${esc(o.symbol)}</strong> <span class="muted">${esc(o.latest_cl_ord_id)}</span></td>
+        <td class="mono">${mlegPill}<strong>${esc(o.symbol)}</strong> <span class="muted">${esc(o.latest_cl_ord_id)}</span></td>
         <td><span class="pill ${sb.cls}">${sb.text}</span></td>
         <td class="mono">${esc(o.cum_qty)}/${esc(o.quantity)} <span class="muted">(lv ${esc(o.leaves_qty)})</span></td>
         <td class="mono">${esc(o.price)}</td>
@@ -925,8 +933,14 @@ function renderBlotter(p) {
       if (act === 'ack' || act === 'reject') quickExec(p.id, o.latest_order_entry_id, act, '', '', o.symbol);
       else if (act === 'fill') quickExec(p.id, o.latest_order_entry_id, 'fill', '', px, o.symbol);
       else if (act === 'part') openPartModal(p.id, o.latest_order_entry_id, o.leaves_qty, o.price, o.symbol, o.cum_qty, o.quantity);
-      else if (act === 'replace') openReplaceFromEntry(p.id, o.latest_order_entry_id);
-      else if (act === 'cancel') orderAction(p.id, o.latest_order_entry_id, 'cancel');
+      else if (act === 'replace') {
+        if (o.multileg) openMultilegFromEntry(p.id, o.latest_order_entry_id, 'replace');
+        else openReplaceFromEntry(p.id, o.latest_order_entry_id);
+      }
+      else if (act === 'cancel') {
+        if (o.multileg) openMultilegFromEntry(p.id, o.latest_order_entry_id, 'cancel');
+        else orderAction(p.id, o.latest_order_entry_id, 'cancel');
+      }
     };
   });
 }
@@ -2181,6 +2195,472 @@ async function submitRawFix(id) {
       body: JSON.stringify(readRawRequest()),
     });
     toast((res && res.message) || 'Raw FIX message sent.');
+    await refresh();
+    if (!keepOpen) closeModal();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+const MLEG_OPTIONS_PRESETS = [
+  ['vertical_call', 'Vertical Call'],
+  ['straddle', 'Straddle'],
+  ['strangle', 'Strangle'],
+  ['butterfly', 'Butterfly'],
+  ['iron_condor', 'Iron Condor'],
+  ['covered_call', 'Covered Call (Opt+Stk)'],
+];
+const MLEG_FUTURES_PRESETS = [
+  ['calendar_spread', 'Calendar Spread'],
+  ['futures_butterfly', 'Butterfly'],
+  ['futures_condor', 'Condor'],
+  ['inter_commodity', 'Inter-Commodity'],
+  ['strip_4q', '4-Quarter Strip'],
+];
+
+function mlegDefaultState(assetClass, action = 'new') {
+  if (assetClass === 'futures') {
+    return {
+      asset_class: 'futures', action, original: '', order_id: '',
+      symbol: 'ES-SPREAD', side: 'B', quantity: '1', order_type: '2', price: '-0.25',
+      stop_price: '', time_in_force: '0', expire_date: '', cfi: '',
+      strategy_sub_type: 'SP', rpt_type_req: '', handl_inst: '1', account: '',
+      order_capacity: '', position_effect: '', currency: '', ex_destination: '',
+      security_exchange: '', customer: '', text: '', additional: '', keep_open: false,
+      legs: [
+        { kind: 'future', symbol: 'ES', maturity: '202703', strike: '', ratio: '1', side: '1', position_effect: '', covered: '', leg_price: '', leg_exchange: '', leg_security_id: '', leg_id_source: '', leg_ref_id: '' },
+        { kind: 'future', symbol: 'ES', maturity: '202706', strike: '', ratio: '1', side: '2', position_effect: '', covered: '', leg_price: '', leg_exchange: '', leg_security_id: '', leg_id_source: '', leg_ref_id: '' },
+      ],
+    };
+  }
+  return {
+    asset_class: 'options', action, original: '', order_id: '',
+    symbol: 'AAPL', side: '1', quantity: '1', order_type: '2', price: '2.50',
+    stop_price: '', time_in_force: '0', expire_date: '', cfi: '',
+    strategy_sub_type: 'VERT', rpt_type_req: '1', handl_inst: '1', account: '',
+    order_capacity: 'A', position_effect: '', currency: '', ex_destination: '',
+    security_exchange: '', customer: '', text: '', additional: '', keep_open: false,
+    legs: [
+      { kind: 'call', symbol: 'AAPL', maturity: '20270115', strike: '190', ratio: '1', side: '1', position_effect: 'O', covered: '', leg_price: '', leg_exchange: '', leg_security_id: '', leg_id_source: '', leg_ref_id: '' },
+      { kind: 'call', symbol: 'AAPL', maturity: '20270115', strike: '200', ratio: '1', side: '2', position_effect: 'O', covered: '', leg_price: '', leg_exchange: '', leg_security_id: '', leg_id_source: '', leg_ref_id: '' },
+    ],
+  };
+}
+
+function mlegOptLeg(symbol, kind, side, strike, maturity, ratio, leg_price = '') {
+  return {
+    kind, symbol, maturity, strike, ratio, side,
+    position_effect: kind === 'equity' ? '' : 'O',
+    covered: '', leg_price, leg_exchange: '', leg_security_id: '', leg_id_source: '', leg_ref_id: '',
+  };
+}
+function mlegFutLeg(symbol, side, maturity, ratio) {
+  return {
+    kind: 'future', symbol, maturity, strike: '', ratio, side,
+    position_effect: '', covered: '', leg_price: '', leg_exchange: '', leg_security_id: '', leg_id_source: '', leg_ref_id: '',
+  };
+}
+
+function applyMlegPreset(presetId) {
+  if (!S.mlegState || !presetId) return;
+  syncMlegFromDom();
+  const st = S.mlegState;
+  const sym = (st.symbol || (st.asset_class === 'options' ? 'AAPL' : 'ES')).trim();
+  if (presetId === 'vertical_call') {
+    st.strategy_sub_type = 'VERT'; st.price = '2.50';
+    st.legs = [mlegOptLeg(sym, 'call', '1', '190', '20270115', '1'), mlegOptLeg(sym, 'call', '2', '200', '20270115', '1')];
+  } else if (presetId === 'straddle') {
+    st.strategy_sub_type = 'STDL'; st.price = '8.40';
+    st.legs = [mlegOptLeg(sym, 'call', '1', '195', '20270115', '1'), mlegOptLeg(sym, 'put', '1', '195', '20270115', '1')];
+  } else if (presetId === 'strangle') {
+    st.strategy_sub_type = 'STGL'; st.price = '4.20';
+    st.legs = [mlegOptLeg(sym, 'call', '1', '205', '20270115', '1'), mlegOptLeg(sym, 'put', '1', '185', '20270115', '1')];
+  } else if (presetId === 'butterfly') {
+    st.strategy_sub_type = 'BFLY'; st.price = '1.15';
+    st.legs = [mlegOptLeg(sym, 'call', '1', '190', '20270115', '1'), mlegOptLeg(sym, 'call', '2', '195', '20270115', '2'), mlegOptLeg(sym, 'call', '1', '200', '20270115', '1')];
+  } else if (presetId === 'iron_condor') {
+    st.strategy_sub_type = 'COND'; st.price = '-1.85';
+    st.legs = [mlegOptLeg(sym, 'put', '1', '180', '20270115', '1'), mlegOptLeg(sym, 'put', '2', '185', '20270115', '1'), mlegOptLeg(sym, 'call', '2', '205', '20270115', '1'), mlegOptLeg(sym, 'call', '1', '210', '20270115', '1')];
+  } else if (presetId === 'covered_call') {
+    st.strategy_sub_type = 'CVRD'; st.price = '191.20';
+    st.legs = [mlegOptLeg(sym, 'equity', '1', '', '', '100', '195.00'), mlegOptLeg(sym, 'call', '2', '200', '20270115', '1')];
+  } else if (presetId === 'calendar_spread') {
+    st.strategy_sub_type = 'SP'; st.price = '-0.25';
+    st.legs = [mlegFutLeg('ES', '1', '202703', '1'), mlegFutLeg('ES', '2', '202706', '1')];
+  } else if (presetId === 'futures_butterfly') {
+    st.strategy_sub_type = 'BF'; st.price = '0.50';
+    st.legs = [mlegFutLeg('ES', '1', '202703', '1'), mlegFutLeg('ES', '2', '202706', '2'), mlegFutLeg('ES', '1', '202709', '1')];
+  } else if (presetId === 'futures_condor') {
+    st.strategy_sub_type = 'CF'; st.price = '0.00';
+    st.legs = [mlegFutLeg('ES', '1', '202703', '1'), mlegFutLeg('ES', '2', '202706', '1'), mlegFutLeg('ES', '2', '202709', '1'), mlegFutLeg('ES', '1', '202712', '1')];
+  } else if (presetId === 'inter_commodity') {
+    st.strategy_sub_type = 'IC'; st.symbol = 'ZN-ZB'; st.price = '-1.50';
+    st.legs = [mlegFutLeg('ZN', '1', '202703', '2'), mlegFutLeg('ZB', '2', '202703', '1')];
+  } else if (presetId === 'strip_4q') {
+    st.strategy_sub_type = 'ST'; st.price = '5420.00';
+    st.legs = [mlegFutLeg('ES', '1', '202703', '1'), mlegFutLeg('ES', '1', '202706', '1'), mlegFutLeg('ES', '1', '202709', '1'), mlegFutLeg('ES', '1', '202712', '1')];
+  }
+  renderMultilegModal();
+}
+
+function openMultilegModal(assetClass = 'options', action = 'new', initial = null) {
+  const p = currentProfile();
+  if (!p) return;
+  if (p.version === 'FIX.4.2') {
+    toast('Multileg orders (35=AB / 35=AC) require FIX 4.3 or FIX 4.4.', true);
+    return;
+  }
+  const st = initial ? { ...mlegDefaultState(initial.asset_class || assetClass, initial.action || action), ...initial } : mlegDefaultState(assetClass, action);
+  if (!st.legs || !st.legs.length) st.legs = mlegDefaultState(st.asset_class, st.action).legs;
+  openModal('', '', true);
+  S.mlegState = st;
+  renderMultilegModal();
+}
+
+async function openMultilegFromEntry(pid, entryId, action) {
+  try {
+    const draft = await api(`/api/sessions/${pid}/entries/${entryId}/multileg-draft?action=${encodeURIComponent(action)}`);
+    openMultilegModal(draft.asset_class || 'options', action, draft);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+function switchMlegAsset(asset) {
+  if (!S.mlegState || S.mlegState.asset_class === asset) return;
+  syncMlegFromDom();
+  const prev = S.mlegState;
+  const next = mlegDefaultState(asset, prev.action);
+  next.original = prev.original;
+  next.order_id = prev.order_id;
+  next.keep_open = prev.keep_open;
+  S.mlegState = next;
+  renderMultilegModal();
+}
+
+function switchMlegAction(action) {
+  if (!S.mlegState || S.mlegState.action === action) return;
+  syncMlegFromDom();
+  S.mlegState.action = action;
+  renderMultilegModal();
+}
+
+function addMlegLeg() {
+  if (!S.mlegState || S.mlegState.legs.length >= 16) return;
+  syncMlegFromDom();
+  const st = S.mlegState;
+  st.legs.push(st.asset_class === 'futures'
+    ? mlegFutLeg(st.legs[0]?.symbol || 'ES', '1', '202709', '1')
+    : mlegOptLeg(st.symbol || 'AAPL', 'call', '1', '200', '20270115', '1'));
+  renderMultilegModal();
+}
+
+function removeMlegLeg(idx) {
+  if (!S.mlegState || S.mlegState.legs.length <= 2) return;
+  syncMlegFromDom();
+  S.mlegState.legs.splice(idx, 1);
+  renderMultilegModal();
+}
+
+function changeMlegLegKind(idx, kind) {
+  if (!S.mlegState || !S.mlegState.legs[idx]) return;
+  syncMlegFromDom();
+  const leg = S.mlegState.legs[idx];
+  leg.kind = kind;
+  if (kind === 'equity') {
+    leg.maturity = ''; leg.strike = ''; leg.position_effect = ''; leg.covered = '';
+  } else if (!leg.position_effect) {
+    leg.position_effect = 'O';
+  }
+  renderMultilegModal();
+}
+
+function syncMlegFromDom() {
+  const st = S.mlegState;
+  if (!st) return;
+  const v = (id, fb) => ($(id) ? $(id).value : fb);
+  st.original = v('ml-orig', st.original);
+  st.order_id = v('ml-ordid', st.order_id);
+  st.symbol = v('ml-sym', st.symbol);
+  st.quantity = v('ml-qty', st.quantity);
+  st.side = v('ml-side', st.side);
+  st.order_type = v('ml-otype', st.order_type);
+  st.price = v('ml-px', st.price);
+  st.stop_price = v('ml-stop', st.stop_price);
+  st.time_in_force = v('ml-tif', st.time_in_force);
+  st.expire_date = v('ml-exp', st.expire_date);
+  st.cfi = v('ml-cfi', st.cfi);
+  st.strategy_sub_type = v('ml-sub', st.strategy_sub_type);
+  st.rpt_type_req = v('ml-rpt', st.rpt_type_req);
+  st.handl_inst = v('ml-handl', st.handl_inst);
+  st.account = v('ml-acc', st.account);
+  st.order_capacity = v('ml-cap', st.order_capacity);
+  st.position_effect = v('ml-poseff', st.position_effect);
+  st.currency = v('ml-ccy', st.currency);
+  st.ex_destination = v('ml-exdest', st.ex_destination);
+  st.security_exchange = v('ml-secexch', st.security_exchange);
+  st.customer = v('ml-cust', st.customer);
+  st.text = v('ml-text', st.text);
+  st.additional = v('ml-add', st.additional);
+  if ($('ml-keep-open')) st.keep_open = $('ml-keep-open').checked;
+  st.legs.forEach((leg, i) => {
+    leg.symbol = v(`ml-l-sym-${i}`, leg.symbol);
+    leg.maturity = v(`ml-l-mat-${i}`, leg.maturity);
+    leg.strike = v(`ml-l-k-${i}`, leg.strike);
+    leg.ratio = v(`ml-l-rat-${i}`, leg.ratio);
+    leg.side = v(`ml-l-side-${i}`, leg.side);
+    leg.position_effect = v(`ml-l-pos-${i}`, leg.position_effect);
+    leg.covered = v(`ml-l-cov-${i}`, leg.covered);
+    leg.leg_price = v(`ml-l-px-${i}`, leg.leg_price);
+    leg.leg_exchange = v(`ml-l-ex-${i}`, leg.leg_exchange);
+    leg.leg_security_id = v(`ml-l-sid-${i}`, leg.leg_security_id);
+  });
+}
+
+function mlegWirePreview(p, st) {
+  const mt = st.action === 'cancel' ? 'F' : (st.action === 'replace' ? 'AC' : 'AB');
+  const cfi = (st.cfi || '').trim() || (st.asset_class === 'futures' ? 'FMXXS' : 'OMXXXN');
+  const parts = [`8=${p.version}`, `35=${mt}`, '11=<auto>'];
+  if (st.action !== 'new' && st.original) parts.push(`41=${st.original.trim()}`);
+  if (st.symbol) parts.push(`55=${st.symbol.trim()}`);
+  parts.push('167=MLEG', `461=${cfi}`);
+  if (p.version === 'FIX.4.4' && st.strategy_sub_type) parts.push(`762=${st.strategy_sub_type.trim()}`);
+  parts.push(`54=${st.side}`, `38=${st.quantity}`);
+  if (st.action !== 'cancel') {
+    parts.push(`40=${st.order_type}`);
+    if ((st.order_type === '2' || st.order_type === '4') && st.price !== '') parts.push(`44=${st.price.trim()}`);
+    if ((st.order_type === '3' || st.order_type === '4') && st.stop_price !== '') parts.push(`99=${st.stop_price.trim()}`);
+    if (st.rpt_type_req) parts.push(`563=${st.rpt_type_req}`);
+    parts.push(`555=${st.legs.length}`);
+    st.legs.forEach((l) => {
+      const c = l.kind === 'call' ? 'OCXXXX' : l.kind === 'put' ? 'OPXXXX' : l.kind === 'equity' ? 'ESXXXX' : 'FXXXXX';
+      let seg = `600=${(l.symbol || '').trim()}|608=${c}`;
+      if (l.kind !== 'equity' && l.maturity) seg += `|610=${l.maturity.trim()}`;
+      if ((l.kind === 'call' || l.kind === 'put') && l.strike) seg += `|612=${l.strike.trim()}`;
+      seg += `|623=${l.ratio}|624=${l.side}`;
+      if (st.asset_class === 'options' && (l.kind === 'call' || l.kind === 'put') && l.position_effect) seg += `|564=${l.position_effect}`;
+      parts.push(seg);
+    });
+  }
+  if (st.additional && st.additional.trim()) parts.push(st.additional.trim());
+  return parts.join(' | ');
+}
+
+function updateMlegPreview() {
+  const p = currentProfile();
+  if (!p || !S.mlegState) return;
+  syncMlegFromDom();
+  const el = $('ml-wire-preview');
+  if (el) el.textContent = mlegWirePreview(p, S.mlegState);
+  const badge = $('ml-px-badge');
+  if (badge && S.mlegState.asset_class === 'options') {
+    const num = Number(S.mlegState.price);
+    if (S.mlegState.price.trim() !== '' && !Number.isNaN(num)) {
+      badge.className = 'pill ' + (num < 0 ? 'buy' : num > 0 ? 'warn' : '');
+      badge.textContent = num < 0 ? 'CREDIT' : num > 0 ? 'DEBIT' : 'EVEN';
+      badge.style.display = '';
+    } else {
+      badge.style.display = 'none';
+    }
+  }
+}
+
+function renderMultilegModal() {
+  const p = currentProfile();
+  const st = S.mlegState;
+  if (!p || !st) return;
+  const isOpt = st.asset_class === 'options';
+  const isCxl = st.action === 'cancel';
+  const isRpl = st.action === 'replace';
+  const mt = isCxl ? 'F' : (isRpl ? 'AC' : 'AB');
+  const titleAsset = isOpt ? 'Multileg Options' : 'Multileg Futures';
+  const titleAct = isCxl ? 'Cancel (35=F)' : (isRpl ? 'Replace (35=AC)' : 'New (35=AB)');
+  $('modal-title').textContent = `${titleAsset} — ${titleAct}`;
+
+  const presets = isOpt ? MLEG_OPTIONS_PRESETS : MLEG_FUTURES_PRESETS;
+  const legsHtml = isCxl ? `
+    <div class="warn-box info" style="margin:0">
+      <strong>35=F (OrderCancelRequest)</strong> cancels the multileg strategy by <code>OrigClOrdID (41)</code>, <code>Symbol (55)</code>, <code>167=MLEG</code>, and <code>CFI (461)</code>.
+      <div class="mono" style="margin-top:4px;font-size:11.5px">${st.legs.map((l, i) => `Leg ${i + 1}: ${l.side === '2' ? 'SELL' : 'BUY'} ${esc(l.ratio)}× ${esc(l.symbol)} ${esc(l.kind.toUpperCase())} ${esc(l.maturity)} ${esc(l.strike)}`).join('<br>')}</div>
+    </div>
+  ` : (isOpt ? `
+    <div class="ot-sec">
+      <div class="ot-sec-hdr">
+        <span>Options / Stock Legs (555=${st.legs.length}) · Call / Put / Underlying Equity</span>
+        <button type="button" class="sm" ${st.legs.length >= 16 ? 'disabled' : ''} onclick="addMlegLeg()">+ Add Leg</button>
+      </div>
+      <div style="overflow:auto">
+        <table>
+          <thead><tr><th>#</th><th>Type (608/609)</th><th>Side (624)</th><th>Symbol (600)</th><th>Expiry (610)</th><th>Strike (612)</th><th>Ratio (623)</th><th>PosEff (564)</th><th>Cov (565)</th><th>TiePx (566)</th><th></th></tr></thead>
+          <tbody>${st.legs.map((l, i) => {
+            const isEq = l.kind === 'equity';
+            return `<tr>
+              <td class="mono muted">${i + 1}</td>
+              <td><select id="ml-l-kind-${i}" onchange="changeMlegLegKind(${i}, this.value)"><option value="call" ${l.kind === 'call' ? 'selected' : ''}>Call</option><option value="put" ${l.kind === 'put' ? 'selected' : ''}>Put</option><option value="equity" ${isEq ? 'selected' : ''}>Stock</option></select></td>
+              <td><select id="ml-l-side-${i}" onchange="updateMlegPreview()"><option value="1" ${l.side === '1' ? 'selected' : ''}>Buy</option><option value="2" ${l.side === '2' ? 'selected' : ''}>Sell</option></select></td>
+              <td><input id="ml-l-sym-${i}" value="${esc(l.symbol)}" style="width:74px" oninput="updateMlegPreview()"></td>
+              <td><input id="ml-l-mat-${i}" value="${esc(l.maturity)}" placeholder="${isEq ? '—' : 'YYYYMMDD'}" ${isEq ? 'disabled' : ''} style="width:88px" oninput="updateMlegPreview()"></td>
+              <td><input id="ml-l-k-${i}" value="${esc(l.strike)}" placeholder="${isEq ? '—' : '195'}" ${isEq ? 'disabled' : ''} style="width:66px" oninput="updateMlegPreview()"></td>
+              <td><input id="ml-l-rat-${i}" value="${esc(l.ratio)}" style="width:46px" oninput="updateMlegPreview()"></td>
+              <td><select id="ml-l-pos-${i}" ${isEq ? 'disabled' : ''} onchange="updateMlegPreview()"><option value="O" ${l.position_effect === 'O' ? 'selected' : ''}>O · Open</option><option value="C" ${l.position_effect === 'C' ? 'selected' : ''}>C · Close</option><option value="" ${!l.position_effect ? 'selected' : ''}>—</option></select></td>
+              <td><select id="ml-l-cov-${i}" ${isEq ? 'disabled' : ''} onchange="updateMlegPreview()"><option value="" ${!l.covered ? 'selected' : ''}>—</option><option value="0" ${l.covered === '0' ? 'selected' : ''}>0 · Cov</option><option value="1" ${l.covered === '1' ? 'selected' : ''}>1 · Uncov</option></select></td>
+              <td><input id="ml-l-px-${i}" value="${esc(l.leg_price)}" placeholder="opt" style="width:62px" oninput="updateMlegPreview()"></td>
+              <td><button type="button" class="sm danger" ${st.legs.length <= 2 ? 'disabled' : ''} onclick="removeMlegLeg(${i})">×</button></td>
+            </tr>`;
+          }).join('')}</tbody>
+        </table>
+      </div>
+    </div>
+  ` : `
+    <div class="ot-sec">
+      <div class="ot-sec-hdr">
+        <span>Futures Legs (555=${st.legs.length}) · Contract Months (YYYYMM) &amp; Venue</span>
+        <button type="button" class="sm" ${st.legs.length >= 16 ? 'disabled' : ''} onclick="addMlegLeg()">+ Add Leg</button>
+      </div>
+      <div style="overflow:auto">
+        <table>
+          <thead><tr><th>#</th><th>Side (624)</th><th>Leg Symbol (600)</th><th>Contract Month (610)</th><th>Ratio (623)</th><th>LegExch (616)</th><th>LegSecID (602)</th><th>LegPx (566)</th><th></th></tr></thead>
+          <tbody>${st.legs.map((l, i) => `<tr>
+            <td class="mono muted">${i + 1}</td>
+            <td><select id="ml-l-side-${i}" onchange="updateMlegPreview()"><option value="1" ${l.side === '1' ? 'selected' : ''}>Buy (1)</option><option value="2" ${l.side === '2' ? 'selected' : ''}>Sell (2)</option></select></td>
+            <td><input id="ml-l-sym-${i}" value="${esc(l.symbol)}" style="width:86px" oninput="updateMlegPreview()"></td>
+            <td><input id="ml-l-mat-${i}" value="${esc(l.maturity)}" placeholder="YYYYMM" style="width:94px" oninput="updateMlegPreview()"></td>
+            <td><input id="ml-l-rat-${i}" value="${esc(l.ratio)}" style="width:52px" oninput="updateMlegPreview()"></td>
+            <td><input id="ml-l-ex-${i}" value="${esc(l.leg_exchange)}" placeholder="XCME" style="width:74px" oninput="updateMlegPreview()"></td>
+            <td><input id="ml-l-sid-${i}" value="${esc(l.leg_security_id)}" placeholder="opt" style="width:84px" oninput="updateMlegPreview()"></td>
+            <td><input id="ml-l-px-${i}" value="${esc(l.leg_price)}" placeholder="opt" style="width:68px" oninput="updateMlegPreview()"></td>
+            <td><button type="button" class="sm danger" ${st.legs.length <= 2 ? 'disabled' : ''} onclick="removeMlegLeg(${i})">×</button></td>
+          </tr>`).join('')}</tbody>
+        </table>
+      </div>
+    </div>
+  `);
+
+  const strategyFields = isOpt ? `
+    <div class="ot-sec">
+      <div class="ot-sec-hdr"><span>Options Strategy · Net Debit/Credit, Capacity (528) &amp; Reporting (563)</span></div>
+      <div class="ot-row-4">
+        <div class="ot-field"><label>Strategy Symbol (55)</label><input id="ml-sym" value="${esc(st.symbol)}" oninput="updateMlegPreview()"></div>
+        <div class="ot-field"><label>Combos / Qty (38)</label><input id="ml-qty" value="${esc(st.quantity)}" oninput="updateMlegPreview()"></div>
+        <div class="ot-field"><label>Side (54)</label><select id="ml-side" onchange="updateMlegPreview()"><option value="1" ${st.side === '1' ? 'selected' : ''}>1 · Buy</option><option value="2" ${st.side === '2' ? 'selected' : ''}>2 · Sell</option><option value="B" ${st.side === 'B' ? 'selected' : ''}>B · AsDefined</option><option value="C" ${st.side === 'C' ? 'selected' : ''}>C · Opposite</option></select></div>
+        <div class="ot-field"><label>OrdType (40)</label><select id="ml-otype" ${isCxl ? 'disabled' : ''} onchange="updateMlegPreview()"><option value="2" ${st.order_type === '2' ? 'selected' : ''}>2 · Limit</option><option value="1" ${st.order_type === '1' ? 'selected' : ''}>1 · Market</option></select></div>
+      </div>
+      ${isCxl ? '' : `
+      <div class="ot-row-4">
+        <div class="ot-field"><label>Net Debit/Credit (44) <span id="ml-px-badge" class="pill" style="margin-left:4px"></span></label><input id="ml-px" value="${esc(st.price)}" placeholder="-1.25 / 2.50" oninput="updateMlegPreview()"></div>
+        <div class="ot-field"><label>TIF (59)</label><select id="ml-tif" onchange="updateMlegPreview()"><option value="0" ${st.time_in_force === '0' ? 'selected' : ''}>0 · Day</option><option value="1" ${st.time_in_force === '1' ? 'selected' : ''}>1 · GTC</option><option value="3" ${st.time_in_force === '3' ? 'selected' : ''}>3 · IOC</option><option value="4" ${st.time_in_force === '4' ? 'selected' : ''}>4 · FOK</option><option value="2" ${st.time_in_force === '2' ? 'selected' : ''}>2 · OPG</option><option value="7" ${st.time_in_force === '7' ? 'selected' : ''}>7 · CLS</option><option value="6" ${st.time_in_force === '6' ? 'selected' : ''}>6 · GTD</option></select></div>
+        <div class="ot-field"><label>Capacity (528)</label><select id="ml-cap" onchange="updateMlegPreview()"><option value="A" ${st.order_capacity === 'A' ? 'selected' : ''}>A · Agency</option><option value="P" ${st.order_capacity === 'P' ? 'selected' : ''}>P · Principal</option><option value="G" ${st.order_capacity === 'G' ? 'selected' : ''}>G · Proprietary</option><option value="I" ${st.order_capacity === 'I' ? 'selected' : ''}>I · Individual</option><option value="" ${!st.order_capacity ? 'selected' : ''}>—</option></select></div>
+        <div class="ot-field"><label>RptTypeReq (563)</label><select id="ml-rpt" onchange="updateMlegPreview()"><option value="1" ${st.rpt_type_req === '1' ? 'selected' : ''}>1 · Strategy+Legs</option><option value="0" ${st.rpt_type_req === '0' ? 'selected' : ''}>0 · Strategy Only</option><option value="2" ${st.rpt_type_req === '2' ? 'selected' : ''}>2 · Legs Only</option><option value="" ${!st.rpt_type_req ? 'selected' : ''}>—</option></select></div>
+      </div>`}
+      <div class="ot-row-4">
+        <div class="ot-field"><label>CFI Override (461)</label><input id="ml-cfi" value="${esc(st.cfi)}" placeholder="OMXXXN" maxlength="6" oninput="updateMlegPreview()"></div>
+        <div class="ot-field"><label>SubType (762, 4.4)</label><input id="ml-sub" value="${esc(st.strategy_sub_type)}" placeholder="VERT / STDL" oninput="updateMlegPreview()"></div>
+        <div class="ot-field"><label>Account (1)</label><input id="ml-acc" value="${esc(st.account)}" placeholder="ACC-OPT" oninput="updateMlegPreview()"></div>
+        <div class="ot-field"><label>Customer (453)</label><input id="ml-cust" value="${esc(st.customer)}" placeholder="DESK1" oninput="updateMlegPreview()"></div>
+      </div>
+    </div>
+  ` : `
+    <div class="ot-sec">
+      <div class="ot-sec-hdr"><span>Futures Spread · Leg-Driven Direction (54=B) &amp; Spread Pricing</span></div>
+      <div class="ot-row-4">
+        <div class="ot-field"><label>Strategy Symbol (55)</label><input id="ml-sym" value="${esc(st.symbol)}" oninput="updateMlegPreview()"></div>
+        <div class="ot-field"><label>Spread Qty (38)</label><input id="ml-qty" value="${esc(st.quantity)}" oninput="updateMlegPreview()"></div>
+        <div class="ot-field"><label>Side (54)</label><select id="ml-side" onchange="updateMlegPreview()"><option value="B" ${st.side === 'B' ? 'selected' : ''}>B · AsDefined</option><option value="1" ${st.side === '1' ? 'selected' : ''}>1 · Buy</option><option value="2" ${st.side === '2' ? 'selected' : ''}>2 · Sell</option><option value="C" ${st.side === 'C' ? 'selected' : ''}>C · Opposite</option></select></div>
+        <div class="ot-field"><label>OrdType (40)</label><select id="ml-otype" ${isCxl ? 'disabled' : ''} onchange="updateMlegPreview()"><option value="2" ${st.order_type === '2' ? 'selected' : ''}>2 · Limit</option><option value="1" ${st.order_type === '1' ? 'selected' : ''}>1 · Market</option><option value="3" ${st.order_type === '3' ? 'selected' : ''}>3 · Stop</option><option value="4" ${st.order_type === '4' ? 'selected' : ''}>4 · StopLimit</option></select></div>
+      </div>
+      ${isCxl ? '' : `
+      <div class="ot-row-4">
+        <div class="ot-field"><label>Net Spread Price (44)</label><input id="ml-px" value="${esc(st.price)}" placeholder="-0.25 / 0.50" oninput="updateMlegPreview()"></div>
+        <div class="ot-field"><label>StopPx (99, Stop/StpLmt)</label><input id="ml-stop" value="${esc(st.stop_price)}" placeholder="optional" oninput="updateMlegPreview()"></div>
+        <div class="ot-field"><label>TIF (59)</label><select id="ml-tif" onchange="updateMlegPreview()"><option value="0" ${st.time_in_force === '0' ? 'selected' : ''}>0 · Day</option><option value="1" ${st.time_in_force === '1' ? 'selected' : ''}>1 · GTC</option><option value="3" ${st.time_in_force === '3' ? 'selected' : ''}>3 · IOC</option><option value="4" ${st.time_in_force === '4' ? 'selected' : ''}>4 · FOK</option><option value="6" ${st.time_in_force === '6' ? 'selected' : ''}>6 · GTD</option></select></div>
+        <div class="ot-field"><label>ExDest (100)</label><input id="ml-exdest" value="${esc(st.ex_destination)}" placeholder="XCME / XEUR" oninput="updateMlegPreview()"></div>
+      </div>`}
+      <div class="ot-row-4">
+        <div class="ot-field"><label>CFI Override (461)</label><input id="ml-cfi" value="${esc(st.cfi)}" placeholder="FMXXS" maxlength="6" oninput="updateMlegPreview()"></div>
+        <div class="ot-field"><label>SubType (762, 4.4)</label><input id="ml-sub" value="${esc(st.strategy_sub_type)}" placeholder="SP / BF / CF / IC" oninput="updateMlegPreview()"></div>
+        <div class="ot-field"><label>Account (1)</label><input id="ml-acc" value="${esc(st.account)}" placeholder="ACC-FUT" oninput="updateMlegPreview()"></div>
+        <div class="ot-field"><label>Give-Up / Cust (453)</label><input id="ml-cust" value="${esc(st.customer)}" placeholder="DESK1" oninput="updateMlegPreview()"></div>
+      </div>
+    </div>
+  `;
+
+  const sendCls = isCxl ? 'danger' : (isRpl ? 'rx' : 'primary');
+  const sendLbl = isCxl ? 'Send Cancel (35=F)' : (isRpl ? 'Send Replace (35=AC)' : 'Send MLEG (35=AB)');
+
+  $('modal-content').innerHTML = `
+    <div class="ot-split">
+      <div class="ot-inline">
+        <span class="pill">${esc(p.version)}</span>
+        <span class="pill rx">35=${mt}</span>
+        <div class="seg-group">
+          <button type="button" class="seg-btn ${isOpt ? 'active' : ''}" onclick="switchMlegAsset('options')">Options MLEG</button>
+          <button type="button" class="seg-btn ${!isOpt ? 'active' : ''}" onclick="switchMlegAsset('futures')">Futures MLEG</button>
+        </div>
+      </div>
+      <div class="ot-inline">
+        <div class="seg-group">
+          <button type="button" class="seg-btn ${st.action === 'new' ? 'buy active' : ''}" onclick="switchMlegAction('new')">New (AB)</button>
+          <button type="button" class="seg-btn ${isRpl ? 'warn active' : ''}" onclick="switchMlegAction('replace')">Replace (AC)</button>
+          <button type="button" class="seg-btn ${isCxl ? 'sell active' : ''}" onclick="switchMlegAction('cancel')">Cancel (F)</button>
+        </div>
+        ${isCxl ? '' : `
+        <select id="ml-preset-sel" onchange="applyMlegPreset(this.value);this.value=''">
+          <option value="">Strategy preset…</option>
+          ${presets.map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('')}
+        </select>`}
+      </div>
+    </div>
+
+    ${st.action === 'new' ? '' : `
+    <div class="ot-sec">
+      <div class="ot-row-2">
+        <div class="ot-field"><label>OrigClOrdID (41) *</label><input id="ml-orig" value="${esc(st.original)}" placeholder="Original ClOrdID" oninput="updateMlegPreview()"></div>
+        <div class="ot-field"><label>OrderID (37, optional)</label><input id="ml-ordid" value="${esc(st.order_id)}" placeholder="Exchange OrderID" oninput="updateMlegPreview()"></div>
+      </div>
+    </div>`}
+
+    ${strategyFields}
+    ${legsHtml}
+
+    <details class="lt-collapse">
+      <summary>More Tags (HandlInst 21, SecExch 207, Currency 15, Text 58, ExpireDate 432, Additional FIX Tags)</summary>
+      <div class="ot-row-4" style="margin-top:6px">
+        <div class="ot-field"><label>HandlInst (21)</label><input id="ml-handl" value="${esc(st.handl_inst)}" placeholder="1" oninput="updateMlegPreview()"></div>
+        <div class="ot-field"><label>SecExch (207)</label><input id="ml-secexch" value="${esc(st.security_exchange)}" oninput="updateMlegPreview()"></div>
+        <div class="ot-field"><label>Currency (15)</label><input id="ml-ccy" value="${esc(st.currency)}" placeholder="USD" oninput="updateMlegPreview()"></div>
+        <div class="ot-field"><label>ExpireDate (432, GTD)</label><input id="ml-exp" value="${esc(st.expire_date)}" placeholder="YYYYMMDD" oninput="updateMlegPreview()"></div>
+      </div>
+      <div class="ot-row-2" style="margin-top:6px">
+        <div class="ot-field"><label>Text (58)</label><input id="ml-text" value="${esc(st.text)}" oninput="updateMlegPreview()"></div>
+        <div class="ot-field"><label>Additional FIX Tags (Tag=Val;)</label><input id="ml-add" class="mono" value="${esc(st.additional)}" placeholder="9001=DeskA" oninput="updateMlegPreview()"></div>
+      </div>
+    </details>
+
+    <div class="ot-sec" style="padding:7px 9px">
+      <div class="ot-sec-hdr"><span>Outbound Wire Preview</span></div>
+      <div id="ml-wire-preview" class="mono muted" style="font-size:11.5px;word-break:break-all"></div>
+    </div>
+
+    <div class="modal-foot" style="align-items:center">
+      <label style="margin-right:auto;font-size:12px"><input type="checkbox" id="ml-keep-open" ${st.keep_open ? 'checked' : ''}> Keep open</label>
+      <button type="button" onclick="closeModal()">Cancel</button>
+      <button type="button" id="ml-send-btn" class="${sendCls}" onclick="submitMultileg(${p.id})">${sendLbl}</button>
+    </div>
+  `;
+  updateMlegPreview();
+}
+
+async function submitMultileg(id) {
+  syncMlegFromDom();
+  const st = S.mlegState;
+  if (!st) return;
+  const keepOpen = !!st.keep_open;
+  try {
+    const res = await api(`/api/sessions/${id}/multileg`, {
+      method: 'POST',
+      body: JSON.stringify(st),
+    });
+    toast((res && res.message) || 'Multileg message sent.');
     await refresh();
     if (!keepOpen) closeModal();
   } catch (e) {

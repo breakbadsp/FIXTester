@@ -307,6 +307,7 @@ pub(crate) fn build_router(state: WebState) -> Router {
             post(api::validate_raw_fix),
         )
         .route("/api/sessions/{id}/raw/send", post(api::send_raw_fix))
+        .route("/api/sessions/{id}/multileg", post(api::send_multileg))
         .route(
             "/api/sessions/{id}/execute",
             post(api::send_quick_execution),
@@ -318,6 +319,10 @@ pub(crate) fn build_router(state: WebState) -> Router {
         .route(
             "/api/sessions/{id}/entries/{entry_id}/replace-draft",
             get(api::replace_draft),
+        )
+        .route(
+            "/api/sessions/{id}/entries/{entry_id}/multileg-draft",
+            get(api::multileg_draft),
         )
         .route("/api/sessions/{id}/export", get(api::export_history))
         .route("/api/templates", post(api::save_template))
@@ -1255,6 +1260,201 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(sent_d >= 2, "expected 2 sent raw 35=D orders, got {sent_d}");
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn web_api_multileg_options_and_futures_new_replace_cancel_and_blotter() {
+        use axum::body::to_bytes;
+
+        async fn call_api(
+            app: &Router,
+            method: &str,
+            uri: &str,
+            body: Option<String>,
+        ) -> (StatusCode, serde_json::Value) {
+            let req = HttpRequest::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body.map_or_else(Body::empty, Body::from))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap())
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("web_mleg.sqlite3")).unwrap();
+        let pair = engine.create_loopback_pair().unwrap();
+        engine.start_session(pair.acceptor_id, false).unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        engine.start_session(pair.initiator_id, false).unwrap();
+        for _ in 0..80 {
+            if engine.profiles().unwrap().iter().all(|p| p.active) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(engine.profiles().unwrap().iter().all(|p| p.active));
+
+        let app = build_router(WebState::new(engine.clone(), None, false, false));
+        let init = pair.initiator_id;
+
+        // 1. Send Options MLEG (35=AB)
+        let opt_new = serde_json::json!({
+            "action": "new",
+            "asset_class": "options",
+            "symbol": "AAPL",
+            "side": "1",
+            "quantity": "2",
+            "order_type": "2",
+            "price": "-1.25",
+            "time_in_force": "0",
+            "strategy_sub_type": "VERT",
+            "rpt_type_req": "1",
+            "order_capacity": "A",
+            "account": "OPT-ACC",
+            "legs": [
+                { "kind": "call", "symbol": "AAPL", "maturity": "20270115", "strike": "190", "ratio": "1", "side": "1", "position_effect": "O" },
+                { "kind": "call", "symbol": "AAPL", "maturity": "20270115", "strike": "200", "ratio": "1", "side": "2", "position_effect": "O" }
+            ]
+        });
+        let (st, resp) = call_api(
+            &app,
+            "POST",
+            &format!("/api/sessions/{init}/multileg"),
+            Some(opt_new.to_string()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "options new failed: {resp}");
+
+        let mut new_entry_id = None;
+        for _ in 0..60 {
+            let (_, snap) =
+                call_api(&app, "GET", &format!("/api/snapshot?profile={init}"), None).await;
+            if let Some(row) = snap["blotter"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|o| o["multileg"] == true))
+            {
+                assert_eq!(row["mleg_asset"], "options");
+                new_entry_id = row["latest_order_entry_id"].as_i64();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let new_id = new_entry_id.expect("expected Options MLEG in blotter");
+
+        // 2. Fetch Replace draft (35=AC) and send Replace
+        let (st, mut draft) = call_api(
+            &app,
+            "GET",
+            &format!("/api/sessions/{init}/entries/{new_id}/multileg-draft?action=replace"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(draft["asset_class"], "options");
+        assert_eq!(draft["legs"].as_array().unwrap().len(), 2);
+        draft["price"] = serde_json::json!("-1.05");
+        draft["quantity"] = serde_json::json!("3");
+        let (st, resp) = call_api(
+            &app,
+            "POST",
+            &format!("/api/sessions/{init}/multileg"),
+            Some(draft.to_string()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "options replace failed: {resp}");
+
+        let mut replace_entry_id = None;
+        for _ in 0..60 {
+            let (_, snap) =
+                call_api(&app, "GET", &format!("/api/snapshot?profile={init}"), None).await;
+            if let Some(row) = snap["entries"].as_array().and_then(|arr| {
+                arr.iter()
+                    .find(|e| e["kind"] == "AC" && e["status"] == "Sent")
+            }) {
+                replace_entry_id = row["id"].as_i64();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let rpl_id = replace_entry_id.expect("expected sent 35=AC entry");
+
+        // 3. Fetch Cancel draft (35=F) and send Cancel
+        let (st, cxl_draft) = call_api(
+            &app,
+            "GET",
+            &format!("/api/sessions/{init}/entries/{rpl_id}/multileg-draft?action=cancel"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(cxl_draft["action"], "cancel");
+        let (st, resp) = call_api(
+            &app,
+            "POST",
+            &format!("/api/sessions/{init}/multileg"),
+            Some(cxl_draft.to_string()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "options cancel failed: {resp}");
+
+        // Wait for cancel to commit, then send a Futures MLEG calendar spread (35=AB)
+        for _ in 0..60 {
+            let (_, snap) =
+                call_api(&app, "GET", &format!("/api/snapshot?profile={init}"), None).await;
+            if snap["entries"].as_array().is_some_and(|arr| {
+                arr.iter()
+                    .any(|e| e["kind"] == "F" && e["status"] == "Sent")
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let fut_new = serde_json::json!({
+            "action": "new",
+            "asset_class": "futures",
+            "symbol": "ES-SPREAD",
+            "side": "B",
+            "quantity": "5",
+            "order_type": "2",
+            "price": "-0.50",
+            "time_in_force": "0",
+            "strategy_sub_type": "SP",
+            "ex_destination": "XCME",
+            "legs": [
+                { "kind": "future", "symbol": "ES", "maturity": "202703", "ratio": "1", "side": "1", "leg_exchange": "XCME" },
+                { "kind": "future", "symbol": "ES", "maturity": "202706", "ratio": "1", "side": "2", "leg_exchange": "XCME" }
+            ]
+        });
+        let (st, resp) = call_api(
+            &app,
+            "POST",
+            &format!("/api/sessions/{init}/multileg"),
+            Some(fut_new.to_string()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "futures new failed: {resp}");
+
+        let mut saw_fut_blotter = false;
+        for _ in 0..60 {
+            let (_, snap) =
+                call_api(&app, "GET", &format!("/api/snapshot?profile={init}"), None).await;
+            if snap["blotter"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|o| o["mleg_asset"] == "futures"))
+            {
+                saw_fut_blotter = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(saw_fut_blotter, "expected Futures MLEG row in blotter");
         engine.shutdown();
     }
 

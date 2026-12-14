@@ -27,6 +27,7 @@ use crate::model::execution::{Action, Context, ExecutionDefaults, Report};
 use crate::model::inspect::{
     build_blotter, decode_tree, diagnose, diff_against_chain, format_pipe,
 };
+use crate::model::multileg::{MultilegAction, MultilegTicket, fresh_multileg_id};
 use crate::model::raw::{RawFixAnalysis, analyze_raw_fix, build_raw_application};
 use crate::model::templates::{LastOrderDraft, OrderTemplate, builtin_automation_presets};
 use crate::model::{Application, FIELDS_MAX, Order, OrderKind, OrderValues, now};
@@ -36,9 +37,10 @@ use crate::{Result, invalid};
 
 pub use dto::{
     AutomationPresetDto, AutomationRuleDto, AutomationSettingsDto, BlotterOrderDto, DiagnosisDto,
-    DiffRowDto, EngineSnapshot, EntryInspection, FieldNodeDto, OrderRequest, ProfileInput,
-    ProfileSnapshot, QuickExecutionRequest, RawFixRequest, ReplaceOrderDraftDto, ReplaceOverrides,
-    TemplateInput, TimelineEntryDto, parse_role, parse_version,
+    DiffRowDto, EngineSnapshot, EntryInspection, FieldNodeDto, MultilegDraftDto,
+    MultilegOrderRequest, OrderRequest, ProfileInput, ProfileSnapshot, QuickExecutionRequest,
+    RawFixRequest, ReplaceOrderDraftDto, ReplaceOverrides, TemplateInput, TimelineEntryDto,
+    parse_role, parse_version,
 };
 
 #[derive(Debug)]
@@ -488,6 +490,41 @@ impl Engine {
         self.lock().sessions.send(id, WireSend::Tags(app))?;
         self.bump();
         Ok(())
+    }
+
+    pub fn send_multileg(&self, id: i64, req: &MultilegOrderRequest) -> Result<()> {
+        let app = {
+            let guard = self.lock();
+            let saved = find_profile(&guard.store, id)?;
+            let time = now();
+            let cl_ord_id = fresh_multileg_id(time);
+            req.ticket.application_with_additional(
+                saved.profile.version,
+                cl_ord_id,
+                time,
+                &req.additional,
+            )?
+        };
+        self.lock().sessions.send(id, WireSend::Tags(app))?;
+        self.bump();
+        Ok(())
+    }
+
+    pub fn multileg_draft_from_entry(
+        &self,
+        id: i64,
+        entry_id: i64,
+        action: MultilegAction,
+    ) -> Result<MultilegDraftDto> {
+        let guard = self.lock();
+        let saved = find_profile(&guard.store, id)?;
+        let row = find_entry(&guard.store, id, entry_id)?;
+        let mut decoder = Decoder::new(FIELDS_MAX);
+        let msg = decoder
+            .decode(&row.raw)
+            .map_err(|_| invalid("Cannot decode selected multileg message."))?;
+        let ticket = MultilegTicket::from_sent(action, saved.profile.version, msg)?;
+        Ok(MultilegDraftDto { entry_id, ticket })
     }
 
     /// Sends a one-click Acceptor execution report (Ack, PartialFill, FullFill, Reject, Cancel)

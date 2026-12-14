@@ -123,11 +123,7 @@ impl Workspace {
                 }
                 ui.end_row();
                 for order in orders.iter().take(24) {
-                    let sym_label = if order.customer.is_empty() {
-                        order.symbol.clone()
-                    } else {
-                        format!("{} ({})", order.symbol, order.customer)
-                    };
+                    let sym_label = blotter_symbol_label(order);
                     if ui
                         .selectable_label(
                             self.selected_row == Some(order.latest_entry_id),
@@ -272,12 +268,31 @@ impl Workspace {
     }
 }
 
+fn blotter_symbol_label(order: &BlotterOrder) -> String {
+    let base = if order.customer.is_empty() {
+        order.symbol.clone()
+    } else {
+        format!("{} ({})", order.symbol, order.customer)
+    };
+    if order.multileg {
+        let tag = match order.mleg_asset.as_deref() {
+            Some("futures") => "MLEG-FUT",
+            _ => "MLEG-OPT",
+        };
+        format!("[{tag}] {base}")
+    } else {
+        base
+    }
+}
+
 pub(super) fn side_badge(ui: &mut egui::Ui, side: &str, p: &Palette) {
     let (label, fg, fill, border) = match side {
         "1" => ("BUY", p.buy, p.buy_fill, p.buy),
         "2" => ("SELL", p.sell_bright, p.sell_fill, p.sell),
         "5" => ("SHORT", p.warn, p.warn_fill, p.warn),
         "6" => ("SHRT-EX", p.warn, p.warn_fill, p.warn),
+        "B" => ("AS-DEF", p.rx, p.rx_fill, p.rx),
+        "C" => ("OPP", p.rx, p.rx_fill, p.rx),
         _ => (side, p.muted, p.surface_recessed, p.border),
     };
     theme::pill_badge(ui, label, fg, fill, border);

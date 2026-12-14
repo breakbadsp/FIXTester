@@ -12,11 +12,13 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{
-    AutomationSettingsDto, Engine, EngineSnapshot, EntryInspection, OrderRequest, ProfileInput,
-    QuickExecutionRequest, RawFixRequest, ReplaceOrderDraftDto, ReplaceOverrides, TemplateInput,
+    AutomationSettingsDto, Engine, EngineSnapshot, EntryInspection, MultilegDraftDto,
+    MultilegOrderRequest, OrderRequest, ProfileInput, QuickExecutionRequest, RawFixRequest,
+    ReplaceOrderDraftDto, ReplaceOverrides, TemplateInput,
 };
 use crate::load::{BenchmarkReport, LoadConfig, LoadPreset, LoadStatus};
 use crate::model::OrderKind;
+use crate::model::multileg::MultilegAction;
 use crate::model::raw::RawFixAnalysis;
 use crate::model::templates::LastOrderDraft;
 use crate::store::{Direction, Filter};
@@ -430,6 +432,43 @@ pub async fn send_raw_fix(
 ) -> std::result::Result<Json<OkResponse>, ApiError> {
     run_blocking(&state.engine, move |e| e.send_raw_fix(id, &body)).await?;
     Ok(ok_msg("Raw FIX message sent."))
+}
+
+pub async fn send_multileg(
+    State(state): State<WebState>,
+    Path(id): Path<i64>,
+    Json(body): Json<MultilegOrderRequest>,
+) -> std::result::Result<Json<OkResponse>, ApiError> {
+    let msg = match body.ticket.action {
+        MultilegAction::New => "Multileg order (35=AB) sent.",
+        MultilegAction::Replace => "Multileg replace (35=AC) sent.",
+        MultilegAction::Cancel => "Multileg cancel (35=F) sent.",
+    };
+    run_blocking(&state.engine, move |e| e.send_multileg(id, &body)).await?;
+    Ok(ok_msg(msg))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct MultilegDraftQuery {
+    #[serde(default)]
+    pub action: String,
+}
+
+pub async fn multileg_draft(
+    State(state): State<WebState>,
+    Path((id, entry_id)): Path<(i64, i64)>,
+    Query(query): Query<MultilegDraftQuery>,
+) -> std::result::Result<Json<MultilegDraftDto>, ApiError> {
+    let action = if query.action.trim().is_empty() {
+        MultilegAction::Replace
+    } else {
+        MultilegAction::parse_name(&query.action).map_err(ApiError::from)?
+    };
+    run_blocking(&state.engine, move |e| {
+        e.multileg_draft_from_entry(id, entry_id, action)
+    })
+    .await
+    .map(Json)
 }
 
 pub async fn send_quick_execution(
