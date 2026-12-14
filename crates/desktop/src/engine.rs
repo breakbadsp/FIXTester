@@ -27,7 +27,7 @@ use crate::model::execution::{Action, Context, ExecutionDefaults, Report};
 use crate::model::inspect::{
     build_blotter, decode_tree, diagnose, diff_against_chain, format_pipe,
 };
-use crate::model::templates::{OrderTemplate, builtin_automation_presets};
+use crate::model::templates::{LastOrderDraft, OrderTemplate, builtin_automation_presets};
 use crate::model::{Application, FIELDS_MAX, Order, OrderKind, OrderValues};
 use crate::store::{Entry, Filter, Reset, SavedProfile, Store, escape};
 use crate::transport::{Phase, Send as WireSend, Sessions, StartOptions};
@@ -36,8 +36,8 @@ use crate::{Result, invalid};
 pub use dto::{
     AutomationPresetDto, AutomationRuleDto, AutomationSettingsDto, BlotterOrderDto, DiagnosisDto,
     DiffRowDto, EngineSnapshot, EntryInspection, FieldNodeDto, OrderRequest, ProfileInput,
-    ProfileSnapshot, QuickExecutionRequest, TemplateInput, TimelineEntryDto, parse_role,
-    parse_version,
+    ProfileSnapshot, QuickExecutionRequest, ReplaceOrderDraftDto, ReplaceOverrides, TemplateInput,
+    TimelineEntryDto, parse_role, parse_version,
 };
 
 #[derive(Debug)]
@@ -318,13 +318,88 @@ impl Engine {
             customer: req.customer.trim().to_owned(),
             optional: req.optional,
         };
-        let order = Order::new(kind, values, req.original.trim().to_owned());
+        let order = Order::new(kind, values.clone(), req.original.trim().to_owned());
         order.validate()?;
-        self.lock().sessions.send_with_additional_tags(
-            id,
-            WireSend::Order(order),
-            req.additional.trim(),
-        )?;
+        let additional = req.additional.trim().to_owned();
+        {
+            let guard = self.lock();
+            guard
+                .sessions
+                .send_with_additional_tags(id, WireSend::Order(order), &additional)?;
+            if kind == OrderKind::New {
+                let draft = LastOrderDraft::from_values(
+                    values,
+                    additional,
+                    req.template_name.trim().to_owned(),
+                    req.keep_open,
+                );
+                let _ = guard.store.save_order_draft(id, &draft);
+            } else if kind == OrderKind::Replace {
+                let _ = guard.store.save_replace_keep_open(id, req.keep_open);
+            }
+        }
+        self.bump();
+        Ok(())
+    }
+
+    pub fn replace_draft_from_entry(&self, id: i64, entry_id: i64) -> Result<ReplaceOrderDraftDto> {
+        let guard = self.lock();
+        let saved = find_profile(&guard.store, id)?;
+        let row = find_entry(&guard.store, id, entry_id)?;
+        let mut decoder = Decoder::new(FIELDS_MAX);
+        let msg = decoder
+            .decode(&row.raw)
+            .map_err(|_| invalid("Cannot decode selected order message."))?;
+        let order = Order::from_sent(OrderKind::Replace, saved.profile.version, msg)?;
+        let keep_open = guard.store.load_replace_keep_open(id);
+        Ok(ReplaceOrderDraftDto {
+            entry_id,
+            original: order.original.clone(),
+            symbol: order.values.symbol.clone(),
+            side: order.values.side.clone(),
+            order_type: order.values.order_type.clone(),
+            quantity: order.values.quantity.clone(),
+            price: order.values.price.clone(),
+            stop_price: order.values.stop_price.clone(),
+            time_in_force: order.values.time_in_force.clone(),
+            expire_date: order.values.expire_date.clone(),
+            customer: order.values.customer.clone(),
+            optional: order.values.optional.clone(),
+            carried: order.carried().to_vec(),
+            keep_open,
+        })
+    }
+
+    pub fn send_replace_from_entry(
+        &self,
+        id: i64,
+        entry_id: i64,
+        overrides: &ReplaceOverrides,
+    ) -> Result<()> {
+        let order = {
+            let guard = self.lock();
+            let saved = find_profile(&guard.store, id)?;
+            let row = find_entry(&guard.store, id, entry_id)?;
+            let mut decoder = Decoder::new(FIELDS_MAX);
+            let msg = decoder
+                .decode(&row.raw)
+                .map_err(|_| invalid("Cannot decode selected order message."))?;
+            let mut order = Order::from_sent(OrderKind::Replace, saved.profile.version, msg)?;
+            apply_replace_overrides(&mut order, overrides);
+            order.validate()?;
+            order
+        };
+        {
+            let guard = self.lock();
+            guard.sessions.send_with_additional_tags(
+                id,
+                WireSend::Order(order),
+                overrides.additional.trim(),
+            )?;
+            if let Some(keep_open) = overrides.keep_open {
+                let _ = guard.store.save_replace_keep_open(id, keep_open);
+            }
+        }
         self.bump();
         Ok(())
     }
@@ -338,6 +413,18 @@ impl Engine {
         price: Option<String>,
         additional: &str,
     ) -> Result<()> {
+        if kind == OrderKind::Replace {
+            return self.send_replace_from_entry(
+                id,
+                entry_id,
+                &ReplaceOverrides {
+                    quantity: quantity.filter(|q| !q.trim().is_empty()),
+                    price: price.filter(|p| !p.trim().is_empty()),
+                    additional: additional.to_owned(),
+                    ..ReplaceOverrides::default()
+                },
+            );
+        }
         let order = {
             let guard = self.lock();
             let saved = find_profile(&guard.store, id)?;
@@ -346,17 +433,7 @@ impl Engine {
             let msg = decoder
                 .decode(&row.raw)
                 .map_err(|_| invalid("Cannot decode selected order message."))?;
-            let mut order = Order::from_sent(kind, saved.profile.version, msg)?;
-            if let Some(q) = quantity
-                && !q.trim().is_empty()
-            {
-                q.trim().clone_into(&mut order.values.quantity);
-            }
-            if let Some(p) = price
-                && !p.trim().is_empty()
-            {
-                p.trim().clone_into(&mut order.values.price);
-            }
+            let order = Order::from_sent(kind, saved.profile.version, msg)?;
             order.validate()?;
             order
         };
@@ -439,6 +516,16 @@ impl Engine {
         Ok(())
     }
 
+    pub fn save_order_draft(&self, id: i64, draft: &LastOrderDraft) -> Result<()> {
+        {
+            let guard = self.lock();
+            let _ = find_profile(&guard.store, id)?;
+            guard.store.save_order_draft(id, draft)?;
+        }
+        self.bump();
+        Ok(())
+    }
+
     pub fn snapshot(
         &self,
         selected_profile: Option<i64>,
@@ -451,7 +538,7 @@ impl Engine {
             .filter(|id| profiles.iter().any(|p| p.id == *id))
             .or_else(|| profiles.first().map(|p| p.id));
 
-        let (entries, blotter) = if let Some(pid) = selected_id {
+        let (entries, blotter, last_order_draft) = if let Some(pid) = selected_id {
             let saved = find_profile(&guard.store, pid)?;
             let rows = guard.store.history(pid, filter, None)?;
             let blotter_rows = guard.store.history(pid, &Filter::default(), None)?;
@@ -460,9 +547,10 @@ impl Engine {
                 .map(BlotterOrderDto::from)
                 .collect();
             let entries = rows.iter().map(TimelineEntryDto::from_entry).collect();
-            (entries, blotter)
+            let last_order_draft = guard.store.load_order_draft(pid).unwrap_or(None);
+            (entries, blotter, last_order_draft)
         } else {
-            (Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), None)
         };
 
         let templates = guard
@@ -493,6 +581,7 @@ impl Engine {
             blotter,
             templates,
             automation_presets: presets,
+            last_order_draft,
         })
     }
 
@@ -644,6 +733,38 @@ impl Engine {
             }
         }
         guard.sessions = Sessions::default();
+    }
+}
+
+fn apply_replace_overrides(order: &mut Order, overrides: &ReplaceOverrides) {
+    if let Some(ot) = &overrides.order_type
+        && !ot.trim().is_empty()
+    {
+        ot.trim().clone_into(&mut order.values.order_type);
+    }
+    if let Some(qty) = &overrides.quantity {
+        qty.trim().clone_into(&mut order.values.quantity);
+    }
+    if let Some(px) = &overrides.price {
+        px.trim().clone_into(&mut order.values.price);
+    }
+    if let Some(stop) = &overrides.stop_price {
+        stop.trim().clone_into(&mut order.values.stop_price);
+    }
+    if let Some(tif) = &overrides.time_in_force {
+        tif.trim().clone_into(&mut order.values.time_in_force);
+    }
+    if let Some(exp) = &overrides.expire_date {
+        exp.trim().clone_into(&mut order.values.expire_date);
+    }
+    if let Some(opt) = &overrides.optional {
+        order.values.optional = opt
+            .iter()
+            .filter_map(|(&tag, val)| {
+                let trimmed = val.trim();
+                (!trimmed.is_empty()).then(|| (tag, trimmed.to_owned()))
+            })
+            .collect();
     }
 }
 

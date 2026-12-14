@@ -3,7 +3,9 @@ use std::fmt::Write as _;
 use egui::{self, Color32, RichText, Stroke};
 use fix_session::Role;
 use fixtester_desktop::model::SESSIONS_MAX;
-use fixtester_desktop::model::templates::{LeftTab, builtin_automation_presets};
+use fixtester_desktop::model::templates::{
+    LeftTab, builtin_automation_presets, is_sell_side, side_badge_label,
+};
 use fixtester_desktop::store::Reset;
 use fixtester_desktop::transport::Phase;
 
@@ -237,7 +239,7 @@ impl Workspace {
         let active = self.active();
         let templates = self.order_templates.clone();
         for tpl in &templates {
-            let is_sell = tpl.values.side == "2";
+            let is_sell = is_sell_side(&tpl.values.side);
             let side_color = if is_sell { p.sell_bright } else { p.buy };
             let frame = theme::card_frame(&p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -260,7 +262,7 @@ impl Workspace {
                         }
                     });
                 });
-                let side = if is_sell { "SELL" } else { "BUY" };
+                let side = side_badge_label(&tpl.values.side);
                 let meta = format!(
                     "{side} {} {} {}",
                     tpl.values.quantity, tpl.values.symbol, tpl.values.price

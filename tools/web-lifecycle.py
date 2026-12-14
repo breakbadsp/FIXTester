@@ -192,6 +192,96 @@ def check_counterparty(page):
         expect(page.locator("#ct-comparison")).to_contain_text("matching profiles and response deadlines")
 
 
+def check_order_ticket(page):
+    pair = page.request.post(url + "/api/load/loopback").json()
+    page.locator("#nav-workstation").click()
+    for pid, action in [(pair["acceptor_id"], "Listen"), (pair["initiator_id"], "Connect")]:
+        page.locator(f'#profile-list .profile-card[data-pid="{pid}"]').click()
+        page.get_by_role("button", name=action, exact=True).click()
+    expect(page.locator("#session-bar")).to_contain_text("Active")
+
+    # Open New Order ticket, fill QA defaults, set ISIN (22/48), save template, send with Keep open.
+    page.get_by_role("button", name="+ New Order").click()
+    expect(page.locator("#modal-title")).to_have_text("New Order Single (35=D)")
+    page.get_by_role("button", name="Fill Defaults").click()
+    expect(page.locator("#o-sym")).to_have_value("AAPL")
+    expect(page.locator("#o-handl")).to_have_value("1")
+    expect(page.locator("#o-idsrc")).to_have_value("8")
+    expect(page.locator("#o-tag-528")).to_have_value("A")
+
+    page.locator("#o-idsrc").select_option("4")
+    page.locator("#o-tag-48").fill("US0378331005")
+    page.locator("#o-tag-18").fill("6")
+    page.locator("#o-add").fill("9001=WebQA")
+    page.locator("#o-tpl").fill("AAPL DMA ISIN")
+    page.get_by_role("button", name="Save Template").click()
+    expect(page.locator("#o-tpl-sel")).to_have_value("AAPL DMA ISIN")
+
+    page.locator("#o-keep-open").check()
+    with page.expect_response(lambda r: r.url.endswith("/order") and r.status == 200):
+        page.locator("#o-send-btn").click()
+    expect(page.locator("#toast")).to_contain_text("Order sent")
+    expect(page.locator("#modal-bg")).to_have_class("modal-bg open")
+
+    # Mutate to CARE (21=3) & qty 250, close without sending, reload, verify persistence as-is.
+    page.locator('#o-handl-grp [data-val="3"]').click()
+    page.locator("#o-qty").fill("250")
+    with page.expect_response(lambda r: "/order-draft" in r.url and r.status == 200):
+        page.locator("#modal-bg .modal-foot").get_by_role("button", name="Close").click()
+    expect(page.locator("#modal-bg")).to_be_hidden()
+
+    page.reload()
+    expect(page.locator("#conn-label")).to_have_text("Live SSE")
+    new_btn = page.get_by_role("button", name="+ New Order")
+    expect(new_btn).to_be_enabled()
+    new_btn.click()
+    expect(page.locator("#o-qty")).to_have_value("250")
+    expect(page.locator("#o-handl")).to_have_value("3")
+    expect(page.locator("#o-idsrc")).to_have_value("4")
+    expect(page.locator("#o-tag-48")).to_have_value("US0378331005")
+    expect(page.locator("#o-tag-18")).to_have_value("6")
+    expect(page.locator("#o-add")).to_have_value("9001=WebQA")
+    expect(page.locator("#o-keep-open")).to_be_checked()
+
+    # Select saved template inside New Order dialog and confirm fields restore.
+    page.locator("#o-tpl-sel").select_option("AAPL DMA ISIN")
+    expect(page.locator("#o-qty")).to_have_value("100")
+    expect(page.locator("#o-handl")).to_have_value("1")
+    page.locator("#modal-bg .modal-foot").get_by_role("button", name="Close").click()
+
+    # Replace from blotter: pre-populates 21/22/48/common tags, supports Algo (21=2), Keep open, no duplicates.
+    page.locator('#blotter-table [data-blotter-act="replace"]').first.click()
+    expect(page.locator("#modal-title")).to_have_text("Replace Order (35=G)")
+    expect(page.locator("#o-idsrc")).to_have_value("4")
+    expect(page.locator("#o-tag-48")).to_have_value("US0378331005")
+    expect(page.locator("#o-tag-18")).to_have_value("6")
+    expect(page.locator("#o-tag-528")).to_have_value("A")
+    page.locator('#o-handl-grp [data-val="2"]').click()
+    page.locator("#o-px").fill("192.25")
+    page.locator("#o-tag-111").fill("50")
+    page.locator("#o-keep-open").check()
+    with page.expect_response(lambda r: r.url.endswith("/order-action") and r.status == 200):
+        page.locator("#o-send-btn").click()
+    expect(page.locator("#toast")).to_contain_text("Replace sent")
+    expect(page.locator("#modal-bg")).to_have_class("modal-bg open")
+    page.locator("#modal-bg .modal-foot").get_by_role("button", name="Close").click()
+
+    g_row = page.locator("#timeline-body tr").filter(
+        has=page.locator("td:nth-child(3)", has_text="G")
+    ).first
+    expect(g_row).to_be_visible()
+    g_row.click()
+    page.locator('[data-insp="pipe"]').click()
+    expect(page.locator("#insp-body .codebox")).to_contain_text("35=G")
+    pipe = page.locator("#insp-body .codebox").inner_text()
+    for expected in ["35=G", "21=2", "22=4", "48=US0378331005", "111=50", "44=192.25", "528=A"]:
+        assert expected in pipe, pipe
+    assert pipe.count("|21=") == 1 and pipe.count("|22=") == 1 and pipe.count("|48=") == 1, pipe
+
+    for pid in [pair["initiator_id"], pair["acceptor_id"]]:
+        page.request.post(f"{url}/api/sessions/{pid}/stop")
+
+
 def check_web(directory):
     app = subprocess.Popen([binary, "--web", "--data-dir", directory], env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -209,6 +299,7 @@ def check_web(directory):
             page.on("pageerror", lambda error: errors.append(str(error)))
             broker_id = check_workstation(page)
             check_counterparty(page)
+            check_order_ticket(page)
             assert not errors, errors
             with urllib.request.urlopen(url + "/api/events", timeout=3):
                 app.terminate()

@@ -210,10 +210,22 @@ impl Order {
                 .to_owned()
         };
         let order_type = match value(40).as_str() {
-            "1" | "2" | "3" | "4" => value(40),
+            "1" | "2" | "3" | "4" | "P" => value(40),
             _ => "2".into(),
         };
         let customer = extract_customer(version, message);
+        let mut carried = selected_fields(version, kind, message)?;
+        let mut optional = BTreeMap::new();
+        if kind == OrderKind::Replace {
+            carried.retain(|(tag, val)| {
+                if templates::is_editable_order_tag(*tag) {
+                    optional.entry(*tag).or_insert_with(|| val.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         let mut order = Self::new(
             kind,
             OrderValues {
@@ -226,11 +238,11 @@ impl Order {
                 time_in_force: value(59),
                 expire_date: value(432),
                 customer,
-                optional: BTreeMap::new(),
+                optional,
             },
             value(11),
         );
-        order.carried = selected_fields(version, kind, message)?;
+        order.carried = carried;
         Ok(order)
     }
 
@@ -240,8 +252,9 @@ impl Order {
 
     pub fn validate(&self) -> Result<()> {
         let values = &self.values;
-        if !wire_text(&values.symbol, 64) || !matches!(values.side.as_str(), "1" | "2") {
-            return Err(invalid("Enter a symbol and select Buy or Sell."));
+        if !wire_text(&values.symbol, 64) || !matches!(values.side.as_str(), "1" | "2" | "5" | "6")
+        {
+            return Err(invalid("Enter a symbol and select a supported Side."));
         }
         if self.kind != OrderKind::New && !wire_text(&self.original, 128) {
             return Err(invalid("Enter the original ClOrdID."));
@@ -285,11 +298,20 @@ impl Order {
         }
         parts.push(format!("54={}", values.side));
         if self.kind != OrderKind::Cancel {
-            parts.push(format!("40={}", effective_order_type(values)));
-            if matches!(effective_order_type(values), "2" | "4") && !values.price.is_empty() {
+            let has_handl = self.carried.iter().any(|(tag, _)| *tag == 21)
+                || values
+                    .optional
+                    .get(&21)
+                    .is_some_and(|v| !v.trim().is_empty());
+            if version != Version::Fix44 && !has_handl {
+                parts.push("21=1".into());
+            }
+            let ord_type = effective_order_type(values);
+            parts.push(format!("40={ord_type}"));
+            if matches!(ord_type, "2" | "4" | "P") && !values.price.is_empty() {
                 parts.push(format!("44={}", values.price));
             }
-            if matches!(effective_order_type(values), "3" | "4") && !values.stop_price.is_empty() {
+            if matches!(ord_type, "3" | "4") && !values.stop_price.is_empty() {
                 parts.push(format!("99={}", values.stop_price));
             }
             if !values.time_in_force.is_empty() {
@@ -302,11 +324,23 @@ impl Order {
         if !values.quantity.is_empty() {
             parts.push(format!("38={}", values.quantity));
         }
-        for (tag, val) in &values.optional {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                parts.push(format!("{tag}={trimmed}"));
+        self.append_preview_extras(version, additional, &mut parts);
+        parts.join(" | ")
+    }
+
+    fn append_preview_extras(&self, version: Version, additional: &str, parts: &mut Vec<String>) {
+        let values = &self.values;
+        if self.kind != OrderKind::Cancel {
+            for (tag, val) in &values.optional {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() && !self.carried.iter().any(|(existing, _)| existing == tag)
+                {
+                    parts.push(format!("{tag}={trimmed}"));
+                }
             }
+        }
+        for (tag, val) in &self.carried {
+            parts.push(format!("{tag}={val}"));
         }
         let extra = additional.trim();
         if !extra.is_empty() {
@@ -317,7 +351,12 @@ impl Order {
                 }
             }
         }
-        if self.kind == OrderKind::New && !values.customer.trim().is_empty() {
+        let carried_customer = self
+            .carried
+            .iter()
+            .any(|(tag, _)| matches!(*tag, 109 | 453));
+        if self.kind != OrderKind::Cancel && !carried_customer && !values.customer.trim().is_empty()
+        {
             let customer = values.customer.trim();
             if version == Version::Fix42 {
                 parts.push(format!("109={customer}"));
@@ -325,7 +364,6 @@ impl Order {
                 parts.push(format!("453=1|448={customer}|447=D|452=3"));
             }
         }
-        parts.join(" | ")
     }
 
     pub(crate) fn application(
@@ -350,8 +388,8 @@ impl Order {
             (60, time),
             (38, values.quantity.clone()),
         ]);
-        if self.kind == OrderKind::New {
-            append_optional_and_customer(version, values, &mut fields);
+        if self.kind != OrderKind::Cancel {
+            append_optional_and_customer(version, values, &self.carried, &mut fields);
         }
         fields.extend_from_slice(&self.carried);
         Application::new(version, self.kind.msg_type(), fields)
@@ -445,7 +483,7 @@ fn retained(dict: &Dictionary, number: u32, raw: &[u8]) -> Option<(u32, String)>
 
 fn effective_order_type(values: &OrderValues) -> &str {
     match values.order_type.as_str() {
-        "1" | "2" | "3" | "4" => values.order_type.as_str(),
+        "1" | "2" | "3" | "4" | "P" => values.order_type.as_str(),
         _ => "2",
     }
 }
@@ -455,18 +493,33 @@ fn validate_order_pricing(values: &OrderValues) -> Result<()> {
     if matches!(ord_type, "2" | "4") && !positive_decimal(&values.price) {
         return Err(invalid("Enter a positive decimal limit price."));
     }
+    if ord_type == "P" && !values.price.trim().is_empty() && !positive_decimal(&values.price) {
+        return Err(invalid(
+            "Enter a positive decimal limit cap price or leave blank.",
+        ));
+    }
     if matches!(ord_type, "3" | "4") && !positive_decimal(&values.stop_price) {
         return Err(invalid("Enter a positive decimal stop price."));
     }
     if !values.time_in_force.is_empty()
-        && !matches!(values.time_in_force.as_str(), "0" | "1" | "3" | "4" | "6")
+        && !matches!(
+            values.time_in_force.as_str(),
+            "0" | "1" | "2" | "3" | "4" | "6" | "7"
+        )
     {
         return Err(invalid("Select a supported TimeInForce value."));
     }
-    if values.time_in_force == "6"
-        && !matches_type(FieldType::LocalMktDate, values.expire_date.as_bytes())
-    {
-        return Err(invalid("Enter GTD ExpireDate (432) as YYYYMMDD."));
+    if values.time_in_force == "6" {
+        let valid_date = matches_type(FieldType::LocalMktDate, values.expire_date.as_bytes());
+        let valid_time = values
+            .optional
+            .get(&126)
+            .is_some_and(|val| matches_type(FieldType::UtcTimestamp, val.trim().as_bytes()));
+        if !valid_date && !valid_time {
+            return Err(invalid(
+                "Enter GTD ExpireDate (432) as YYYYMMDD or ExpireTime (126) as YYYYMMDD-HH:MM:SS.",
+            ));
+        }
     }
     Ok(())
 }
@@ -487,7 +540,7 @@ fn append_order_pricing(
     }
     let ord_type = effective_order_type(values);
     fields.push((40, ord_type.into()));
-    if matches!(ord_type, "2" | "4") {
+    if matches!(ord_type, "2" | "4") || (ord_type == "P" && !values.price.trim().is_empty()) {
         fields.push((44, values.price.clone()));
     }
     if matches!(ord_type, "3" | "4") {
@@ -504,15 +557,20 @@ fn append_order_pricing(
 fn append_optional_and_customer(
     version: Version,
     values: &OrderValues,
+    carried: &[(u32, String)],
     fields: &mut Vec<(u32, String)>,
 ) {
     for (&tag, val) in &values.optional {
         let trimmed = val.trim();
-        if !trimmed.is_empty() && !fields.iter().any(|(existing, _)| *existing == tag) {
+        if !trimmed.is_empty()
+            && !fields.iter().any(|(existing, _)| *existing == tag)
+            && !carried.iter().any(|(existing, _)| *existing == tag)
+        {
             fields.push((tag, trimmed.to_owned()));
         }
     }
-    if !values.customer.is_empty() {
+    let carried_customer = carried.iter().any(|(tag, _)| matches!(*tag, 109 | 453));
+    if !carried_customer && !values.customer.is_empty() {
         let customer = values.customer.trim().to_owned();
         if version == Version::Fix42 {
             fields.push((109, customer));
@@ -577,4 +635,302 @@ fn positive_decimal(text: &str) -> bool {
         && fraction.is_none_or(digits)
         && parts.next().is_none()
         && text.bytes().any(|b| (b'1'..=b'9').contains(&b))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use fix_codec::{Decoder, Encoder};
+    use fix_dict::{Version, value::matches_type};
+
+    use super::templates::{
+        COMMON_ORDER_TAG_SPECS, HANDL_INST_OPTIONS, SECURITY_ID_SOURCE_OPTIONS,
+        apply_common_order_defaults,
+    };
+    use super::*;
+
+    #[test]
+    fn common_order_tags_and_presets_match_all_fix_dictionaries() {
+        for version in Version::ALL {
+            let dict = version.dictionary();
+            let new_msg = dict.message("D").unwrap();
+            let rpl_msg = dict.message("G").unwrap();
+
+            for &(code, _, _) in HANDL_INST_OPTIONS {
+                if code.is_empty() {
+                    continue;
+                }
+                let field = dict.field(21).unwrap();
+                assert!(new_msg.body.contains(21) && rpl_msg.body.contains(21));
+                assert!(matches_type(field.ty, code.as_bytes()));
+                assert!(field.accepts_value(code));
+            }
+            for &(code, _, _) in SECURITY_ID_SOURCE_OPTIONS {
+                if code.is_empty() || (version == Version::Fix42 && code == "A") {
+                    continue;
+                }
+                let field = dict.field(22).unwrap();
+                assert!(new_msg.body.contains(22) && rpl_msg.body.contains(22));
+                assert!(matches_type(field.ty, code.as_bytes()));
+                assert!(field.accepts_value(code));
+            }
+            assert!(new_msg.body.contains(48) && rpl_msg.body.contains(48));
+
+            for spec in COMMON_ORDER_TAG_SPECS {
+                if !spec.supported_in(version) {
+                    continue;
+                }
+                assert!(
+                    new_msg.body.contains(spec.tag),
+                    "tag {} missing from {version:?} 35=D",
+                    spec.tag
+                );
+                assert!(
+                    rpl_msg.body.contains(spec.tag),
+                    "tag {} missing from {version:?} 35=G",
+                    spec.tag
+                );
+                let field = dict.field(spec.tag).unwrap();
+                if !spec.default_value.is_empty() {
+                    assert!(
+                        matches_type(field.ty, spec.default_value.as_bytes())
+                            && field.accepts_value(spec.default_value),
+                        "default {:?} invalid for tag {} in {version:?}",
+                        spec.default_value,
+                        spec.tag
+                    );
+                }
+                for &(code, _) in spec.presets {
+                    // Presets are filtered per-version in the UI via `field.accepts_value`,
+                    // so every preset must still match the field wire type and be valid in
+                    // at least one supported FIX version.
+                    assert!(
+                        matches_type(field.ty, code.as_bytes()),
+                        "preset {code:?} fails type check for tag {} in {version:?}",
+                        spec.tag
+                    );
+                    let accepted_anywhere = Version::ALL.into_iter().any(|v| {
+                        spec.supported_in(v)
+                            && v.dictionary()
+                                .field(spec.tag)
+                                .is_some_and(|f| f.accepts_value(code))
+                    });
+                    assert!(
+                        accepted_anywhere,
+                        "preset {code:?} is not accepted in any supported FIX version for tag {}",
+                        spec.tag
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn apply_common_order_defaults_produces_valid_unique_tags_per_version() {
+        for version in Version::ALL {
+            let mut values = OrderValues {
+                side: "5".into(),
+                ..OrderValues::default()
+            };
+            apply_common_order_defaults(version, &mut values);
+            let order = Order::new(OrderKind::New, values, String::new());
+            order.validate().unwrap();
+            let app = order
+                .application(version, "CL-1".into(), UtcMillis(1_700_000_000_000))
+                .unwrap();
+
+            let mut seen = BTreeSet::new();
+            for (tag, _) in &app.fields {
+                assert!(seen.insert(*tag), "duplicate tag {tag} in {version:?}");
+            }
+            assert!(seen.contains(&21));
+            assert!(seen.contains(&22));
+            assert!(seen.contains(&48));
+            assert!(seen.contains(&114));
+            if version == Version::Fix42 {
+                assert!(seen.contains(&47));
+                assert!(!seen.contains(&528));
+            } else {
+                assert!(seen.contains(&528));
+                assert!(!seen.contains(&47));
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn replace_from_sent_extracts_editable_tags_without_duplicates_and_cancel_stays_valid() {
+        let mut values = OrderValues {
+            symbol: "AAPL".into(),
+            side: "1".into(),
+            order_type: "2".into(),
+            quantity: "100".into(),
+            price: "190.50".into(),
+            time_in_force: "0".into(),
+            customer: "CUST-1".into(),
+            ..OrderValues::default()
+        };
+        for (tag, val) in [
+            (21, "1"),
+            (22, "4"),
+            (48, "US0378331005"),
+            (1, "ACC-9"),
+            (18, "6"),
+            (110, "10"),
+            (111, "50"),
+            (15, "USD"),
+            (100, "XNAS"),
+            (167, "CS"),
+            (207, "XNAS"),
+            (528, "A"),
+            (77, "O"),
+            (63, "0"),
+            (847, "1"),
+            (58, "Initial"),
+        ] {
+            values.optional.insert(tag, val.into());
+        }
+        let original = Order::new(OrderKind::New, values, String::new());
+        let app = original
+            .application(
+                Version::Fix44,
+                "CL-ORIG".into(),
+                UtcMillis(1_700_000_000_000),
+            )
+            .unwrap();
+        let mut encoder = Encoder::new(MESSAGE_MAX);
+        let mut body = encoder.start(b"D");
+        body.field(49, b"BUY");
+        body.field(56, b"SELL");
+        body.field(34, b"2");
+        body.field(52, b"20261214-10:00:00.000");
+        for (tag, val) in &app.fields {
+            body.field(*tag, val.as_bytes());
+        }
+        let wire = body.finish(b"FIX.4.4").unwrap().to_vec();
+
+        let mut decoder = Decoder::new(FIELDS_MAX);
+        let msg = decoder.decode(&wire).unwrap();
+
+        let mut replace = Order::from_sent(OrderKind::Replace, Version::Fix44, msg).unwrap();
+        assert_eq!(
+            replace.values.optional.get(&21).map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            replace.values.optional.get(&22).map(String::as_str),
+            Some("4")
+        );
+        assert_eq!(
+            replace.values.optional.get(&48).map(String::as_str),
+            Some("US0378331005")
+        );
+        assert_eq!(
+            replace.values.optional.get(&18).map(String::as_str),
+            Some("6")
+        );
+        assert_eq!(
+            replace.values.optional.get(&528).map(String::as_str),
+            Some("A")
+        );
+        assert!(
+            !replace
+                .carried()
+                .iter()
+                .any(|(t, _)| *t == 22 || *t == 48 || *t == 21)
+        );
+        assert!(replace.carried().iter().any(|(t, _)| *t == 453));
+
+        replace.values.optional.insert(21, "3".into());
+        replace.values.optional.insert(110, "25".into());
+        replace.values.optional.remove(&58);
+        replace.values.price = "192.00".into();
+        replace.validate().unwrap();
+
+        let rpl_app = replace
+            .application(
+                Version::Fix44,
+                "CL-RPL".into(),
+                UtcMillis(1_700_000_001_000),
+            )
+            .unwrap();
+        let mut seen = BTreeSet::new();
+        for (tag, _) in &rpl_app.fields {
+            assert!(seen.insert(*tag), "duplicate tag {tag} on Replace");
+        }
+        let find = |t: u32| {
+            rpl_app
+                .fields
+                .iter()
+                .find(|(tag, _)| *tag == t)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(find(21), Some("3"));
+        assert_eq!(find(22), Some("4"));
+        assert_eq!(find(48), Some("US0378331005"));
+        assert_eq!(find(110), Some("25"));
+        assert_eq!(find(111), Some("50"));
+        assert_eq!(find(44), Some("192.00"));
+        assert_eq!(find(448), Some("CUST-1"));
+        assert_eq!(find(58), None);
+
+        let cancel = Order::from_sent(OrderKind::Cancel, Version::Fix44, msg).unwrap();
+        cancel.validate().unwrap();
+        let cxl_app = cancel
+            .application(
+                Version::Fix44,
+                "CL-CXL".into(),
+                UtcMillis(1_700_000_002_000),
+            )
+            .unwrap();
+        assert!(cxl_app.fields.iter().any(|(t, v)| *t == 22 && v == "4"));
+        assert!(
+            cxl_app
+                .fields
+                .iter()
+                .any(|(t, v)| *t == 48 && v == "US0378331005")
+        );
+        assert!(
+            !cxl_app
+                .fields
+                .iter()
+                .any(|(t, _)| matches!(*t, 18 | 21 | 110 | 111))
+        );
+    }
+
+    #[test]
+    fn pegged_short_and_gtd_expire_time_validate_and_encode() {
+        let mut values = OrderValues {
+            symbol: "MSFT".into(),
+            side: "5".into(),
+            order_type: "P".into(),
+            quantity: "50".into(),
+            price: String::new(),
+            time_in_force: "6".into(),
+            expire_date: String::new(),
+            ..OrderValues::default()
+        };
+        values.optional.insert(211, "-0.01".into());
+        values.optional.insert(126, "20261214-16:00:00".into());
+        values.optional.insert(114, "N".into());
+        let order = Order::new(OrderKind::New, values, String::new());
+        order.validate().unwrap();
+        let app = order
+            .application(
+                Version::Fix44,
+                "CL-PEG".into(),
+                UtcMillis(1_700_000_000_000),
+            )
+            .unwrap();
+        assert!(app.fields.iter().any(|(t, v)| *t == 40 && v == "P"));
+        assert!(!app.fields.iter().any(|(t, _)| *t == 44));
+        assert!(app.fields.iter().any(|(t, v)| *t == 211 && v == "-0.01"));
+        assert!(
+            app.fields
+                .iter()
+                .any(|(t, v)| *t == 126 && v == "20261214-16:00:00")
+        );
+    }
 }

@@ -5,7 +5,9 @@ use fixtester_desktop::model::OrderKind;
 use fixtester_desktop::model::execution::Action;
 use fixtester_desktop::model::execution::automation::REQUESTS;
 use fixtester_desktop::model::inspect::{BlotterOrder, Severity};
-use fixtester_desktop::model::templates::builtin_automation_presets;
+use fixtester_desktop::model::templates::{
+    builtin_automation_presets, is_sell_side, side_badge_label,
+};
 use fixtester_desktop::store::SavedProfile;
 
 use super::dialogs::{Dialog, execution::ExecutionSelection};
@@ -208,8 +210,8 @@ impl Workspace {
                     {
                         self.selected_row = Some(order.latest_entry_id);
                     }
-                    let is_sell = order.side == "2";
-                    let side = if is_sell { "SELL" } else { "BUY" };
+                    let is_sell = is_sell_side(&order.side);
+                    let side = side_badge_label(&order.side);
                     let side_color = if is_sell { p.sell_bright } else { p.buy };
                     ui.label(
                         RichText::new(format!("{side} {} @ {}", order.quantity, order.price))
@@ -274,6 +276,8 @@ pub(super) fn side_badge(ui: &mut egui::Ui, side: &str, p: &Palette) {
     let (label, fg, fill, border) = match side {
         "1" => ("BUY", p.buy, p.buy_fill, p.buy),
         "2" => ("SELL", p.sell_bright, p.sell_fill, p.sell),
+        "5" => ("SHORT", p.warn, p.warn_fill, p.warn),
+        "6" => ("SHRT-EX", p.warn, p.warn_fill, p.warn),
         _ => (side, p.muted, p.surface_recessed, p.border),
     };
     theme::pill_badge(ui, label, fg, fill, border);

@@ -3,6 +3,8 @@
 //! Every blocking `Engine` / SQLite call is offloaded via `tokio::task::spawn_blocking`
 //! so async Tokio workers stay non-blocking for SSE streams, health checks, and TLS handshakes.
 
+use std::collections::BTreeMap;
+
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -11,10 +13,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::{
     AutomationSettingsDto, Engine, EngineSnapshot, EntryInspection, OrderRequest, ProfileInput,
-    QuickExecutionRequest, TemplateInput,
+    QuickExecutionRequest, ReplaceOrderDraftDto, ReplaceOverrides, TemplateInput,
 };
 use crate::load::{BenchmarkReport, LoadConfig, LoadPreset, LoadStatus};
 use crate::model::OrderKind;
+use crate::model::templates::LastOrderDraft;
 use crate::store::{Direction, Filter};
 use crate::{Error, invalid};
 
@@ -301,16 +304,48 @@ pub async fn send_order(
     Ok(ok_msg("Order sent."))
 }
 
+pub async fn save_order_draft(
+    State(state): State<WebState>,
+    Path(id): Path<i64>,
+    Json(body): Json<LastOrderDraft>,
+) -> std::result::Result<Json<OkResponse>, ApiError> {
+    run_blocking(&state.engine, move |e| e.save_order_draft(id, &body)).await?;
+    Ok(ok_msg("Draft saved."))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct OrderActionBody {
     pub entry_id: i64,
     pub kind: String,
     #[serde(default)]
+    pub order_type: Option<String>,
+    #[serde(default)]
     pub quantity: Option<String>,
     #[serde(default)]
     pub price: Option<String>,
     #[serde(default)]
+    pub stop_price: Option<String>,
+    #[serde(default)]
+    pub time_in_force: Option<String>,
+    #[serde(default)]
+    pub expire_date: Option<String>,
+    #[serde(default)]
+    pub optional: Option<BTreeMap<u32, String>>,
+    #[serde(default)]
     pub additional: String,
+    #[serde(default)]
+    pub keep_open: Option<bool>,
+}
+
+pub async fn replace_draft(
+    State(state): State<WebState>,
+    Path((id, entry_id)): Path<(i64, i64)>,
+) -> std::result::Result<Json<ReplaceOrderDraftDto>, ApiError> {
+    run_blocking(&state.engine, move |e| {
+        e.replace_draft_from_entry(id, entry_id)
+    })
+    .await
+    .map(Json)
 }
 
 pub async fn send_order_action(
@@ -327,17 +362,35 @@ pub async fn send_order_action(
             )));
         }
     };
-    run_blocking(&state.engine, move |e| {
-        e.send_order_action_from_entry(
-            id,
-            body.entry_id,
-            kind,
-            body.quantity,
-            body.price,
-            &body.additional,
-        )
-    })
-    .await?;
+    if kind == OrderKind::Replace {
+        let overrides = ReplaceOverrides {
+            order_type: body.order_type,
+            quantity: body.quantity,
+            price: body.price,
+            stop_price: body.stop_price,
+            time_in_force: body.time_in_force,
+            expire_date: body.expire_date,
+            optional: body.optional,
+            additional: body.additional,
+            keep_open: body.keep_open,
+        };
+        run_blocking(&state.engine, move |e| {
+            e.send_replace_from_entry(id, body.entry_id, &overrides)
+        })
+        .await?;
+    } else {
+        run_blocking(&state.engine, move |e| {
+            e.send_order_action_from_entry(
+                id,
+                body.entry_id,
+                kind,
+                body.quantity,
+                body.price,
+                &body.additional,
+            )
+        })
+        .await?;
+    }
     Ok(ok_msg(format!("{kind:?} sent.")))
 }
 

@@ -198,7 +198,7 @@ fn draw_blotter(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
         .iter()
         .enumerate()
         .map(|(i, o)| {
-            let side = if o.side == "2" { "SELL" } else { "BUY" };
+            let side = crate::model::templates::side_badge_label(&o.side);
             let mut style = Style::default();
             if app.focus == Focus::Blotter && i == app.blotter_idx {
                 style = style

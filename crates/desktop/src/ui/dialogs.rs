@@ -12,7 +12,7 @@ use egui::{self, Key, Modifiers, RichText};
 use fix_codec::Decoder;
 use fix_dict::Version;
 use fix_session::Role;
-use fixtester_desktop::model::templates::OrderTemplate;
+use fixtester_desktop::model::templates::{LastOrderDraft, OrderTemplate};
 use fixtester_desktop::model::{
     Application, FIELDS_MAX, MESSAGE_MAX, Order, OrderKind, OrderValues, Profile,
 };
@@ -87,6 +87,13 @@ pub(super) enum OrderPanelMode {
     SaveTemplate,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum PresetInput {
+    #[default]
+    Preset,
+    Custom,
+}
+
 pub(super) struct OrderDraft {
     pub(super) id: i64,
     pub(super) version: Version,
@@ -97,9 +104,35 @@ pub(super) struct OrderDraft {
     pub(super) focus: bool,
     pub(super) waiting: Option<u64>,
     pub(super) keep_open: bool,
+    pub(super) handl_inst_input: PresetInput,
+    pub(super) id_source_input: PresetInput,
     pub(super) panel: OrderPanelMode,
     pub(super) template_name: String,
     pub(super) save_name: String,
+}
+
+pub(super) fn handl_inst_input(values: &OrderValues) -> PresetInput {
+    let custom = values.optional.get(&21).is_some_and(|val| {
+        let trimmed = val.trim();
+        !trimmed.is_empty() && !matches!(trimmed, "1" | "2" | "3")
+    });
+    if custom {
+        PresetInput::Custom
+    } else {
+        PresetInput::Preset
+    }
+}
+
+pub(super) fn id_source_input(values: &OrderValues) -> PresetInput {
+    let custom = values.optional.get(&22).is_some_and(|val| {
+        let trimmed = val.trim();
+        !trimmed.is_empty() && !matches!(trimmed, "1" | "2" | "4" | "5" | "8" | "A")
+    });
+    if custom {
+        PresetInput::Custom
+    } else {
+        PresetInput::Preset
+    }
 }
 
 pub(super) struct TagDraft {
@@ -120,35 +153,55 @@ impl Workspace {
         self.notice.clear();
         let mut order = Order::new(kind, OrderValues::default(), String::new());
         let mut selected_reference = false;
+        let mut additional = String::new();
+        let mut keep_open = false;
+        let mut template_name = String::new();
+        let mut save_name = String::new();
         if kind == OrderKind::New {
-            match self.store.last_values(id, None) {
-                Ok(Some(values)) => order.values = values,
-                Ok(None) => {}
-                Err(error) => self.notice = error.to_string(),
-            }
-        } else if from_row {
-            match self.order_from_row(kind) {
-                Ok(Some(selected)) => {
-                    order = selected;
-                    selected_reference = true;
+            self.reload_templates();
+            match self.store.load_order_draft(id) {
+                Ok(Some(saved)) => {
+                    additional.clone_from(&saved.additional);
+                    keep_open = saved.keep_open;
+                    template_name.clone_from(&saved.template_name);
+                    save_name.clone_from(&saved.template_name);
+                    order.values = saved.into_values();
                 }
                 Ok(None) => {}
                 Err(error) => self.notice = error.to_string(),
             }
+        } else {
+            if kind == OrderKind::Replace {
+                keep_open = self.store.load_replace_keep_open(id);
+            }
+            if from_row {
+                match self.order_from_row(kind) {
+                    Ok(Some(selected)) => {
+                        order = selected;
+                        selected_reference = true;
+                    }
+                    Ok(None) => {}
+                    Err(error) => self.notice = error.to_string(),
+                }
+            }
         }
+        let handl_inst_input = handl_inst_input(&order.values);
+        let id_source_input = id_source_input(&order.values);
         self.open_dialog(Dialog::Order(Box::new(OrderDraft {
             id,
             version,
             recalled_symbol: order.values.symbol.clone(),
             selected_reference,
             order,
-            additional: String::new(),
+            additional,
             focus: true,
             waiting: None,
-            keep_open: false,
+            keep_open,
+            handl_inst_input,
+            id_source_input,
             panel: OrderPanelMode::None,
-            template_name: String::new(),
-            save_name: String::new(),
+            template_name,
+            save_name,
         })));
     }
 
@@ -159,7 +212,16 @@ impl Workspace {
         let id = saved.id;
         let version = saved.profile.version;
         self.notice.clear();
+        self.reload_templates();
+        let keep_open = self
+            .store
+            .load_order_draft(id)
+            .ok()
+            .flatten()
+            .is_some_and(|draft| draft.keep_open);
         let order = Order::new(OrderKind::New, tpl.values.clone(), String::new());
+        let handl_inst_input = handl_inst_input(&order.values);
+        let id_source_input = id_source_input(&order.values);
         self.open_dialog(Dialog::Order(Box::new(OrderDraft {
             id,
             version,
@@ -169,11 +231,31 @@ impl Workspace {
             additional: tpl.additional.clone(),
             focus: true,
             waiting: None,
-            keep_open: false,
+            keep_open,
+            handl_inst_input,
+            id_source_input,
             panel: OrderPanelMode::None,
             template_name: tpl.name.clone(),
             save_name: tpl.name.clone(),
         })));
+    }
+
+    pub(super) fn persist_order_draft(&self, draft: &OrderDraft) {
+        match draft.order.kind {
+            OrderKind::New => {
+                let state = LastOrderDraft::from_values(
+                    draft.order.values.clone(),
+                    draft.additional.clone(),
+                    draft.template_name.clone(),
+                    draft.keep_open,
+                );
+                let _ = self.store.save_order_draft(draft.id, &state);
+            }
+            OrderKind::Replace => {
+                let _ = self.store.save_replace_keep_open(draft.id, draft.keep_open);
+            }
+            OrderKind::Cancel => {}
+        }
     }
 
     fn order_from_row(&self, kind: OrderKind) -> Result<Option<Order>> {
@@ -218,6 +300,9 @@ impl Workspace {
         };
         if self.send_finished(&mut dialog) {
             self.refresh = true;
+            if let Dialog::Order(draft) = &dialog {
+                self.persist_order_draft(draft);
+            }
             let keep_open = matches!(&dialog, Dialog::Order(draft) if draft.keep_open);
             if !keep_open {
                 return;
@@ -263,6 +348,8 @@ impl Workspace {
         } else {
             if let Dialog::Execution(draft) = &dialog {
                 self.persist_execution_edits(draft);
+            } else if let Dialog::Order(draft) = &dialog {
+                self.persist_order_draft(draft);
             }
             self.notice.clear();
         }
@@ -511,7 +598,8 @@ fn dialog_title(dialog: &Dialog) -> &'static str {
 
 fn dialog_width(dialog: &Dialog) -> f32 {
     match dialog {
-        Dialog::Order(_) => 450.0,
+        Dialog::Order(draft) if draft.order.kind != OrderKind::Cancel => 620.0,
+        Dialog::Order(_) => 460.0,
         Dialog::Tags(_) | Dialog::Grouped(_) | Dialog::Execution(_) => 410.0,
         _ => 380.0,
     }

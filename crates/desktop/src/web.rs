@@ -294,6 +294,10 @@ pub(crate) fn build_router(state: WebState) -> Router {
         .route("/api/sessions/{id}/heartbeat", post(api::send_heartbeat))
         .route("/api/sessions/{id}/order", post(api::send_order))
         .route(
+            "/api/sessions/{id}/order-draft",
+            post(api::save_order_draft),
+        )
+        .route(
             "/api/sessions/{id}/order-action",
             post(api::send_order_action),
         )
@@ -305,6 +309,10 @@ pub(crate) fn build_router(state: WebState) -> Router {
         .route(
             "/api/sessions/{id}/entries/{entry_id}",
             get(api::inspect_entry),
+        )
+        .route(
+            "/api/sessions/{id}/entries/{entry_id}/replace-draft",
+            get(api::replace_draft),
         )
         .route("/api/sessions/{id}/export", get(api::export_history))
         .route("/api/templates", post(api::save_template))
@@ -907,6 +915,210 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(csv_resp.status(), StatusCode::OK);
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn web_api_persists_order_draft_and_templates_with_handl_inst() {
+        use axum::body::to_bytes;
+
+        async fn post_json(app: &Router, uri: &str, body: &'static str) -> serde_json::Value {
+            let resp = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            let bytes = to_bytes(resp.into_body(), 65536).await.unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("web_order_draft.sqlite3")).unwrap();
+        let app = build_router(WebState::new(engine.clone(), None, false, false));
+
+        let created = post_json(
+            &app,
+            "/api/profiles",
+            r#"{"id":null,"name":"Order QA","version":"FIX.4.4","sender":"QA_BUY","target":"OMS_SELL","role":"initiator","address":"127.0.0.1:9876","heartbeat":30}"#,
+        )
+        .await;
+        let profile_id = created["id"].as_i64().unwrap();
+
+        post_json(
+            &app,
+            "/api/templates",
+            r#"{"name":"Algo VWAP","symbol":"MSFT","side":"1","order_type":"2","quantity":"500","price":"410.25","time_in_force":"0","customer":"DESK1","optional":{"21":"2"},"additional":"58=Algo"}"#,
+        )
+        .await;
+
+        post_json(
+            &app,
+            &format!("/api/sessions/{profile_id}/order-draft"),
+            r#"{"symbol":"AAPL","side":"2","order_type":"2","quantity":"150","price":"191.00","time_in_force":"3","customer":"DESK2","optional":{"21":"3"},"additional":"58=Care","template_name":"Algo VWAP","keep_open":true}"#,
+        )
+        .await;
+
+        let snap_resp = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(format!("/api/snapshot?profile={profile_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(snap_resp.status(), StatusCode::OK);
+        let snap_bytes = to_bytes(snap_resp.into_body(), 1024 * 1024).await.unwrap();
+        let snap: serde_json::Value = serde_json::from_slice(&snap_bytes).unwrap();
+        assert_eq!(snap["templates"][0]["name"], "Algo VWAP");
+        assert_eq!(snap["templates"][0]["optional"]["21"], "2");
+        assert_eq!(snap["last_order_draft"]["symbol"], "AAPL");
+        assert_eq!(snap["last_order_draft"]["optional"]["21"], "3");
+        assert_eq!(snap["last_order_draft"]["additional"], "58=Care");
+        assert_eq!(snap["last_order_draft"]["template_name"], "Algo VWAP");
+        assert_eq!(snap["last_order_draft"]["keep_open"], true);
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn web_api_replace_draft_and_full_replace_with_22_48_and_common_tags() {
+        use axum::body::to_bytes;
+
+        async fn call_json(
+            app: &Router,
+            method: &str,
+            uri: &str,
+            body: Option<String>,
+        ) -> serde_json::Value {
+            let req = HttpRequest::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body.map_or_else(Body::empty, Body::from))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{method} {uri}");
+            let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("web_replace.sqlite3")).unwrap();
+        let pair = engine.create_loopback_pair().unwrap();
+        engine.start_session(pair.acceptor_id, false).unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        engine.start_session(pair.initiator_id, false).unwrap();
+        for _ in 0..80 {
+            if engine.profiles().unwrap().iter().all(|p| p.active) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(engine.profiles().unwrap().iter().all(|p| p.active));
+
+        let app = build_router(WebState::new(engine.clone(), None, false, false));
+        let init = pair.initiator_id;
+        call_json(
+            &app,
+            "POST",
+            &format!("/api/sessions/{init}/order"),
+            Some(r#"{"kind":"new","symbol":"AAPL","side":"1","order_type":"2","quantity":"100","price":"190.00","time_in_force":"0","customer":"DESK1","optional":{"21":"1","22":"4","48":"US0378331005","1":"ACC1","18":"6","110":"10","528":"A"}}"#.into()),
+        )
+        .await;
+
+        let mut new_entry_id = None;
+        for _ in 0..60 {
+            let snap = call_json(&app, "GET", &format!("/api/snapshot?profile={init}"), None).await;
+            if let Some(row) = snap["entries"].as_array().and_then(|arr| {
+                arr.iter()
+                    .find(|e| e["kind"] == "D" && e["status"] == "Sent")
+            }) {
+                new_entry_id = row["id"].as_i64();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let entry_id = new_entry_id.expect("expected sent 35=D entry");
+
+        let draft = call_json(
+            &app,
+            "GET",
+            &format!("/api/sessions/{init}/entries/{entry_id}/replace-draft"),
+            None,
+        )
+        .await;
+        assert_eq!(draft["optional"]["21"], "1");
+        assert_eq!(draft["optional"]["22"], "4");
+        assert_eq!(draft["optional"]["48"], "US0378331005");
+        assert_eq!(draft["optional"]["18"], "6");
+        assert_eq!(draft["optional"]["528"], "A");
+
+        call_json(
+            &app,
+            "POST",
+            &format!("/api/sessions/{init}/order-action"),
+            Some(format!(
+                r#"{{"entry_id":{entry_id},"kind":"replace","order_type":"2","quantity":"200","price":"191.50","time_in_force":"0","optional":{{"21":"3","22":"4","48":"US0378331005","1":"ACC1","18":"1","110":"20","111":"50","528":"A"}},"keep_open":true}}"#
+            )),
+        )
+        .await;
+
+        let mut rpl_entry_id = None;
+        for _ in 0..60 {
+            let snap = call_json(&app, "GET", &format!("/api/snapshot?profile={init}"), None).await;
+            if let Some(row) = snap["entries"].as_array().and_then(|arr| {
+                arr.iter()
+                    .find(|e| e["kind"] == "G" && e["status"] == "Sent")
+            }) {
+                rpl_entry_id = row["id"].as_i64();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let rpl_id = rpl_entry_id.expect("expected sent 35=G entry");
+        let insp = call_json(
+            &app,
+            "GET",
+            &format!("/api/sessions/{init}/entries/{rpl_id}"),
+            None,
+        )
+        .await;
+        let pipe = insp["pipe_text"].as_str().unwrap();
+        for expected in [
+            "35=G",
+            "21=3",
+            "22=4",
+            "48=US0378331005",
+            "18=1",
+            "110=20",
+            "111=50",
+            "528=A",
+            "38=200",
+            "44=191.50",
+        ] {
+            assert!(pipe.contains(expected), "missing {expected} in {pipe}");
+        }
+        assert_eq!(pipe.matches("|21=").count(), 1, "duplicate tag 21: {pipe}");
+        assert_eq!(pipe.matches("|22=").count(), 1, "duplicate tag 22: {pipe}");
+        assert_eq!(pipe.matches("|48=").count(), 1, "duplicate tag 48: {pipe}");
+
+        let draft_after = call_json(
+            &app,
+            "GET",
+            &format!("/api/sessions/{init}/entries/{rpl_id}/replace-draft"),
+            None,
+        )
+        .await;
+        assert_eq!(draft_after["keep_open"], true);
         engine.shutdown();
     }
 }

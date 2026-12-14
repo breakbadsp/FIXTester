@@ -1,37 +1,63 @@
 use egui::{self, RichText};
 use fix_dict::Version;
-use fixtester_desktop::model::templates::{OPTIONAL_ORDER_FIELDS, OrderTemplate};
+use fixtester_desktop::model::templates::{
+    COMMON_ORDER_TAG_SPECS, HANDL_INST_OPTIONS, ORDER_TYPE_OPTIONS, OrderTagSpec, OrderTemplate,
+    SECURITY_ID_SOURCE_OPTIONS, SIDE_OPTIONS, TIF_OPTIONS, apply_common_order_defaults,
+    is_sell_side, side_title_label,
+};
 use fixtester_desktop::model::{Order, OrderKind, OrderValues};
 use fixtester_desktop::transport::Send;
 
-use super::{OrderDraft, OrderPanelMode, Workspace, additional, field};
+use super::{OrderDraft, OrderPanelMode, PresetInput, Workspace, additional};
 use crate::ui::theme::{self, Palette};
 
 impl Workspace {
     pub(super) fn order_dialog(&mut self, ui: &mut egui::Ui, draft: &mut OrderDraft) -> bool {
         let kind = draft.order.kind;
-        if kind == OrderKind::New {
-            self.order_template_bar(ui, draft);
+        self.order_header_bar(ui, draft);
+        if kind != OrderKind::Cancel {
             match draft.panel {
-                OrderPanelMode::Customize => self.customize_fields_panel(ui),
-                OrderPanelMode::SaveTemplate => self.save_template_inline(ui, draft),
-                OrderPanelMode::None => {}
+                OrderPanelMode::Customize => self.customize_fields_panel(ui, draft.version),
+                OrderPanelMode::SaveTemplate if kind == OrderKind::New => {
+                    self.save_template_inline(ui, draft);
+                }
+                OrderPanelMode::SaveTemplate | OrderPanelMode::None => {}
             }
-            ui.separator();
         }
-        self.order_core_fields(ui, draft);
-        if kind == OrderKind::New {
-            self.order_optional_fields(ui, draft);
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical()
+            .id_salt("order-ticket-scroll")
+            .auto_shrink([false, true])
+            .max_height((ui.ctx().content_rect().height() - 280.0).clamp(180.0, 440.0))
+            .show(ui, |ui| {
+                self.order_ticket_body(ui, draft);
+            });
+        let p = self.palette();
+        wire_preview_box(ui, &draft.order, draft.version, &draft.additional, &p);
+        self.order_submit_row(ui, draft)
+    }
+
+    fn order_ticket_body(&mut self, ui: &mut egui::Ui, draft: &mut OrderDraft) {
+        let kind = draft.order.kind;
+        if kind != OrderKind::New {
+            self.order_reference_row(ui, draft);
         }
-        if draft.selected_reference && ui.link("Enter original details manually").clicked() {
-            draft.order = Order::new(kind, OrderValues::default(), String::new());
-            draft.selected_reference = false;
-            self.notice.clear();
+        self.order_action_instrument_card(ui, draft);
+        ui.add_space(4.0);
+        self.order_sizing_pricing_card(ui, draft);
+        if kind != OrderKind::Cancel {
+            ui.add_space(4.0);
+            self.order_routing_optional_card(ui, draft);
         }
         if !draft.order.carried().is_empty() {
-            egui::CollapsingHeader::new("Carried FIX fields").show(ui, |ui| {
+            ui.add_space(4.0);
+            egui::CollapsingHeader::new(format!(
+                "Carried FIX fields ({})",
+                draft.order.carried().len()
+            ))
+            .show(ui, |ui| {
                 egui::ScrollArea::vertical()
-                    .max_height(96.0)
+                    .max_height(88.0)
                     .show(ui, |ui| {
                         for (tag, value) in draft.order.carried() {
                             ui.monospace(format!("{tag}={value}"));
@@ -39,14 +65,14 @@ impl Workspace {
                     });
             });
         }
+        ui.add_space(2.0);
         additional::show(ui, &mut draft.additional, &mut self.notice);
-        let p = self.palette();
-        wire_preview_box(ui, &draft.order, draft.version, &draft.additional, &p);
-        self.order_submit_row(ui, draft)
+        draft.focus = false;
     }
 
-    fn order_template_bar(&mut self, ui: &mut egui::Ui, draft: &mut OrderDraft) {
+    fn order_header_bar(&mut self, ui: &mut egui::Ui, draft: &mut OrderDraft) {
         let p = self.palette();
+        let kind = draft.order.kind;
         ui.horizontal_wrapped(|ui| {
             theme::pill_badge(
                 ui,
@@ -55,87 +81,112 @@ impl Workspace {
                 p.accent_fill,
                 p.accent,
             );
-            let mut chosen: Option<OrderTemplate> = None;
-            egui::ComboBox::from_id_salt("order-template-picker")
-                .selected_text(if draft.template_name.is_empty() {
-                    "Template: Recalled defaults"
-                } else {
-                    draft.template_name.as_str()
-                })
-                .width(185.0)
-                .show_ui(ui, |ui| {
-                    for tpl in &self.order_templates {
-                        if ui
-                            .selectable_label(draft.template_name == tpl.name, &tpl.name)
-                            .clicked()
-                        {
-                            chosen = Some(tpl.clone());
-                        }
-                    }
-                });
-            if let Some(tpl) = chosen {
-                draft.template_name = tpl.name;
-                draft.order.values = tpl.values;
-                draft.recalled_symbol.clone_from(&draft.order.values.symbol);
-                draft.additional = tpl.additional;
-                self.notice.clear();
+            let msg_badge = match kind {
+                OrderKind::New => "35=D",
+                OrderKind::Replace => "35=G",
+                OrderKind::Cancel => "35=F",
+            };
+            theme::pill_badge(ui, msg_badge, p.rx, p.rx_fill, p.rx);
+            if kind == OrderKind::New {
+                self.order_template_picker(ui, draft, &p);
             }
-            let customize_on = draft.panel == OrderPanelMode::Customize;
-            if ui
-                .selectable_label(customize_on, "Customize fields")
-                .on_hover_text("Show or hide frequent optional FIX fields")
-                .clicked()
-            {
-                draft.panel = if customize_on {
-                    OrderPanelMode::None
-                } else {
-                    OrderPanelMode::Customize
-                };
+            if kind != OrderKind::Cancel {
+                if ui
+                    .button("Fill defaults")
+                    .on_hover_text(
+                        "Populate standard FIX QA defaults (21, 22, 48, 1, 15, 100, 167, 207, 63, 528/47) for blank fields",
+                    )
+                    .clicked()
+                {
+                    apply_common_order_defaults(draft.version, &mut draft.order.values);
+                    draft.recalled_symbol.clone_from(&draft.order.values.symbol);
+                    draft.handl_inst_input = super::handl_inst_input(&draft.order.values);
+                    draft.id_source_input = super::id_source_input(&draft.order.values);
+                }
+                let customize_on = draft.panel == OrderPanelMode::Customize;
+                if ui
+                    .selectable_label(customize_on, "Customize fields")
+                    .on_hover_text("Show or hide common optional FIX tags")
+                    .clicked()
+                {
+                    draft.panel = if customize_on {
+                        OrderPanelMode::None
+                    } else {
+                        OrderPanelMode::Customize
+                    };
+                }
             }
-            let save_on = draft.panel == OrderPanelMode::SaveTemplate;
-            if ui.selectable_label(save_on, "Save template").clicked() {
-                draft.panel = if save_on {
-                    OrderPanelMode::None
-                } else {
-                    if draft.save_name.is_empty() && !draft.order.values.symbol.is_empty() {
-                        let side = if draft.order.values.side == "2" {
-                            "Sell"
-                        } else {
-                            "Buy"
-                        };
-                        draft.save_name = format!("{} {side}", draft.order.values.symbol);
-                    }
-                    OrderPanelMode::SaveTemplate
-                };
+            if kind == OrderKind::New {
+                let save_on = draft.panel == OrderPanelMode::SaveTemplate;
+                if ui.selectable_label(save_on, "Save template").clicked() {
+                    toggle_save_template_panel(draft);
+                }
             }
         });
     }
 
-    fn customize_fields_panel(&mut self, ui: &mut egui::Ui) {
+    fn order_template_picker(&mut self, ui: &mut egui::Ui, draft: &mut OrderDraft, p: &Palette) {
+        let mut chosen: Option<OrderTemplate> = None;
+        egui::ComboBox::from_id_salt("order-template-picker")
+            .selected_text(if draft.template_name.is_empty() {
+                "Template: Recalled defaults"
+            } else {
+                draft.template_name.as_str()
+            })
+            .width(180.0)
+            .show_ui(ui, |ui| {
+                if self.order_templates.is_empty() {
+                    ui.label(
+                        RichText::new("No saved templates yet")
+                            .small()
+                            .color(p.muted),
+                    );
+                }
+                for tpl in &self.order_templates {
+                    if ui
+                        .selectable_label(draft.template_name == tpl.name, &tpl.name)
+                        .clicked()
+                    {
+                        chosen = Some(tpl.clone());
+                    }
+                }
+            });
+        if let Some(tpl) = chosen {
+            apply_order_template(draft, tpl);
+            self.notice.clear();
+        }
+    }
+
+    fn customize_fields_panel(&mut self, ui: &mut egui::Ui, version: Version) {
         let p = self.palette();
         theme::recessed_frame(&p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
-                RichText::new("Toggle frequent optional FIX fields to show in New Order:")
+                RichText::new("Toggle common optional FIX tags shown in New Order & Replace:")
                     .small()
                     .color(p.muted),
             );
+            let specs: Vec<&OrderTagSpec> = COMMON_ORDER_TAG_SPECS
+                .iter()
+                .filter(|spec| spec.supported_in(version))
+                .collect();
             let mut changed = false;
             egui::Grid::new("customize-fields-grid")
-                .num_columns(2)
-                .spacing([14.0, 4.0])
+                .num_columns(3)
+                .spacing([12.0, 4.0])
                 .show(ui, |ui| {
-                    for pair in OPTIONAL_ORDER_FIELDS.chunks(2) {
-                        for &(tag, label, _) in pair {
-                            let mut shown = self.layout.visible_optional_tags.contains(&tag);
+                    for row in specs.chunks(3) {
+                        for spec in row {
+                            let mut shown = self.layout.visible_optional_tags.contains(&spec.tag);
                             if ui
-                                .checkbox(&mut shown, format!("{label} ({tag})"))
+                                .checkbox(&mut shown, format!("{} ({})", spec.label, spec.tag))
+                                .on_hover_text(spec.hint)
                                 .changed()
                             {
                                 if shown {
-                                    self.layout.visible_optional_tags.push(tag);
+                                    self.layout.visible_optional_tags.push(spec.tag);
                                 } else {
-                                    self.layout.visible_optional_tags.retain(|t| *t != tag);
+                                    self.layout.visible_optional_tags.retain(|t| *t != spec.tag);
                                 }
                                 changed = true;
                             }
@@ -154,9 +205,9 @@ impl Workspace {
             ui.label("Name");
             ui.add(
                 egui::TextEdit::singleline(&mut draft.save_name)
-                    .desired_width(175.0)
+                    .desired_width(210.0)
                     .char_limit(64)
-                    .hint_text("e.g. AAPL Limit Day"),
+                    .hint_text("e.g. AAPL DMA Limit Day"),
             );
             if ui.button("Save").clicked() {
                 let tpl = OrderTemplate {
@@ -178,84 +229,179 @@ impl Workspace {
         });
     }
 
-    fn order_core_fields(&mut self, ui: &mut egui::Ui, draft: &mut OrderDraft) {
+    fn order_reference_row(&mut self, ui: &mut egui::Ui, draft: &mut OrderDraft) {
         let kind = draft.order.kind;
-        egui::Grid::new("order")
-            .num_columns(2)
-            .spacing([14.0, 6.0])
-            .show(ui, |ui| {
+        let p = self.palette();
+        theme::recessed_frame(&p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
                 if draft.selected_reference {
-                    ui.label("OrigClOrdID (read-only)");
-                    ui.monospace(&draft.order.original);
-                    ui.end_row();
-                } else if kind != OrderKind::New {
-                    field(ui, "OrigClOrdID", &mut draft.order.original, 128);
-                }
-                let symbol = field(ui, "Symbol", &mut draft.order.values.symbol, 64);
-                if kind == OrderKind::New {
-                    if draft.focus {
-                        symbol.request_focus();
+                    ui.label(
+                        RichText::new("OrigClOrdID (read-only)")
+                            .small()
+                            .color(p.muted),
+                    );
+                    ui.monospace(RichText::new(&draft.order.original).strong());
+                    if ui.link("Enter original details manually").clicked() {
+                        draft.order = Order::new(kind, OrderValues::default(), String::new());
+                        draft.selected_reference = false;
+                        draft.handl_inst_input = PresetInput::Preset;
+                        draft.id_source_input = PresetInput::Preset;
+                        self.notice.clear();
                     }
-                    if symbol.lost_focus() && draft.order.values.symbol != draft.recalled_symbol {
-                        draft.recalled_symbol.clone_from(&draft.order.values.symbol);
-                        match self
-                            .store
-                            .last_values(draft.id, Some(&draft.order.values.symbol))
-                        {
-                            Ok(Some(saved)) => draft.order.values = saved,
-                            Ok(None) => draft.order.values.price.clear(),
-                            Err(error) => self.notice = error.to_string(),
-                        }
-                    }
-                }
-                let p = self.palette();
-                side_row(ui, &mut draft.order.values.side, &p);
-                if kind != OrderKind::Cancel {
-                    order_type_row(ui, &mut draft.order.values.order_type);
-                }
-                field(ui, "Quantity", &mut draft.order.values.quantity, 24);
-                if kind != OrderKind::Cancel {
-                    pricing_rows(ui, draft);
-                    tif_rows(ui, &mut draft.order.values);
-                }
-                if kind == OrderKind::New {
-                    customer_field(ui, draft.version, &mut draft.order.values.customer);
-                }
-            });
-        draft.focus = false;
-    }
-
-    fn order_optional_fields(&self, ui: &mut egui::Ui, draft: &mut OrderDraft) {
-        let visible = &self.layout.visible_optional_tags;
-        if visible.is_empty() {
-            return;
-        }
-        egui::Grid::new("order-optional")
-            .num_columns(2)
-            .spacing([14.0, 5.0])
-            .show(ui, |ui| {
-                for &(tag, label, hint) in OPTIONAL_ORDER_FIELDS {
-                    if !visible.contains(&tag) {
-                        continue;
-                    }
-                    let entry = draft.order.values.optional.entry(tag).or_default();
-                    let lbl = ui.label(format!("{label} ({tag})"));
+                } else {
+                    let lbl = ui.label("OrigClOrdID");
                     ui.add(
-                        egui::TextEdit::singleline(entry)
-                            .desired_width(220.0)
+                        egui::TextEdit::singleline(&mut draft.order.original)
+                            .desired_width(240.0)
                             .char_limit(128)
-                            .hint_text(hint),
+                            .hint_text("Tag 41 · Original ClOrdID"),
                     )
                     .labelled_by(lbl.id);
-                    ui.end_row();
                 }
             });
+        });
+        ui.add_space(4.0);
+    }
+
+    fn order_action_instrument_card(&mut self, ui: &mut egui::Ui, draft: &mut OrderDraft) {
+        let p = self.palette();
+        let kind = draft.order.kind;
+        theme::recessed_frame(&p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                side_pills(ui, &mut draft.order.values.side, &p);
+                if kind != OrderKind::Cancel {
+                    ui.separator();
+                    order_type_pills(ui, &mut draft.order.values.order_type);
+                }
+            });
+            if kind != OrderKind::Cancel {
+                ui.add_space(4.0);
+                handl_inst_bar(ui, &mut draft.order.values, &mut draft.handl_inst_input);
+            }
+            ui.add_space(5.0);
+            self.order_symbology_row(ui, draft);
+        });
+    }
+
+    fn order_symbology_row(&mut self, ui: &mut egui::Ui, draft: &mut OrderDraft) {
+        let kind = draft.order.kind;
+        ui.horizontal_wrapped(|ui| {
+            let sym_lbl = ui.label("Symbol");
+            let symbol = ui
+                .add(
+                    egui::TextEdit::singleline(&mut draft.order.values.symbol)
+                        .desired_width(110.0)
+                        .char_limit(64)
+                        .hint_text("55 · AAPL"),
+                )
+                .labelled_by(sym_lbl.id);
+            if kind == OrderKind::New {
+                if draft.focus {
+                    symbol.request_focus();
+                }
+                if symbol.lost_focus() && draft.order.values.symbol != draft.recalled_symbol {
+                    draft.recalled_symbol.clone_from(&draft.order.values.symbol);
+                    match self
+                        .store
+                        .last_values(draft.id, Some(&draft.order.values.symbol))
+                    {
+                        Ok(Some(saved)) => {
+                            draft.order.values = saved;
+                            draft.handl_inst_input = super::handl_inst_input(&draft.order.values);
+                            draft.id_source_input = super::id_source_input(&draft.order.values);
+                        }
+                        Ok(None) => draft.order.values.price.clear(),
+                        Err(error) => self.notice = error.to_string(),
+                    }
+                }
+            }
+            if kind != OrderKind::Cancel {
+                ui.add_space(6.0);
+                let sec_lbl = ui.label("SecurityID (48)");
+                let sec_id = draft.order.values.optional.entry(48).or_default();
+                ui.add(
+                    egui::TextEdit::singleline(sec_id)
+                        .desired_width(135.0)
+                        .char_limit(64)
+                        .hint_text("ISIN / RIC / SEDOL"),
+                )
+                .labelled_by(sec_lbl.id);
+                ui.add_space(6.0);
+                id_source_picker(ui, draft);
+            }
+        });
+    }
+
+    fn order_sizing_pricing_card(&self, ui: &mut egui::Ui, draft: &mut OrderDraft) {
+        let p = self.palette();
+        let kind = draft.order.kind;
+        theme::recessed_frame(&p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                let qty_lbl = ui.label("Quantity");
+                ui.add(
+                    egui::TextEdit::singleline(&mut draft.order.values.quantity)
+                        .desired_width(95.0)
+                        .char_limit(24)
+                        .hint_text("38 · Qty"),
+                )
+                .labelled_by(qty_lbl.id);
+                if kind != OrderKind::Cancel {
+                    pricing_inline(ui, draft);
+                }
+            });
+            if kind != OrderKind::Cancel {
+                ui.add_space(4.0);
+                tif_inline(ui, draft.version, &mut draft.order.values);
+            }
+        });
+    }
+
+    fn order_routing_optional_card(&self, ui: &mut egui::Ui, draft: &mut OrderDraft) {
+        let p = self.palette();
+        let carried_customer = draft
+            .order
+            .carried()
+            .iter()
+            .any(|(tag, _)| matches!(*tag, 109 | 453));
+        let show_customer = draft.order.kind == OrderKind::New || !carried_customer;
+        let visible_specs: Vec<&OrderTagSpec> = COMMON_ORDER_TAG_SPECS
+            .iter()
+            .filter(|spec| {
+                let populated = draft
+                    .order
+                    .values
+                    .optional
+                    .get(&spec.tag)
+                    .is_some_and(|v| !v.trim().is_empty());
+                (spec.supported_in(draft.version)
+                    && self.layout.visible_optional_tags.contains(&spec.tag))
+                    || populated
+            })
+            .collect();
+        if !show_customer && visible_specs.is_empty() {
+            return;
+        }
+        theme::recessed_frame(&p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if show_customer {
+                customer_inline(ui, draft.version, &mut draft.order.values.customer);
+                if !visible_specs.is_empty() {
+                    ui.add_space(4.0);
+                }
+            }
+            if !visible_specs.is_empty() {
+                optional_tags_grid(ui, draft, &visible_specs);
+            }
+        });
     }
 
     fn order_submit_row(&mut self, ui: &mut egui::Ui, draft: &mut OrderDraft) -> bool {
         let p = self.palette();
         ui.add_space(6.0);
-        let is_sell = draft.order.values.side == "2";
+        let is_sell = is_sell_side(&draft.order.values.side);
         let (cta_fg, cta_fill, cta_border) = if is_sell {
             (p.sell_bright, p.sell_fill, p.sell)
         } else {
@@ -280,13 +426,14 @@ impl Workspace {
                 });
                 match result {
                     Ok(epoch) => {
+                        self.persist_order_draft(draft);
                         draft.waiting = Some(epoch);
                         self.notice.clear();
                     }
                     Err(error) => self.notice = error.to_string(),
                 }
             }
-            if draft.order.kind == OrderKind::New {
+            if draft.order.kind != OrderKind::Cancel {
                 ui.checkbox(&mut draft.keep_open, "Keep open")
                     .on_hover_text(
                         "Keep this floating window open after sending for rapid testing",
@@ -300,104 +447,257 @@ impl Workspace {
     }
 }
 
-fn side_row(ui: &mut egui::Ui, side: &mut String, p: &Palette) {
-    ui.label("Side");
-    ui.horizontal(|ui| {
-        let is_buy = side == "1";
-        let buy_btn = if is_buy {
-            theme::tinted_button(
-                RichText::new("Buy").strong().color(p.buy),
-                p.buy_fill,
-                p.buy,
-            )
-        } else {
-            egui::Button::new(RichText::new("Buy").color(p.muted))
-        };
-        if ui.add(buy_btn).clicked() {
-            *side = "1".into();
-        }
-        let is_sell = side == "2";
-        let sell_btn = if is_sell {
-            theme::tinted_button(
-                RichText::new("Sell").strong().color(p.sell_bright),
-                p.sell_fill,
-                p.sell,
-            )
-        } else {
-            egui::Button::new(RichText::new("Sell").color(p.muted))
-        };
-        if ui.add(sell_btn).clicked() {
-            *side = "2".into();
-        }
-    });
-    ui.end_row();
+fn apply_order_template(draft: &mut OrderDraft, tpl: OrderTemplate) {
+    draft.template_name.clone_from(&tpl.name);
+    draft.save_name = tpl.name;
+    draft.order.values = tpl.values;
+    draft.handl_inst_input = super::handl_inst_input(&draft.order.values);
+    draft.id_source_input = super::id_source_input(&draft.order.values);
+    draft.recalled_symbol.clone_from(&draft.order.values.symbol);
+    draft.additional = tpl.additional;
 }
 
-fn order_type_row(ui: &mut egui::Ui, order_type: &mut String) {
-    ui.label("Order type");
-    ui.horizontal(|ui| {
-        for (code, label) in [
-            ("2", "Limit"),
-            ("1", "Market"),
-            ("3", "Stop"),
-            ("4", "Stop-Lim"),
-        ] {
-            if ui.selectable_label(order_type == code, label).clicked() {
-                *order_type = code.into();
+fn toggle_save_template_panel(draft: &mut OrderDraft) {
+    if draft.panel == OrderPanelMode::SaveTemplate {
+        draft.panel = OrderPanelMode::None;
+        return;
+    }
+    if draft.save_name.is_empty() && !draft.order.values.symbol.is_empty() {
+        let side = side_title_label(&draft.order.values.side);
+        draft.save_name = format!("{} {side}", draft.order.values.symbol);
+    }
+    draft.panel = OrderPanelMode::SaveTemplate;
+}
+
+fn side_pills(ui: &mut egui::Ui, side: &mut String, p: &Palette) {
+    ui.label("Side");
+    for &(code, label, hover) in SIDE_OPTIONS {
+        let selected = side == code;
+        let btn = if selected {
+            let (fg, fill, border) = match code {
+                "1" => (p.buy, p.buy_fill, p.buy),
+                "2" => (p.sell_bright, p.sell_fill, p.sell),
+                _ => (p.warn, p.warn_fill, p.warn),
+            };
+            theme::tinted_button(RichText::new(label).strong().color(fg), fill, border)
+        } else {
+            egui::Button::new(RichText::new(label).color(p.muted))
+        };
+        if ui.add(btn).on_hover_text(hover).clicked() {
+            *side = code.into();
+        }
+    }
+}
+
+fn order_type_pills(ui: &mut egui::Ui, order_type: &mut String) {
+    ui.label("Type");
+    for &(code, label, hover) in ORDER_TYPE_OPTIONS {
+        if ui
+            .selectable_label(order_type == code, label)
+            .on_hover_text(hover)
+            .clicked()
+        {
+            *order_type = code.into();
+        }
+    }
+}
+
+fn handl_inst_bar(ui: &mut egui::Ui, values: &mut OrderValues, mode: &mut PresetInput) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Handling inst (21)");
+        let current = values
+            .optional
+            .get(&21)
+            .map_or_default(|val| val.trim().to_owned());
+        for &(code, label, hover) in HANDL_INST_OPTIONS {
+            let selected = *mode == PresetInput::Preset && current == code;
+            if ui
+                .selectable_label(selected, label)
+                .on_hover_text(hover)
+                .clicked()
+            {
+                *mode = PresetInput::Preset;
+                if code.is_empty() {
+                    values.optional.remove(&21);
+                } else {
+                    values.optional.insert(21, code.into());
+                }
             }
         }
+        if ui
+            .selectable_label(*mode == PresetInput::Custom, "Custom")
+            .on_hover_text("Enter a custom FIX tag 21 (HandlInst) value")
+            .clicked()
+        {
+            *mode = PresetInput::Custom;
+        }
+        if *mode == PresetInput::Custom {
+            let entry = values.optional.entry(21).or_default();
+            let lbl = ui.label("Custom HandlInst (21)");
+            ui.add(
+                egui::TextEdit::singleline(entry)
+                    .desired_width(95.0)
+                    .char_limit(16)
+                    .hint_text("Tag 21"),
+            )
+            .labelled_by(lbl.id);
+        }
     });
-    ui.end_row();
 }
 
-fn pricing_rows(ui: &mut egui::Ui, draft: &mut OrderDraft) {
+fn id_source_picker(ui: &mut egui::Ui, draft: &mut OrderDraft) {
+    let label = if draft.version == Version::Fix42 {
+        "IDSource (22)"
+    } else {
+        "SecurityIDSource (22)"
+    };
+    ui.label(label);
+    let current = draft
+        .order
+        .values
+        .optional
+        .get(&22)
+        .map_or_default(|val| val.trim().to_owned());
+    let selected_text = if draft.id_source_input == PresetInput::Custom {
+        "Custom"
+    } else {
+        SECURITY_ID_SOURCE_OPTIONS
+            .iter()
+            .find(|&&(code, _, _)| code == current)
+            .map_or("Custom", |&(_, name, _)| name)
+    };
+    egui::ComboBox::from_id_salt("order-id-source-22")
+        .selected_text(selected_text)
+        .width(105.0)
+        .show_ui(ui, |ui| {
+            for &(code, name, hover) in SECURITY_ID_SOURCE_OPTIONS {
+                if draft.version == Version::Fix42 && code == "A" {
+                    continue;
+                }
+                let selected = draft.id_source_input == PresetInput::Preset && current == code;
+                if ui
+                    .selectable_label(selected, name)
+                    .on_hover_text(hover)
+                    .clicked()
+                {
+                    draft.id_source_input = PresetInput::Preset;
+                    if code.is_empty() {
+                        draft.order.values.optional.remove(&22);
+                    } else {
+                        draft.order.values.optional.insert(22, code.into());
+                    }
+                }
+            }
+            if ui
+                .selectable_label(draft.id_source_input == PresetInput::Custom, "Custom")
+                .clicked()
+            {
+                draft.id_source_input = PresetInput::Custom;
+            }
+        });
+    if draft.id_source_input == PresetInput::Custom {
+        let entry = draft.order.values.optional.entry(22).or_default();
+        let lbl = ui.label("Custom IDSource (22)");
+        ui.add(
+            egui::TextEdit::singleline(entry)
+                .desired_width(64.0)
+                .char_limit(16)
+                .hint_text("22"),
+        )
+        .labelled_by(lbl.id);
+    }
+}
+
+fn pricing_inline(ui: &mut egui::Ui, draft: &mut OrderDraft) {
     let ot = draft.order.values.order_type.as_str();
-    if matches!(ot, "" | "2" | "4") {
-        let price = field(ui, "Limit price", &mut draft.order.values.price, 24);
+    if matches!(ot, "" | "2" | "4" | "P") {
+        ui.add_space(8.0);
+        let lbl = ui.label("Limit price");
+        let hint = if ot == "P" {
+            "44 · Optional cap"
+        } else {
+            "44 · Price"
+        };
+        let price = ui
+            .add(
+                egui::TextEdit::singleline(&mut draft.order.values.price)
+                    .desired_width(105.0)
+                    .char_limit(24)
+                    .hint_text(hint),
+            )
+            .labelled_by(lbl.id);
         if draft.focus && draft.order.kind == OrderKind::Replace && !draft.order.original.is_empty()
         {
             price.request_focus();
         }
     }
     if matches!(ot, "3" | "4") {
-        field(ui, "Stop price", &mut draft.order.values.stop_price, 24);
+        ui.add_space(8.0);
+        let lbl = ui.label("Stop price");
+        ui.add(
+            egui::TextEdit::singleline(&mut draft.order.values.stop_price)
+                .desired_width(105.0)
+                .char_limit(24)
+                .hint_text("99 · StopPx"),
+        )
+        .labelled_by(lbl.id);
+    }
+    if ot == "P" {
+        ui.add_space(8.0);
+        let lbl = ui.label("PegOffset (211)");
+        let offset = draft.order.values.optional.entry(211).or_default();
+        ui.add(
+            egui::TextEdit::singleline(offset)
+                .desired_width(80.0)
+                .char_limit(24)
+                .hint_text("e.g. 0.01"),
+        )
+        .labelled_by(lbl.id);
     }
 }
 
-fn tif_rows(ui: &mut egui::Ui, values: &mut OrderValues) {
-    ui.label("Time in force");
-    ui.horizontal(|ui| {
-        for (code, label) in [
-            ("", "Auto"),
-            ("0", "DAY"),
-            ("3", "IOC"),
-            ("1", "GTC"),
-            ("4", "FOK"),
-            ("6", "GTD"),
-        ] {
+fn tif_inline(ui: &mut egui::Ui, version: Version, values: &mut OrderValues) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Time in force");
+        for &(code, label, hover) in TIF_OPTIONS {
+            if version == Version::Fix42 && code == "7" {
+                continue;
+            }
             if ui
                 .selectable_label(values.time_in_force == code, label)
+                .on_hover_text(hover)
                 .clicked()
             {
                 values.time_in_force = code.into();
             }
         }
     });
-    ui.end_row();
     if values.time_in_force == "6" {
-        let lbl = ui.label("ExpireDate (432)");
-        ui.add(
-            egui::TextEdit::singleline(&mut values.expire_date)
-                .desired_width(220.0)
-                .char_limit(8)
-                .hint_text("YYYYMMDD"),
-        )
-        .labelled_by(lbl.id);
-        ui.end_row();
+        ui.add_space(3.0);
+        ui.horizontal_wrapped(|ui| {
+            let lbl = ui.label("ExpireDate (432)");
+            ui.add(
+                egui::TextEdit::singleline(&mut values.expire_date)
+                    .desired_width(110.0)
+                    .char_limit(8)
+                    .hint_text("YYYYMMDD"),
+            )
+            .labelled_by(lbl.id);
+            ui.add_space(8.0);
+            let time_lbl = ui.label("ExpireTime (126)");
+            let exp_time = values.optional.entry(126).or_default();
+            ui.add(
+                egui::TextEdit::singleline(exp_time)
+                    .desired_width(165.0)
+                    .char_limit(24)
+                    .hint_text("YYYYMMDD-HH:MM:SS"),
+            )
+            .labelled_by(time_lbl.id);
+        });
     }
 }
 
-fn customer_field(ui: &mut egui::Ui, version: Version, value: &mut String) {
+fn customer_inline(ui: &mut egui::Ui, version: Version, value: &mut String) {
     let (hint, hover) = if version == Version::Fix42 {
         (
             "Optional · ClientID (109)",
@@ -409,16 +709,74 @@ fn customer_field(ui: &mut egui::Ui, version: Version, value: &mut String) {
             "Optional. Sent in Parties group: 453=1, 448=<Customer>, 447=D (Proprietary), 452=3 (ClientID).",
         )
     };
-    let label = ui.label("Customer");
-    ui.add(
-        egui::TextEdit::singleline(value)
-            .desired_width(220.0)
-            .char_limit(64)
-            .hint_text(hint),
-    )
-    .labelled_by(label.id)
-    .on_hover_text(hover);
-    ui.end_row();
+    ui.horizontal(|ui| {
+        let label = ui.label("Customer");
+        ui.add(
+            egui::TextEdit::singleline(value)
+                .desired_width(220.0)
+                .char_limit(64)
+                .hint_text(hint),
+        )
+        .labelled_by(label.id)
+        .on_hover_text(hover);
+    });
+}
+
+fn optional_tags_grid(ui: &mut egui::Ui, draft: &mut OrderDraft, specs: &[&OrderTagSpec]) {
+    egui::Grid::new("order-optional")
+        .num_columns(4)
+        .spacing([10.0, 5.0])
+        .show(ui, |ui| {
+            for pair in specs.chunks(2) {
+                for spec in pair {
+                    optional_tag_cell(ui, draft.version, &mut draft.order.values, spec);
+                }
+                ui.end_row();
+            }
+        });
+}
+
+fn optional_tag_cell(
+    ui: &mut egui::Ui,
+    version: Version,
+    values: &mut OrderValues,
+    spec: &OrderTagSpec,
+) {
+    let field_def = version.dictionary().field(spec.tag);
+    let lbl = ui
+        .label(format!("{} ({})", spec.label, spec.tag))
+        .on_hover_text(spec.hint);
+    ui.horizontal(|ui| {
+        let entry = values.optional.entry(spec.tag).or_default();
+        ui.add(
+            egui::TextEdit::singleline(entry)
+                .desired_width(if spec.presets.is_empty() {
+                    135.0
+                } else {
+                    102.0
+                })
+                .char_limit(128)
+                .hint_text(spec.hint),
+        )
+        .labelled_by(lbl.id);
+        if !spec.presets.is_empty() {
+            ui.menu_button("▾", |ui| {
+                if ui.button("Clear").clicked() {
+                    entry.clear();
+                    ui.close();
+                }
+                for &(code, desc) in spec.presets {
+                    if field_def.is_some_and(|def| !def.accepts_value(code)) {
+                        continue;
+                    }
+                    if ui.button(desc).clicked() {
+                        *entry = code.into();
+                        ui.close();
+                    }
+                }
+            });
+        }
+    });
 }
 
 fn wire_preview_box(
