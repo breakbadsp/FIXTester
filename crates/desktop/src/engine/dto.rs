@@ -12,6 +12,7 @@ use crate::model::execution::automation::{Response, Rule, Settings};
 use crate::model::inspect::{
     BlotterOrder, Diagnosis, DiffKind, DiffRow, FieldNode, Severity, entry_badge, entry_severity,
 };
+use crate::model::multileg::MultilegTicket;
 use crate::model::raw::{RawDelimiter, RawFixOptions};
 use crate::model::templates::{AutomationPreset, LastOrderDraft, OrderTemplate};
 use crate::model::{OrderKind, Profile};
@@ -343,6 +344,8 @@ pub struct BlotterOrderDto {
     pub status_badge: String,
     pub severity: String,
     pub incoming: bool,
+    pub multileg: bool,
+    pub mleg_asset: Option<String>,
 }
 
 impl From<BlotterOrder> for BlotterOrderDto {
@@ -363,6 +366,8 @@ impl From<BlotterOrder> for BlotterOrderDto {
             status_badge: o.status_badge,
             severity: severity_str(o.severity).into(),
             incoming: o.incoming,
+            multileg: o.multileg,
+            mleg_asset: o.mleg_asset,
         }
     }
 }
@@ -563,6 +568,21 @@ impl RawFixRequest {
             skip_dict_validation: self.skip_dict_validation,
         }
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MultilegOrderRequest {
+    #[serde(flatten)]
+    pub ticket: MultilegTicket,
+    #[serde(default)]
+    pub additional: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MultilegDraftDto {
+    pub entry_id: i64,
+    #[serde(flatten)]
+    pub ticket: MultilegTicket,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -82,6 +82,8 @@ pub struct BlotterOrder {
     pub status_badge: String,
     pub severity: Severity,
     pub incoming: bool,
+    pub multileg: bool,
+    pub mleg_asset: Option<String>,
     pub chain_entry_ids: Vec<i64>,
 }
 
@@ -450,7 +452,7 @@ pub fn build_blotter(version: Version, entries: &[Entry]) -> Vec<BlotterOrder> {
     let mut decoder = Decoder::new(FIELDS_MAX);
 
     for row in entries.iter().rev() {
-        if !matches!(row.kind.as_str(), "D" | "G" | "F" | "8" | "9") {
+        if !matches!(row.kind.as_str(), "D" | "AB" | "G" | "AC" | "F" | "8" | "9") {
             continue;
         }
         let Ok(msg) = decoder.decode(&row.raw) else {
@@ -478,7 +480,7 @@ pub fn build_blotter(version: Version, entries: &[Entry]) -> Vec<BlotterOrder> {
                     .flatten()
             });
 
-        if row.kind == "D" && existing.is_none() {
+        if matches!(row.kind.as_str(), "D" | "AB") && existing.is_none() {
             let idx = chains.len();
             chains.push(new_blotter_order(version, row, msg, &cl_id, str_val));
             id_to_chain.insert(cl_id, idx);
@@ -518,6 +520,15 @@ fn new_blotter_order(
     } else {
         "SENT"
     };
+    let multileg = row.kind == "AB";
+    let mleg_asset = multileg.then(|| {
+        super::multileg::MultilegTicket::from_sent(
+            super::multileg::MultilegAction::New,
+            version,
+            msg,
+        )
+        .map_or_else(|_| "options".to_owned(), |t| t.asset_class.key().to_owned())
+    });
     BlotterOrder {
         root_cl_ord_id: cl_id.to_owned(),
         latest_cl_ord_id: cl_id.to_owned(),
@@ -534,6 +545,8 @@ fn new_blotter_order(
         status_badge: badge.into(),
         severity: entry_severity(row),
         incoming: row.direction == Direction::Received,
+        multileg,
+        mleg_asset,
         chain_entry_ids: vec![row.id],
     }
 }
@@ -550,12 +563,12 @@ fn apply_chain_update(
     order.chain_entry_ids.push(row.id);
     if !cl_id.is_empty() {
         id_to_chain.insert(cl_id.to_owned(), idx);
-        if row.kind == "G" {
+        if matches!(row.kind.as_str(), "G" | "AC") {
             cl_id.clone_into(&mut order.latest_cl_ord_id);
             order.latest_order_entry_id = row.id;
         }
     }
-    if row.kind == "G" {
+    if matches!(row.kind.as_str(), "G" | "AC") {
         let qty = str_val(38);
         if !qty.is_empty() {
             order.quantity = qty;

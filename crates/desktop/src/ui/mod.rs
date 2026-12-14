@@ -28,6 +28,7 @@ use fixtester_desktop::model::templates::{
 use fixtester_desktop::model::{
     OrderKind,
     execution::{ExecutionDefaults, automation::Settings},
+    multileg::{MultilegAction, MultilegAssetClass},
 };
 use fixtester_desktop::store::{Entry, Filter, Reset, SavedProfile, Store};
 use fixtester_desktop::transport::{Phase, Sessions, Status, UNCONFIRMED_RESET};
@@ -706,16 +707,7 @@ impl Workspace {
                     self.open_order(kind, true);
                 }
             }
-            let multileg = self
-                .selected()
-                .is_some_and(|saved| saved.profile.version != Version::Fix42);
-            if ui
-                .add_enabled(active && multileg, egui::Button::new("Multileg order"))
-                .on_disabled_hover_text("Multileg orders require FIX 4.3 or 4.4.")
-                .clicked()
-            {
-                self.open_grouped(true);
-            }
+            self.multileg_action_buttons(ui, active);
             if ui
                 .add_enabled(active, egui::Button::new("Order list"))
                 .clicked()
@@ -730,6 +722,26 @@ impl Workspace {
                 self.open_raw();
             }
         });
+    }
+
+    fn multileg_action_buttons(&mut self, ui: &mut egui::Ui, active: bool) {
+        let multileg = self
+            .selected()
+            .is_some_and(|saved| saved.profile.version != Version::Fix42);
+        if ui
+            .add_enabled(active && multileg, egui::Button::new("MLEG Options"))
+            .on_disabled_hover_text("Multileg Options orders (35=AB/AC) require FIX 4.3 or 4.4.")
+            .clicked()
+        {
+            self.open_multileg(MultilegAssetClass::Options, MultilegAction::New);
+        }
+        if ui
+            .add_enabled(active && multileg, egui::Button::new("MLEG Futures"))
+            .on_disabled_hover_text("Multileg Futures orders (35=AB/AC) require FIX 4.3 or 4.4.")
+            .clicked()
+        {
+            self.open_multileg(MultilegAssetClass::Futures, MultilegAction::New);
+        }
     }
 
     fn empty_welcome(&mut self, ui: &mut egui::Ui) {

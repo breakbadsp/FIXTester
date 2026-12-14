@@ -323,6 +323,41 @@ def check_order_ticket(page):
     expect(page.locator("#toast")).to_contain_text("Raw FIX message sent")
     expect(page.locator("#timeline-body")).to_contain_text("NVDA")
 
+    # Multileg Options (35=AB) -> Blotter Replace (35=AC) -> Blotter Cancel (35=F) + Multileg Futures (35=AB).
+    page.locator("#session-bar").get_by_role("button", name="MLEG Options").click()
+    expect(page.locator("#modal-title")).to_have_text("Multileg Options — New (35=AB)")
+    page.locator("#ml-px").fill("-1.25")
+    expect(page.locator("#ml-px-badge")).to_have_text("CREDIT")
+    with page.expect_response(lambda r: r.url.endswith("/multileg") and r.status == 200):
+        page.locator("#ml-send-btn").click()
+    expect(page.locator("#toast")).to_contain_text("Multileg order (35=AB) sent")
+    expect(page.locator("#blotter-table")).to_contain_text("MLEG-OPT")
+
+    mleg_row = page.locator("#blotter-table tr").filter(has_text="MLEG-OPT").first
+    mleg_row.locator('[data-blotter-act="replace"]').click()
+    expect(page.locator("#modal-title")).to_have_text("Multileg Options — Replace (35=AC)")
+    page.locator("#ml-px").fill("-1.10")
+    with page.expect_response(lambda r: r.url.endswith("/multileg") and r.status == 200):
+        page.locator("#ml-send-btn").click()
+    expect(page.locator("#toast")).to_contain_text("Multileg replace (35=AC) sent")
+    expect(page.locator("#blotter-table tr").filter(has_text="MLEG-OPT").first).to_contain_text("-1.10")
+
+    mleg_row = page.locator("#blotter-table tr").filter(has_text="MLEG-OPT").first
+    mleg_row.locator('[data-blotter-act="cancel"]').click()
+    expect(page.locator("#modal-title")).to_have_text("Multileg Options — Cancel (35=F)")
+    with page.expect_response(lambda r: r.url.endswith("/multileg") and r.status == 200):
+        page.locator("#ml-send-btn").click()
+    expect(page.locator("#toast")).to_contain_text("Multileg cancel (35=F) sent")
+    expect(page.locator("#timeline-body tr").filter(
+        has=page.locator("td:nth-child(3)", has_text="F")
+    ).first).to_be_visible()
+
+    page.locator("#session-bar").get_by_role("button", name="MLEG Futures").click()
+    expect(page.locator("#modal-title")).to_have_text("Multileg Futures — New (35=AB)")
+    with page.expect_response(lambda r: r.url.endswith("/multileg") and r.status == 200):
+        page.locator("#ml-send-btn").click()
+    expect(page.locator("#blotter-table")).to_contain_text("MLEG-FUT")
+
     for pid in [pair["initiator_id"], pair["acceptor_id"]]:
         page.request.post(f"{url}/api/sessions/{pid}/stop")
 

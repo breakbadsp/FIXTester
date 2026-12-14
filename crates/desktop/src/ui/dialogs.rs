@@ -2,6 +2,7 @@ mod additional;
 mod automation;
 pub(super) mod execution;
 mod grouped;
+mod multileg;
 mod order;
 mod raw;
 mod templates;
@@ -13,6 +14,7 @@ use egui::{self, Key, Modifiers, RichText};
 use fix_codec::Decoder;
 use fix_dict::Version;
 use fix_session::Role;
+use fixtester_desktop::model::multileg::{MultilegAction, MultilegAssetClass, MultilegTicket};
 use fixtester_desktop::model::raw::RawFixOptions;
 use fixtester_desktop::model::templates::{LastOrderDraft, OrderTemplate};
 use fixtester_desktop::model::{FIELDS_MAX, Order, OrderKind, OrderValues, Profile};
@@ -26,6 +28,7 @@ use super::theme::{self, Palette};
 pub(super) enum Dialog {
     Profile(ProfileDraft),
     Order(Box<OrderDraft>),
+    Multileg(Box<multileg::MultilegDraft>),
     Raw(Box<raw::RawDraft>),
     Grouped(grouped::GroupedDraft),
     Execution(Box<execution::ExecutionDraft>),
@@ -137,6 +140,17 @@ pub(super) fn id_source_input(values: &OrderValues) -> PresetInput {
 
 impl Workspace {
     pub(super) fn open_order(&mut self, kind: OrderKind, from_row: bool) {
+        if from_row
+            && kind != OrderKind::New
+            && let Some(action) = match kind {
+                OrderKind::Replace => Some(MultilegAction::Replace),
+                OrderKind::Cancel => Some(MultilegAction::Cancel),
+                OrderKind::New => None,
+            }
+            && self.try_open_multileg_from_row(action)
+        {
+            return;
+        }
         let Some(saved) = self.selected() else {
             return;
         };
@@ -273,6 +287,68 @@ impl Workspace {
         Order::from_sent(kind, saved.profile.version, message).map(Some)
     }
 
+    pub(super) fn open_multileg(
+        &mut self,
+        asset_class: MultilegAssetClass,
+        action: MultilegAction,
+    ) {
+        let Some(saved) = self.selected() else {
+            return;
+        };
+        if saved.profile.version == Version::Fix42 {
+            return;
+        }
+        let mut ticket = MultilegTicket::default_for(asset_class);
+        ticket.action = action;
+        self.open_dialog(Dialog::Multileg(Box::new(multileg::MultilegDraft {
+            id: saved.id,
+            version: saved.profile.version,
+            ticket,
+            additional: String::new(),
+            keep_open: false,
+            waiting: None,
+        })));
+        self.notice.clear();
+    }
+
+    fn try_open_multileg_from_row(&mut self, action: MultilegAction) -> bool {
+        let Some(saved) = self.selected() else {
+            return false;
+        };
+        if saved.profile.version == Version::Fix42 {
+            return false;
+        }
+        let Some(entry) = self
+            .selected_row
+            .and_then(|id| self.entries.iter().find(|row| row.id == id))
+        else {
+            return false;
+        };
+        if entry.direction != Direction::Sent
+            || entry.status != "Sent"
+            || !matches!(entry.kind.as_str(), "AB" | "AC")
+        {
+            return false;
+        }
+        let mut decoder = Decoder::new(FIELDS_MAX);
+        let Ok(message) = decoder.decode(&entry.raw) else {
+            return false;
+        };
+        let Ok(ticket) = MultilegTicket::from_sent(action, saved.profile.version, message) else {
+            return false;
+        };
+        self.open_dialog(Dialog::Multileg(Box::new(multileg::MultilegDraft {
+            id: saved.id,
+            version: saved.profile.version,
+            ticket,
+            additional: String::new(),
+            keep_open: false,
+            waiting: None,
+        })));
+        self.notice.clear();
+        true
+    }
+
     pub(super) fn open_raw(&mut self) {
         if let Some(saved) = self.selected() {
             self.open_dialog(Dialog::Raw(Box::new(raw::RawDraft {
@@ -300,6 +376,7 @@ impl Workspace {
                 self.persist_order_draft(draft);
             }
             let keep_open = matches!(&dialog, Dialog::Order(draft) if draft.keep_open)
+                || matches!(&dialog, Dialog::Multileg(draft) if draft.keep_open)
                 || matches!(&dialog, Dialog::Raw(draft) if draft.keep_open);
             if !keep_open {
                 return;
@@ -355,6 +432,7 @@ impl Workspace {
     fn render_dialog_body(&mut self, ui: &mut egui::Ui, dialog: &mut Dialog) -> bool {
         match dialog {
             Dialog::Order(draft) => self.order_dialog(ui, draft),
+            Dialog::Multileg(draft) => self.multileg_dialog(ui, draft),
             Dialog::Raw(draft) => self.raw_dialog(ui, draft),
             Dialog::Grouped(draft) => self.grouped_dialog(ui, draft),
             Dialog::Execution(draft) => self.execution_dialog(ui, draft),
@@ -371,6 +449,7 @@ impl Workspace {
     fn send_finished(&mut self, dialog: &mut Dialog) -> bool {
         let (id, waiting) = match dialog {
             Dialog::Order(draft) => (draft.id, &mut draft.waiting),
+            Dialog::Multileg(draft) => (draft.id, &mut draft.waiting),
             Dialog::Raw(draft) => (draft.id, &mut draft.waiting),
             Dialog::Grouped(draft) => (draft.id, &mut draft.waiting),
             Dialog::Execution(draft) => (draft.id, &mut draft.waiting),
@@ -525,6 +604,7 @@ impl Workspace {
 fn is_pending(dialog: &Dialog) -> bool {
     match dialog {
         Dialog::Order(draft) => draft.waiting.is_some(),
+        Dialog::Multileg(draft) => draft.waiting.is_some(),
         Dialog::Raw(draft) => draft.waiting.is_some(),
         Dialog::Grouped(draft) => draft.waiting.is_some(),
         Dialog::Execution(draft) => draft.waiting.is_some(),
@@ -538,6 +618,22 @@ fn dialog_title(dialog: &Dialog) -> &'static str {
             OrderKind::New => "New order (35=D)",
             OrderKind::Replace => "Replace order (35=G)",
             OrderKind::Cancel => "Cancel order (35=F)",
+        },
+        Dialog::Multileg(draft) => match (draft.ticket.asset_class, draft.ticket.action) {
+            (MultilegAssetClass::Options, MultilegAction::New) => "Multileg Options — New (35=AB)",
+            (MultilegAssetClass::Options, MultilegAction::Replace) => {
+                "Multileg Options — Replace (35=AC)"
+            }
+            (MultilegAssetClass::Options, MultilegAction::Cancel) => {
+                "Multileg Options — Cancel (35=F)"
+            }
+            (MultilegAssetClass::Futures, MultilegAction::New) => "Multileg Futures — New (35=AB)",
+            (MultilegAssetClass::Futures, MultilegAction::Replace) => {
+                "Multileg Futures — Replace (35=AC)"
+            }
+            (MultilegAssetClass::Futures, MultilegAction::Cancel) => {
+                "Multileg Futures — Cancel (35=F)"
+            }
         },
         Dialog::Raw(_) => "Send Raw FIX message",
         Dialog::Grouped(_) => "Grouped order",
@@ -560,6 +656,7 @@ fn dialog_title(dialog: &Dialog) -> &'static str {
 
 fn dialog_width(dialog: &Dialog) -> f32 {
     match dialog {
+        Dialog::Multileg(_) => 720.0,
         Dialog::Raw(_) => 680.0,
         Dialog::Order(draft) if draft.order.kind != OrderKind::Cancel => 620.0,
         Dialog::Order(_) => 460.0,

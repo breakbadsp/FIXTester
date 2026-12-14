@@ -426,7 +426,7 @@ fn workspace_sends_a_multileg_order_and_an_order_list() {
     let dir = tempfile::tempdir().unwrap();
     let (mut ui, mut peer) = connected_workspace(&dir.path().join("grouped.db"));
 
-    ui.click("Multileg order");
+    ui.click("MLEG Futures");
     ui.enter("Strategy symbol", "FUT-SPREAD");
     ui.enter("Strategy quantity", "1");
     ui.enter("Net limit price", "-0.25");
@@ -1398,6 +1398,70 @@ fn new_order_handling_instructions_templates_and_last_draft_persistence() {
     let custom_raw = peer.receive(b"D", 6);
     let custom_fields = decoder.decode(&custom_raw).unwrap().fields();
     assert_eq!(custom_fields.get(21), Some(&b"4"[..]));
+}
+
+#[test]
+fn multileg_options_and_futures_new_replace_and_cancel_lifecycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ui, mut peer) = connected_workspace(&dir.path().join("mleg-lifecycle.db"));
+    let mut decoder = Decoder::new(256);
+
+    // 1. Options MLEG: New (35=AB) with Options-specific Capacity (528=A), RptType (563=1), PosEff (564=O).
+    ui.click("MLEG Options");
+    ui.wait_for(accesskit::Role::Label, "Options Strategy");
+    ui.enter("Strategy symbol", "AAPL");
+    ui.enter("Strategy quantity", "2");
+    ui.enter("Net limit price", "-1.25");
+    ui.click("Send");
+
+    let new_wire = peer.receive(b"AB", 2);
+    ui.wait_for_workspace();
+    let new_fields = decoder.decode(&new_wire).unwrap().fields();
+    let orig_opt_id = new_fields.get(11).unwrap().to_vec();
+    assert_eq!(new_fields.get(167), Some(&b"MLEG"[..]));
+    assert_eq!(new_fields.get(461), Some(&b"OMXXXN"[..]));
+    assert_eq!(new_fields.get(528), Some(&b"A"[..]));
+    assert_eq!(new_fields.get(563), Some(&b"1"[..]));
+    assert_eq!(new_fields.get(44), Some(&b"-1.25"[..]));
+    assert_eq!(new_fields.get_u64(555), Some(2));
+
+    // 2. Options MLEG: Replace (35=AC) via Ctrl+R on selected 35=AB row.
+    ui.click("NewOrderMultileg");
+    ui.key(Key::R, Modifiers::CTRL);
+    ui.wait_for(accesskit::Role::Label, "Options Strategy");
+    ui.enter("Net limit price", "-1.10");
+    ui.click("Send Replace");
+
+    let rpl_wire = peer.receive(b"AC", 3);
+    ui.wait_for_workspace();
+    let rpl_fields = decoder.decode(&rpl_wire).unwrap().fields();
+    let rpl_opt_id = rpl_fields.get(11).unwrap().to_vec();
+    assert_eq!(rpl_fields.get(41), Some(orig_opt_id.as_slice()));
+    assert_eq!(rpl_fields.get(44), Some(&b"-1.10"[..]));
+    assert_eq!(rpl_fields.get_u64(555), Some(2));
+
+    // 3. Options MLEG: Cancel (35=F) via Ctrl+K on selected 35=AC row.
+    ui.click("MultilegOrderCancelReplace");
+    ui.key(Key::K, Modifiers::CTRL);
+    ui.click("Send Cancel");
+
+    let wire_f = peer.receive(b"F", 4);
+    ui.wait_for_workspace();
+    let f_cxl = decoder.decode(&wire_f).unwrap().fields();
+    assert_eq!(f_cxl.get(41), Some(rpl_opt_id.as_slice()));
+    assert_eq!(f_cxl.get(167), Some(&b"MLEG"[..]));
+    assert_eq!(f_cxl.get(461), Some(&b"OMXXXN"[..]));
+
+    // 4. Futures MLEG: New (35=AB) -> Replace (35=AC) -> Cancel (35=F).
+    ui.click("MLEG Futures");
+    ui.wait_for(accesskit::Role::Label, "Futures Spread");
+    ui.click("Send");
+    let fut_ab = peer.receive(b"AB", 5);
+    ui.wait_for_workspace();
+    let ff = decoder.decode(&fut_ab).unwrap().fields();
+    assert_eq!(ff.get(54), Some(&b"B"[..]));
+    assert_eq!(ff.get(461), Some(&b"FMXXS"[..]));
+    assert_eq!(ff.get(44), Some(&b"-0.25"[..]));
 }
 
 #[test]
