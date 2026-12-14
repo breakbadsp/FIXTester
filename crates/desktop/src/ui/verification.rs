@@ -244,6 +244,8 @@ fn load_guide_preserves_the_run_setup() {
     ui.workspace.view = super::WorkspaceView::Load;
     ui.workspace.load_panel.config.name = "Morning run".into();
     ui.click("Guide");
+    ui.enter("Search guide", "Drain Timeout (s)");
+    ui.wait_for(accesskit::Role::Label, "Unacked (Orphan)");
     ui.enter("Search guide", "histogram");
     ui.wait_for(accesskit::Role::Label, "Reading the report");
     assert!(ui.find(accesskit::Role::Label, "Getting started").is_none());
