@@ -278,6 +278,23 @@ def check_order_ticket(page):
         assert expected in pipe, pipe
     assert pipe.count("|21=") == 1 and pipe.count("|22=") == 1 and pipe.count("|48=") == 1, pipe
 
+    # Raw FIX dialog: default pipe delimiter, live validation gating, and sending a pipe-delimited order.
+    page.locator("#session-bar").get_by_role("button", name="Raw FIX").click()
+    expect(page.locator("#modal-title")).to_have_text("Send Raw FIX Message")
+    expect(page.locator("#raw-delim")).to_have_value("pipe")
+    expect(page.locator("#raw-send-btn")).to_be_disabled()
+    page.locator("#raw-input").fill("35=D|11=RAW-BAD|55=NVDA|54=Z|38=50|40=2")
+    expect(page.locator("#raw-issues")).to_contain_text("Side")
+    expect(page.locator("#raw-issues")).to_contain_text("Price (44)")
+    expect(page.locator("#raw-send-btn")).to_be_disabled()
+    page.locator("#raw-input").fill("8=FIX.4.4|35=D|49=OLD|56=PEER|11=RAW-PW-1|21=1|55=NVDA|54=1|38=50|40=2|44=140.25|59=0|10=000|")
+    expect(page.locator("#raw-status-pill")).to_contain_text("Valid")
+    expect(page.locator("#raw-send-btn")).to_be_enabled()
+    with page.expect_response(lambda r: r.url.endswith("/raw/send") and r.status == 200):
+        page.locator("#raw-send-btn").click()
+    expect(page.locator("#toast")).to_contain_text("Raw FIX message sent")
+    expect(page.locator("#timeline-body")).to_contain_text("NVDA")
+
     for pid in [pair["initiator_id"], pair["acceptor_id"]]:
         page.request.post(f"{url}/api/sessions/{pid}/stop")
 

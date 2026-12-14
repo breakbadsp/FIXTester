@@ -723,11 +723,11 @@ impl Workspace {
                 self.open_grouped(false);
             }
             if ui
-                .add_enabled(active, egui::Button::new("Tag editor"))
-                .on_hover_text("Ctrl+T")
+                .add_enabled(active, egui::Button::new("Raw FIX"))
+                .on_hover_text("Send raw delimited FIX message (Ctrl+T)")
                 .clicked()
             {
-                self.open_tags();
+                self.open_raw();
             }
         });
     }
@@ -808,7 +808,7 @@ impl Workspace {
                 }
             }
             if command(Key::T) {
-                self.open_tags();
+                self.open_raw();
             }
         }
     }

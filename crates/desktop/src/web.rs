@@ -303,6 +303,11 @@ pub(crate) fn build_router(state: WebState) -> Router {
         )
         .route("/api/sessions/{id}/tags", post(api::send_tags))
         .route(
+            "/api/sessions/{id}/raw/validate",
+            post(api::validate_raw_fix),
+        )
+        .route("/api/sessions/{id}/raw/send", post(api::send_raw_fix))
+        .route(
             "/api/sessions/{id}/execute",
             post(api::send_quick_execution),
         )
@@ -1119,6 +1124,134 @@ mod tests {
         )
         .await;
         assert_eq!(draft_after["keep_open"], true);
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn web_api_raw_fix_validate_and_send_with_delimiters() {
+        use axum::body::to_bytes;
+
+        async fn call_raw(
+            app: &Router,
+            method: &str,
+            uri: &str,
+            body: Option<String>,
+        ) -> (StatusCode, serde_json::Value) {
+            let req = HttpRequest::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body.map_or_else(Body::empty, Body::from))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap())
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("web_raw_fix.sqlite3")).unwrap();
+        let pair = engine.create_loopback_pair().unwrap();
+        engine.start_session(pair.acceptor_id, false).unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        engine.start_session(pair.initiator_id, false).unwrap();
+        for _ in 0..80 {
+            if engine.profiles().unwrap().iter().all(|p| p.active) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(engine.profiles().unwrap().iter().all(|p| p.active));
+
+        let app = build_router(WebState::new(engine.clone(), None, false, false));
+        let init = pair.initiator_id;
+
+        // Invalid raw FIX fails validation and is rejected by /raw/send with 400.
+        let (st, val) = call_raw(
+            &app,
+            "POST",
+            &format!("/api/sessions/{init}/raw/validate"),
+            Some(r#"{"raw":"35=D|11=BAD1|55=AAPL|54=Z|38=100|40=2"}"#.into()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(val["can_send"], false);
+        assert!(val["error_count"].as_u64().unwrap() >= 2);
+
+        let (st, _) = call_raw(
+            &app,
+            "POST",
+            &format!("/api/sessions/{init}/raw/send"),
+            Some(r#"{"raw":"35=D|11=BAD1|55=AAPL|54=Z|38=100|40=2"}"#.into()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Valid pipe-delimited raw FIX (default delimiter) with full pasted header/trailer passes & sends.
+        let valid_body = r#"{"raw":"8=FIX.4.4|9=120|35=D|49=OLD|56=PEER|34=99|52=20250101-10:00:00.000|11=RAW-WEB-1|21=1|55=TSLA|54=1|38=75|40=2|44=250.50|59=0|10=012|"}"#;
+        let (st, val) = call_raw(
+            &app,
+            "POST",
+            &format!("/api/sessions/{init}/raw/validate"),
+            Some(valid_body.into()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(val["can_send"], true);
+        assert_eq!(val["msg_type"], "D");
+
+        let (st, _) = call_raw(
+            &app,
+            "POST",
+            &format!("/api/sessions/{init}/raw/send"),
+            Some(valid_body.into()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Wait for the session worker to commit the first order before queuing the second.
+        let mut first_sent = false;
+        for _ in 0..60 {
+            let (_, snap) =
+                call_raw(&app, "GET", &format!("/api/snapshot?profile={init}"), None).await;
+            if snap["entries"].as_array().is_some_and(|arr| {
+                arr.iter()
+                    .any(|e| e["kind"] == "D" && e["status"] == "Sent")
+            }) {
+                first_sent = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(first_sent, "expected first raw 35=D order to be sent");
+
+        // Custom delimiter (`~`) + Fresh 11 also sends cleanly.
+        let custom_body = r#"{"raw":"35=D~21=1~55=AMD~54=2~38=40~40=1","delimiter":"custom","custom_delimiter":"~","auto_cl_ord_id":true}"#;
+        let (st, resp) = call_raw(
+            &app,
+            "POST",
+            &format!("/api/sessions/{init}/raw/send"),
+            Some(custom_body.into()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "custom send failed: {resp}");
+
+        let mut sent_d = 0usize;
+        for _ in 0..60 {
+            let (_, snap) =
+                call_raw(&app, "GET", &format!("/api/snapshot?profile={init}"), None).await;
+            sent_d = snap["entries"].as_array().map_or(0, |arr| {
+                arr.iter()
+                    .filter(|e| e["kind"] == "D" && e["status"] == "Sent")
+                    .count()
+            });
+            if sent_d >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(sent_d >= 2, "expected 2 sent raw 35=D orders, got {sent_d}");
         engine.shutdown();
     }
 }

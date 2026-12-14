@@ -20,7 +20,7 @@ use ratatui::backend::CrosstermBackend;
 use crate::Result;
 use crate::engine::{
     Engine, EngineSnapshot, EntryInspection, OrderRequest, ProfileInput, ProfileSnapshot,
-    QuickExecutionRequest,
+    QuickExecutionRequest, RawFixRequest,
 };
 use crate::load::{BenchmarkReport, LoadConfig, LoadStatus, ScheduleKind};
 use crate::model::OrderKind;
@@ -589,12 +589,17 @@ impl TuiApp {
     fn open_raw_tags_modal(&mut self) {
         self.modal = Some(FormModal {
             kind: ModalKind::RawTags,
-            title: "Send Raw FIX Tags — Tab next, Enter send, Esc cancel".into(),
+            title: "Send Raw FIX Message (| delimited) — Tab next, Enter send, Esc cancel".into(),
             fields: vec![
-                ("MsgType (35)", "8".into()),
-                ("Tags (semicolon separated)", "58=Manual".into()),
+                ("Delimiter (|, soh, ;, tab)", "|".into()),
+                (
+                    "Raw FIX Message",
+                    "35=D|11=RAW-1|21=1|55=AAPL|54=1|38=100|40=2|44=195.50|59=0".into(),
+                ),
+                ("Fresh 11 ClOrdID (yes/no)", "no".into()),
+                ("Auto 60 TransactTime (yes/no)", "yes".into()),
             ],
-            active: 0,
+            active: 1,
         });
     }
 
@@ -1010,18 +1015,22 @@ impl TuiApp {
             self.set_err("Select a profile first.");
             return;
         };
-        let lines = modal_field(modal, 1)
-            .split(';')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        match self.engine.send_tags(pid, &modal_field(modal, 0), &lines) {
+        let req = RawFixRequest {
+            delimiter: modal_field(modal, 0),
+            raw: modal_field(modal, 1),
+            auto_cl_ord_id: parse_yes_no(&modal_field(modal, 2)),
+            auto_transact_time: parse_yes_no(&modal_field(modal, 3)),
+            ..RawFixRequest::default()
+        };
+        match self.engine.send_raw_fix(pid, &req) {
             Ok(()) => {
                 self.set_ok("Raw FIX message sent.");
                 let _ = self.reload();
             }
-            Err(err) => self.set_err(err.to_string()),
+            Err(err) => {
+                self.set_err(err.to_string());
+                self.modal = Some(modal.clone());
+            }
         }
     }
 }
