@@ -11,16 +11,17 @@ pub mod metrics;
 pub mod report;
 pub mod wire;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    mpsc,
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use fix_session::Role;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::model::now;
 use crate::store::{SavedProfile, Store};
@@ -38,17 +39,150 @@ pub use metrics::{
     SlaCheck, StepSummary, TailPoint, TimeSeriesPoint, WarningSeverity, fmt_us,
 };
 
-use broker::{BrokerOutcome, run_broker_worker};
-use initiator::{InitiatorOutcome, LiveCounters, run_initiator_worker};
+use broker::{
+    BrokerCommand, BrokerOutcome, BrokerRunJob, run_broker_worker, run_persistent_broker_loop,
+};
+use initiator::{
+    InitiatorCommand, InitiatorOutcome, InitiatorRunJob, LiveCounters, run_initiator_worker,
+    run_persistent_initiator_loop,
+};
 use metrics::{
     WorkerHistograms, build_log_buckets, build_tail_curve, detect_warnings, evaluate_sla,
     extract_quantiles,
 };
 
+/// Live connection state of a persistent Load Studio FIX session.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LoadSessionSnapshot {
+    pub profile_id: i64,
+    pub name: String,
+    pub role: String,
+    pub address: String,
+    pub state: String,
+    pub active: bool,
+    pub next_sender: u64,
+    pub next_target: u64,
+    pub error: Option<String>,
+}
+
+/// Per-symbol outcome from a manual Smoke Test / warm-up run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmokeOrderResult {
+    pub profile_id: i64,
+    pub session_name: String,
+    pub symbol: String,
+    pub cl_ord_id: String,
+    pub side: String,
+    pub qty: u64,
+    pub price: Option<String>,
+    pub status: String,
+    pub ack_us: Option<u64>,
+    pub fill_us: Option<u64>,
+    pub dma_forward_us: Option<u64>,
+    pub dma_ack_return_us: Option<u64>,
+    pub dma_fill_return_us: Option<u64>,
+    pub dma_matched: bool,
+    pub reject_reason: Option<String>,
+}
+
+/// Result of a manual Smoke Test (1 test order per configured symbol).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmokeTestReport {
+    pub started_ms: u64,
+    pub duration_secs: f64,
+    pub passed: bool,
+    pub summary: String,
+    pub dma: bool,
+    pub orders_sent: u64,
+    pub acked: u64,
+    pub filled: u64,
+    pub rejected: u64,
+    pub open_orders: u64,
+    pub dma_matched: u64,
+    pub dma_submitted: u64,
+    pub dma_diagnostics: Option<DmaDiagnostics>,
+    pub orders: Vec<SmokeOrderResult>,
+    pub sessions: Vec<SessionStats>,
+}
+
+/// Shared readiness barrier so initiators wait for Fast-Broker acceptors to reach
+/// FIX `State::Active` before sending any orders.
+#[derive(Debug)]
+pub struct BrokerReadiness {
+    expected: usize,
+    active_count: AtomicUsize,
+    states: Mutex<Vec<(i64, String, String, bool)>>,
+}
+
+impl BrokerReadiness {
+    fn new(acceptors: &[SavedProfile]) -> Self {
+        let states = acceptors
+            .iter()
+            .map(|p| {
+                (
+                    p.id,
+                    p.profile.name.clone(),
+                    p.profile.address.to_string(),
+                    false,
+                )
+            })
+            .collect();
+        Self {
+            expected: acceptors.len(),
+            active_count: AtomicUsize::new(0),
+            states: Mutex::new(states),
+        }
+    }
+
+    pub fn set_active(&self, profile_id: i64, active: bool) {
+        let mut guard = self
+            .states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut count = 0usize;
+        for row in guard.iter_mut() {
+            if row.0 == profile_id {
+                row.3 = active;
+            }
+            if row.3 {
+                count += 1;
+            }
+        }
+        self.active_count.store(count, Ordering::Release);
+    }
+
+    pub fn all_active(&self) -> bool {
+        self.active_count.load(Ordering::Acquire) >= self.expected
+    }
+
+    pub fn inactive_error(&self) -> String {
+        let guard = self
+            .states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let down: Vec<String> = guard
+            .iter()
+            .filter(|row| !row.3)
+            .map(|row| format!("'{}' ({})", row.1, row.2))
+            .collect();
+        if down.is_empty() {
+            "Broker connection is not active. No orders were sent.".into()
+        } else {
+            format!(
+                "Broker acceptor {} is not connected (no active FIX session). Ensure the peer/OMS is connected before running. No orders were sent.",
+                down.join(", ")
+            )
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LoadStatus {
     pub active_profile_ids: Vec<i64>,
+    pub connected_profile_ids: Vec<i64>,
+    pub sessions: Vec<LoadSessionSnapshot>,
     pub running: bool,
+    pub smoke_running: bool,
     pub phase: String,
     pub elapsed_secs: f64,
     pub planned_orders: u64,
@@ -68,6 +202,7 @@ pub struct LoadStatus {
     pub latest_p99_us: u64,
     pub latest_p99_9_us: u64,
     pub latest_report: Option<BenchmarkReport>,
+    pub latest_smoke: Option<SmokeTestReport>,
     pub last_error: Option<String>,
 }
 
@@ -75,7 +210,10 @@ impl Default for LoadStatus {
     fn default() -> Self {
         Self {
             active_profile_ids: Vec::new(),
+            connected_profile_ids: Vec::new(),
+            sessions: Vec::new(),
             running: false,
+            smoke_running: false,
             phase: "Idle".into(),
             elapsed_secs: 0.0,
             planned_orders: 0,
@@ -95,6 +233,7 @@ impl Default for LoadStatus {
             latest_p99_us: 0,
             latest_p99_9_us: 0,
             latest_report: None,
+            latest_smoke: None,
             last_error: None,
         }
     }
@@ -105,6 +244,7 @@ struct ActiveRun {
     started: Instant,
     planned_orders: u64,
     warmup_secs: f64,
+    smoke_mode: bool,
     active_profile_ids: Vec<i64>,
     live: Arc<LiveCounters>,
     stop: Arc<AtomicBool>,
@@ -116,13 +256,147 @@ struct ActiveRun {
 #[derive(Debug, Default)]
 struct SharedResult {
     latest_report: Option<BenchmarkReport>,
+    latest_smoke: Option<SmokeTestReport>,
     last_error: Option<String>,
 }
 
-/// Manages the lifecycle of a coordinated multi-session load/benchmark run.
+#[derive(Debug)]
+struct PersistentInitiator {
+    profile_id: i64,
+    cmd_tx: mpsc::Sender<InitiatorCommand>,
+    state: Arc<Mutex<LoadSessionSnapshot>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+#[derive(Debug)]
+struct PersistentBroker {
+    profile_id: i64,
+    cmd_tx: mpsc::Sender<BrokerCommand>,
+    state: Arc<Mutex<LoadSessionSnapshot>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+#[derive(Debug)]
+struct PersistentPool {
+    initiator_ids: Vec<i64>,
+    acceptor_ids: Vec<i64>,
+    initiators: Vec<PersistentInitiator>,
+    brokers: Vec<PersistentBroker>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl PersistentPool {
+    fn profile_ids(&self) -> Vec<i64> {
+        let mut ids = Vec::with_capacity(self.initiator_ids.len() + self.acceptor_ids.len());
+        ids.extend_from_slice(&self.initiator_ids);
+        ids.extend_from_slice(&self.acceptor_ids);
+        ids
+    }
+
+    fn matches(&self, init_ids: &[i64], acc_ids: &[i64]) -> bool {
+        same_id_set(&self.initiator_ids, init_ids) && same_id_set(&self.acceptor_ids, acc_ids)
+    }
+
+    fn snapshots(&self) -> Vec<LoadSessionSnapshot> {
+        let mut out = Vec::with_capacity(self.initiators.len() + self.brokers.len());
+        for i in &self.initiators {
+            out.push(
+                i.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
+            );
+        }
+        for b in &self.brokers {
+            out.push(
+                b.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
+            );
+        }
+        out
+    }
+
+    fn all_active(&self) -> bool {
+        self.snapshots().iter().all(|s| s.active)
+    }
+
+    fn inactive_error(&self) -> String {
+        let not_ready: Vec<String> = self
+            .snapshots()
+            .into_iter()
+            .filter(|s| !s.active)
+            .map(|s| {
+                let err_suffix = s.error.as_deref().map_or_default(|e| format!(": {e}"));
+                format!(
+                    "{} '{}' ({}) is {}{}",
+                    s.role, s.name, s.address, s.state, err_suffix
+                )
+            })
+            .collect();
+        if not_ready.is_empty() {
+            "Not all FIX sessions are Active.".into()
+        } else {
+            format!(
+                "Cannot run: {} (not Active). Wait for FIX Logon before running. No orders were sent.",
+                not_ready.join("; ")
+            )
+        }
+    }
+
+    fn dispatch_handles(&self) -> (Vec<InitDispatch>, Vec<BrokerDispatch>) {
+        let inits = self
+            .initiators
+            .iter()
+            .map(|i| (i.profile_id, i.cmd_tx.clone(), Arc::clone(&i.state)))
+            .collect();
+        let brokers = self
+            .brokers
+            .iter()
+            .map(|b| (b.profile_id, b.cmd_tx.clone(), Arc::clone(&b.state)))
+            .collect();
+        (inits, brokers)
+    }
+
+    fn shutdown(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        for i in &mut self.initiators {
+            if let Some(h) = i.handle.take() {
+                let _ = h.join();
+            }
+        }
+        for b in &mut self.brokers {
+            if let Some(h) = b.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+type InitDispatch = (
+    i64,
+    mpsc::Sender<InitiatorCommand>,
+    Arc<Mutex<LoadSessionSnapshot>>,
+);
+type BrokerDispatch = (
+    i64,
+    mpsc::Sender<BrokerCommand>,
+    Arc<Mutex<LoadSessionSnapshot>>,
+);
+
+fn same_id_set(a: &[i64], b: &[i64]) -> bool {
+    let sa: HashSet<i64> = a.iter().copied().collect();
+    let sb: HashSet<i64> = b.iter().copied().collect();
+    sa == sb
+}
+
+/// Manages the lifecycle of a coordinated multi-session load/benchmark run
+/// and optional persistent live Load Studio FIX sessions.
 #[derive(Debug, Default)]
 pub struct LoadCoordinator {
     active: Option<ActiveRun>,
+    pool: Option<PersistentPool>,
     result: Arc<Mutex<SharedResult>>,
 }
 
@@ -133,26 +407,403 @@ impl LoadCoordinator {
             .is_some_and(|a| !a.done.load(Ordering::Acquire))
     }
 
-    pub fn uses_profile(&self, id: i64) -> bool {
-        self.active
+    pub fn has_connected_sessions(&self) -> bool {
+        self.pool.is_some()
+    }
+
+    pub fn connected_profile_ids(&self) -> Vec<i64> {
+        self.pool
             .as_ref()
-            .is_some_and(|a| !a.done.load(Ordering::Acquire) && a.active_profile_ids.contains(&id))
+            .map_or_else(Vec::new, PersistentPool::profile_ids)
+    }
+
+    pub fn uses_profile(&self, id: i64) -> bool {
+        let in_active = self
+            .active
+            .as_ref()
+            .is_some_and(|a| !a.done.load(Ordering::Acquire) && a.active_profile_ids.contains(&id));
+        let in_pool = self
+            .pool
+            .as_ref()
+            .is_some_and(|p| p.initiator_ids.contains(&id) || p.acceptor_ids.contains(&id));
+        in_active || in_pool
     }
 
     pub fn fingerprint(&self) -> u64 {
-        let Some(active) = &self.active else {
-            return 0;
+        let mut fp = 0u64;
+        if let Some(active) = &self.active {
+            let done = u64::from(active.done.load(Ordering::Acquire));
+            let sent = active.live.orders_sent.load(Ordering::Relaxed);
+            let acked = active.live.acked.load(Ordering::Relaxed);
+            let fills = active.live.full_fills.load(Ordering::Relaxed);
+            let brk = active.live.broker_sent.load(Ordering::Relaxed);
+            fp = fp
+                .wrapping_add(done.wrapping_mul(131))
+                .wrapping_add(sent.wrapping_mul(31))
+                .wrapping_add(acked.wrapping_mul(17))
+                .wrapping_add(fills.wrapping_mul(7))
+                .wrapping_add(brk);
+        }
+        if let Some(pool) = &self.pool {
+            for snap in pool.snapshots() {
+                fp = fp
+                    .wrapping_mul(31)
+                    .wrapping_add(snap.profile_id.cast_unsigned())
+                    .wrapping_add(u64::from(snap.active).wrapping_mul(97))
+                    .wrapping_add(snap.next_sender.wrapping_mul(13))
+                    .wrapping_add(snap.next_target.wrapping_mul(7))
+                    .wrapping_add(snap.state.len() as u64);
+            }
+        }
+        fp
+    }
+
+    /// Connects the selected profiles into persistent Load Studio FIX sessions that stay
+    /// Active across repeated Smoke Tests and Load Tests without disconnecting.
+    #[allow(clippy::too_many_lines)]
+    pub fn connect_sessions(
+        &mut self,
+        store: &Store,
+        initiator_ids: &[i64],
+        acceptor_ids: &[i64],
+    ) -> Result<()> {
+        if self.is_running() {
+            return Err(invalid(
+                "Stop the active load test before changing sessions.",
+            ));
+        }
+        if initiator_ids.is_empty() && acceptor_ids.is_empty() {
+            return Err(invalid(
+                "Select at least one Initiator or Fast-Broker Acceptor session.",
+            ));
+        }
+        for &id in initiator_ids.iter().chain(acceptor_ids) {
+            store.lab.available(id)?;
+        }
+        if let Some(pool) = &self.pool
+            && pool.matches(initiator_ids, acceptor_ids)
+        {
+            return Ok(());
+        }
+        self.disconnect_sessions();
+
+        let all_profiles = store.profiles()?;
+        let initiators = collect_profiles(&all_profiles, initiator_ids, Role::Initiator)?;
+        let acceptors = collect_profiles(&all_profiles, acceptor_ids, Role::Acceptor)?;
+        let auto_match_map = store.load_profile_auto_match().unwrap_or_default();
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        // 1. Spawn persistent brokers first and wait for TcpListener::bind.
+        let mut brokers = Vec::with_capacity(acceptors.len());
+        let mut ready_rxs = Vec::with_capacity(acceptors.len());
+        let mut acc_ids_clean = Vec::with_capacity(acceptors.len());
+        for saved in acceptors {
+            let cp = store.checkpoint(saved.id)?;
+            let auto_match = auto_match_map.get(&saved.id).copied().unwrap_or(false);
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (cmd_tx, cmd_rx) = mpsc::channel();
+            let state = Arc::new(Mutex::new(LoadSessionSnapshot {
+                profile_id: saved.id,
+                name: saved.profile.name.clone(),
+                role: "Acceptor".into(),
+                address: saved.profile.address.to_string(),
+                state: "Listening".into(),
+                active: false,
+                next_sender: cp.seq.next_sender,
+                next_target: cp.seq.next_target,
+                error: None,
+            }));
+            let state_c = Arc::clone(&state);
+            let shutdown_c = Arc::clone(&shutdown);
+            let open_store = store.connector();
+            let pid = saved.id;
+            let handle = thread::Builder::new()
+                .name(format!("fix-load-pbrk-{pid}"))
+                .spawn(move || {
+                    run_persistent_broker_loop(
+                        &saved,
+                        cp.seq,
+                        auto_match,
+                        open_store,
+                        &ready_tx,
+                        &cmd_rx,
+                        &state_c,
+                        &shutdown_c,
+                    );
+                })?;
+            acc_ids_clean.push(pid);
+            ready_rxs.push(ready_rx);
+            brokers.push(PersistentBroker {
+                profile_id: pid,
+                cmd_tx,
+                state,
+                handle: Some(handle),
+            });
+        }
+
+        let bind_deadline = Instant::now() + Duration::from_secs(3);
+        let mut bind_err: Option<crate::Error> = None;
+        for rx in ready_rxs {
+            let rem = bind_deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(rem) {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    bind_err = Some(err);
+                    break;
+                }
+                Err(_) => {
+                    bind_err = Some(invalid("Timed out binding broker listener."));
+                    break;
+                }
+            }
+        }
+        if let Some(err) = bind_err {
+            shutdown.store(true, Ordering::Relaxed);
+            for mut b in brokers {
+                if let Some(h) = b.handle.take() {
+                    let _ = h.join();
+                }
+            }
+            return Err(err);
+        }
+
+        // 2. Spawn persistent initiators.
+        let mut init_handles = Vec::with_capacity(initiators.len());
+        let mut init_ids_clean = Vec::with_capacity(initiators.len());
+        for saved in initiators {
+            let cp = store.checkpoint(saved.id)?;
+            let auto_match = auto_match_map.get(&saved.id).copied().unwrap_or(false);
+            let (cmd_tx, cmd_rx) = mpsc::channel();
+            let state = Arc::new(Mutex::new(LoadSessionSnapshot {
+                profile_id: saved.id,
+                name: saved.profile.name.clone(),
+                role: "Initiator".into(),
+                address: saved.profile.address.to_string(),
+                state: "Connecting".into(),
+                active: false,
+                next_sender: cp.seq.next_sender,
+                next_target: cp.seq.next_target,
+                error: None,
+            }));
+            let state_c = Arc::clone(&state);
+            let shutdown_c = Arc::clone(&shutdown);
+            let open_store = store.connector();
+            let pid = saved.id;
+            let handle = thread::Builder::new()
+                .name(format!("fix-load-pinit-{pid}"))
+                .spawn(move || {
+                    run_persistent_initiator_loop(
+                        &saved,
+                        cp.seq,
+                        auto_match,
+                        open_store,
+                        &cmd_rx,
+                        &state_c,
+                        &shutdown_c,
+                    );
+                })?;
+            init_ids_clean.push(pid);
+            init_handles.push(PersistentInitiator {
+                profile_id: pid,
+                cmd_tx,
+                state,
+                handle: Some(handle),
+            });
+        }
+
+        let pool = PersistentPool {
+            initiator_ids: init_ids_clean,
+            acceptor_ids: acc_ids_clean,
+            initiators: init_handles,
+            brokers,
+            shutdown,
         };
-        let done = u64::from(active.done.load(Ordering::Acquire));
-        let sent = active.live.orders_sent.load(Ordering::Relaxed);
-        let acked = active.live.acked.load(Ordering::Relaxed);
-        let fills = active.live.full_fills.load(Ordering::Relaxed);
-        let brk = active.live.broker_sent.load(Ordering::Relaxed);
-        done.wrapping_mul(131)
-            .wrapping_add(sent.wrapping_mul(31))
-            .wrapping_add(acked.wrapping_mul(17))
-            .wrapping_add(fills.wrapping_mul(7))
-            .wrapping_add(brk)
+        // Briefly allow fast local/loopback FIX Logons to settle to Active before returning.
+        let settle = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < settle && !pool.all_active() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        self.pool = Some(pool);
+        {
+            let mut res = self
+                .result
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            res.last_error = None;
+        }
+        Ok(())
+    }
+
+    pub fn disconnect_sessions(&mut self) {
+        if self.is_running() {
+            self.stop(true);
+            if let Some(active) = &mut self.active
+                && let Some(h) = active.handle.take()
+            {
+                let _ = h.join();
+            }
+        }
+        if let Some(mut pool) = self.pool.take() {
+            pool.shutdown();
+        }
+    }
+
+    /// Runs a manual Smoke Test: sends 1 order for each unique configured symbol
+    /// to verify FIX connectivity, order routing, and DMA correlation before a full benchmark.
+    /// Keeps sessions connected afterwards so full load tests can run immediately without Clean Restart.
+    #[allow(clippy::too_many_lines)]
+    pub fn start_smoke_test(&mut self, store: &Store, config: LoadConfig) -> Result<()> {
+        for &id in config
+            .initiator_profile_ids
+            .iter()
+            .chain(&config.acceptor_profile_ids)
+        {
+            store.lab.available(id)?;
+        }
+        if self.is_running() {
+            return Err(invalid(
+                "A load or smoke test is already running. Stop it first.",
+            ));
+        }
+        if config.initiator_profile_ids.is_empty() {
+            return Err(invalid(
+                "Select at least one Initiator session to send smoke test orders.",
+            ));
+        }
+
+        // Deduplicate symbols preserving user order so each symbol gets exactly 1 order.
+        let mut seen = HashSet::new();
+        let unique_symbols: Vec<String> = config
+            .symbol_list()
+            .into_iter()
+            .filter(|s| seen.insert(s.clone()))
+            .collect();
+        if unique_symbols.is_empty() {
+            return Err(invalid("Enter at least one symbol (e.g. AAPL,MSFT)."));
+        }
+
+        let mut smoke_cfg = config;
+        smoke_cfg.orders.symbols = unique_symbols.join(",");
+        smoke_cfg.orders.random_symbols = false;
+        smoke_cfg.orders.replace_pct = 0;
+        smoke_cfg.orders.cancel_pct = 0;
+        smoke_cfg.warmup_secs = 0.0;
+        smoke_cfg.drain_timeout_secs = smoke_cfg.drain_timeout_secs.max(3.0);
+        smoke_cfg.schedule = ScheduleKind::MaxBurst {
+            count: unique_symbols.len() as u64,
+        };
+        smoke_cfg.injection = InjectionMode::OpenLoop;
+        smoke_cfg.keep_connected = true;
+        smoke_cfg.validate()?;
+
+        let already_connected = self.pool.as_ref().is_some_and(|p| {
+            p.matches(
+                &smoke_cfg.initiator_profile_ids,
+                &smoke_cfg.acceptor_profile_ids,
+            )
+        });
+        if !already_connected {
+            self.connect_sessions(
+                store,
+                &smoke_cfg.initiator_profile_ids,
+                &smoke_cfg.acceptor_profile_ids,
+            )?;
+        }
+        let Some(pool) = &self.pool else {
+            return Err(invalid("Failed to initialize Load Studio sessions."));
+        };
+        if already_connected && !pool.all_active() {
+            return Err(invalid(pool.inactive_error()));
+        }
+
+        let (init_dispatch, broker_dispatch) = pool.dispatch_handles();
+        let active_profile_ids = pool.profile_ids();
+        let planned_orders =
+            (unique_symbols.len() as u64).saturating_mul(init_dispatch.len() as u64);
+        let live = Arc::new(LiveCounters {
+            dma: if smoke_cfg.dma {
+                let mut tracker = dma::DmaTracker::new(dma::DMA_CAPACITY)?;
+                tracker.enable_per_order();
+                Some(Mutex::new(tracker))
+            } else {
+                None
+            },
+            ..LiveCounters::default()
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let abort = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let connector = store.connector();
+        let result_slot = Arc::clone(&self.result);
+        {
+            let mut res = result_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            res.last_error = None;
+            res.latest_smoke = None;
+        }
+
+        let started_ms = now().0;
+        let run_serial = store.next_serial()?;
+        let run = RunIdentity::new(started_ms, run_serial);
+        let live_c = Arc::clone(&live);
+        let stop_c = Arc::clone(&stop);
+        let abort_c = Arc::clone(&abort);
+        let done_c = Arc::clone(&done);
+
+        let handle = thread::Builder::new()
+            .name("fix-smoke-coord".into())
+            .spawn(move || {
+                crate::log_event(format_args!(
+                    "Smoke test starting ({} symbols, {} initiators, {} acceptors)",
+                    unique_symbols.len(),
+                    init_dispatch.len(),
+                    broker_dispatch.len()
+                ));
+                let outcome = execute_persistent_smoke_run(
+                    connector,
+                    &run,
+                    &smoke_cfg,
+                    &init_dispatch,
+                    &broker_dispatch,
+                    &live_c,
+                    &stop_c,
+                    &abort_c,
+                );
+                let mut res = result_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match outcome {
+                    Ok(report) => {
+                        crate::log_event(format_args!(
+                            "Smoke test {}: {}",
+                            if report.passed { "passed" } else { "failed" },
+                            report.summary
+                        ));
+                        res.latest_smoke = Some(report);
+                        res.last_error = None;
+                    }
+                    Err(err) => {
+                        crate::log_event(format_args!("Smoke test failed: {err}"));
+                        res.last_error = Some(err.to_string());
+                    }
+                }
+                done_c.store(true, Ordering::Release);
+            })?;
+
+        self.active = Some(ActiveRun {
+            started: Instant::now(),
+            planned_orders,
+            warmup_secs: 0.0,
+            smoke_mode: true,
+            active_profile_ids,
+            live,
+            stop,
+            abort,
+            done,
+            handle: Some(handle),
+        });
+        Ok(())
     }
 
     #[allow(clippy::too_many_lines)]
@@ -169,7 +820,34 @@ impl LoadCoordinator {
         }
         config.validate()?;
 
+        // Determine whether to run on persistent Load Studio sessions or one-shot sessions.
+        let use_pool = if let Some(pool) = &self.pool {
+            if !pool.matches(&config.initiator_profile_ids, &config.acceptor_profile_ids) {
+                return Err(invalid(
+                    "Load sessions are connected for different profiles. Click Disconnect before changing sessions.",
+                ));
+            }
+            if !pool.all_active() {
+                return Err(invalid(pool.inactive_error()));
+            }
+            true
+        } else if config.keep_connected {
+            self.connect_sessions(
+                store,
+                &config.initiator_profile_ids,
+                &config.acceptor_profile_ids,
+            )?;
+            true
+        } else {
+            false
+        };
+
+        if use_pool {
+            return self.start_on_pool(store, config);
+        }
+
         let all_profiles = store.profiles()?;
+        let auto_match_map = store.load_profile_auto_match().unwrap_or_default();
         let initiators = collect_profiles(
             &all_profiles,
             &config.initiator_profile_ids,
@@ -181,17 +859,19 @@ impl LoadCoordinator {
         let mut init_pairs = Vec::with_capacity(initiators.len());
         for p in initiators {
             let cp = store.checkpoint(p.id)?;
-            init_pairs.push((p, cp.seq));
+            let am = auto_match_map.get(&p.id).copied().unwrap_or(false);
+            init_pairs.push((p, cp.seq, am));
         }
         let mut acc_pairs = Vec::with_capacity(acceptors.len());
         for p in acceptors {
             let cp = store.checkpoint(p.id)?;
-            acc_pairs.push((p, cp.seq));
+            let am = auto_match_map.get(&p.id).copied().unwrap_or(false);
+            acc_pairs.push((p, cp.seq, am));
         }
 
         let mut active_profile_ids = Vec::with_capacity(init_pairs.len() + acc_pairs.len());
-        active_profile_ids.extend(init_pairs.iter().map(|(p, _)| p.id));
-        active_profile_ids.extend(acc_pairs.iter().map(|(p, _)| p.id));
+        active_profile_ids.extend(init_pairs.iter().map(|(p, _, _)| p.id));
+        active_profile_ids.extend(acc_pairs.iter().map(|(p, _, _)| p.id));
 
         let planned_orders = config
             .schedule
@@ -264,6 +944,103 @@ impl LoadCoordinator {
             started: Instant::now(),
             planned_orders,
             warmup_secs,
+            smoke_mode: false,
+            active_profile_ids,
+            live,
+            stop,
+            abort,
+            done,
+            handle: Some(handle),
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn start_on_pool(&mut self, store: &Store, config: LoadConfig) -> Result<()> {
+        let Some(pool) = &self.pool else {
+            return Err(invalid("No persistent Load Studio sessions are connected."));
+        };
+        let (init_dispatch, broker_dispatch) = pool.dispatch_handles();
+        let active_profile_ids = pool.profile_ids();
+        let planned_orders = config
+            .schedule
+            .planned_orders_per_initiator()
+            .saturating_mul(init_dispatch.len() as u64);
+        let warmup_secs = config.warmup_secs;
+        let live = Arc::new(LiveCounters {
+            dma: if config.dma {
+                Some(Mutex::new(dma::DmaTracker::new(dma::DMA_CAPACITY)?))
+            } else {
+                None
+            },
+            ..LiveCounters::default()
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let abort = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let connector = store.connector();
+        let result_slot = Arc::clone(&self.result);
+        {
+            let mut res = result_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            res.last_error = None;
+            res.latest_report = None;
+        }
+
+        let started_ms = now().0;
+        let run_serial = store.next_serial()?;
+        let run = RunIdentity::new(started_ms, run_serial);
+        let live_c = Arc::clone(&live);
+        let stop_c = Arc::clone(&stop);
+        let abort_c = Arc::clone(&abort);
+        let done_c = Arc::clone(&done);
+
+        let handle = thread::Builder::new()
+            .name("fix-load-pcoord".into())
+            .spawn(move || {
+                crate::log_event(format_args!(
+                    "Load test starting on persistent sessions ({} initiators, {} acceptors)",
+                    init_dispatch.len(),
+                    broker_dispatch.len()
+                ));
+                let outcome = execute_persistent_run(
+                    connector,
+                    &run,
+                    &config,
+                    &init_dispatch,
+                    &broker_dispatch,
+                    &live_c,
+                    &stop_c,
+                    &abort_c,
+                );
+                let mut res = result_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match outcome {
+                    Ok(report) => {
+                        let state = if abort_c.load(Ordering::Relaxed) {
+                            "aborted"
+                        } else {
+                            "finished"
+                        };
+                        crate::log_event(format_args!("Load test {state}"));
+                        res.latest_report = Some(report);
+                        res.last_error = None;
+                    }
+                    Err(err) => {
+                        crate::log_event(format_args!("Load test failed: {err}"));
+                        res.last_error = Some(err.to_string());
+                    }
+                }
+                done_c.store(true, Ordering::Release);
+            })?;
+
+        self.active = Some(ActiveRun {
+            started: Instant::now(),
+            planned_orders,
+            warmup_secs,
+            smoke_mode: false,
             active_profile_ids,
             live,
             stop,
@@ -283,6 +1060,7 @@ impl LoadCoordinator {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn status(&mut self) -> LoadStatus {
         if let Some(active) = &mut self.active
             && active.done.load(Ordering::Acquire)
@@ -295,11 +1073,27 @@ impl LoadCoordinator {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone_values();
+        let connected_profile_ids = self.connected_profile_ids();
+        let sessions = self
+            .pool
+            .as_ref()
+            .map_or_else(Vec::new, PersistentPool::snapshots);
 
         let Some(active) = &self.active else {
+            let phase = if sessions.is_empty() {
+                "Idle".into()
+            } else if sessions.iter().all(|s| s.active) {
+                "Connected".into()
+            } else {
+                "Waiting for FIX".into()
+            };
             return LoadStatus {
+                connected_profile_ids,
+                sessions,
+                phase,
                 latest_report: shared.0,
-                last_error: shared.1,
+                latest_smoke: shared.1,
+                last_error: shared.2,
                 ..LoadStatus::default()
             };
         };
@@ -308,7 +1102,13 @@ impl LoadCoordinator {
         let elapsed = active.started.elapsed().as_secs_f64();
         let orders_sent = active.live.orders_sent.load(Ordering::Relaxed);
         let phase = if !running {
-            "Complete".into()
+            if !sessions.is_empty() && sessions.iter().all(|s| s.active) {
+                "Connected".into()
+            } else {
+                "Complete".into()
+            }
+        } else if active.smoke_mode {
+            "Smoke Test".into()
         } else if active.stop.load(Ordering::Relaxed) {
             "Draining".into()
         } else if elapsed < active.warmup_secs {
@@ -329,7 +1129,10 @@ impl LoadCoordinator {
             } else {
                 Vec::new()
             },
+            connected_profile_ids,
+            sessions,
             running,
+            smoke_running: running && active.smoke_mode,
             phase,
             elapsed_secs: elapsed,
             planned_orders: active.planned_orders,
@@ -349,7 +1152,8 @@ impl LoadCoordinator {
             latest_p99_us: active.live.latest_p99_us.load(Ordering::Relaxed),
             latest_p99_9_us: active.live.latest_p99_9_us.load(Ordering::Relaxed),
             latest_report: shared.0,
-            last_error: shared.1,
+            latest_smoke: shared.1,
+            last_error: shared.2,
         }
     }
 
@@ -360,12 +1164,25 @@ impl LoadCoordinator {
         {
             let _ = h.join();
         }
+        if let Some(mut pool) = self.pool.take() {
+            pool.shutdown();
+        }
     }
 }
 
 impl SharedResult {
-    fn clone_values(&self) -> (Option<BenchmarkReport>, Option<String>) {
-        (self.latest_report.clone(), self.last_error.clone())
+    fn clone_values(
+        &self,
+    ) -> (
+        Option<BenchmarkReport>,
+        Option<SmokeTestReport>,
+        Option<String>,
+    ) {
+        (
+            self.latest_report.clone(),
+            self.latest_smoke.clone(),
+            self.last_error.clone(),
+        )
     }
 }
 
@@ -450,25 +1267,30 @@ fn execute_coordinated_run(
     open_store: impl FnOnce() -> Result<Store>,
     run: &RunIdentity,
     config: &LoadConfig,
-    init_pairs: Vec<(SavedProfile, fix_session::SequenceNumbers)>,
-    acc_pairs: Vec<(SavedProfile, fix_session::SequenceNumbers)>,
+    init_pairs: Vec<(SavedProfile, fix_session::SequenceNumbers, bool)>,
+    acc_pairs: Vec<(SavedProfile, fix_session::SequenceNumbers, bool)>,
     live: &Arc<LiveCounters>,
     stop: &Arc<AtomicBool>,
     abort: &Arc<AtomicBool>,
 ) -> Result<BenchmarkReport> {
     let wall_start = Instant::now();
     let broker_stop = Arc::new(AtomicBool::new(false));
+    let broker_readiness = (!init_pairs.is_empty() && !acc_pairs.is_empty()).then(|| {
+        let profiles: Vec<SavedProfile> = acc_pairs.iter().map(|(p, _, _)| p.clone()).collect();
+        Arc::new(BrokerReadiness::new(&profiles))
+    });
 
     // 1. Spawn all Fast Broker acceptors first and wait until listening.
     let mut broker_handles = Vec::with_capacity(acc_pairs.len());
     let mut broker_ready = Vec::with_capacity(acc_pairs.len());
-    for (saved, seq) in acc_pairs {
+    for (saved, seq, auto_match) in acc_pairs {
         let (ready, receiver) = std::sync::mpsc::channel();
         broker_ready.push(receiver);
         let run_tag = run.tag.clone();
         let b_cfg = config.broker.clone();
         let batch = config.batching.clone();
         let live_c = Arc::clone(live);
+        let readiness_c = broker_readiness.clone();
         let b_stop = if init_pairs.is_empty() {
             Arc::clone(stop)
         } else {
@@ -479,7 +1301,17 @@ fn execute_coordinated_run(
             .name(format!("fix-broker-{}", saved.id))
             .spawn(move || {
                 run_broker_worker(
-                    &saved, seq, &run_tag, b_cfg, &batch, live_c, &ready, &b_stop, &b_abort,
+                    &saved,
+                    seq,
+                    auto_match,
+                    &run_tag,
+                    b_cfg,
+                    &batch,
+                    live_c,
+                    &ready,
+                    readiness_c.as_deref(),
+                    &b_stop,
+                    &b_abort,
                 )
             })?;
         broker_handles.push(h);
@@ -497,16 +1329,28 @@ fn execute_coordinated_run(
 
     // 2. Spawn all Initiator load workers.
     let mut init_handles = Vec::with_capacity(init_pairs.len());
-    for (saved, seq) in init_pairs {
+    for (saved, seq, auto_match) in init_pairs {
         let run_tag = run.tag.clone();
         let cfg_c = config.clone();
         let live_c = Arc::clone(live);
+        let readiness_c = broker_readiness.clone();
         let stop_c = Arc::clone(stop);
         let abort_c = Arc::clone(abort);
         let h = thread::Builder::new()
             .name(format!("fix-load-{}", saved.id))
             .spawn(move || {
-                run_initiator_worker(saved, seq, &run_tag, cfg_c, live_c, &stop_c, &abort_c)
+                run_initiator_worker(
+                    saved,
+                    seq,
+                    auto_match,
+                    &run_tag,
+                    cfg_c,
+                    false,
+                    live_c,
+                    readiness_c.as_deref(),
+                    &stop_c,
+                    &abort_c,
+                )
             })?;
         init_handles.push(h);
     }
@@ -530,7 +1374,369 @@ fn execute_coordinated_run(
         }
     }
 
+    // If pre-flight checks (e.g. broker down / logon failed) aborted before sending any orders,
+    // checkpoint sequences and surface the exact error without saving a wasted empty report.
+    if !init_outcomes.is_empty()
+        && init_outcomes
+            .iter()
+            .all(|o| o.stats.orders_sent == 0 && o.stats.error.is_some())
+    {
+        if let Ok(store) = open_store() {
+            checkpoint_outcomes(&store, &init_outcomes, &broker_outcomes);
+        }
+        let msg = init_outcomes
+            .iter()
+            .find_map(|o| o.stats.error.as_deref())
+            .unwrap_or("Load test failed before sending any orders.");
+        return Err(invalid(msg));
+    }
+
+    finalize_benchmark_report(
+        open_store,
+        run,
+        wall_start.elapsed().as_secs_f64().max(0.001),
+        config,
+        init_outcomes,
+        &broker_outcomes,
+        live,
+    )
+}
+
+fn wait_for_pool_active(
+    inits: &[InitDispatch],
+    brokers: &[BrokerDispatch],
+    stop: &AtomicBool,
+    abort: &AtomicBool,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut not_ready = Vec::new();
+        for st in inits
+            .iter()
+            .map(|(_, _, s)| s)
+            .chain(brokers.iter().map(|(_, _, s)| s))
+        {
+            let snap = st
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if !snap.active {
+                let err_suffix = snap.error.as_deref().map_or_default(|e| format!(": {e}"));
+                not_ready.push(format!(
+                    "{} '{}' ({}) is {}{}",
+                    snap.role, snap.name, snap.address, snap.state, err_suffix
+                ));
+            }
+        }
+        if not_ready.is_empty() {
+            return Ok(());
+        }
+        if stop.load(Ordering::Relaxed)
+            || abort.load(Ordering::Relaxed)
+            || Instant::now() >= deadline
+        {
+            return Err(invalid(format!(
+                "Cannot run: {} (not Active). Ensure all FIX connections are Active before running. No orders were sent.",
+                not_ready.join("; ")
+            )));
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_persistent_jobs(
+    run_tag: &str,
+    config: &LoadConfig,
+    smoke_mode: bool,
+    inits: &[InitDispatch],
+    brokers: &[BrokerDispatch],
+    live: &Arc<LiveCounters>,
+    stop: &Arc<AtomicBool>,
+    abort: &Arc<AtomicBool>,
+) -> Result<(Vec<InitiatorOutcome>, Vec<BrokerOutcome>)> {
+    let broker_stop = Arc::new(AtomicBool::new(false));
+    let mut broker_rxs = Vec::with_capacity(brokers.len());
+    for (_, tx, _) in brokers {
+        let (done_tx, done_rx) = mpsc::channel();
+        let job = BrokerRunJob {
+            run_tag: run_tag.to_owned(),
+            broker_cfg: config.broker.clone(),
+            batching: config.batching.clone(),
+            live: Arc::clone(live),
+            stop: if inits.is_empty() {
+                Arc::clone(stop)
+            } else {
+                Arc::clone(&broker_stop)
+            },
+            abort: Arc::clone(abort),
+            done_tx,
+        };
+        tx.send(BrokerCommand::StartRun(job))
+            .map_err(|_| invalid("Persistent broker session stopped unexpectedly."))?;
+        broker_rxs.push(done_rx);
+    }
+
+    let mut init_rxs = Vec::with_capacity(inits.len());
+    for (_, tx, _) in inits {
+        let (done_tx, done_rx) = mpsc::channel();
+        let job = InitiatorRunJob {
+            run_tag: run_tag.to_owned(),
+            config: config.clone(),
+            smoke_mode,
+            live: Arc::clone(live),
+            stop: Arc::clone(stop),
+            abort: Arc::clone(abort),
+            done_tx,
+        };
+        tx.send(InitiatorCommand::StartRun(job))
+            .map_err(|_| invalid("Persistent initiator session stopped unexpectedly."))?;
+        init_rxs.push(done_rx);
+    }
+
+    let mut init_outcomes = Vec::with_capacity(init_rxs.len());
+    for rx in init_rxs {
+        if let Ok(outcome) = rx.recv() {
+            init_outcomes.push(outcome);
+        }
+    }
+
+    broker_stop.store(true, Ordering::Relaxed);
+    let mut broker_outcomes = Vec::with_capacity(broker_rxs.len());
+    for rx in broker_rxs {
+        if let Ok(outcome) = rx.recv() {
+            broker_outcomes.push(outcome);
+        }
+    }
+
+    Ok((init_outcomes, broker_outcomes))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_persistent_run(
+    open_store: impl FnOnce() -> Result<Store>,
+    run: &RunIdentity,
+    config: &LoadConfig,
+    inits: &[InitDispatch],
+    brokers: &[BrokerDispatch],
+    live: &Arc<LiveCounters>,
+    stop: &Arc<AtomicBool>,
+    abort: &Arc<AtomicBool>,
+) -> Result<BenchmarkReport> {
+    wait_for_pool_active(inits, brokers, stop, abort, Duration::from_secs(5))?;
+    let wall_start = Instant::now();
+    let (init_outcomes, broker_outcomes) =
+        dispatch_persistent_jobs(&run.tag, config, false, inits, brokers, live, stop, abort)?;
+    finalize_benchmark_report(
+        open_store,
+        run,
+        wall_start.elapsed().as_secs_f64().max(0.001),
+        config,
+        init_outcomes,
+        &broker_outcomes,
+        live,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn execute_persistent_smoke_run(
+    open_store: impl FnOnce() -> Result<Store>,
+    run: &RunIdentity,
+    config: &LoadConfig,
+    inits: &[InitDispatch],
+    brokers: &[BrokerDispatch],
+    live: &Arc<LiveCounters>,
+    stop: &Arc<AtomicBool>,
+    abort: &Arc<AtomicBool>,
+) -> Result<SmokeTestReport> {
+    wait_for_pool_active(inits, brokers, stop, abort, Duration::from_secs(5))?;
+    let wall_start = Instant::now();
+    let (init_outcomes, broker_outcomes) =
+        dispatch_persistent_jobs(&run.tag, config, true, inits, brokers, live, stop, abort)?;
     let duration_secs = wall_start.elapsed().as_secs_f64().max(0.001);
+
+    if let Ok(store) = open_store() {
+        checkpoint_outcomes(&store, &init_outcomes, &broker_outcomes);
+    }
+
+    let mut orders = Vec::new();
+    let mut sessions = Vec::with_capacity(init_outcomes.len() + broker_outcomes.len());
+    let mut orders_sent = 0u64;
+    let mut acked = 0u64;
+    let mut filled = 0u64;
+    let mut rejected = 0u64;
+    let mut open_orders = 0u64;
+
+    let (dma_matched, dma_submitted, dma_diagnostics, dma_per_order) = if let Some(dma) = &live.dma
+    {
+        let tracker = dma
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let report = tracker.report();
+        let mut per = std::collections::HashMap::new();
+        for init in &init_outcomes {
+            for trace in &init.smoke_traces {
+                if let Some(s) = tracker.order_summary(&trace.cl_ord_id) {
+                    per.insert(trace.cl_ord_id.clone(), s.clone());
+                }
+            }
+        }
+        (
+            report.matched,
+            report.submitted,
+            Some(report.diagnostics),
+            per,
+        )
+    } else {
+        (0, 0, None, std::collections::HashMap::new())
+    };
+
+    for init in &init_outcomes {
+        orders_sent += init.stats.orders_sent;
+        acked += init.stats.acks;
+        filled += init.stats.full_fills;
+        rejected += init.stats.rejects;
+        open_orders += init.stats.unacked;
+        sessions.push(init.stats.clone());
+        for trace in &init.smoke_traces {
+            let status = if trace.rejected {
+                "Rejected"
+            } else if trace.full_filled {
+                "Filled"
+            } else if trace.partial_fills > 0 {
+                "Partial"
+            } else if trace.ack_us.is_some() {
+                "Acked"
+            } else {
+                "Open"
+            };
+            let dma_info = dma_per_order.get(&trace.cl_ord_id);
+            orders.push(SmokeOrderResult {
+                profile_id: init.stats.profile_id,
+                session_name: init.stats.name.clone(),
+                symbol: trace.symbol.clone(),
+                cl_ord_id: trace.cl_ord_id.clone(),
+                side: trace.side.clone(),
+                qty: trace.qty,
+                price: trace.price.clone(),
+                status: status.into(),
+                ack_us: trace.ack_us,
+                fill_us: trace.fill_us,
+                dma_forward_us: dma_info.and_then(|d| d.forward_us),
+                dma_ack_return_us: dma_info.and_then(|d| d.ack_return_us),
+                dma_fill_return_us: dma_info.and_then(|d| d.fill_return_us),
+                dma_matched: dma_info.is_some_and(|d| d.matched),
+                reject_reason: trace.reject_reason.clone(),
+            });
+        }
+    }
+    for brk in &broker_outcomes {
+        sessions.push(brk.stats.clone());
+    }
+
+    let session_err = sessions.iter().find_map(|s| s.error.clone());
+    let has_gaps_or_disc = sessions.iter().any(|s| s.seq_gaps > 0 || s.disconnects > 0);
+    let dma_incomplete = dma_diagnostics
+        .as_ref()
+        .is_some_and(DmaDiagnostics::has_errors);
+
+    let (passed, summary) = if let Some(err) = session_err {
+        (false, format!("Session error: {err}"))
+    } else if orders_sent == 0 {
+        (false, "No smoke test orders were sent.".into())
+    } else if has_gaps_or_disc {
+        (
+            false,
+            "Session sequence gaps or disconnects occurred during smoke test.".into(),
+        )
+    } else if rejected > 0 {
+        (
+            false,
+            format!("{rejected} of {orders_sent} smoke test orders were rejected."),
+        )
+    } else if config.dma && (dma_incomplete || dma_submitted == 0) {
+        let diag = dma_diagnostics
+            .as_ref()
+            .map_or_default(DmaDiagnostics::summary);
+        (false, format!("DMA correlation incomplete. {diag}"))
+    } else if acked == 0 && filled == 0 {
+        (
+            false,
+            format!(
+                "0 of {orders_sent} smoke orders received execution reports (check peer/OMS routing)."
+            ),
+        )
+    } else if acked < orders_sent && filled < orders_sent {
+        (
+            false,
+            format!(
+                "Only {acked}/{orders_sent} orders acknowledged and {filled}/{orders_sent} filled."
+            ),
+        )
+    } else if config.dma {
+        (
+            true,
+            format!(
+                "{orders_sent}/{orders_sent} symbols passed · {acked} acked, {filled} filled · DMA {dma_matched}/{dma_submitted} matched"
+            ),
+        )
+    } else {
+        (
+            true,
+            format!("{orders_sent}/{orders_sent} symbols passed · {acked} acked, {filled} filled"),
+        )
+    };
+
+    Ok(SmokeTestReport {
+        started_ms: run.started_ms,
+        duration_secs,
+        passed,
+        summary,
+        dma: config.dma,
+        orders_sent,
+        acked,
+        filled,
+        rejected,
+        open_orders,
+        dma_matched,
+        dma_submitted,
+        dma_diagnostics,
+        orders,
+        sessions,
+    })
+}
+
+fn checkpoint_outcomes(
+    store: &Store,
+    init_outcomes: &[InitiatorOutcome],
+    broker_outcomes: &[BrokerOutcome],
+) {
+    for o in init_outcomes {
+        let _ = store.set_sequences(
+            o.stats.profile_id,
+            o.final_seq.next_sender,
+            o.final_seq.next_target,
+        );
+    }
+    for o in broker_outcomes {
+        let _ = store.set_sequences(
+            o.stats.profile_id,
+            o.final_seq.next_sender,
+            o.final_seq.next_target,
+        );
+    }
+}
+
+fn finalize_benchmark_report(
+    open_store: impl FnOnce() -> Result<Store>,
+    run: &RunIdentity,
+    duration_secs: f64,
+    config: &LoadConfig,
+    init_outcomes: Vec<InitiatorOutcome>,
+    broker_outcomes: &[BrokerOutcome],
+    live: &Arc<LiveCounters>,
+) -> Result<BenchmarkReport> {
     let mut dma_us = None;
     let timing = live.dma.as_ref().map(|dma| {
         let tracker = dma
@@ -550,7 +1756,7 @@ fn execute_coordinated_run(
         duration_secs,
         config,
         &init_outcomes,
-        &broker_outcomes,
+        broker_outcomes,
         timing,
     )?;
     if let Some(timing) = &report.dma
@@ -570,20 +1776,7 @@ fn execute_coordinated_run(
 
     // Checkpoint final sequence numbers & persist benchmark report in SQLite.
     let store = open_store()?;
-    for o in &init_outcomes {
-        let _ = store.set_sequences(
-            o.stats.profile_id,
-            o.final_seq.next_sender,
-            o.final_seq.next_target,
-        );
-    }
-    for o in &broker_outcomes {
-        let _ = store.set_sequences(
-            o.stats.profile_id,
-            o.final_seq.next_sender,
-            o.final_seq.next_target,
-        );
-    }
+    checkpoint_outcomes(&store, &init_outcomes, broker_outcomes);
     let measurements = measurements::Measurements {
         version: measurements::VERSION,
         run_id: report.id.clone(),
@@ -937,6 +2130,7 @@ mod tests {
             name: "Loopback 500-order Turbo Test".into(),
             dma: false,
             dma_pending_new: false,
+            keep_connected: false,
             initiator_profile_ids: vec![init],
             acceptor_profile_ids: vec![acc],
             schedule: ScheduleKind::MaxBurst { count: 500 },
@@ -1671,5 +2865,424 @@ mod tests {
         assert_eq!(all_order_ids.len(), 20);
         assert_eq!(all_exec_ids.len(), 60);
         assert_eq!(report::list_reports(&store).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn smoke_test_sends_one_order_per_unique_symbol_and_verifies_dma() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("smoke_dma.sqlite3")).unwrap();
+        let pair = store.create_loopback_pair().unwrap();
+        let mut config = LoadConfig {
+            dma: true,
+            initiator_profile_ids: vec![pair.initiator_id],
+            acceptor_profile_ids: vec![pair.acceptor_id],
+            orders: OrderMixConfig {
+                symbols: "AAPL, MSFT, NVDA, AAPL".into(),
+                random_symbols: true,
+                account: "ACCT-SMOKE".into(),
+                customer: "CUST-SMOKE".into(),
+                replace_pct: 25,
+                cancel_pct: 10,
+                ..OrderMixConfig::default()
+            },
+            ..LoadConfig::default()
+        };
+        config.broker.partial_fills = 1;
+        config.broker.full_fill_remainder = true;
+
+        let mut coord = LoadCoordinator::default();
+        coord.start_smoke_test(&store, config).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while coord.is_running() {
+            assert!(Instant::now() < deadline, "smoke test timed out");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let st = coord.status();
+        assert!(st.last_error.is_none(), "{:?}", st.last_error);
+        let smoke = st.latest_smoke.expect("expected SmokeTestReport");
+        assert!(smoke.passed, "smoke failed: {}", smoke.summary);
+        assert_eq!(smoke.orders_sent, 3);
+        assert_eq!(smoke.acked, 3);
+        assert_eq!(smoke.filled, 3);
+        assert_eq!(smoke.rejected, 0);
+        assert_eq!(
+            smoke
+                .orders
+                .iter()
+                .map(|o| o.symbol.as_str())
+                .collect::<Vec<_>>(),
+            vec!["AAPL", "MSFT", "NVDA"]
+        );
+        assert!(smoke.orders.iter().all(|o| o.status == "Filled"
+            && o.ack_us.is_some()
+            && o.dma_matched
+            && o.dma_forward_us.is_some()
+            && o.dma_ack_return_us.is_some()
+            && o.dma_fill_return_us.is_some()));
+        // Smoke test keeps sessions connected and Active for immediate follow-up benchmarks.
+        assert_eq!(st.connected_profile_ids.len(), 2);
+        assert!(st.sessions.iter().all(|s| s.active));
+        // Smoke test does not pollute benchmark run history.
+        assert!(report::list_reports(&store).unwrap().is_empty());
+        coord.disconnect_sessions();
+    }
+
+    #[test]
+    fn persistent_sessions_run_repeated_benchmarks_without_reconnect_or_clean_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("persistent_runs.sqlite3")).unwrap();
+        let pair = store.create_loopback_pair().unwrap();
+        let mut coord = LoadCoordinator::default();
+        coord
+            .connect_sessions(&store, &[pair.initiator_id], &[pair.acceptor_id])
+            .unwrap();
+        let wait_active = Instant::now() + Duration::from_secs(5);
+        while !coord.status().sessions.iter().all(|s| s.active) {
+            assert!(Instant::now() < wait_active);
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let mut prev_tx = 0u64;
+        for (idx, count) in [(0, 25u64), (1, 35u64), (2, 20u64)] {
+            let cfg = LoadConfig {
+                name: format!("Persistent Run {idx}"),
+                initiator_profile_ids: vec![pair.initiator_id],
+                acceptor_profile_ids: vec![pair.acceptor_id],
+                schedule: ScheduleKind::MaxBurst { count },
+                warmup_secs: 0.0,
+                drain_timeout_secs: 3.0,
+                batching: BatchingConfig {
+                    batch_size: 8,
+                    busy_poll: false,
+                    ..BatchingConfig::default()
+                },
+                sla: SlaTargets::default(),
+                ..LoadConfig::default()
+            };
+            coord.start(&store, cfg).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while coord.is_running() {
+                assert!(Instant::now() < deadline, "run {idx} timed out");
+                thread::sleep(Duration::from_millis(10));
+            }
+            let st = coord.status();
+            assert!(st.last_error.is_none(), "run {idx}: {:?}", st.last_error);
+            let rep = st.latest_report.expect("expected report");
+            assert_eq!(rep.funnel.orders_sent, count, "run {idx}");
+            assert_eq!(rep.funnel.acked, count, "run {idx}");
+            assert_eq!(rep.funnel.full_fills, count, "run {idx}");
+            assert_eq!(rep.funnel.rejected, 0, "run {idx}");
+            assert_eq!(rep.funnel.unacked_or_orphan, 0, "run {idx}");
+            assert!(
+                rep.sessions
+                    .iter()
+                    .all(|s| s.disconnects == 0 && s.seq_gaps == 0)
+            );
+            // Sessions stay connected and Active with monotonically advancing sequence numbers.
+            assert!(st.sessions.iter().all(|s| s.active));
+            let init_seq = st
+                .sessions
+                .iter()
+                .find(|s| s.profile_id == pair.initiator_id)
+                .unwrap()
+                .next_sender;
+            assert!(init_seq > prev_tx, "expected seq to advance across runs");
+            prev_tx = init_seq;
+        }
+        assert_eq!(report::list_reports(&store).unwrap().len(), 3);
+        coord.disconnect_sessions();
+        assert_eq!(coord.status().connected_profile_ids, Vec::<i64>::new());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn dead_broker_connection_blocks_test_before_sending_any_orders() {
+        let oms_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let oms_addr = oms_listener.local_addr().unwrap();
+        let broker_addr = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let orders_at_oms = Arc::new(AtomicUsize::new(0));
+        let stop_oms = Arc::new(AtomicBool::new(false));
+        let orders_at_oms_c = Arc::clone(&orders_at_oms);
+        let stop_oms_c = Arc::clone(&stop_oms);
+
+        // Mock OMS inbound session that accepts the initiator Logon, but has NO outbound broker connection.
+        let oms_thread = thread::spawn(move || {
+            let oms_profile = Profile {
+                name: "MockOMS".into(),
+                version: Version::Fix44,
+                sender: "OMS_IN".into(),
+                target: "CLI_IN".into(),
+                role: Role::Acceptor,
+                address: oms_addr,
+                heartbeat: 30,
+            };
+            oms_listener.set_nonblocking(true).unwrap();
+            let mut seq = fix_session::SequenceNumbers::default();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !stop_oms_c.load(Ordering::Relaxed) && Instant::now() < deadline {
+                if let Ok((std_stream, _)) = oms_listener.accept() {
+                    std_stream.set_nonblocking(true).unwrap();
+                    let stream = mio::net::TcpStream::from_std(std_stream);
+                    let mut link = wire::FastLink::new(
+                        stream,
+                        &oms_profile,
+                        seq,
+                        BatchingConfig {
+                            batch_size: 1,
+                            busy_poll: false,
+                            ..BatchingConfig::default()
+                        },
+                    )
+                    .unwrap();
+                    let mut receiver = wire::Receiver::new();
+                    while !stop_oms_c.load(Ordering::Relaxed)
+                        && !link.is_disconnected()
+                        && Instant::now() < deadline
+                    {
+                        let closed = receiver
+                            .read_and_process(&mut link, |msg_type, _, _| {
+                                if msg_type == b"D" {
+                                    orders_at_oms_c.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Ok(())
+                            })
+                            .unwrap();
+                        let _ = link.flush_tx();
+                        if closed {
+                            break;
+                        }
+                        let _ = link.poll_once(Duration::from_millis(10));
+                    }
+                    seq = link.session.sequence_numbers();
+                } else {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("dead_broker.sqlite3")).unwrap();
+        let init_id = store
+            .save_profile(
+                None,
+                &Profile {
+                    name: "ClientToOMS".into(),
+                    version: Version::Fix44,
+                    sender: "CLI_IN".into(),
+                    target: "OMS_IN".into(),
+                    role: Role::Initiator,
+                    address: oms_addr,
+                    heartbeat: 30,
+                },
+            )
+            .unwrap();
+        let acc_id = store
+            .save_profile(
+                None,
+                &Profile {
+                    name: "DownBroker".into(),
+                    version: Version::Fix44,
+                    sender: "BRK_OUT".into(),
+                    target: "OMS_OUT".into(),
+                    role: Role::Acceptor,
+                    address: broker_addr,
+                    heartbeat: 30,
+                },
+            )
+            .unwrap();
+
+        let cfg = LoadConfig {
+            name: "Should Not Run".into(),
+            dma: true,
+            initiator_profile_ids: vec![init_id],
+            acceptor_profile_ids: vec![acc_id],
+            schedule: ScheduleKind::MaxBurst { count: 10 },
+            warmup_secs: 0.0,
+            drain_timeout_secs: 1.0,
+            batching: BatchingConfig {
+                batch_size: 1,
+                busy_poll: false,
+                ..BatchingConfig::default()
+            },
+            ..LoadConfig::default()
+        };
+
+        // 1. Persistent mode refuses immediately when broker acceptor is not Active.
+        let mut coord = LoadCoordinator::default();
+        coord
+            .connect_sessions(&store, &[init_id], &[acc_id])
+            .unwrap();
+        let err = coord.start(&store, cfg.clone()).unwrap_err().to_string();
+        assert!(err.contains("DownBroker"), "unexpected error: {err}");
+        assert_eq!(orders_at_oms.load(Ordering::Relaxed), 0);
+        coord.disconnect_sessions();
+
+        // 2. One-shot mode also blocks at the readiness barrier and sends ZERO orders.
+        coord.start(&store, cfg).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while coord.is_running() {
+            assert!(Instant::now() < deadline, "dead broker one-shot timed out");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let st = coord.status();
+        let err = st.last_error.expect("expected broker-down error");
+        assert!(err.contains("DownBroker"), "unexpected error: {err}");
+        assert_eq!(orders_at_oms.load(Ordering::Relaxed), 0);
+        assert!(report::list_reports(&store).unwrap().is_empty());
+
+        stop_oms.store(true, Ordering::Relaxed);
+        let _ = oms_thread.join();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn account_tag_1_and_customer_tag_109_or_448_are_encoded_independently() {
+        for version in [Version::Fix42, Version::Fix44] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let captured = Arc::new(Mutex::new(Vec::<Vec<(u32, String)>>::new()));
+            let captured_c = Arc::clone(&captured);
+
+            let peer = thread::spawn(move || {
+                let peer_profile = Profile {
+                    name: "TagInspector".into(),
+                    version,
+                    sender: "BRK".into(),
+                    target: "CLI".into(),
+                    role: Role::Acceptor,
+                    address: addr,
+                    heartbeat: 30,
+                };
+                let (std_stream, _) = listener.accept().unwrap();
+                std_stream.set_nonblocking(true).unwrap();
+                let stream = mio::net::TcpStream::from_std(std_stream);
+                let mut link = wire::FastLink::new(
+                    stream,
+                    &peer_profile,
+                    fix_session::SequenceNumbers::default(),
+                    BatchingConfig {
+                        batch_size: 1,
+                        busy_poll: false,
+                        ..BatchingConfig::default()
+                    },
+                )
+                .unwrap();
+                let mut receiver = wire::Receiver::new();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !link.is_disconnected() && Instant::now() < deadline {
+                    let closed = receiver
+                        .read_and_process(&mut link, |msg_type, fields, link_ref| {
+                            if msg_type == b"D" {
+                                let pairs: Vec<(u32, String)> = fields
+                                    .iter()
+                                    .map(|(t, v)| (t, String::from_utf8_lossy(v).into_owned()))
+                                    .collect();
+                                captured_c.lock().unwrap().push(pairs);
+                                let cl_id = wire::tag_str(fields, 11).unwrap().to_owned();
+                                let sym = wire::tag_str(fields, 55).unwrap().to_owned();
+                                let side = wire::tag_str(fields, 54).unwrap().to_owned();
+                                let qty = wire::tag_str(fields, 38).unwrap().to_owned();
+                                let exec_type = if version == Version::Fix42 {
+                                    b"2".as_slice()
+                                } else {
+                                    b"F".as_slice()
+                                };
+                                link_ref.queue_app_frame(b"8", |body, _| {
+                                    body.field(37, b"ORD1");
+                                    body.field(11, cl_id.as_bytes());
+                                    body.field(17, b"EX1");
+                                    if version == Version::Fix42 {
+                                        body.field(20, b"0");
+                                    }
+                                    body.field(150, exec_type);
+                                    body.field(39, b"2");
+                                    body.field(55, sym.as_bytes());
+                                    body.field(54, side.as_bytes());
+                                    body.field(38, qty.as_bytes());
+                                    body.field(151, b"0");
+                                    body.field(14, qty.as_bytes());
+                                    body.field(6, b"190.00");
+                                    body.field(32, qty.as_bytes());
+                                    body.field(31, b"190.00");
+                                })?;
+                            }
+                            Ok(())
+                        })
+                        .unwrap();
+                    let _ = link.flush_tx();
+                    if closed {
+                        break;
+                    }
+                    let _ = link.poll_once(Duration::from_millis(5));
+                }
+            });
+
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(&dir.path().join("tags.sqlite3")).unwrap();
+            let init_id = store
+                .save_profile(
+                    None,
+                    &Profile {
+                        name: "TagClient".into(),
+                        version,
+                        sender: "CLI".into(),
+                        target: "BRK".into(),
+                        role: Role::Initiator,
+                        address: addr,
+                        heartbeat: 30,
+                    },
+                )
+                .unwrap();
+            let cfg = LoadConfig {
+                initiator_profile_ids: vec![init_id],
+                acceptor_profile_ids: Vec::new(),
+                schedule: ScheduleKind::MaxBurst { count: 1 },
+                warmup_secs: 0.0,
+                drain_timeout_secs: 3.0,
+                orders: OrderMixConfig {
+                    symbols: "AAPL".into(),
+                    account: "ACCT-1".into(),
+                    customer: "CUST-99".into(),
+                    ..OrderMixConfig::default()
+                },
+                sla: SlaTargets::default(),
+                ..LoadConfig::default()
+            };
+            let mut coord = LoadCoordinator::default();
+            coord.start(&store, cfg).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while coord.is_running() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            }
+            peer.join().unwrap();
+
+            let msgs = captured.lock().unwrap();
+            assert_eq!(msgs.len(), 1);
+            let tags = &msgs[0];
+            assert!(
+                tags.iter().any(|(t, v)| *t == 1 && v == "ACCT-1"),
+                "{version:?} missing tag 1: {tags:?}"
+            );
+            if version == Version::Fix42 {
+                assert!(
+                    tags.iter().any(|(t, v)| *t == 109 && v == "CUST-99"),
+                    "FIX 4.2 missing tag 109: {tags:?}"
+                );
+                assert!(!tags.iter().any(|(t, _)| *t == 453));
+            } else {
+                assert!(
+                    tags.iter().any(|(t, v)| *t == 453 && v == "1")
+                        && tags.iter().any(|(t, v)| *t == 448 && v == "CUST-99")
+                        && tags.iter().any(|(t, v)| *t == 447 && v == "D")
+                        && tags.iter().any(|(t, v)| *t == 452 && v == "3"),
+                    "FIX 4.4 missing Parties group: {tags:?}"
+                );
+                assert!(!tags.iter().any(|(t, _)| *t == 109));
+            }
+        }
     }
 }

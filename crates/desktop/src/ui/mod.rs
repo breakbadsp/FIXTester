@@ -931,8 +931,13 @@ impl Workspace {
                 if self.view == WorkspaceView::Tests {
                     self.tests.results(ui, &self.store.lab);
                 } else if self.view == WorkspaceView::Load {
-                    self.load_panel
-                        .show(ui, &self.store, &self.sessions, &mut self.profiles, &p);
+                    self.load_panel.show(
+                        ui,
+                        &self.store,
+                        &mut self.sessions,
+                        &mut self.profiles,
+                        &p,
+                    );
                     if self.selected.is_none()
                         && let Some(first) = self.profiles.first()
                     {
@@ -951,6 +956,7 @@ impl Workspace {
         self.smoke_frame(&ctx);
         let animating = self.sessions.count() > 0
             || self.load_panel.coordinator.is_running()
+            || self.load_panel.coordinator.has_connected_sessions()
             || self.motion.is_active()
             || self.inspector.dragging
             || self.profiles.is_empty();

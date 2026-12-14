@@ -503,6 +503,44 @@ pub async fn create_loopback_pair(
         .map(Json)
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct LoadConnectBody {
+    #[serde(default)]
+    pub initiator_profile_ids: Vec<i64>,
+    #[serde(default)]
+    pub acceptor_profile_ids: Vec<i64>,
+}
+
+pub async fn load_connect(
+    State(state): State<WebState>,
+    Json(body): Json<LoadConnectBody>,
+) -> std::result::Result<Json<OkResponse>, ApiError> {
+    run_blocking(&state.engine, move |e| {
+        e.connect_load_sessions(&body.initiator_profile_ids, &body.acceptor_profile_ids)
+    })
+    .await?;
+    Ok(ok_msg("Load Studio sessions connected."))
+}
+
+pub async fn load_disconnect(
+    State(state): State<WebState>,
+) -> std::result::Result<Json<OkResponse>, ApiError> {
+    run_blocking(&state.engine, |e| {
+        e.disconnect_load_sessions();
+        Ok(())
+    })
+    .await?;
+    Ok(ok_msg("Load Studio sessions disconnected."))
+}
+
+pub async fn load_smoke(
+    State(state): State<WebState>,
+    Json(config): Json<LoadConfig>,
+) -> std::result::Result<Json<OkResponse>, ApiError> {
+    run_blocking(&state.engine, move |e| e.start_smoke_test(config)).await?;
+    Ok(ok_msg("Smoke test started (1 order per symbol)."))
+}
+
 pub async fn load_start(
     State(state): State<WebState>,
     Json(config): Json<LoadConfig>,

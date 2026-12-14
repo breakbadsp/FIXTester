@@ -166,6 +166,14 @@ struct OrderTiming {
     replies: HashMap<String, ReplyTiming>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(super) struct DmaOrderSummary {
+    pub forward_us: Option<u64>,
+    pub ack_return_us: Option<u64>,
+    pub fill_return_us: Option<u64>,
+    pub matched: bool,
+}
+
 #[derive(Debug)]
 pub(super) struct DmaTracker {
     capacity: usize,
@@ -173,6 +181,8 @@ pub(super) struct DmaTracker {
     completed: HashSet<String>,
     completed_order: VecDeque<String>,
     response_count: usize,
+    record_per_order: bool,
+    per_order: HashMap<String, DmaOrderSummary>,
     forward: PathTiming,
     ack: PathTiming,
     fill: PathTiming,
@@ -198,6 +208,8 @@ impl DmaTracker {
             completed: HashSet::new(),
             completed_order: VecDeque::new(),
             response_count: 0,
+            record_per_order: false,
+            per_order: HashMap::new(),
             forward: PathTiming::new()?,
             ack: PathTiming::new()?,
             fill: PathTiming::new()?,
@@ -219,6 +231,14 @@ impl DmaTracker {
         self.start = start;
         self.pending = pending.then(new_hist).transpose()?;
         Ok(())
+    }
+
+    pub fn enable_per_order(&mut self) {
+        self.record_per_order = true;
+    }
+
+    pub fn order_summary(&self, id: &str) -> Option<&DmaOrderSummary> {
+        self.per_order.get(id)
     }
 
     pub fn pending_new(&mut self, id: &str, at: Instant) {
@@ -284,6 +304,11 @@ impl DmaTracker {
         order.received = Some(at);
         if let Some(elapsed) = at.checked_duration_since(order.sent) {
             self.matched += 1;
+            if self.record_per_order {
+                let entry = self.per_order.entry(id.into()).or_default();
+                entry.forward_us = Some(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX));
+                entry.matched = true;
+            }
             if !order.warmup {
                 self.forward.record(elapsed, at, self.start, order.step);
             }
@@ -343,6 +368,7 @@ impl DmaTracker {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn response_received(
         &mut self,
         id: &str,
@@ -378,6 +404,16 @@ impl DmaTracker {
                     if let Some(elapsed) = at.checked_duration_since(reply.sent) {
                         self.matched += 1;
                         matched = true;
+                        if self.record_per_order {
+                            let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+                            let entry = self.per_order.entry(id.into()).or_default();
+                            entry.matched = true;
+                            if kind == ReplyKind::Ack {
+                                entry.ack_return_us = Some(us);
+                            } else {
+                                entry.fill_return_us = Some(us);
+                            }
+                        }
                         if !order.warmup {
                             let step = order.step;
                             if kind == ReplyKind::Ack {

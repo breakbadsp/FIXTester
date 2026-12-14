@@ -120,7 +120,12 @@ tr.sev-success td:first-child{border-left:2px solid var(--buy)}
 .lt-sec h4{margin:0 0 7px;font-size:12px;text-transform:uppercase;letter-spacing:.5px;color:var(--accent-hi)}
 .lt-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px 10px;align-items:center}
 .lt-field{display:flex;flex-direction:column;gap:2px}
+.lt-field.lt-disabled{opacity:.45}
+.lt-field.lt-disabled input,.lt-field.lt-disabled select{cursor:not-allowed}
 .lt-field label{font-size:11px;color:var(--muted)}
+.lt-conn-pills{display:flex;flex-wrap:wrap;gap:4px;margin:4px 0 6px}
+.lt-smoke-pass{border-left:3px solid var(--buy)}
+.lt-smoke-fail{border-left:3px solid var(--sell)}
 .lt-field input,.lt-field select,.lt-field textarea{width:100%;font-size:12px;padding:4px 6px}
 .lt-chk{display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;padding:2px 0}
 .lt-chk input{width:auto}
@@ -243,12 +248,22 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
           <button id="lt-preset-del" class="sm danger">Del</button>
         </div>
         <div id="lt-session-summary" style="max-height:76px;overflow:auto;overflow-wrap:anywhere;margin-bottom:6px" aria-live="polite"></div>
-        <div id="lt-session-hint" class="muted" style="margin-bottom:6px"></div>
+        <div class="row" style="margin-bottom:6px;gap:6px">
+          <div id="lt-session-hint" class="muted" style="flex:1"></div>
+          <button id="lt-stop-ws" class="sm warn" style="display:none">Stop Workstation Sessions</button>
+        </div>
+        <div id="lt-conn-pills" class="lt-conn-pills" style="display:none"></div>
+        <div class="row" style="margin-bottom:6px;gap:6px">
+          <button disabled id="lt-connect" class="sm" style="flex:1" title="Connect and hold selected FIX sessions Active across repeated runs">🔌 Connect Sessions</button>
+          <button id="lt-disconnect" class="sm warn" style="display:none;flex:1" title="Log out and close persistent Load Studio FIX sessions">⏏ Disconnect</button>
+          <button disabled id="lt-smoke" class="sm" style="flex:1" title="Send 1 test order per symbol to verify FIX connectivity and DMA routing">🧪 Smoke Test (1/sym)</button>
+        </div>
         <div class="row">
           <button disabled id="lt-start" class="primary" style="flex:1">▶ Start Load Test</button>
           <button id="lt-stop" class="warn" style="display:none">⏸ Stop (Drain)</button>
           <button id="lt-abort" class="danger" style="display:none">⏹ Abort</button>
         </div>
+        <label class="lt-chk" style="margin-top:4px"><input type="checkbox" id="lt-keep-connected"> Keep sessions connected between runs</label>
       </div>
       <div class="scroll pad">
         <div class="lt-sec">
@@ -330,7 +345,7 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
           </div>
           <label class="lt-chk"><input type="checkbox" id="lt-dma"> DMA timing (one sender and one acceptor; preserve ClOrdID and ExecID)</label>
           <label class="lt-chk"><input type="checkbox" id="lt-pending-new"> DMA · Measure optional OMS Pending New (150=A)</label>
-          <div class="muted" style="font-size:11px">For DMA timing, set Replace % and Cancel % to 0.</div>
+          <div id="lt-dma-note" class="muted" style="font-size:11px">DMA mode automatically clears and disables Replace and Cancel.</div>
         </div>
 
         <div class="lt-sec">
@@ -390,7 +405,9 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
               <label>TimeInForce (59)</label>
               <select id="lt-tif"><option value="0">Day (0)</option><option value="3">IOC (3)</option><option value="1">GTC (1)</option><option value="4">FOK (4)</option></select>
             </div>
-            <div class="lt-field"><label>Account / Customer (1)</label><input id="lt-account" value="LOADQA"></div>
+            <div class="lt-field"><label>Account (1)</label><input id="lt-account" value="" placeholder="Optional · Tag 1"></div>
+            <div class="lt-field"><label>Customer (109 / 448)</label><input id="lt-customer" value="" placeholder="Optional · 109 (4.2) / 448 (4.3+)"></div>
+            <div class="lt-field"><label class="lt-chk" style="margin-top:14px"><input type="checkbox" id="lt-rand-sym"> Randomize Symbols</label></div>
             <div class="lt-field"><label>Replace % (0-100)</label><input id="lt-rep-pct" type="number" min="0" max="100" value="0"></div>
             <div class="lt-field">
               <label>Replace Trigger</label>
@@ -405,7 +422,6 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
               <select id="lt-cxl-trig"><option value="on_ack">Immediately On Ack</option><option value="after_first_partial">After 1st Partial Fill</option><option value="after_delay_ms">After Delay (ms)</option></select>
             </div>
             <div class="lt-field"><label>Cancel Delay (ms)</label><input id="lt-cxl-ms" type="number" min="0" value="15"></div>
-            <div class="lt-field"><label class="lt-chk" style="margin-top:14px"><input type="checkbox" id="lt-rand-sym"> Randomize Symbols</label></div>
           </div>
           <details id="lt-extra-tags-details" class="lt-collapse">
             <summary>Additional FIX Tags (Optional)</summary>
@@ -469,9 +485,11 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
         </div>
         <div class="prog-bar"><div id="lt-prog-fill" class="prog-fill" style="width:0%"></div></div>
         <div id="lt-live-stats" class="row mono muted" style="font-size:11.5px;gap:12px">
-          Configure parameters on the left and click ▶ Start Load Test.
+          Configure parameters on the left and click ▶ Start Load Test or 🧪 Smoke Test (1/sym).
         </div>
       </div>
+
+      <div id="lt-smoke-card" class="card" style="display:none"></div>
 
       <div class="card">
         <div class="row" style="justify-content:space-between">
@@ -674,7 +692,7 @@ function connectSSE() {
   };
   es.addEventListener('sync', () => {
     scheduleRefresh();
-    if (S.view === 'load' || S.loadWasRunning) refreshLoadStatus();
+    if (S.view === 'load' || S.loadWasRunning || (S.loadStatus?.connected_profile_ids?.length || 0) > 0) refreshLoadStatus();
   });
   es.onerror = () => {
     $('sse-dot').className = 'dot warn';
@@ -823,7 +841,7 @@ function renderSessionBar(p) {
       <button class="sm" onclick="sessionPost(${p.id}, 'clear-history')">Clear History</button>
       <button class="sm" onclick="exportFix(${p.id})">Export .fix</button>
       <button class="sm" ${p.running ? 'disabled' : ''} onclick="openProfileModal(true)">Edit</button>
-      <button class="sm danger" ${p.running || S.loadStatus?.active_profile_ids.includes(p.id) ? 'disabled' : ''} onclick="deleteSession(${p.id})">Delete session</button>
+      <button class="sm danger" ${p.running || S.loadStatus?.active_profile_ids.includes(p.id) || S.loadStatus?.connected_profile_ids?.includes(p.id) ? 'disabled' : ''} onclick="deleteSession(${p.id})">Delete session</button>
     </div>
     ${p.notice ? `<div class="notice ${p.send_error ? 'err' : ''}" style="margin-top:6px">${esc(p.notice)}</div>` : ''}
   `;
@@ -2339,40 +2357,73 @@ function setView(v) {
   }
 }
 
+function syncDmaControls() {
+  const dma = $('lt-dma').checked;
+  const ids = ['lt-rep-pct', 'lt-rep-trig', 'lt-rep-qty', 'lt-rep-px', 'lt-rep-ms', 'lt-cxl-pct', 'lt-cxl-trig', 'lt-cxl-ms'];
+  if (dma) {
+    $('lt-rep-pct').value = '0';
+    $('lt-cxl-pct').value = '0';
+  }
+  for (const id of ids) {
+    const el = $(id);
+    if (!el) continue;
+    el.disabled = dma;
+    const field = el.closest('.lt-field');
+    if (field) field.classList.toggle('lt-disabled', dma);
+  }
+  const note = $('lt-dma-note');
+  if (note) {
+    note.textContent = dma
+      ? 'DMA active: Replace and Cancel have been cleared to 0 and disabled (new orders only).'
+      : 'DMA mode automatically clears and disables Replace and Cancel.';
+  }
+}
+
 function updateSchedVisibility() {
   const mode = $('lt-sched-type').value;
   document.querySelectorAll('.lt-sched-grp').forEach((el) => {
     el.style.display = el.dataset.for.split(' ').includes(mode) ? '' : 'none';
   });
   $('lt-inflight-wrap').style.display = $('lt-inj-mode').value === 'closed_loop' ? '' : 'none';
+  syncDmaControls();
 }
 
 function renderLoadSessionPickers() {
   if (!S.snap) return;
-  const running = S.loadStatus?.running;
-  const active = new Set(S.loadStatus?.active_profile_ids);
+  const running = !!S.loadStatus?.running;
+  const connectedIds = S.loadStatus?.connected_profile_ids || [];
+  const connected = connectedIds.length > 0;
+  const locked = running || connected;
+  const active = new Set([...(S.loadStatus?.active_profile_ids || []), ...connectedIds]);
+  const liveById = new Map((S.loadStatus?.sessions || []).map((s) => [s.profile_id, s]));
   const renderList = (elId, role, selected) => {
     const profiles = S.snap.profiles.filter((p) => p.role === role);
     for (const id of selected) {
       if (!profiles.some((p) => p.id === id)) selected.delete(id);
     }
-    const checked = running ? active : selected;
+    const checked = locked ? active : selected;
     const el = $(elId);
     if (!profiles.length) {
       el.innerHTML = '<div class="muted">Create a profile in Workstation → Sessions → Add Profile.</div>';
       return;
     }
-    el.innerHTML = profiles.map((p) => `
+    el.innerHTML = profiles.map((p) => {
+      const live = liveById.get(p.id);
+      const liveBadge = live
+        ? ` <span class="pill ${live.active ? 'buy' : (live.state === 'Error' || live.state === 'Disconnected' ? 'sell' : 'warn')}">${esc(live.state)} · TX ${live.next_sender}/RX ${live.next_target}</span>`
+        : '';
+      return `
       <label class="lt-chk">
-        <input type="checkbox" data-lt-prof="${p.id}" ${checked.has(p.id) ? 'checked' : ''} ${running ? 'disabled' : ''}>
-        <span style="overflow-wrap:anywhere">${esc(p.name)}${p.running ? ' (Workstation: ' + esc(p.phase) + ')' : ''}
+        <input type="checkbox" data-lt-prof="${p.id}" ${checked.has(p.id) ? 'checked' : ''} ${locked ? 'disabled' : ''}>
+        <span style="overflow-wrap:anywhere">${esc(p.name)}${p.running ? ' (Workstation: ' + esc(p.phase) + ')' : ''}${liveBadge}
           <br><span class="muted mono">Local ${esc(p.sender)} · Peer ${esc(p.target)} · ${esc(p.address)}</span>
         </span>
       </label>
       ${p.phase === 'Stopping' ? `<button class="sm danger" onclick="sessionPost(${p.id}, 'force-stop')">Force disconnect</button>`
         : p.running ? `<button class="sm warn" onclick="sessionPost(${p.id}, 'stop')">Stop in Workstation</button>`
         : `<button class="sm danger" ${active.has(p.id) ? 'disabled' : ''} onclick="deleteSession(${p.id})">Delete session</button>`}
-    `).join('');
+    `;
+    }).join('');
     el.querySelectorAll('input').forEach((cb) => {
       cb.onchange = () => {
         const id = Number(cb.dataset.ltProf);
@@ -2382,16 +2433,48 @@ function renderLoadSessionPickers() {
     });
   };
   function updateSummary() {
-    const selected = running ? active : new Set([...S.selectedInitIds, ...S.selectedAccIds]);
+    const selected = locked ? active : new Set([...S.selectedInitIds, ...S.selectedAccIds]);
     const profiles = S.snap.profiles.filter((p) => selected.has(p.id));
     const names = (role) => profiles.filter((p) => p.role === role).map((p) => esc(p.name)).join(', ') || 'None';
     $('lt-session-summary').innerHTML = `<b>Send orders:</b> ${names('initiator')}<br><b>Receive orders:</b> ${names('acceptor')}`;
-    const busy = profiles.filter(p => p.running && p.phase !== 'Stopping').map(p => p.name).join(', ');
-    const stopping = profiles.filter(p => p.phase === 'Stopping').map(p => p.name).join(', ');
+    const busyProfiles = profiles.filter((p) => p.running && p.phase !== 'Stopping');
+    const busy = busyProfiles.map((p) => p.name).join(', ');
+    const stopping = profiles.filter((p) => p.phase === 'Stopping').map((p) => p.name).join(', ');
+    const liveSessions = S.loadStatus?.sessions || [];
+    const inactiveLive = connected ? liveSessions.filter((s) => !s.active) : [];
+    const hasInit = profiles.some((p) => p.role === 'initiator');
+
     $('lt-session-hint').textContent = busy ? `Stop ${busy} in Workstation or deselect below.`
-      : stopping ? `Waiting for ${stopping} to stop.` : profiles.length ? '' : 'Select at least one FIX session below.';
-    $('lt-start').disabled = S.creatingPair || !!busy || !!stopping || !profiles.length;
-    $('lt-loopback').disabled = S.creatingPair || !!running;
+      : stopping ? `Waiting for ${stopping} to stop.`
+      : inactiveLive.length ? `Waiting for FIX Logon: ${inactiveLive.map((s) => `${s.name} (${s.state})`).join(', ')}. Tests stay blocked until Active.`
+      : connected ? 'FIX sessions are Active and ready for repeated runs without Clean Restart.'
+      : profiles.length ? '' : 'Select at least one FIX session below.';
+
+    const stopWsBtn = $('lt-stop-ws');
+    stopWsBtn.style.display = busyProfiles.length ? '' : 'none';
+    stopWsBtn.dataset.ids = busyProfiles.map((p) => p.id).join(',');
+
+    const pills = $('lt-conn-pills');
+    if (connected && liveSessions.length) {
+      pills.style.display = '';
+      pills.innerHTML = liveSessions.map((s) => {
+        const cls = s.active ? 'buy' : (s.state === 'Error' || s.state === 'Disconnected' ? 'sell' : 'warn');
+        const title = s.error ? `${s.role} ${s.address}: ${s.error}` : `${s.role} ${s.address} · TX ${s.next_sender} / RX ${s.next_target}`;
+        return `<span class="pill ${cls}" title="${esc(title)}">${esc(s.name)}: ${esc(s.state)}</span>`;
+      }).join('');
+    } else {
+      pills.style.display = 'none';
+      pills.innerHTML = '';
+    }
+
+    const blocked = S.creatingPair || !!busy || !!stopping || !profiles.length || inactiveLive.length > 0;
+    $('lt-start').disabled = blocked || running;
+    $('lt-smoke').disabled = blocked || running || !hasInit;
+    $('lt-connect').style.display = connected ? 'none' : '';
+    $('lt-connect').disabled = S.creatingPair || !!busy || !!stopping || !profiles.length || running;
+    $('lt-disconnect').style.display = connected ? '' : 'none';
+    $('lt-disconnect').disabled = running;
+    $('lt-loopback').disabled = S.creatingPair || locked;
   }
   renderList('lt-init-list', 'initiator', S.selectedInitIds);
   renderList('lt-acc-list', 'acceptor', S.selectedAccIds);
@@ -2432,15 +2515,25 @@ function readLoadConfig() {
     : { type: 'equal' };
   const optNum = (id) => { const v = $(id).value.trim(); return v === '' ? null : Number(v); };
 
+  const dma = $('lt-dma').checked;
+  const connected = S.loadStatus?.connected_profile_ids || [];
+  const initIds = connected.length && S.snap
+    ? S.snap.profiles.filter((p) => p.role === 'initiator' && connected.includes(p.id)).map((p) => p.id)
+    : Array.from(S.selectedInitIds);
+  const accIds = connected.length && S.snap
+    ? S.snap.profiles.filter((p) => p.role === 'acceptor' && connected.includes(p.id)).map((p) => p.id)
+    : Array.from(S.selectedAccIds);
+
   return {
     name: $('lt-name').value.trim() || 'Load Benchmark',
-    initiator_profile_ids: Array.from(S.selectedInitIds),
-    acceptor_profile_ids: Array.from(S.selectedAccIds),
+    initiator_profile_ids: initIds,
+    acceptor_profile_ids: accIds,
     schedule,
     injection,
     warmup_secs: Math.max(0, Number($('lt-warmup').value) || 0),
-    dma: $('lt-dma').checked,
+    dma,
     dma_pending_new: $('lt-pending-new').checked,
+    keep_connected: $('lt-keep-connected').checked,
     drain_timeout_secs: Math.max(0, Number($('lt-drain').value) || 0),
     batching: {
       batch_size: Math.max(1, Number($('lt-batch-size').value) || 1),
@@ -2460,13 +2553,14 @@ function readLoadConfig() {
       price_min: Math.max(0.01, Number($('lt-px-min').value) || 100),
       price_max: Math.max(0.01, Number($('lt-px-max').value) || 200),
       time_in_force: $('lt-tif').value,
-      customer: $('lt-account').value.trim(),
+      account: $('lt-account').value.trim(),
+      customer: $('lt-customer').value.trim(),
       additional_tags: $('lt-extra-tags').value.trim(),
-      replace_pct: Math.min(100, Math.max(0, Number($('lt-rep-pct').value) || 0)),
+      replace_pct: dma ? 0 : Math.min(100, Math.max(0, Number($('lt-rep-pct').value) || 0)),
       replace_qty_delta: Number($('lt-rep-qty').value) || 0,
       replace_price_bps: Number($('lt-rep-px').value) || 0,
       replace_trigger: trig('lt-rep-trig', 'lt-rep-ms'),
-      cancel_pct: Math.min(100, Math.max(0, Number($('lt-cxl-pct').value) || 0)),
+      cancel_pct: dma ? 0 : Math.min(100, Math.max(0, Number($('lt-cxl-pct').value) || 0)),
       cancel_trigger: trig('lt-cxl-trig', 'lt-cxl-ms'),
     },
     broker: {
@@ -2514,6 +2608,7 @@ function applyLoadConfig(c) {
   $('lt-warmup').value = c.warmup_secs ?? 1;
   $('lt-dma').checked = !!c.dma;
   $('lt-pending-new').checked = !!c.dma_pending_new;
+  $('lt-keep-connected').checked = !!c.keep_connected;
   $('lt-drain').value = c.drain_timeout_secs ?? 5;
   if (c.batching) {
     $('lt-batch-size').value = c.batching.batch_size ?? 16;
@@ -2533,7 +2628,8 @@ function applyLoadConfig(c) {
     $('lt-px-min').value = c.orders.price_min ?? 185;
     $('lt-px-max').value = c.orders.price_max ?? 195;
     $('lt-tif').value = c.orders.time_in_force || '0';
-    $('lt-account').value = c.orders.customer || '';
+    $('lt-account').value = c.orders.account || '';
+    $('lt-customer').value = c.orders.customer || '';
     $('lt-extra-tags').value = c.orders.additional_tags || '';
     if (c.orders.additional_tags) $('lt-extra-tags-details').open = true;
     $('lt-rep-pct').value = c.orders.replace_pct ?? 0;
@@ -2630,21 +2726,74 @@ function renderRunHistory(selectedId) {
   renderLoadReport();
 }
 
+function renderSmokeReport(smoke) {
+  const card = $('lt-smoke-card');
+  if (!smoke || S.smokeDismissedAt === smoke.started_ms) {
+    card.style.display = 'none';
+    card.innerHTML = '';
+    return;
+  }
+  card.style.display = '';
+  card.className = 'card ' + (smoke.passed ? 'lt-smoke-pass' : 'lt-smoke-fail');
+  const pill = smoke.passed ? '<span class="pill buy">PASS</span>' : '<span class="pill sell">FAIL</span>';
+  const dmaCols = smoke.dma ? '<th>DMA Fwd</th><th>DMA Ack</th><th>DMA Fill</th>' : '';
+  const rows = (smoke.orders || []).map((o) => {
+    const stCls = o.status === 'Filled' || o.status === 'Acked' ? 'buy' : (o.status === 'Rejected' ? 'sell' : 'warn');
+    const dmaCells = smoke.dma
+      ? `<td class="mono">${o.dma_forward_us != null ? fmtUs(o.dma_forward_us) : '—'}</td>
+         <td class="mono">${o.dma_ack_return_us != null ? fmtUs(o.dma_ack_return_us) : '—'}</td>
+         <td class="mono">${o.dma_fill_return_us != null ? fmtUs(o.dma_fill_return_us) : '—'}</td>`
+      : '';
+    return `<tr>
+      <td class="mono"><b>${esc(o.symbol)}</b></td>
+      <td class="mono">${esc(o.cl_ord_id)}</td>
+      <td>${esc(o.side)}</td>
+      <td class="mono">${o.qty}</td>
+      <td class="mono">${esc(o.price || 'MKT')}</td>
+      <td><span class="pill ${stCls}">${esc(o.status)}</span></td>
+      <td class="mono">${o.ack_us != null ? fmtUs(o.ack_us) : '—'}</td>
+      ${dmaCells}
+      <td style="color:var(--sell)">${esc(o.reject_reason || '')}</td>
+    </tr>`;
+  }).join('');
+  card.innerHTML = `
+    <div class="row" style="justify-content:space-between;margin-bottom:6px">
+      <div><strong style="color:var(--accent-hi)">🧪 Smoke Test (1 order per symbol)</strong> ${pill}
+        <span class="muted mono" style="margin-left:6px;font-size:11px">${smoke.duration_secs.toFixed(2)}s</span>
+      </div>
+      <button class="sm" onclick="S.smokeDismissedAt=${smoke.started_ms};renderSmokeReport(null)">Dismiss</button>
+    </div>
+    <div style="margin-bottom:6px;font-size:12px">${esc(smoke.summary)}</div>
+    ${rows ? `<div style="overflow:auto"><table>
+      <thead><tr><th>Symbol</th><th>ClOrdID</th><th>Side</th><th>Qty</th><th>Price</th><th>Status</th><th>New→Ack</th>${dmaCols}<th>Note</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>` : ''}
+  `;
+}
+
 async function refreshLoadStatus() {
   try {
     const st = await api('/api/load/status');
     const previous = S.loadStatus;
     S.loadStatus = st;
-    if (previous?.running !== st.running || (st.running && previous.active_profile_ids.join() !== st.active_profile_ids.join())) {
+    const prevConnKey = (previous?.sessions || []).map((s) => `${s.profile_id}:${s.state}:${s.active}:${s.next_sender}:${s.next_target}`).join(',');
+    const nextConnKey = (st.sessions || []).map((s) => `${s.profile_id}:${s.state}:${s.active}:${s.next_sender}:${s.next_target}`).join(',');
+    if (previous?.running !== st.running
+      || (st.running && previous?.active_profile_ids?.join() !== st.active_profile_ids.join())
+      || (previous?.connected_profile_ids?.join() !== (st.connected_profile_ids || []).join())
+      || prevConnKey !== nextConnKey) {
       renderLoadSessionPickers();
     }
-    $('nav-load-badge').style.display = st.running ? '' : 'none';
+    const badge = $('nav-load-badge');
+    const hasConn = (st.connected_profile_ids || []).length > 0;
+    badge.style.display = (st.running || hasConn) ? '' : 'none';
+    badge.textContent = st.running ? (st.smoke_running ? 'TEST' : 'RUN') : 'LINK';
     $('lt-start').style.display = st.running ? 'none' : '';
     $('lt-stop').style.display = st.running ? '' : 'none';
     $('lt-abort').style.display = st.running ? '' : 'none';
     const pp = $('lt-phase-pill');
     pp.textContent = st.phase;
-    pp.className = 'pill ' + (st.running ? 'buy' : (st.last_error ? 'sell' : (st.phase === 'Complete' ? 'rx' : '')));
+    pp.className = 'pill ' + (st.running || st.phase === 'Connected' ? 'buy' : (st.last_error ? 'sell' : (st.phase === 'Waiting for FIX' ? 'warn' : (st.phase === 'Complete' ? 'rx' : ''))));
     $('lt-live-rate').textContent = `${Math.round(st.current_rate).toLocaleString()} ord/s · ${st.elapsed_secs.toFixed(1)}s`;
     const pct = st.planned_orders > 0 ? Math.min(100, (st.orders_sent / st.planned_orders) * 100) : (st.running ? 50 : 0);
     $('lt-prog-fill').style.width = `${pct.toFixed(1)}%`;
@@ -2662,9 +2811,15 @@ async function refreshLoadStatus() {
         <span>In-Flight: <b>${st.inflight.toLocaleString()}</b></span>
         <span>Live p50/p99/p99.9: <b>${fmtUs(st.latest_p50_us)} / ${fmtUs(st.latest_p99_us)} / ${fmtUs(st.latest_p99_9_us)}</b></span>
       `;
+    } else if (hasConn) {
+      const allActive = (st.sessions || []).every((s) => s.active);
+      $('lt-live-stats').innerHTML = allActive
+        ? '<span style="color:var(--buy)">✓ All Load Studio FIX sessions are Active. Click 🧪 Smoke Test or ▶ Start Load Test to run immediately without reconnecting.</span>'
+        : '<span style="color:var(--warn)">⏳ Waiting for all selected FIX sessions to complete Logon before running tests.</span>';
     }
+    renderSmokeReport(st.latest_smoke);
     if (S.loadWasRunning && !st.running) {
-      await refreshLoadReports(st.latest_report ? st.latest_report.id : null);
+      if (st.latest_report) await refreshLoadReports(st.latest_report.id);
     }
     S.loadWasRunning = st.running;
   } catch (e) { /* ignore transient poll error */ }
@@ -2953,6 +3108,7 @@ async function downloadReport(fmt) {
 document.querySelectorAll('[data-view]').forEach((b) => b.onclick = () => setView(b.dataset.view));
 $('lt-sched-type').onchange = updateSchedVisibility;
 $('lt-inj-mode').onchange = updateSchedVisibility;
+$('lt-dma').onchange = syncDmaControls;
 updateSchedVisibility();
 $('lt-preset-load').onclick = () => {
   const p = S.loadPresets[Number($('lt-preset-sel').value)];
@@ -3000,6 +3156,46 @@ $('lt-loopback').onclick = async () => {
     renderLoadSessionPickers();
   }
 };
+$('lt-stop-ws').onclick = async () => {
+  const ids = ($('lt-stop-ws').dataset.ids || '').split(',').filter(Boolean).map(Number);
+  if (!ids.length) return;
+  try {
+    await Promise.all(ids.map((id) => api(`/api/sessions/${id}/stop`, { method: 'POST' })));
+    toast('Stopped Workstation sessions.');
+    await refresh();
+  } catch (e) { toast(e.message, true); await refresh(); }
+};
+$('lt-connect').onclick = async () => {
+  try {
+    await api('/api/load/connect', {
+      method: 'POST',
+      body: JSON.stringify({
+        initiator_profile_ids: Array.from(S.selectedInitIds),
+        acceptor_profile_ids: Array.from(S.selectedAccIds),
+      }),
+    });
+    toast('Load Studio sessions connecting…');
+    await refreshLoadStatus();
+    renderLoadSessionPickers();
+  } catch (e) { toast(e.message, true); await refresh(); }
+};
+$('lt-disconnect').onclick = async () => {
+  try {
+    await api('/api/load/disconnect', { method: 'POST' });
+    toast('Load Studio sessions disconnected.');
+    await refreshLoadStatus();
+    renderLoadSessionPickers();
+  } catch (e) { toast(e.message, true); }
+};
+$('lt-smoke').onclick = async () => {
+  try {
+    S.smokeDismissedAt = null;
+    await api('/api/load/smoke', { method: 'POST', body: JSON.stringify(readLoadConfig()) });
+    S.loadWasRunning = true;
+    toast('Smoke test started (1 order per symbol)…');
+    await refreshLoadStatus();
+  } catch (e) { toast(e.message, true); await refresh(); }
+};
 $('lt-start').onclick = async () => {
   try {
     await api('/api/load/start', { method: 'POST', body: JSON.stringify(readLoadConfig()) });
@@ -3031,7 +3227,7 @@ $('lt-del-rep').onclick = async () => {
     await refreshLoadReports();
   } catch (e) { toast(e.message, true); }
 };
-setInterval(() => { if (S.view === 'load' || S.loadWasRunning) refreshLoadStatus(); }, 400);
+setInterval(() => { if (S.view === 'load' || S.loadWasRunning || (S.loadStatus?.connected_profile_ids?.length || 0) > 0) refreshLoadStatus(); }, 400);
 
 (async () => {
   const st = await api('/api/auth/status');

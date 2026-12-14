@@ -820,6 +820,11 @@ impl TuiApp {
                     self.load_config.broker.venue_delay_min_us.to_string(),
                 ),
                 ("Symbols", self.load_config.orders.symbols.clone()),
+                ("Account (1)", self.load_config.orders.account.clone()),
+                (
+                    "Customer (109/448)",
+                    self.load_config.orders.customer.clone(),
+                ),
                 (
                     "Additional FIX Tags",
                     self.load_config.orders.additional_tags.clone(),
@@ -850,6 +855,7 @@ impl TuiApp {
         });
     }
 
+    #[allow(clippy::too_many_lines)]
     fn submit_load_config_modal(&mut self, modal: &FormModal) {
         let count = modal_field(modal, 0)
             .trim()
@@ -896,29 +902,39 @@ impl TuiApp {
         if !syms.trim().is_empty() {
             self.load_config.orders.symbols = syms;
         }
-        self.load_config.orders.additional_tags = modal_field(modal, 8);
+        modal_field(modal, 8)
+            .trim()
+            .clone_into(&mut self.load_config.orders.account);
+        modal_field(modal, 9)
+            .trim()
+            .clone_into(&mut self.load_config.orders.customer);
+        self.load_config.orders.additional_tags = modal_field(modal, 10);
         let batching = &mut self.load_config.batching;
-        batching.flush_interval_us = modal_field(modal, 9)
+        batching.flush_interval_us = modal_field(modal, 11)
             .trim()
             .parse()
             .unwrap_or(batching.flush_interval_us);
-        batching.busy_poll = match modal_field(modal, 10).trim() {
+        batching.busy_poll = match modal_field(modal, 12).trim() {
             "1" => true,
             "0" => false,
             _ => batching.busy_poll,
         };
-        self.load_config.dma = match modal_field(modal, 11).trim() {
+        self.load_config.dma = match modal_field(modal, 13).trim() {
             "1" => true,
             "0" => false,
             _ => self.load_config.dma,
         };
-        self.load_config.dma_pending_new = modal_field(modal, 12).trim() == "1";
+        if self.load_config.dma {
+            self.load_config.orders.replace_pct = 0;
+            self.load_config.orders.cancel_pct = 0;
+        }
+        self.load_config.dma_pending_new = modal_field(modal, 14).trim() == "1";
         let sla = &mut self.load_config.sla;
-        sla.dma_forward_p99_us = modal_field(modal, 13).trim().parse().ok();
-        sla.dma_ack_p99_us = modal_field(modal, 14).trim().parse().ok();
-        sla.dma_fill_p99_us = modal_field(modal, 15).trim().parse().ok();
-        sla.dma_combined_p99_us = modal_field(modal, 16).trim().parse().ok();
-        sla.max_p99_ack_us = modal_field(modal, 17).trim().parse().ok();
+        sla.dma_forward_p99_us = modal_field(modal, 15).trim().parse().ok();
+        sla.dma_ack_p99_us = modal_field(modal, 16).trim().parse().ok();
+        sla.dma_fill_p99_us = modal_field(modal, 17).trim().parse().ok();
+        sla.dma_combined_p99_us = modal_field(modal, 18).trim().parse().ok();
+        sla.max_p99_ack_us = modal_field(modal, 19).trim().parse().ok();
         self.set_ok("Load configuration updated. Press 's' or Enter to start.");
     }
 

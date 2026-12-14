@@ -205,6 +205,10 @@ pub struct OrderMixConfig {
     pub price_min: f64,
     pub price_max: f64,
     pub time_in_force: String,
+    /// Optional Account ID sent as FIX tag 1.
+    #[serde(default)]
+    pub account: String,
+    /// Optional Customer ID sent as ClientID (109) in FIX 4.2 or Parties (453/448) in FIX 4.3/4.4.
     pub customer: String,
     /// Optional semicolon-separated extra FIX tags (`Tag=Value;Tag2=Value2`), collapsible in UI.
     pub additional_tags: String,
@@ -230,6 +234,7 @@ impl Default for OrderMixConfig {
             price_min: 185.0,
             price_max: 195.0,
             time_in_force: "0".into(),
+            account: String::new(),
             customer: String::new(),
             additional_tags: String::new(),
             replace_pct: 0,
@@ -299,6 +304,9 @@ pub struct LoadConfig {
     pub dma: bool,
     #[serde(default)]
     pub dma_pending_new: bool,
+    /// Keep FIX sessions connected in Load Studio across repeated runs without logging out.
+    #[serde(default)]
+    pub keep_connected: bool,
     pub initiator_profile_ids: Vec<i64>,
     pub acceptor_profile_ids: Vec<i64>,
     pub schedule: ScheduleKind,
@@ -320,6 +328,7 @@ impl Default for LoadConfig {
             name: "OMS Throughput & Tail-Latency Run".into(),
             dma: false,
             dma_pending_new: false,
+            keep_connected: false,
             initiator_profile_ids: Vec::new(),
             acceptor_profile_ids: Vec::new(),
             schedule: ScheduleKind::default(),
@@ -515,7 +524,8 @@ fn validate_order_mix(orders: &OrderMixConfig) -> Result<()> {
         return Err(invalid("TimeInForce must not be empty."));
     }
     validate_fix_value("TimeInForce", &orders.time_in_force)?;
-    validate_fix_value("Customer/Account", &orders.customer)?;
+    validate_fix_value("Account (1)", &orders.account)?;
+    validate_fix_value("Customer", &orders.customer)?;
     if orders.qty_min == 0 || orders.qty_max < orders.qty_min || orders.qty_max > 1_000_000_000_000
     {
         return Err(invalid(

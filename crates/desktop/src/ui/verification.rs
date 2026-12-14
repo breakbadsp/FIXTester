@@ -2146,3 +2146,30 @@ fn counterparty_import_inspect_save_and_replay_offline() {
     ui.click("Clear results");
     assert!(ui.workspace.store.lab.report().is_none());
 }
+
+#[test]
+fn dma_toggle_clears_replace_and_cancel_and_smoke_test_keeps_sessions_connected() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ui = Driver::new(&dir.path().join("dma_smoke.db"));
+    ui.workspace.view = super::WorkspaceView::Load;
+    ui.click("Create Loopback Pair");
+    ui.workspace.load_panel.config.orders.replace_pct = 25;
+    ui.workspace.load_panel.config.orders.cancel_pct = 15;
+    ui.workspace.load_panel.config.orders.symbols = "AAPL,MSFT".into();
+
+    let dma_cb = ui.wait_for(accesskit::Role::CheckBox, "DMA timing");
+    ui.action(dma_cb, accesskit::Action::Click);
+    ui.wait_for(
+        accesskit::Role::Label,
+        "Replace & Cancel are cleared and disabled in DMA mode.",
+    );
+    assert!(ui.workspace.load_panel.config.dma);
+    assert_eq!(ui.workspace.load_panel.config.orders.replace_pct, 0);
+    assert_eq!(ui.workspace.load_panel.config.orders.cancel_pct, 0);
+
+    ui.click("Smoke Test (1/sym)");
+    ui.wait_for(accesskit::Role::Label, "2/2 symbols passed");
+    assert!(ui.workspace.load_panel.coordinator.has_connected_sessions());
+    ui.click("Disconnect");
+    assert!(!ui.workspace.load_panel.coordinator.has_connected_sessions());
+}
