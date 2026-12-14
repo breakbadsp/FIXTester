@@ -324,6 +324,9 @@ pub(crate) fn build_router(state: WebState) -> Router {
         .route("/api/templates/{name}", delete(api::delete_template))
         .route("/api/load/status", get(api::load_status))
         .route("/api/load/loopback", post(api::create_loopback_pair))
+        .route("/api/load/connect", post(api::load_connect))
+        .route("/api/load/disconnect", post(api::load_disconnect))
+        .route("/api/load/smoke", post(api::load_smoke))
         .route("/api/load/start", post(api::load_start))
         .route("/api/load/stop", post(api::load_stop))
         .route("/api/load/reports", get(api::load_reports))
@@ -1252,6 +1255,140 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(sent_d >= 2, "expected 2 sent raw 35=D orders, got {sent_d}");
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn web_api_connects_persistent_sessions_runs_smoke_and_repeats_benchmarks() {
+        use crate::load::{LoadConfig, ScheduleKind};
+        use axum::body::to_bytes;
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("web_persist.sqlite3")).unwrap();
+        let app = build_router(WebState::new(engine.clone(), None, false, false));
+
+        let call = |method: &'static str, uri: String, body: Option<String>| {
+            let app = app.clone();
+            async move {
+                let mut builder = HttpRequest::builder().method(method).uri(&uri);
+                if body.is_some() {
+                    builder = builder.header(header::CONTENT_TYPE, "application/json");
+                }
+                let req = builder
+                    .body(body.map_or_else(Body::empty, Body::from))
+                    .unwrap();
+                let resp = app.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+                (status, json)
+            }
+        };
+
+        let (st, pair) = call("POST", "/api/load/loopback".into(), None).await;
+        assert_eq!(st, StatusCode::OK);
+        let init = pair["initiator_id"].as_i64().unwrap();
+        let acc = pair["acceptor_id"].as_i64().unwrap();
+
+        // 1. Connect persistent Load Studio sessions.
+        let connect_body = serde_json::json!({
+            "initiator_profile_ids": [init],
+            "acceptor_profile_ids": [acc],
+        })
+        .to_string();
+        let (st, resp) = call("POST", "/api/load/connect".into(), Some(connect_body)).await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+
+        // Wait for both sessions to report Active.
+        let mut both_active = false;
+        for _ in 0..80 {
+            let (_, status) = call("GET", "/api/load/status".into(), None).await;
+            if status["sessions"].as_array().is_some_and(|arr| {
+                arr.len() == 2 && arr.iter().all(|s| s["active"].as_bool() == Some(true))
+            }) {
+                both_active = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(both_active, "expected persistent sessions to reach Active");
+
+        // 2. Run a manual DMA Smoke Test (1 order per unique symbol).
+        let mut cfg = LoadConfig {
+            name: "Web Smoke & Repeat".into(),
+            dma: true,
+            initiator_profile_ids: vec![init],
+            acceptor_profile_ids: vec![acc],
+            schedule: ScheduleKind::MaxBurst { count: 15 },
+            warmup_secs: 0.0,
+            drain_timeout_secs: 3.0,
+            ..LoadConfig::default()
+        };
+        cfg.orders.symbols = "AAPL,MSFT,NVDA".into();
+        cfg.orders.account = "ACCT-WEB".into();
+        cfg.orders.customer = "CUST-WEB".into();
+        cfg.orders.replace_pct = 0;
+        cfg.orders.cancel_pct = 0;
+
+        let (st, resp) = call(
+            "POST",
+            "/api/load/smoke".into(),
+            Some(serde_json::to_string(&cfg).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+
+        let mut smoke = serde_json::Value::Null;
+        for _ in 0..120 {
+            let (_, status) = call("GET", "/api/load/status".into(), None).await;
+            if status["running"].as_bool() == Some(false) && !status["latest_smoke"].is_null() {
+                smoke = status["latest_smoke"].clone();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(smoke["passed"].as_bool(), Some(true), "{smoke}");
+        assert_eq!(smoke["orders_sent"].as_u64(), Some(3), "{smoke}");
+
+        // 3. Run two full benchmarks back-to-back on the exact same live sessions.
+        for run_idx in 0..2 {
+            cfg.name = format!("Repeat Run {run_idx}");
+            let (st, resp) = call(
+                "POST",
+                "/api/load/start".into(),
+                Some(serde_json::to_string(&cfg).unwrap()),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "run {run_idx}: {resp}");
+
+            let mut report = serde_json::Value::Null;
+            for _ in 0..120 {
+                let (_, status) = call("GET", "/api/load/status".into(), None).await;
+                if status["running"].as_bool() == Some(false) && !status["latest_report"].is_null()
+                {
+                    report = status["latest_report"].clone();
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert_eq!(
+                report["funnel"]["orders_sent"].as_u64(),
+                Some(15),
+                "{report}"
+            );
+            assert_eq!(report["funnel"]["acked"].as_u64(), Some(15), "{report}");
+            assert_eq!(report["funnel"]["rejected"].as_u64(), Some(0), "{report}");
+        }
+
+        // 4. Disconnect persistent sessions cleanly.
+        let (st, _) = call("POST", "/api/load/disconnect".into(), None).await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, status) = call("GET", "/api/load/status".into(), None).await;
+        assert_eq!(
+            status["connected_profile_ids"].as_array().map(Vec::len),
+            Some(0)
+        );
         engine.shutdown();
     }
 }

@@ -8,8 +8,9 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::io::ErrorKind;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
+    mpsc,
 };
 use std::time::{Duration, Instant};
 
@@ -20,7 +21,7 @@ use mio::{Events, Interest, Poll, Token};
 
 use crate::Result;
 use crate::model::now;
-use crate::store::SavedProfile;
+use crate::store::{SavedProfile, Store};
 
 use super::config::{
     BatchingConfig, BrokerCancelPolicy, BrokerReplacePolicy, FastBrokerConfig, PartialSplit,
@@ -29,6 +30,7 @@ use super::dma::ReplyKind;
 use super::initiator::LiveCounters;
 use super::metrics::SessionStats;
 use super::wire::{FastLink, FastRng, Receiver, tag_str};
+use super::{BrokerReadiness, LoadSessionSnapshot};
 
 const LISTEN_TOKEN: Token = Token(0);
 
@@ -36,6 +38,22 @@ const LISTEN_TOKEN: Token = Token(0);
 pub struct BrokerOutcome {
     pub stats: SessionStats,
     pub final_seq: SequenceNumbers,
+}
+
+#[derive(Debug)]
+pub struct BrokerRunJob {
+    pub run_tag: String,
+    pub broker_cfg: FastBrokerConfig,
+    pub batching: BatchingConfig,
+    pub live: Arc<LiveCounters>,
+    pub stop: Arc<AtomicBool>,
+    pub abort: Arc<AtomicBool>,
+    pub done_tx: mpsc::Sender<BrokerOutcome>,
+}
+
+#[derive(Debug)]
+pub enum BrokerCommand {
+    StartRun(BrokerRunJob),
 }
 
 #[derive(Debug)]
@@ -86,16 +104,19 @@ struct BrokerEngine {
 pub fn run_broker_worker(
     saved: &SavedProfile,
     mut seq: SequenceNumbers,
+    auto_match: bool,
     run_tag: &str,
     broker_cfg: FastBrokerConfig,
     batching: &BatchingConfig,
     live: Arc<LiveCounters>,
     ready: &std::sync::mpsc::Sender<mio::Waker>,
+    readiness: Option<&BrokerReadiness>,
     stop: &Arc<AtomicBool>,
     abort: &Arc<AtomicBool>,
 ) -> BrokerOutcome {
     match run_broker_inner(
-        saved, &mut seq, run_tag, broker_cfg, batching, live, ready, stop, abort,
+        saved, &mut seq, auto_match, run_tag, broker_cfg, batching, live, ready, readiness, stop,
+        abort,
     ) {
         Ok(outcome) => outcome,
         Err(err) => BrokerOutcome {
@@ -112,11 +133,13 @@ pub fn run_broker_worker(
 fn run_broker_inner(
     saved: &SavedProfile,
     seq: &mut SequenceNumbers,
+    auto_match: bool,
     run_tag: &str,
     broker_cfg: FastBrokerConfig,
     batching: &BatchingConfig,
     live: Arc<LiveCounters>,
     ready: &std::sync::mpsc::Sender<mio::Waker>,
+    readiness: Option<&BrokerReadiness>,
     stop: &Arc<AtomicBool>,
     abort: &Arc<AtomicBool>,
 ) -> Result<BrokerOutcome> {
@@ -128,31 +151,23 @@ fn run_broker_inner(
         .register(&mut listener, LISTEN_TOKEN, Interest::READABLE)?;
     let _ = ready.send(mio::Waker::new(listen_poll.registry(), Token(1))?);
 
-    let tag_mix = run_tag
-        .bytes()
-        .fold(0u64, |acc, b| acc.wrapping_mul(0x0100_0193) ^ u64::from(b));
-    let seed = now().0 ^ saved.id.cast_unsigned().wrapping_mul(0x9e37_79b9) ^ tag_mix;
-    let mut engine = BrokerEngine {
-        output: BrokerOutput {
-            exec_prefix: format!("EX{}-{run_tag}-", saved.id),
-            live,
-            exec_seq: 0,
-        },
-        order_id_prefix: format!("BRK{}-{run_tag}-", saved.id),
-        cfg: broker_cfg,
-        rng: FastRng::new(seed),
-        orders: HashMap::with_capacity(16_384),
-        cl_to_uid: HashMap::with_capacity(16_384),
-        timers: BinaryHeap::new(),
-        stats: SessionStats::for_profile(saved),
-        order_seq: 0,
-    };
+    let mut engine = BrokerEngine::new(saved, run_tag, broker_cfg, live);
 
     while !stop.load(Ordering::Relaxed) && !abort.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
-                let mut link = FastLink::new(stream, &saved.profile, *seq, batching.clone())?;
-                let conn_res = serve_connection(&mut link, &mut engine, stop, abort);
+                let mut link = FastLink::new_with_auto_match(
+                    stream,
+                    &saved.profile,
+                    *seq,
+                    batching.clone(),
+                    auto_match,
+                )?;
+                let conn_res =
+                    serve_connection(&mut link, &mut engine, saved.id, readiness, stop, abort);
+                if let Some(r) = readiness {
+                    r.set_active(saved.id, false);
+                }
                 *seq = link.session.sequence_numbers();
                 engine.stats.tx_msgs += link.tx_msgs;
                 engine.stats.rx_msgs += link.rx_msgs;
@@ -181,19 +196,256 @@ fn run_broker_inner(
     })
 }
 
+/// Persistent Fast-Broker worker that keeps its TCP listener and active FIX session alive
+/// across multiple benchmark and smoke-test runs without logging out between runs.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn run_persistent_broker_loop(
+    saved: &SavedProfile,
+    mut seq: SequenceNumbers,
+    auto_match: bool,
+    open_store: impl FnOnce() -> Result<Store>,
+    ready_tx: &mpsc::Sender<Result<()>>,
+    cmd_rx: &mpsc::Receiver<BrokerCommand>,
+    state: &Arc<Mutex<LoadSessionSnapshot>>,
+    shutdown: &Arc<AtomicBool>,
+) {
+    let mut listener = match TcpListener::bind(saved.profile.address) {
+        Ok(l) => {
+            let _ = ready_tx.send(Ok(()));
+            l
+        }
+        Err(err) => {
+            update_broker_state(state, "Error", false, seq, Some(err.to_string()));
+            let _ = ready_tx.send(Err(err.into()));
+            return;
+        }
+    };
+    let Ok(mut listen_poll) = Poll::new() else {
+        update_broker_state(
+            state,
+            "Error",
+            false,
+            seq,
+            Some("Failed to create poll".into()),
+        );
+        return;
+    };
+    let mut listen_events = Events::with_capacity(8);
+    if let Err(err) =
+        listen_poll
+            .registry()
+            .register(&mut listener, LISTEN_TOKEN, Interest::READABLE)
+    {
+        update_broker_state(state, "Error", false, seq, Some(err.to_string()));
+        return;
+    }
+
+    let idle_batching = BatchingConfig {
+        batch_size: 1,
+        busy_poll: false,
+        flush_interval_us: 0,
+        ..BatchingConfig::default()
+    };
+    let mut link: Option<FastLink> = None;
+    let mut receiver = Receiver::new();
+    update_broker_state(state, "Listening", false, seq, None);
+
+    while !shutdown.load(Ordering::Relaxed) {
+        // Process any queued run command.
+        if let Ok(BrokerCommand::StartRun(job)) = cmd_rx.try_recv() {
+            let outcome = if let Some(ref mut active_link) = link
+                && active_link.is_active()
+                && !active_link.is_disconnected()
+            {
+                active_link.set_batching(job.batching.clone());
+                active_link.reset_run_stats();
+                let mut engine = BrokerEngine::new(saved, &job.run_tag, job.broker_cfg, job.live);
+                let res = serve_connection_run(
+                    active_link,
+                    &mut receiver,
+                    &mut engine,
+                    &job.stop,
+                    &job.abort,
+                    shutdown,
+                );
+                seq = active_link.session.sequence_numbers();
+                engine.stats.tx_msgs = active_link.tx_msgs;
+                engine.stats.rx_msgs = active_link.rx_msgs;
+                engine.stats.backpressure_events = active_link.backpressure_events;
+                engine.stats.max_write_stall_us = active_link.max_write_stall_us;
+                engine.stats.seq_gaps = active_link.seq_gaps;
+                active_link.set_batching(idle_batching.clone());
+                match res {
+                    Ok(true) => {
+                        engine.stats.disconnects += 1;
+                        engine.stats.error = Some("Peer closed connection during run.".into());
+                        link = None;
+                        receiver = Receiver::new();
+                        update_broker_state(state, "Listening", false, seq, None);
+                    }
+                    Ok(false) => {
+                        update_broker_state(
+                            state,
+                            if active_link.is_active() {
+                                "Active"
+                            } else {
+                                "Logon"
+                            },
+                            active_link.is_active(),
+                            seq,
+                            None,
+                        );
+                    }
+                    Err(err) => {
+                        engine.stats.error = Some(err.to_string());
+                        link = None;
+                        receiver = Receiver::new();
+                        update_broker_state(state, "Listening", false, seq, Some(err.to_string()));
+                    }
+                }
+                BrokerOutcome {
+                    stats: engine.stats,
+                    final_seq: seq,
+                }
+            } else {
+                BrokerOutcome {
+                    stats: SessionStats {
+                        error: Some(format!(
+                            "Broker '{}' ({}) is not Active (no connected peer).",
+                            saved.profile.name, saved.profile.address
+                        )),
+                        ..SessionStats::for_profile(saved)
+                    },
+                    final_seq: seq,
+                }
+            };
+            let _ = job.done_tx.send(outcome);
+            continue;
+        }
+
+        if let Some(ref mut active_link) = link {
+            match receiver.read_and_process(active_link, |_, _, _| Ok(())) {
+                Ok(true) => {
+                    seq = active_link.session.sequence_numbers();
+                    link = None;
+                    receiver = Receiver::new();
+                    update_broker_state(state, "Listening", false, seq, None);
+                    continue;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    seq = active_link.session.sequence_numbers();
+                    link = None;
+                    receiver = Receiver::new();
+                    update_broker_state(state, "Listening", false, seq, Some(err.to_string()));
+                    continue;
+                }
+            }
+            if active_link.flush_tx().is_err() || active_link.is_disconnected() {
+                seq = active_link.session.sequence_numbers();
+                link = None;
+                receiver = Receiver::new();
+                update_broker_state(state, "Listening", false, seq, None);
+                continue;
+            }
+            seq = active_link.session.sequence_numbers();
+            let active = active_link.is_active();
+            update_broker_state(
+                state,
+                if active { "Active" } else { "Logon" },
+                active,
+                seq,
+                None,
+            );
+            let _ = active_link.poll_once(Duration::from_millis(10));
+        } else {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    match FastLink::new_with_auto_match(
+                        stream,
+                        &saved.profile,
+                        seq,
+                        idle_batching.clone(),
+                        auto_match,
+                    ) {
+                        Ok(new_link) => {
+                            receiver = Receiver::new();
+                            seq = new_link.session.sequence_numbers();
+                            update_broker_state(state, "Logon", false, seq, None);
+                            link = Some(new_link);
+                        }
+                        Err(err) => {
+                            update_broker_state(
+                                state,
+                                "Listening",
+                                false,
+                                seq,
+                                Some(err.to_string()),
+                            );
+                        }
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    let _ = listen_poll.poll(&mut listen_events, Some(Duration::from_millis(15)));
+                }
+                Err(err) => {
+                    update_broker_state(state, "Error", false, seq, Some(err.to_string()));
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Some(ref mut active_link) = link {
+        let abort_flag = AtomicBool::new(false);
+        active_link.logout_and_wait(&mut receiver, &abort_flag);
+        seq = active_link.session.sequence_numbers();
+    }
+    if let Ok(store) = open_store() {
+        let _ = store.set_sequences(saved.id, seq.next_sender, seq.next_target);
+    }
+    update_broker_state(state, "Disconnected", false, seq, None);
+}
+
+fn update_broker_state(
+    state: &Arc<Mutex<LoadSessionSnapshot>>,
+    label: &str,
+    active: bool,
+    seq: SequenceNumbers,
+    error: Option<String>,
+) {
+    let mut guard = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    label.clone_into(&mut guard.state);
+    guard.active = active;
+    guard.next_sender = seq.next_sender;
+    guard.next_target = seq.next_target;
+    guard.error = error;
+}
+
 fn serve_connection(
     link: &mut FastLink,
     engine: &mut BrokerEngine,
+    profile_id: i64,
+    readiness: Option<&BrokerReadiness>,
     stop: &AtomicBool,
     abort: &AtomicBool,
 ) -> Result<()> {
     let mut receiver = Receiver::new();
+    let mut signaled_active = false;
     while !abort.load(Ordering::Relaxed) && !link.is_disconnected() {
         let closed = receiver.read_and_process(link, |msg_type, fields, link_ref| {
             engine.on_inbound(msg_type, fields, link_ref)
         })?;
         if closed {
             break;
+        }
+        if !signaled_active && link.is_active() {
+            signaled_active = true;
+            if let Some(r) = readiness {
+                r.set_active(profile_id, true);
+            }
         }
         engine.fire_due_replies(link)?;
         if link.should_flush_now() {
@@ -216,7 +468,73 @@ fn serve_connection(
     Ok(())
 }
 
+/// Serves a single run on an already-active persistent broker `FastLink` without logging out.
+/// Returns `Ok(true)` if the peer closed the connection mid-run, `Ok(false)` on clean completion.
+fn serve_connection_run(
+    link: &mut FastLink,
+    receiver: &mut Receiver,
+    engine: &mut BrokerEngine,
+    stop: &AtomicBool,
+    abort: &AtomicBool,
+    shutdown: &AtomicBool,
+) -> Result<bool> {
+    while !abort.load(Ordering::Relaxed)
+        && !shutdown.load(Ordering::Relaxed)
+        && !link.is_disconnected()
+    {
+        let closed = receiver.read_and_process(link, |msg_type, fields, link_ref| {
+            engine.on_inbound(msg_type, fields, link_ref)
+        })?;
+        if closed {
+            return Ok(true);
+        }
+        engine.fire_due_replies(link)?;
+        if link.should_flush_now() {
+            link.flush_tx()?;
+        }
+        if stop.load(Ordering::Relaxed)
+            && engine.timers.is_empty()
+            && link.tx_offset >= link.tx_buf.len()
+        {
+            break;
+        }
+        let wait = engine
+            .next_timer_wait()
+            .unwrap_or(Duration::from_millis(5))
+            .min(Duration::from_millis(5));
+        link.poll_once(wait)?;
+    }
+    let _ = link.flush_tx();
+    Ok(link.is_disconnected())
+}
+
 impl BrokerEngine {
+    fn new(
+        saved: &SavedProfile,
+        run_tag: &str,
+        broker_cfg: FastBrokerConfig,
+        live: Arc<LiveCounters>,
+    ) -> Self {
+        let tag_mix = run_tag
+            .bytes()
+            .fold(0u64, |acc, b| acc.wrapping_mul(0x0100_0193) ^ u64::from(b));
+        let seed = now().0 ^ saved.id.cast_unsigned().wrapping_mul(0x9e37_79b9) ^ tag_mix;
+        Self {
+            output: BrokerOutput {
+                exec_prefix: format!("EX{}-{run_tag}-", saved.id),
+                live,
+                exec_seq: 0,
+            },
+            order_id_prefix: format!("BRK{}-{run_tag}-", saved.id),
+            cfg: broker_cfg,
+            rng: FastRng::new(seed),
+            orders: HashMap::with_capacity(16_384),
+            cl_to_uid: HashMap::with_capacity(16_384),
+            timers: BinaryHeap::new(),
+            stats: SessionStats::for_profile(saved),
+            order_seq: 0,
+        }
+    }
     fn next_delay(&mut self) -> Duration {
         let us = self
             .rng

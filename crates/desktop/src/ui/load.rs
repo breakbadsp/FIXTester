@@ -7,7 +7,7 @@ use fixtester_desktop::load::{
     BatchingConfig, BenchmarkReport, BrokerCancelPolicy, BrokerReplacePolicy, CaptureMode,
     DMA_COLORS, DmaReport, FastBrokerConfig, HistogramBucket, InjectionMode, LifecycleTrigger,
     LoadConfig, LoadCoordinator, LoadPreset, LoadStatus, OrderMixConfig, PartialSplit, Quantiles,
-    ScheduleKind, SideMix, WarningSeverity, fmt_us, report as load_report,
+    ScheduleKind, SideMix, SmokeTestReport, WarningSeverity, fmt_us, report as load_report,
 };
 use fixtester_desktop::store::{SavedProfile, Store};
 use fixtester_desktop::transport::Sessions;
@@ -26,6 +26,7 @@ pub(super) struct LoadPanelState {
     pub(super) notice_error: bool,
     pub(super) was_running: bool,
     pub(super) initialized: bool,
+    smoke_dismissed_at: Option<u64>,
     guide_search: Option<String>,
     history_profile: Option<i64>,
     export: Option<std::thread::JoinHandle<fixtester_desktop::Result<PathBuf>>>,
@@ -66,6 +67,7 @@ impl Default for LoadPanelState {
             notice_error: false,
             was_running: false,
             initialized: false,
+            smoke_dismissed_at: None,
             guide_search: None,
             history_profile: None,
             export: None,
@@ -87,7 +89,7 @@ impl LoadPanelState {
         &mut self,
         ui: &mut egui::Ui,
         store: &Store,
-        sessions: &Sessions,
+        sessions: &mut Sessions,
         profiles: &mut Vec<SavedProfile>,
         p: &Palette,
     ) {
@@ -208,19 +210,20 @@ impl LoadPanelState {
         &mut self,
         ui: &mut egui::Ui,
         store: &Store,
-        sessions: &Sessions,
+        sessions: &mut Sessions,
         profiles: &mut Vec<SavedProfile>,
         status: &LoadStatus,
         p: &Palette,
     ) {
-        let ready = self.draw_session_summary(ui, profiles, sessions, p);
+        let ready = self.draw_session_summary(ui, profiles, sessions, status, p);
         self.draw_action_header(ui, store, ready, status, p);
         ui.add_space(4.0);
+        let locked = status.running || !status.connected_profile_ids.is_empty();
         egui::ScrollArea::vertical()
             .id_salt("load_setup_scroll")
             .show(ui, |ui| {
-                ui.add_enabled_ui(!status.running, |ui| {
-                    self.draw_topology_section(ui, store, sessions, profiles, p);
+                ui.add_enabled_ui(!locked, |ui| {
+                    self.draw_topology_section(ui, store, sessions, profiles, status, p);
                 });
                 self.draw_schedule_section(ui, p);
                 self.draw_batching_section(ui, p);
@@ -230,14 +233,17 @@ impl LoadPanelState {
             });
     }
 
+    #[allow(clippy::too_many_lines)]
     fn draw_session_summary(
         &mut self,
         ui: &mut egui::Ui,
         profiles: &[SavedProfile],
-        sessions: &Sessions,
+        sessions: &mut Sessions,
+        status: &LoadStatus,
         p: &Palette,
     ) -> bool {
-        let mut busy = Vec::new();
+        let mut busy_ids = Vec::new();
+        let mut busy_names = Vec::new();
         let mut selected = false;
         egui::ScrollArea::vertical()
             .id_salt("load_selected")
@@ -266,12 +272,13 @@ impl LoadPanelState {
                         .map(|pr| pr.profile.name.as_str())
                         .collect::<Vec<_>>();
                     selected |= !ids.is_empty();
-                    busy.extend(
-                        profiles
-                            .iter()
-                            .filter(|pr| ids.contains(&pr.id) && sessions.is_running(pr.id))
-                            .map(|pr| pr.profile.name.as_str()),
-                    );
+                    for pr in profiles
+                        .iter()
+                        .filter(|pr| ids.contains(&pr.id) && sessions.is_running(pr.id))
+                    {
+                        busy_ids.push(pr.id);
+                        busy_names.push(pr.profile.name.as_str());
+                    }
                     let summary = if names.is_empty() {
                         "None".into()
                     } else {
@@ -280,15 +287,69 @@ impl LoadPanelState {
                     ui.label(format!("{label}: {summary}"));
                 }
             });
-        if !busy.is_empty() {
+        let connected = !status.connected_profile_ids.is_empty();
+        let inactive: Vec<_> = status
+            .sessions
+            .iter()
+            .filter(|s| !s.active)
+            .map(|s| format!("{} ({})", s.name, s.state))
+            .collect();
+        if !busy_names.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    p.warn,
+                    format!(
+                        "Stop {} in Workstation or deselect below.",
+                        busy_names.join(", ")
+                    ),
+                );
+                if ui.small_button("Stop in Workstation").clicked() {
+                    for id in &busy_ids {
+                        sessions.stop(*id);
+                    }
+                    self.set_ok("Stopping Workstation sessions…".into());
+                }
+            });
+        } else if connected && !inactive.is_empty() {
             ui.colored_label(
                 p.warn,
-                format!("Stop {} in Workstation or deselect below.", busy.join(", ")),
+                format!(
+                    "Waiting for FIX Logon: {}. Tests stay blocked until Active.",
+                    inactive.join(", ")
+                ),
+            );
+        } else if connected {
+            ui.colored_label(
+                p.buy,
+                "FIX sessions are Active and ready for repeated runs.",
             );
         } else if !selected {
             ui.label("Select at least one FIX session below.");
         }
-        selected && busy.is_empty()
+        if !status.sessions.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for s in &status.sessions {
+                    let (fg, fill) = if s.active {
+                        (p.buy, p.buy_fill)
+                    } else if s.state == "Error" || s.state == "Disconnected" {
+                        (p.sell_bright, p.sell_fill)
+                    } else {
+                        (p.warn, p.warn_fill)
+                    };
+                    theme::pill_badge(
+                        ui,
+                        &format!(
+                            "{}: {} ({}/{})",
+                            s.name, s.state, s.next_sender, s.next_target
+                        ),
+                        fg,
+                        fill,
+                        fg,
+                    );
+                }
+            });
+        }
+        selected && busy_names.is_empty() && (!connected || inactive.is_empty())
     }
 
     #[allow(clippy::too_many_lines)]
@@ -321,6 +382,10 @@ impl LoadPanelState {
                 self.config = pr.config;
                 self.config.initiator_profile_ids = inits;
                 self.config.acceptor_profile_ids = accs;
+                if self.config.dma {
+                    self.config.orders.replace_pct = 0;
+                    self.config.orders.cancel_pct = 0;
+                }
                 self.sync_sla_texts();
                 self.set_ok(format!("Loaded preset '{}'.", pr.name));
             }
@@ -340,6 +405,61 @@ impl LoadPanelState {
             }
         });
         ui.add_space(4.0);
+        let connected = !status.connected_profile_ids.is_empty();
+        let has_init = !self.config.initiator_profile_ids.is_empty();
+        ui.horizontal(|ui| {
+            if connected {
+                if ui
+                    .add_enabled(
+                        !status.running,
+                        theme::tinted_button(
+                            RichText::new("⏏ Disconnect").color(p.warn),
+                            p.warn_fill,
+                            p.warn,
+                        ),
+                    )
+                    .on_hover_text("Log out and close persistent Load Studio FIX sessions.")
+                    .clicked()
+                {
+                    self.coordinator.disconnect_sessions();
+                    self.set_ok("Load Studio sessions disconnected.".into());
+                }
+            } else {
+                let can_connect = !status.running
+                    && (!self.config.initiator_profile_ids.is_empty()
+                        || !self.config.acceptor_profile_ids.is_empty())
+                    && ready;
+                if ui
+                    .add_enabled(can_connect, egui::Button::new("🔌 Connect Sessions"))
+                    .on_hover_text(
+                        "Connect and hold selected FIX sessions Active across repeated runs.",
+                    )
+                    .clicked()
+                {
+                    match self.coordinator.connect_sessions(
+                        store,
+                        &self.config.initiator_profile_ids,
+                        &self.config.acceptor_profile_ids,
+                    ) {
+                        Ok(()) => self.set_ok("Load Studio sessions connecting…".into()),
+                        Err(err) => self.set_err(err.to_string()),
+                    }
+                }
+            }
+            if ui
+                .add_enabled(
+                    !status.running && ready && has_init,
+                    egui::Button::new("🧪 Smoke Test (1/sym)"),
+                )
+                .on_hover_text(
+                    "Send 1 test order per symbol to verify FIX connectivity and DMA routing.",
+                )
+                .clicked()
+            {
+                self.smoke_clicked(store);
+            }
+        });
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
             if status.running {
                 if ui
@@ -352,6 +472,17 @@ impl LoadPanelState {
                 {
                     self.coordinator.stop(false);
                     self.set_ok("Draining in-flight orders…".into());
+                }
+                if ui
+                    .add(theme::tinted_button(
+                        RichText::new("⏹ Abort").strong().color(p.sell_bright),
+                        p.sell_fill,
+                        p.sell,
+                    ))
+                    .clicked()
+                {
+                    self.coordinator.stop(true);
+                    self.set_ok("Aborting load test…".into());
                 }
             } else if ui
                 .add_enabled_ui(ready, |ui| {
@@ -370,10 +501,40 @@ impl LoadPanelState {
                 self.start_clicked(store);
             }
         });
+        ui.checkbox(
+            &mut self.config.keep_connected,
+            "Keep sessions connected between runs",
+        )
+        .on_hover_text(
+            "Keep FIX sessions Active after a run so you can re-run tests without reconnecting or Clean Start.",
+        );
+    }
+
+    fn smoke_clicked(&mut self, store: &Store) {
+        self.apply_sla_texts();
+        if self.config.dma {
+            self.config.orders.replace_pct = 0;
+            self.config.orders.cancel_pct = 0;
+        }
+        self.smoke_dismissed_at = None;
+        match self
+            .coordinator
+            .start_smoke_test(store, self.config.clone())
+        {
+            Ok(()) => {
+                self.was_running = true;
+                self.set_ok("Smoke test started (1 order per symbol)…".into());
+            }
+            Err(err) => self.set_err(err.to_string()),
+        }
     }
 
     fn start_clicked(&mut self, store: &Store) {
         self.apply_sla_texts();
+        if self.config.dma {
+            self.config.orders.replace_pct = 0;
+            self.config.orders.cancel_pct = 0;
+        }
         match self.coordinator.start(store, self.config.clone()) {
             Ok(()) => {
                 self.was_running = true;
@@ -402,6 +563,7 @@ impl LoadPanelState {
         store: &Store,
         sessions: &Sessions,
         profiles: &mut Vec<SavedProfile>,
+        status: &LoadStatus,
         p: &Palette,
     ) {
         section_frame(ui, p, "1. FIX sessions for this run", |ui| {
@@ -446,9 +608,19 @@ impl LoadPanelState {
                     } else {
                         ""
                     };
+                    let live_suffix = status
+                        .sessions
+                        .iter()
+                        .find(|s| s.profile_id == saved.id)
+                        .map_or_default(|s| format!(" [{}]", s.state));
                     let label = format!(
-                        "{}{}\nLocal {} · Peer {} · {}",
-                        profile.name, suffix, profile.sender, profile.target, profile.address
+                        "{}{}{}\nLocal {} · Peer {} · {}",
+                        profile.name,
+                        suffix,
+                        live_suffix,
+                        profile.sender,
+                        profile.target,
+                        profile.address
                     );
                     if ui.checkbox(&mut checked, label).changed() {
                         toggle_id(ids, saved.id, checked);
@@ -595,9 +767,18 @@ impl LoadPanelState {
                         .range(0.0..=120.0),
                 );
             });
-            ui.checkbox(&mut self.config.dma, "DMA timing (one sender and one acceptor)")
-                .on_hover_text("Measures order forwarding and Ack/fill returns. Preserve ClOrdID and ExecID; set Replace % and Cancel % to 0.");
+            if ui
+                .checkbox(&mut self.config.dma, "DMA timing (one sender and one acceptor)")
+                .on_hover_text("Measures order forwarding and Ack/fill returns. Preserve ClOrdID and ExecID; automatically clears and disables Replace % and Cancel %.")
+                .changed()
+                && self.config.dma
+            {
+                self.config.orders.replace_pct = 0;
+                self.config.orders.cancel_pct = 0;
+            }
             if self.config.dma {
+                self.config.orders.replace_pct = 0;
+                self.config.orders.cancel_pct = 0;
                 ui.checkbox(
                     &mut self.config.dma_pending_new,
                     "Measure OMS Pending New (150=A)",
@@ -637,6 +818,7 @@ impl LoadPanelState {
 
     #[allow(clippy::too_many_lines)]
     fn draw_order_mix_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let dma = self.config.dma;
         section_frame(ui, p, "4. Initiator Order Mix & Lifecycle", |ui| {
             let o: &mut OrderMixConfig = &mut self.config.orders;
             ui.horizontal(|ui| {
@@ -653,8 +835,24 @@ impl LoadPanelState {
                         ui.selectable_value(&mut o.side, SideMix::Buy, "Buy");
                         ui.selectable_value(&mut o.side, SideMix::Sell, "Sell");
                     });
-                ui.label("Acct:");
-                ui.add(egui::TextEdit::singleline(&mut o.customer).desired_width(80.0));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Account (1):");
+                ui.add(
+                    egui::TextEdit::singleline(&mut o.account)
+                        .desired_width(85.0)
+                        .hint_text("Tag 1"),
+                )
+                .on_hover_text("Optional. Sent as FIX tag 1 (Account).");
+                ui.label("Customer:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut o.customer)
+                        .desired_width(95.0)
+                        .hint_text("109 / 448"),
+                )
+                .on_hover_text(
+                    "Optional. Sent as ClientID (109) in FIX 4.2 or Parties (453/448) in FIX 4.3/4.4.",
+                );
             });
             ui.horizontal(|ui| {
                 ui.label("Qty:");
@@ -674,42 +872,50 @@ impl LoadPanelState {
                         .range(0.01..=100_000.0),
                 );
             });
-            ui.horizontal(|ui| {
-                ui.label("Replace %:");
-                ui.add(egui::DragValue::new(&mut o.replace_pct).range(0..=100));
-                ui.label("Qty Δ:");
-                ui.add(egui::DragValue::new(&mut o.replace_qty_delta).range(-10_000..=10_000));
-                ui.label("Bps:");
-                ui.add(egui::DragValue::new(&mut o.replace_price_bps).range(-500..=500));
-            });
-            ui.horizontal(|ui| {
-                ui.label("Cancel %:");
-                ui.add(egui::DragValue::new(&mut o.cancel_pct).range(0..=100));
-                let trig_lbl = match o.cancel_trigger {
-                    LifecycleTrigger::OnAck => "OnAck",
-                    LifecycleTrigger::AfterFirstPartial => "After1stPartial",
-                    LifecycleTrigger::AfterDelayMs { .. } => "DelayMs",
-                };
-                egui::ComboBox::from_id_salt("lt_cxl_trig_cb")
-                    .selected_text(trig_lbl)
-                    .width(120.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut o.cancel_trigger,
-                            LifecycleTrigger::OnAck,
-                            "OnAck",
-                        );
-                        ui.selectable_value(
-                            &mut o.cancel_trigger,
-                            LifecycleTrigger::AfterFirstPartial,
-                            "After 1st Partial",
-                        );
-                        ui.selectable_value(
-                            &mut o.cancel_trigger,
-                            LifecycleTrigger::AfterDelayMs { delay_ms: 10 },
-                            "After 10ms",
-                        );
-                    });
+            if dma {
+                ui.small(
+                    RichText::new("Replace & Cancel are cleared and disabled in DMA mode.")
+                        .color(p.muted),
+                );
+            }
+            ui.add_enabled_ui(!dma, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Replace %:");
+                    ui.add(egui::DragValue::new(&mut o.replace_pct).range(0..=100));
+                    ui.label("Qty Δ:");
+                    ui.add(egui::DragValue::new(&mut o.replace_qty_delta).range(-10_000..=10_000));
+                    ui.label("Bps:");
+                    ui.add(egui::DragValue::new(&mut o.replace_price_bps).range(-500..=500));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Cancel %:");
+                    ui.add(egui::DragValue::new(&mut o.cancel_pct).range(0..=100));
+                    let trig_lbl = match o.cancel_trigger {
+                        LifecycleTrigger::OnAck => "OnAck",
+                        LifecycleTrigger::AfterFirstPartial => "After1stPartial",
+                        LifecycleTrigger::AfterDelayMs { .. } => "DelayMs",
+                    };
+                    egui::ComboBox::from_id_salt("lt_cxl_trig_cb")
+                        .selected_text(trig_lbl)
+                        .width(120.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut o.cancel_trigger,
+                                LifecycleTrigger::OnAck,
+                                "OnAck",
+                            );
+                            ui.selectable_value(
+                                &mut o.cancel_trigger,
+                                LifecycleTrigger::AfterFirstPartial,
+                                "After 1st Partial",
+                            );
+                            ui.selectable_value(
+                                &mut o.cancel_trigger,
+                                LifecycleTrigger::AfterDelayMs { delay_ms: 10 },
+                                "After 10ms",
+                            );
+                        });
+                });
             });
             egui::CollapsingHeader::new("Additional FIX Tags (Optional)")
                 .id_salt("lt_extra_tags_hdr")
@@ -856,6 +1062,14 @@ impl LoadPanelState {
         p: &Palette,
     ) {
         draw_live_bar(ui, status, p);
+        if let Some(smoke) = &status.latest_smoke
+            && self.smoke_dismissed_at != Some(smoke.started_ms)
+        {
+            ui.add_space(6.0);
+            if draw_smoke_card(ui, smoke, p) {
+                self.smoke_dismissed_at = Some(smoke.started_ms);
+            }
+        }
         ui.add_space(6.0);
         self.draw_history(ui);
         self.draw_report_toolbar(ui, store);
@@ -1126,6 +1340,106 @@ fn section_frame(
             add_contents(ui);
         });
     ui.add_space(6.0);
+}
+
+#[allow(clippy::too_many_lines)]
+fn draw_smoke_card(ui: &mut egui::Ui, smoke: &SmokeTestReport, p: &Palette) -> bool {
+    let mut dismissed = false;
+    let accent = if smoke.passed { p.buy } else { p.sell_bright };
+    let fill = if smoke.passed {
+        p.buy_fill
+    } else {
+        p.sell_fill
+    };
+    egui::Frame::NONE
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0, accent))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("🧪 Smoke Test (1 order per symbol)")
+                        .strong()
+                        .color(p.accent),
+                );
+                theme::pill_badge(
+                    ui,
+                    if smoke.passed { "PASS" } else { "FAIL" },
+                    accent,
+                    fill,
+                    accent,
+                );
+                ui.label(
+                    RichText::new(format!("{:.2}s", smoke.duration_secs))
+                        .monospace()
+                        .small()
+                        .color(p.muted),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Dismiss").clicked() {
+                        dismissed = true;
+                    }
+                });
+            });
+            ui.label(&smoke.summary);
+            if !smoke.orders.is_empty() {
+                ui.add_space(4.0);
+                egui::ScrollArea::horizontal()
+                    .id_salt("lt_smoke_tbl")
+                    .show(ui, |ui| {
+                        egui::Grid::new("lt_smoke_grid")
+                            .striped(true)
+                            .spacing([10.0, 3.0])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Symbol").small().color(p.muted));
+                                ui.label(RichText::new("ClOrdID").small().color(p.muted));
+                                ui.label(RichText::new("Side").small().color(p.muted));
+                                ui.label(RichText::new("Qty").small().color(p.muted));
+                                ui.label(RichText::new("Status").small().color(p.muted));
+                                ui.label(RichText::new("New→Ack").small().color(p.muted));
+                                if smoke.dma {
+                                    ui.label(RichText::new("DMA Fwd").small().color(p.muted));
+                                    ui.label(RichText::new("DMA Ack").small().color(p.muted));
+                                    ui.label(RichText::new("DMA Fill").small().color(p.muted));
+                                }
+                                ui.label(RichText::new("Note").small().color(p.muted));
+                                ui.end_row();
+                                for o in &smoke.orders {
+                                    ui.monospace(&o.symbol);
+                                    ui.monospace(&o.cl_ord_id);
+                                    ui.label(&o.side);
+                                    ui.monospace(o.qty.to_string());
+                                    let st_col = match o.status.as_str() {
+                                        "Filled" | "Acked" => p.buy,
+                                        "Rejected" => p.sell_bright,
+                                        _ => p.warn,
+                                    };
+                                    ui.label(RichText::new(&o.status).strong().color(st_col));
+                                    ui.monospace(o.ack_us.map_or_else(|| "—".into(), fmt_us));
+                                    if smoke.dma {
+                                        ui.monospace(
+                                            o.dma_forward_us.map_or_else(|| "—".into(), fmt_us),
+                                        );
+                                        ui.monospace(
+                                            o.dma_ack_return_us.map_or_else(|| "—".into(), fmt_us),
+                                        );
+                                        ui.monospace(
+                                            o.dma_fill_return_us.map_or_else(|| "—".into(), fmt_us),
+                                        );
+                                    }
+                                    ui.label(
+                                        RichText::new(o.reject_reason.as_deref().unwrap_or(""))
+                                            .color(p.sell_bright),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            }
+        });
+    dismissed
 }
 
 #[allow(clippy::cast_precision_loss)]

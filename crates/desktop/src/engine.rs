@@ -683,28 +683,58 @@ impl Engine {
         Ok(pair)
     }
 
+    pub fn connect_load_sessions(
+        &self,
+        initiator_profile_ids: &[i64],
+        acceptor_profile_ids: &[i64],
+    ) -> Result<()> {
+        {
+            let mut guard = self.lock();
+            ensure_workstation_idle(
+                &guard,
+                initiator_profile_ids
+                    .iter()
+                    .chain(acceptor_profile_ids.iter()),
+            )?;
+            let EngineState { store, load, .. } = &mut *guard;
+            load.connect_sessions(store, initiator_profile_ids, acceptor_profile_ids)?;
+        }
+        self.bump();
+        Ok(())
+    }
+
+    pub fn disconnect_load_sessions(&self) {
+        self.lock().load.disconnect_sessions();
+        self.bump();
+    }
+
+    pub fn start_smoke_test(&self, config: LoadConfig) -> Result<()> {
+        {
+            let mut guard = self.lock();
+            ensure_workstation_idle(
+                &guard,
+                config
+                    .initiator_profile_ids
+                    .iter()
+                    .chain(config.acceptor_profile_ids.iter()),
+            )?;
+            let EngineState { store, load, .. } = &mut *guard;
+            load.start_smoke_test(store, config)?;
+        }
+        self.bump();
+        Ok(())
+    }
+
     pub fn start_load_test(&self, config: LoadConfig) -> Result<()> {
         {
             let mut guard = self.lock();
-            for &id in config
-                .initiator_profile_ids
-                .iter()
-                .chain(config.acceptor_profile_ids.iter())
-            {
-                if guard.sessions.is_running(id) {
-                    let profile = find_profile(&guard.store, id)?.profile;
-                    if guard.sessions.is_stopping(id) {
-                        return Err(invalid(format!(
-                            "Workstation is stopping {}. Wait for it to stop or force a disconnect.",
-                            profile.name
-                        )));
-                    }
-                    return Err(invalid(format!(
-                        "Workstation is using {} ({}). Stop it in Workstation or deselect it in Load Test.",
-                        profile.name, profile.address
-                    )));
-                }
-            }
+            ensure_workstation_idle(
+                &guard,
+                config
+                    .initiator_profile_ids
+                    .iter()
+                    .chain(config.acceptor_profile_ids.iter()),
+            )?;
             let EngineState { store, load, .. } = &mut *guard;
             load.start(store, config)?;
         }
@@ -804,8 +834,30 @@ fn apply_replace_overrides(order: &mut Order, overrides: &ReplaceOverrides) {
 fn require_not_in_load(guard: &EngineState, id: i64) -> Result<()> {
     if guard.load.uses_profile(id) {
         return Err(invalid(format!(
-            "Profile {id} is currently in use by an active load test. Stop the load test first."
+            "Profile {id} is currently in use by Load Studio. Stop the load test or disconnect Load sessions first."
         )));
+    }
+    Ok(())
+}
+
+fn ensure_workstation_idle<'a>(
+    guard: &EngineState,
+    ids: impl IntoIterator<Item = &'a i64>,
+) -> Result<()> {
+    for &id in ids {
+        if guard.sessions.is_running(id) {
+            let profile = find_profile(&guard.store, id)?.profile;
+            if guard.sessions.is_stopping(id) {
+                return Err(invalid(format!(
+                    "Workstation is stopping {}. Wait for it to stop or force a disconnect.",
+                    profile.name
+                )));
+            }
+            return Err(invalid(format!(
+                "Workstation is using {} ({}). Stop it in Workstation or deselect it in Load Test.",
+                profile.name, profile.address
+            )));
+        }
     }
     Ok(())
 }

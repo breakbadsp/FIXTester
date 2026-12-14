@@ -71,9 +71,37 @@ def check_workstation(page):
     page.locator("#lt-preset-load").click()
     expect(page.locator("#lt-inj-mode")).to_have_value("open_loop")
     expect(page.locator("#lt-flush-us")).to_have_value("0")
+
+    # DMA toggle automatically clears and disables Replace & Cancel, and Account/Customer are separate.
+    page.locator("#lt-rep-pct").fill("25")
+    page.locator("#lt-cxl-pct").fill("15")
+    page.locator("#lt-account").fill("ACCT-QA")
+    page.locator("#lt-customer").fill("CUST-109")
+    page.locator("#lt-dma").check()
+    expect(page.locator("#lt-rep-pct")).to_have_value("0")
+    expect(page.locator("#lt-cxl-pct")).to_have_value("0")
+    expect(page.locator("#lt-rep-pct")).to_be_disabled()
+    expect(page.locator("#lt-cxl-pct")).to_be_disabled()
+    cfg = page.evaluate("readLoadConfig()")
+    assert cfg["orders"]["account"] == "ACCT-QA"
+    assert cfg["orders"]["customer"] == "CUST-109"
+    assert cfg["orders"]["replace_pct"] == 0 and cfg["orders"]["cancel_pct"] == 0
+    page.locator("#lt-dma").uncheck()
+    expect(page.locator("#lt-rep-pct")).to_be_enabled()
+    expect(page.locator("#lt-cxl-pct")).to_be_enabled()
+
     page.locator("#lt-loopback").click()
     start = page.locator("#lt-start")
     expect(start).to_be_enabled()
+
+    # Manual Smoke Test (1/sym) verifies connectivity and keeps sessions connected for repeat runs.
+    page.locator("#lt-symbols").fill("AAPL,MSFT,NVDA")
+    page.locator("#lt-smoke").click()
+    expect(page.locator("#lt-smoke-card")).to_be_visible(timeout=10000)
+    expect(page.locator("#lt-smoke-card")).to_contain_text("3/3 symbols passed")
+    expect(page.locator("#lt-disconnect")).to_be_visible()
+    page.locator("#lt-disconnect").click()
+    expect(page.locator("#lt-connect")).to_be_visible()
     broker = page.locator("#lt-acc-list")
     broker_id = broker.locator("input").get_attribute("data-lt-prof")
     endpoint = f"{url}/api/profiles/{broker_id}"

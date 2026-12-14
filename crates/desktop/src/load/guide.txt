@@ -5,7 +5,11 @@ Search for a field name to find its settings. Some fields appear only in the web
 1. FIX sessions for this run
 Benchmark Run Name (Run name) identifies the run in history. Use a name that describes the test.
 Select a preset and choose Load to apply its settings. Save stores the current settings under the run name on desktop. The web app asks for a preset name. Use Del to remove a saved preset.
-Select profiles here even if you selected them in the workstation. Choose either role or both. Each initiator runs the full schedule. Check the names above Start Load Test. Stop interactive sessions before using their profiles.
+Select profiles here even if you selected them in the workstation. Choose either role or both. Each initiator runs the full schedule. Check the names above Start Load Test. Stop interactive sessions before using their profiles, or choose Stop Workstation Sessions directly in Load Studio.
+
+Connect Sessions, Keep sessions connected between runs, and Smoke Test (1/sym)
+Choose Connect Sessions or enable Keep sessions connected between runs to hold selected Initiator and Fast-Broker Acceptor FIX connections Active across repeated tests without logging out or running Clean Start. Live badges show each session's FIX state (Listening, Connecting, Logon, or Active). Tests do not start if any selected broker acceptor or initiator is not Active, preventing wasted runs when a broker connection is down. Choose Disconnect when finished.
+Choose Smoke Test (1/sym) to send one manual warm-up order for each unique symbol in your symbol list. Smoke Test checks FIX connectivity, order routing, rejections, and DMA correlation per symbol without saving a benchmark run, and keeps sessions Active for subsequent load tests.
 
 Send orders · Initiators
 Each initiator connects to the address in its profile, sends orders and receives execution reports. Two initiators at 500 orders/s target 1,000 orders/s together.
@@ -54,8 +58,11 @@ Order Type (40) selects Limit or Market. Price Min and Price Max set the range f
 TimeInForce (59)
 Time in Force tells the peer how long the order is valid. Day expires at the end of the trading day. GTC stays active until cancelled. IOC cancels any balance that cannot fill immediately. FOK requires an immediate full fill or cancellation.
 
-Account / Customer (1)
-Acct on desktop identifies the customer. Leave it blank to omit the identifier. FIXTester sends ClientID (109) for FIX 4.2 and PartyID (448) in the Parties group for other versions. If the peer requires Account (1), enter it in Additional FIX Tags.
+Account (1)
+Enter an optional Account identifier sent in FIX tag 1 on new and replace orders. Leave blank to omit tag 1.
+
+Customer (109 / 448)
+Enter an optional Customer identifier. Leave blank to omit the identifier. FIXTester sends ClientID (109) for FIX 4.2 and PartyID (448) in the Parties group (453=1, 448, 447=D, 452=3) for FIX 4.3 and FIX 4.4.
 
 Extra Tags appended to each New Order (format: Tag=Value;Tag=Value)
 Expand Additional FIX Tags (Optional) to add fields to new orders. For example, enter 1=LOADQA;100=XNAS if your peer accepts both fields. Use numeric tags and avoid fields that FIXTester already sends.
@@ -175,7 +182,7 @@ In Baseline, select a saved run with the same sessions, schedule, warmup and tra
 Export HTML for charts, CSV for latency and one-second data, or JSON for the full report and run settings.
 
 DMA timing (one sender and one acceptor; preserve ClOrdID and ExecID)
-Enable DMA timing (one sender and one acceptor) to measure order and reply times through the OMS. Select one Initiator and one Fast-Broker Acceptor in the same run. Set Replace % and Cancel % to 0.
+Enable DMA timing (one sender and one acceptor) to measure order and reply times through the OMS. Select one Initiator and one Fast-Broker Acceptor in the same run. Enabling DMA automatically clears Replace % and Cancel % to 0 and disables those controls.
 Connect the Initiator to the OMS inbound endpoint and configure the OMS outbound connection to the Acceptor. The OMS must preserve ClOrdID (11) and ExecID (17). This version does not map changed IDs or combine clocks from separate FIXTester processes.
 DMA order forward measures sender submission to acceptor receipt. DMA Ack return and DMA fill return measure broker submission to sender receipt. Each partial and full fill has its own sample. Return measurements exclude the configured broker delay. All three include FIXTester buffering and decoding, network transit, and OMS handling. Warmup orders are excluded in both directions.
 

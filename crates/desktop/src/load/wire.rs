@@ -11,6 +11,8 @@ use mio::net::TcpStream;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use crate::model::{FIELDS_MAX, MESSAGE_MAX, Profile, now};
+use crate::store::SEQ_MAX;
+use crate::transport::sync::{TAG_NEXT_EXPECTED_MSG_SEQ_NUM, parse_expected_seq};
 use crate::{Result, invalid};
 
 use super::config::BatchingConfig;
@@ -108,6 +110,10 @@ pub struct FastLink {
     pub backpressure_events: u64,
     pub max_write_stall_us: u64,
     pub seq_gaps: u64,
+    pub auto_match: bool,
+    pub retry_next_sender: Option<u64>,
+    sender: String,
+    target: String,
     last_io: Instant,
     tx_blocked: bool,
     stall_started: Option<Instant>,
@@ -119,6 +125,16 @@ impl FastLink {
         profile: &Profile,
         seq: fix_session::SequenceNumbers,
         batching: BatchingConfig,
+    ) -> Result<Self> {
+        Self::new_with_auto_match(stream, profile, seq, batching, false)
+    }
+
+    pub fn new_with_auto_match(
+        stream: TcpStream,
+        profile: &Profile,
+        seq: fix_session::SequenceNumbers,
+        batching: BatchingConfig,
+        auto_match: bool,
     ) -> Result<Self> {
         let _ = stream.set_nodelay(batching.tcp_nodelay);
         // Only the dedicated benchmark workers need precise wakeups.
@@ -154,6 +170,10 @@ impl FastLink {
             backpressure_events: 0,
             max_write_stall_us: 0,
             seq_gaps: 0,
+            auto_match,
+            retry_next_sender: None,
+            sender: profile.sender.clone(),
+            target: profile.target.clone(),
             last_io: epoch,
             tx_blocked: false,
             stall_started: None,
@@ -179,6 +199,19 @@ impl FastLink {
 
     pub fn is_disconnected(&self) -> bool {
         self.session.disconnect_requested() || self.session.state() == State::Disconnected
+    }
+
+    pub fn reset_run_stats(&mut self) {
+        self.tx_msgs = 0;
+        self.rx_msgs = 0;
+        self.backpressure_events = 0;
+        self.max_write_stall_us = 0;
+        self.seq_gaps = 0;
+    }
+
+    pub fn set_batching(&mut self, batching: BatchingConfig) {
+        let _ = self.stream.set_nodelay(batching.tcp_nodelay);
+        self.batching = batching;
     }
 
     pub fn poll_once(&mut self, timeout: Duration) -> Result<()> {
@@ -384,6 +417,7 @@ impl Receiver {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(super) fn read_and_process(
         &mut self,
         link: &mut FastLink,
@@ -416,6 +450,38 @@ impl Receiver {
             let Ok(message) = self.decoder.decode(&bytes[..len]) else {
                 continue;
             };
+            if link.auto_match
+                && message.begin_string() == link.version.begin_string().as_bytes()
+                && message.fields().get(49) == Some(link.target.as_bytes())
+                && message.fields().get(56) == Some(link.sender.as_bytes())
+            {
+                let msg_fields = message.fields();
+                if matches!(
+                    link.session.state(),
+                    State::LogonSent | State::AwaitingLogon
+                ) && message.msg_type() == b"A"
+                {
+                    if let Some(peer_seq) = msg_fields
+                        .get_u64(34)
+                        .filter(|&seq| (1..=SEQ_MAX).contains(&seq))
+                        && peer_seq != link.session.sequence_numbers().next_target
+                    {
+                        link.session.set_next_target(peer_seq);
+                    }
+                    if link.session.state() == State::AwaitingLogon
+                        && let Some(expected) = msg_fields
+                            .get_u64(TAG_NEXT_EXPECTED_MSG_SEQ_NUM)
+                            .filter(|&seq| (1..=SEQ_MAX).contains(&seq))
+                        && expected != link.session.sequence_numbers().next_sender
+                    {
+                        link.session.set_next_sender(expected);
+                    }
+                } else if message.msg_type() == b"5"
+                    && let Some(expected) = parse_expected_seq(&message)
+                {
+                    link.retry_next_sender = Some(expected);
+                }
+            }
             let disposition = link.session.on_message_at(link.session_time(), &message);
             for event in link.session.take_events() {
                 if matches!(event, Event::GapDetected { .. }) {
