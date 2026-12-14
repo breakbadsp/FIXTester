@@ -435,16 +435,9 @@ Cargo needs read access to the pinned FIXReagent Git revision on the first
 build. The executable runs without a separate FIXReagent installation.
 
 The original protocol crates came from FIXSim commit
-`ccf9fc1d997df840ea1f2fe9cc6066a7c6d61690`. The pinned Rust toolchain and
-Cargo lockfile build a single executable containing:
-- a pure-CPU `egui` + `winit` + `softbuffer` desktop renderer (zero OpenGL, EGL,
-  Mesa, or GPU driver dependencies),
-- an embedded offline Web UI (`axum` + SSE + optional `rustls` TLS), and
-- a `ratatui` Terminal UI (`--tui`).
-SQLite, default fonts, FIX dictionaries, and Web UI assets link statically into
-the executable. Headless `--web` and `--tui` modes run on a stock bare-minimum
-Linux container with zero GUI libraries installed; desktop GUI mode only needs
-standard X11 or Wayland client libraries.
+`ccf9fc1d997df840ea1f2fe9cc6066a7c6d61690`. SQLite, default fonts, FIX
+dictionaries, and Web UI assets link statically; desktop GUI mode only
+requires standard X11 or Wayland client libraries.
 
 ```sh
 cargo fmt --all --check
@@ -458,36 +451,11 @@ tools/native-smoke.sh alma-asan
 tools/native-smoke.sh host /tmp/fixtester
 ```
 
-The model checks need Java 11 or later. The
-[proof plan](verification/README.md) lists the checks by component.
+The model checks need Java 11 or later. See [`.kaizen-checks`](.kaizen-checks)
+for check triggers and [`.claude/skills/verify-fix-session/SKILL.md`](.claude/skills/verify-fix-session/SKILL.md)
+for model mappings and replay steps.
 
-The workspace tests include real loopback TCP for both roles, all three
-versions, eight simultaneous sessions, restart, reset, gaps, and
-heartbeat recovery. The egui test drives keyboard and accessibility
-events in the real workspace code and checks the New, report, Replace,
-and Cancel workflow over TCP. Execution tests use a timeline right-click,
-the inspector, a list child, and a multileg request. They inspect the
-reports and references received over loopback TCP. The write failure
-test checks the saved
-sequence and the exported byte prefix. Storage tests cover quota
-boundaries, migration, concurrent writes, and a purge and WAL truncate
-checkpoint during a blocked export write.
-
-The AlmaLinux command builds the release on AlmaLinux 8, runs the
-desktop crate tests there, checks the glibc ceiling of 2.28 and confirms
-zero OpenGL/EGL/Vulkan dynamic dependencies, exercises rendered frames
-and window lifecycle transitions (maximize, unmaximize, fullscreen,
-rapid toggles, resize, and minimize/restore) under Xvfb with Openbox,
-and runs a WSLg simulation against headless Weston (Pixman renderer)
-with XWayland inside a bare-minimum AlmaLinux 8 container with no Mesa,
-OpenGL, EGL, or Vulkan libraries installed. The `alma-asan` mode runs
-the same AlmaLinux 8 test and display lifecycle suite with an
-AddressSanitizer-instrumented nightly binary. On WSL 2 / WSLg, FIXTester
-automatically selects X11 (XWayland) when `DISPLAY` is available (unless
-overridden via `WINIT_UNIX_BACKEND=wayland`) to avoid Weston's Pixman
-compositor crash on Wayland CSD resize. The optional path keeps that
-binary. The host command verifies a rendered frame and resize lifecycle
-in the current desktop session. With no binary path, it builds a local
-debug binary. The platform checks cover Omarchy Wayland, AlmaLinux 8 X11
-under Xvfb/Openbox, and bare-minimum AlmaLinux 8 WSLg (Weston +
-XWayland). AlmaLinux 9 testing is deferred to v2.
+On WSL 2 / WSLg, FIXTester automatically selects X11 (XWayland) when `DISPLAY`
+is available (unless overridden via `WINIT_UNIX_BACKEND=wayland`) to avoid
+Weston's Pixman compositor crash on Wayland CSD resize. AlmaLinux 9 testing is
+deferred to v2.

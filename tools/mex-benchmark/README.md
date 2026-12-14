@@ -47,13 +47,12 @@ drain. The adapter RTT starts when the adapter prepares an order. It
 includes its own send queue and receive processing, so it cannot isolate
 MEX execution time. Busy-poll CPU use alone does not show saturation.
 
-Run these checks after an adapter change:
+After an adapter change, run the local checks that need private `fixsim.git`
+access or a local `mex_exchange` binary:
 
 ```sh
-cargo fmt --manifest-path tools/mex-benchmark/Cargo.toml --check
 cargo clippy --locked --all-targets --manifest-path tools/mex-benchmark/Cargo.toml -- -D warnings
 cargo test --locked --manifest-path tools/mex-benchmark/Cargo.toml
-(cd tools/mex-benchmark && python -B -m unittest test_evidence)
 python -B tools/mex-benchmark/run.py \
   --fixtester target/release/fixtester --mex /path/to/mex/build/mex_exchange \
   --out /tmp/mex-smoke --rates 100 --seconds 2 --repeat 1

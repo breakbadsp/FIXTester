@@ -2,9 +2,12 @@
 //! specification, not from a run of the code.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::fs;
+use std::path::Path;
+
 use fix_codec::{
     Decoder, Encoder, FrameError, GroupDef, GroupError, Member, UtcMillis, frame,
-    parse_utc_timestamp, skip_garbled, write_utc_timestamp,
+    frame_with_checksum, parse_utc_timestamp, skip_garbled, write_utc_timestamp,
 };
 use proptest::prelude::*;
 
@@ -345,4 +348,49 @@ fn encoder_refuses_a_message_above_its_limit_without_growing() {
         body.finish(b"FIX.4.4").is_ok(),
         "the encoder works again after an error"
     );
+}
+
+#[test]
+fn fuzz_corpus_wire_seeds_satisfy_invariants() {
+    const LIMIT: usize = 16 * 1024;
+    let corpus_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/corpus/wire");
+    let mut paths: Vec<_> = fs::read_dir(&corpus_dir)
+        .expect("read fuzz/corpus/wire")
+        .map(|entry| entry.expect("dir entry").path())
+        .filter(|path| path.is_file())
+        .collect();
+    paths.sort();
+    assert!(
+        !paths.is_empty(),
+        "Keep representative wire seeds in fuzz/corpus/wire"
+    );
+
+    let mut decoder = Decoder::new(256);
+    for path in paths {
+        let bytes = fs::read(&path).expect("read seed");
+        let _ = decoder.decode(&bytes);
+        if let Ok(Some(boundary)) = frame_with_checksum(&bytes, LIMIT) {
+            assert!(
+                boundary.len > 0 && boundary.len <= LIMIT,
+                "invalid boundary length in {}",
+                path.display()
+            );
+            let raw = &bytes[..boundary.len];
+            if boundary.checksum.is_ok() {
+                assert_eq!(
+                    frame(raw, LIMIT),
+                    Ok(Some(raw.len())),
+                    "frame disagreement in {}",
+                    path.display()
+                );
+                let _ = decoder.decode(raw);
+            }
+        } else if !bytes.is_empty() {
+            assert!(
+                (1..=bytes.len()).contains(&skip_garbled(&bytes)),
+                "skip_garbled out of range in {}",
+                path.display()
+            );
+        }
+    }
 }
