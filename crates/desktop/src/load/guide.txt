@@ -1,45 +1,103 @@
 Getting started
 Give the run a name and choose Create Loopback Pair. This saves two FIX 4.4 profiles on 127.0.0.1 and selects only those two for the run. You can reuse them later. Enable Auto-Ack and Full Fill Remainder. Set Replace, Cancel and Reject to 0%. Send 100 orders in 10 seconds, then check for 100 acknowledgements and 100 fills.
-Save a preset to reuse settings. Check the selected sessions before you start.
+Search for a field name to find its settings. Some fields appear only in the web app. The desktop app uses shorter labels.
 
 1. FIX sessions for this run
-Create profiles under Sessions → Add Profile in the workstation. Select the profiles for this run in the load test. Check the names above Start. Selecting a profile in the workstation does not select it for a load test.
-An initiator sends orders and receives execution reports on the same connection. An acceptor receives orders and sends execution reports according to the broker rules. Select just one role when another system provides the other side.
-Selecting both roles does not pair sessions. Each initiator connects to the address in its profile.
-Stop interactive sessions before using their profiles. For a local pair, match the port and reverse the sender and target IDs.
+Benchmark Run Name (Run name) identifies the run in history. Use a name that describes the test.
+Select a preset and choose Load to apply its settings. Save stores the current settings under the run name on desktop. The web app asks for a preset name. Use Del to remove a saved preset.
+Select profiles here even if you selected them in the workstation. Choose either role or both. Each initiator runs the full schedule. Check the names above Start Load Test. Stop interactive sessions before using their profiles.
 
-2. Schedule and pacing
-Count in Duration spreads a fixed number of orders over the selected time. Target Rate sets orders per second for a duration. Each initiator runs the schedule. Two initiators at 500 orders/s target 1,000 orders/s together.
-Step Ladder increases the rate from Start toward End by the Step Increment after each step duration. Watch when latency starts to rise. Max Burst sends the requested count without pacing.
-Open-loop follows the schedule even if replies slow down. Closed-loop pauses at Max In-Flight until an order fills, cancels or is rejected. An acknowledgement alone leaves the order open.
-The Throughput preset limits the run to 128 open orders. Use Max Burst Storm to test how the peer handles an unrestricted queue.
-Warmup excludes orders sent during the first few seconds from latency samples. It uses part of the scheduled run. Set it to zero to measure startup.
-Stop ends new order generation. Drain Timeout limits how long to wait for outstanding replies. Abort ends the run without waiting.
+Send orders · Initiators
+Each initiator connects to the address in its profile, sends orders and receives execution reports. Two initiators at 500 orders/s target 1,000 orders/s together.
 
-3. Batching and transport
-Batch Size sets the number of FIX messages that triggers a write. Flush Interval lets a smaller batch go out after a delay in microseconds (1,000 µs = 1 ms). Zero requests a flush at the next opportunity.
-Busy poll checks for work continuously for 3 ms after each transfer. This reduces latency but can use one CPU core per active session. Turn it off when sessions share cores.
-Use a zero flush interval for latency tests. Try larger batches for throughput and compare p99 latency. TCP_NODELAY asks TCP to send small writes promptly.
-The engine uses system socket buffers and records benchmark measurements. Socket Buffer and Sampled capture have no effect in this version.
+Receive orders · Acceptors
+Each acceptor listens for orders and sends execution reports using the broker rules. Select just one role when another system provides the other side. For an acceptor-only run, choose Stop when the test is complete.
+To create profiles manually, use Sessions → Add Profile in the workstation. Selecting both roles does not pair them. For a local pair, match the port and reverse the sender and target IDs.
 
-4. Orders and actions
-Separate symbols with commas. FIXTester cycles through them unless Randomize Symbols is on. Side Mix selects buys, sells or both. Use equal minimum and maximum values for a fixed quantity or price.
-Limit orders specify a price. Market orders request execution at available prices. Time in Force controls validity. Day lasts for the trading day, GTC until cancelled, IOC cancels any unfilled balance immediately, and FOK requires an immediate full fill.
-Account identifies the customer. Additional FIX Tags adds fields to new orders. Enter pairs such as 100=XNAS;58=Test only if your peer accepts them.
-Replace % and Cancel % select how often to attempt each action. Trigger on acknowledgement or after a delay from submission in milliseconds. Cancel can also wait for the first partial fill. A filled order can no longer be changed. Quick Smoke sends new orders only. The Sustained OMS Load preset uses a 2 ms venue delay to allow replacements and cancellations before the final fill.
-Replace Qty Delta adds to the original quantity. Price Delta uses basis points (bps). At a price of 100, +25 bps changes the price to 100.25.
+2. Schedule & Pacing
+Schedule Mode sets how each initiator sends new orders. Choose a mode to see its fields.
+Send X Orders in Y Seconds (Count in Duration) spreads Order Count (per Initiator) over Duration (seconds). The desktop fields are Orders and “in sec”.
+Sustained Target Rate uses Target Rate (ord/s) for the selected Duration. The desktop fields are Rate/s and “for sec”. For example, 500 orders/s for 10 seconds schedules 5,000 orders per initiator.
+Max Burst sends the Order Count as fast as possible. On desktop, enter Burst orders. The closed-loop limit still applies.
 
-5. Fast broker
-Auto-Ack confirms acceptance. Partial Fills sets the number of executions before the final fill. Choose equal shares, a fixed quantity or a percentage per fill. Split Param supplies the quantity or percentage.
-Full Fill Remainder completes the balance. For example, two fixed fills of 20 on a 100-unit order leave 60 for the final fill. Without a final fill, orders can remain open.
-Venue Delay sets the minimum and maximum simulated delay in µs. Use the same value for a fixed delay. On Replace and On Cancel control acceptance or rejection. Fill Before Cancel simulates a fill that wins the race with a cancel.
-Reject % simulates rejected new orders. Reject Text explains the rejection to the sender.
+Capacity Step Ladder
+Start Rate (ord/s) sets the first rate. Step Increment (ord/s) adds to the rate after each interval. End Rate (ord/s) sets the highest allowed rate. Seconds per Step sets the length of each interval.
+On desktop, use Start, End, Step and Sec/step. For example, start at 500, end at 1,500 and add 500 every 3 seconds. The initiator targets 500, 1,000 and 1,500 orders/s for 3 seconds each.
 
-6. Pass and fail criteria
-Leave optional service level agreement (SLA) fields blank to skip them. Set limits for p99 acknowledgement time in µs, reject percentage and unresolved orders (Max Unacked). Minimum Rate is the percentage of the target to achieve. At 1,000 orders/s, 95% means at least 950 orders/s.
+Injection Mode
+Open-Loop follows the schedule even if replies slow down. Closed-Loop (Max In-Flight) pauses new orders when the initiator reaches Max In-Flight Orders. A full fill, cancellation or rejection of a new order frees a slot. An acknowledgement (Ack) alone leaves the order open.
+If no orders close, a closed-loop run can stall before it reaches the order count. Choose Stop to start the drain. The Throughput preset limits each initiator to 128 open orders. Max Burst Storm uses open-loop pacing.
+
+Warmup Exclude (s) or Warmup(s)
+Set the number of seconds to exclude from latency measurements at the start of the run. Orders sent during warmup count toward the schedule and Sent. Their replies do not contribute latency samples, even if they arrive later.
+Set warmup to 0 to measure startup. If all orders go out during warmup, the report has no latency samples.
+
+Drain Timeout (s) or Drain(s)
+Set the maximum time in seconds that each initiator waits for open orders to close. The timer starts when the schedule ends or you choose Stop (Drain). The initiator stops sending new orders and continues to process replies.
+The wait ends as soon as all orders close. For example, set the timeout to 5 seconds. If the last fill arrives after 1 second, the initiator skips the remaining 4 seconds.
+At timeout, the report counts open orders as Unacked (Orphan), even if they received an Ack. The timeout does not cancel orders at the peer.
+Set the timeout to 0 to skip the wait. Abort ends the run without waiting. Allow enough time for the last expected fill. Time spent waiting reduces Sustained Rate.
+
+3. Batching & Transport
+Batch Size (frames) sets how many FIX messages trigger a write. Flush Interval (µs) sets how long a smaller batch can wait. On desktop, use Flush µs. Set it to 0 to flush at the next opportunity. 1,000 µs equals 1 ms.
+Busy poll (up to one CPU core per active session) checks for work continuously for up to 3 ms after each transfer. Turn it off when sessions share cores.
+TCP_NODELAY (disable Nagle) asks TCP to send small writes promptly. It does not bypass the batch settings.
+Socket Buffer (KB) has no effect in this version. The engine uses the system socket buffers.
+Capture Mode offers Turbo and Sampled. The desktop checkbox is Sampled (1/100). Both record benchmark measurements. Selecting Sampled does not save a sample of individual FIX messages in this version.
+
+4. Initiator Order Mix & Lifecycle
+In Symbols (comma-separated), enter the instruments to trade, such as AAPL,MSFT. The initiator cycles through the list. Enable Randomize Symbols (Random) to choose a symbol at random for each order.
+Side Mix selects buy orders, sell orders or a mix of both.
+Qty Min and Qty Max set the range for order quantity (Qty). The initiator picks a value in this range. Set both limits to the same value for a fixed quantity.
+Order Type (40) selects Limit or Market. Price Min and Price Max set the range for the limit price (Px). Set both to the same price for a fixed limit. Market orders omit the price.
+
+TimeInForce (59)
+Time in Force tells the peer how long the order is valid. Day expires at the end of the trading day. GTC stays active until cancelled. IOC cancels any balance that cannot fill immediately. FOK requires an immediate full fill or cancellation.
+
+Account / Customer (1)
+Acct on desktop identifies the customer. Leave it blank to omit the identifier. FIXTester sends ClientID (109) for FIX 4.2 and PartyID (448) in the Parties group for other versions. If the peer requires Account (1), enter it in Additional FIX Tags.
+
+Extra Tags appended to each New Order (format: Tag=Value;Tag=Value)
+Expand Additional FIX Tags (Optional) to add fields to new orders. For example, enter 1=LOADQA;100=XNAS if your peer accepts both fields. Use numeric tags and avoid fields that FIXTester already sends.
+
+Replace and cancel
+Replace % (0-100) and Cancel % (0-100) set the chance of each action per new order. The initiator selects the actions independently. An order can qualify for both. An order that closes before the trigger cannot be changed.
+Replace Trigger and Cancel Trigger can act immediately on acknowledgement (OnAck) or after a delay. Cancel can also wait for the first partial fill (After 1st Partial). Without that fill, this trigger never fires.
+Replace Delay (ms) and Cancel Delay (ms) apply only to After Delay. Each delay starts at submission of the new order. The desktop cancel option After 10ms sets a 10 ms delay.
+Replace Qty Delta (Qty Δ) changes the original quantity by the specified number of units. For example, −20 changes 100 to 80.
+Replace Px Delta (bps) changes the limit price in basis points. At a price of 100, +25 bps changes the price to 100.25.
+Quick Smoke sends new orders only. The Sustained OMS Load preset uses a 2 ms venue delay to allow replacements and cancellations before the final fill.
+
+5. Fast-Broker Simulator (Acceptor)
+Auto-Ack (39=0) sends an acceptance report for each new order the broker accepts. Turn it off to send fills without a separate Ack.
+Partial Fills (0-20) sets the maximum number of partial fills per order. Set 0 to skip partial fills.
+Full Fill Remainder completes the balance after the partial fills. For example, two fills of 20 on a 100-unit order leave 60 for the final fill. If you turn this off, orders can stay open until the drain ends.
+
+Partial Split Mode
+Equal Chunks divides the quantity among the planned fills, including the final fill if enabled. This mode ignores Split Param.
+Split Param (Qty or %) sets the units per fill for Fixed Qty Chunk or the percentage of the original quantity for Percent per Partial. A partial fill always leaves at least one unit open.
+On desktop, Fixed 50 uses 50 units per partial fill. The 25% each option uses one quarter of the original quantity.
+
+Venue delay and broker responses
+Venue Delay Min (µs) and Venue Delay Max (µs) set the range for the simulated delay (Delay µs). The broker draws an initial delay for the new order and adds another delay for each fill. Set both limits to the same value for a fixed delay.
+On Replace (35=G) controls the response to a replacement request (Rep). Ack accepts the change. Reject leaves the order unchanged.
+On Cancel (35=F) controls the response to a cancellation request (Cxl). Ack cancels the order. Reject leaves it open. Fill Before Cancel fills the balance and then rejects the cancellation as too late.
+Reject % (0-100) sets the chance that the broker rejects a new order instead of accepting it. Reject Text (58) supplies the reason sent with that rejection.
+
+6. Optional SLA Pass/Fail Thresholds
+Leave a service level agreement (SLA) field blank to skip that check. A limit of 0 is an active limit.
+Max p99 Ack (µs) limits the 99th percentile of acknowledgement service time in microseconds (Max p99 µs). The check requires Ack samples.
+Min Rate Achieved (%) sets the minimum Sustained Rate as a percentage of the combined target (Min Rate %). At 1,000 orders/s, 95% means at least 950 orders/s. This check applies to Count in Duration and Target Rate.
+Max Reject Rate (%) limits rejects as a percentage of new orders sent (Max Rej %).
+Max Unacked Orders limits the number of orders still open at the end of the run. Set Max Unacked to 0 to require all orders to close.
+
+Live Benchmark Engine
+Sent shows new orders sent against the planned count. The progress bar tracks sends. It can reach 100% while replies are still due. The live rate divides orders sent by elapsed seconds.
+Ack counts acceptances. Partials and Full count partial and full fills. Rep and Cxl count requests sent. Rej counts rejects. In-Flight (InFlight) counts open orders.
+Live p50/p99/p99.9 shows Ack times from the latest interval with samples from an initiator. Use the final report for the combined latency distribution.
 
 Reading the report
-Check the run status and order counts first. Did you reach the target rate? Did the expected replies arrive? Then check latency and use the histogram to see how often slow replies occurred.
+Run identifies the saved report. Duration shows total elapsed time, including startup and drain. Check the run status and order counts first. Did you reach the target rate? Did the expected replies arrive? Then check latency and use the histogram to see how often slow replies occurred.
 Search for a report label to jump to its explanation. Available sections vary by interface, schedule and export format.
 
 Run status and warnings
@@ -48,7 +106,7 @@ Completed with Warnings means the run finished with a possible problem. Use the 
 Passed means all evaluated checks passed and no warnings appeared. Verify that the report contains the checks and samples you expected.
 
 SLA Verification and SLA Verdict
-Compare Actual with Target for each check. The p99 Ack limit uses service latency. Reject Rate equals rejects divided by new orders sent, as a percentage. Max Unacked limits orders still open at the end.
+Check names the measurement. Compare Actual with Target. Result shows PASS or FAIL. The p99 Ack limit uses service latency. Reject Rate equals rejects divided by new orders sent, as a percentage. Max Unacked limits orders still open at the end.
 Minimum Rate compares Sustained Rate with the combined target for Count in Duration or Target Rate. A missing row means the test did not evaluate that check. For example, without Ack samples there is no p99 check.
 
 Sustained Rate and Peak 1s Rate
@@ -57,44 +115,47 @@ Peak 1s Rate counts orders in the busiest one-second interval. A short burst can
 Steady measures time from the first order after warmup through drain. The report uses the longest initiator interval, or the full duration if no such interval exists.
 
 Order Funnel and Unacked
-Sent includes warmup orders. Acked counts new orders the peer accepted. Partials counts individual partial fills. One order can have an Ack, several partial fills and one full fill. Do not add these counts.
+Sent includes warmup orders. Acked counts acknowledgements of new orders. Partials counts individual partial fills. Full Fills counts final fills. Rejected counts reject messages. One order can have an Ack, several partial fills and one full fill. Do not add these counts.
 Compare Replaces and Cancels with their own acknowledgements. A fill can complete an order before a planned action.
 Unacked (Orphan) counts orders still open when the run ends. For example, 100 Acks and 90 full fills can leave 10 open orders. Check Full Fill Remainder, cancellations and Drain Timeout before assuming a reply was lost.
 
 Reject Reasons Breakdown
-The web report groups rejects by FIX Text (tag 58). Counts can include session, business and cancel rejects. If you see an unexpected reason, check the order fields and the broker's Reject % setting.
+The web report groups rejects by Reason (Tag 58). Count shows how many times the peer sent each reason. The total can include session, business and cancel rejects. If you see an unexpected reason, check the order fields and the broker's Reject % setting.
 
 Ack latency and p99 Corrected (CO)
-Service measures time from order submission to acknowledgement. Corrected measures from the scheduled send time. It includes time the generator spent running late.
+p50 Ack Latency is the median. p99 Ack Latency and p99.9 Ack Latency show the times within which 99% and 99.9% of measured acknowledgements arrived.
+New → Ack (Service) measures time from order submission to acknowledgement. The desktop label is New→Ack (Svc).
+New → Ack (Open-Loop Corrected) measures from the scheduled send time. It includes time the generator spent running late. The desktop label is New→Ack (CO).
 If an order starts 3 ms late and the Ack takes 1 ms, Service is 1 ms and Corrected is 4 ms. Looking only at Service can hide delays during a stall. This is the risk of coordinated omission (CO).
 If only Corrected rises, check generator CPU use and pacing slips. Compare the two distributions. Subtracting their p99 values does not give the p99 send delay.
 
 HdrHistogram Latency Quantiles
 Count is the number of timing samples after warmup. A zero count means there is no measurement. Min and Max are the shortest and longest recorded times. Mean is the average. StdDev (jitter) measures how widely times vary around the mean.
-The number after p is a percentile. p50 is the median. A p99 of 5 ms means about 99% of samples took 5 ms or less. Check Count before relying on p99.9 or p99.99. With only 100 samples, both can show the slowest reply.
+The number after p is a percentile. p50 is the median. At p90 and p95, 90% and 95% of the samples fall at or below the displayed times. A p99 of 5 ms means about 99% of samples took 5 ms or less. Check Count before relying on p99.9 or p99.99. With only 100 samples, both can show the slowest reply.
 
 Lifecycle Hop
-Each row measures one interval. New → Ack ends at acceptance. New → First Fill ends at the first execution. New → Full Fill ends when the order fills completely. Both fill times start at the original submission.
-If Acks are fast but fills are slow, check Venue Delay and partial fill rules. Replace → Ack and Cancel → Ack start at the respective request. Check that the action occurred if its row has no samples.
+Each row measures one interval. New → Ack ends at acceptance. New → 1st Fill (New→1st Fill) ends at the first execution. New → Full Fill (New→Full Fill) ends when the order fills completely. Both fill times start at the original submission.
+If Acks are fast but fills are slow, check Venue Delay and partial fill rules. Replace → Ack starts when the initiator sends a replacement request. Cancel → Ack starts when it sends a cancellation request. The desktop labels are Replace→Ack and Cancel→Ack. Check that the action occurred if its row has no samples.
 
-Ack Latency Distribution
+Ack Latency Distribution (Log Buckets)
 Each histogram bar counts service samples in a time range. The ranges get wider as latency increases. A second group of bars at higher times can indicate a recurring delay. Check whether the delay matches the batch flush interval.
 
-Tail Latency Curve
+Gil Tene Tail Latency Curve (Service vs Corrected)
 The tail curve plots Service and Corrected times from p50 to Max. A steep rise near the right edge means a small share of replies took much longer. Look for the same delays in the time series.
 
-1-Second Time-Series
-Read orders/s and p99 Ack latency against their separate axes. A drop in sends and a rise in latency in the same second can help you locate a stall. Check the session counters and compare that interval with peer logs.
+1-Second Throughput & p99 Latency Time-Series
+On the desktop 1-Second Time-Series chart, blue shows orders/s and red shows p99 Ack latency. Read each line against its own axis. A drop in sends and a rise in latency in the same second can help you locate a stall. Check the session counters and compare that interval with peer logs.
 With multiple initiators, the chart adds order counts and shows the highest initiator p99 each second. The overall p99 uses all recorded Ack samples together.
 
-Capacity Ladder
+Capacity Ladder — Hockey-Stick Curve (Rate vs p50 / p99)
 The web chart shows p50 and p99 Ack time at each Step Ladder target rate. If p99 rises sharply between 5,000 and 6,000 orders/s, repeat with smaller steps in that range.
 Check the achieved rate and rejects for each step in the JSON report. A target on the chart does not prove the system sustained that rate.
 
 Per-Session Telemetry and Total FIX Frames
+Session and Role identify the profile and its function. The Orders column counts new orders sent. An acceptor can show zero here even when it receives orders.
 TX counts FIX messages sent. RX counts messages received. Total FIX Frames adds both across sessions, including session messages. On loopback, one message can count once at each end.
-Pacing Slips count new orders submitted more than 1 ms late. Try a lower rate or check CPU contention on the generator.
-Backpressure counts times a socket write had to wait for space. Check whether the peer reads fast enough and whether the network is congested.
+Pacing Slips (Slip) count new orders submitted more than 1 ms late. Try a lower rate or check CPU contention on the generator.
+Backpressure (Backp) counts times a socket write had to wait for space. Check whether the peer reads fast enough and whether the network is congested.
 Seq Gaps count FIX sequence gaps. Check the affected session's sequence numbers, disconnects and Error field before comparing latency.
 
 Finding the source of a slowdown
@@ -102,22 +163,25 @@ Repeat the same schedule with a local loopback pair. If sends are late there too
 If only the remote run slows down, compare network round-trip time with the order management system (OMS) logs. Stable network time and longer processing in the OMS point to the OMS. A slow Ack alone cannot separate the two.
 
 Run history and advanced reports
-Filter Run history by session. Select a run by its UTC start time. The filter shows runs that included this profile. Each report covers the full run. Use the session sections to check individual connections.
+Use Filter runs by session to list runs that included a profile. Choose All sessions to clear the filter. Select a Saved run by its UTC start time. Each report covers the full run. Use the session sections to check individual connections.
 Select Advanced report to generate an offline HTML file from saved measurements. On the desktop, check the displayed file path. In the web app, check your downloads. You can repeat this step after you restart FIXTester.
 Check the slowest seconds for an increase in open orders or rejects. Compare the number of replies above 100 µs, 1 ms and 10 ms. These counts overlap. A reply above 10 ms also exceeds both lower limits.
 Raw JSON includes the report, settings, per-initiator one-second readings, ladder steps, reject counts and latency histograms. Version 1 stores each nonempty bin as [upper bound in microseconds, sample count]. The recorder limits times to 1 µs through 60 seconds and uses three significant digits. It discards individual order IDs and event times.
 FIXTester keeps the latest 30 runs. Deletion and automatic removal erase the measurements with the run. Export Raw JSON before removal for analysis outside FIXTester. Older runs with only a summary still support the standard exports.
 
 Baseline comparison and exports
-Choose a baseline with the same sessions, schedule, warmup and transport settings. The percentage next to “vs base” is the change divided by the baseline value. A p99 change from 5 ms to 4 ms shows −20%. Lower latency and higher throughput are usually better.
+In Baseline, select a saved run with the same sessions, schedule, warmup and transport settings. Choose None to hide the comparison. The percentage next to “vs base” is the change divided by the baseline value. A p99 change from 5 ms to 4 ms shows −20%. Lower latency and higher throughput are usually better.
 Export HTML for charts, CSV for latency and one-second data, or JSON for the full report and run settings.
 
-DMA timing
-Enable DMA timing with one Initiator and one Fast-Broker Acceptor in the same run. Set Replace % and Cancel % to 0. Connect the Initiator to the OMS inbound endpoint and configure the OMS outbound connection to the Acceptor. The OMS must preserve ClOrdID (11) and ExecID (17). This version does not map changed IDs or combine clocks from separate FIXTester processes.
-DMA order forward measures sender submission to acceptor receipt. DMA Ack return and DMA fill return measure broker submission to sender receipt. Each partial and full fill has its own sample. Return measurements exclude the configured broker delay. All three include FIXTester buffering and decoding, network transit, and OMS handling; they do not isolate OMS CPU time. Warmup orders are excluded in both directions.
+DMA timing (one sender and one acceptor; preserve ClOrdID and ExecID)
+Enable DMA timing (one sender and one acceptor) to measure order and reply times through the OMS. Select one Initiator and one Fast-Broker Acceptor in the same run. Set Replace % and Cancel % to 0.
+Connect the Initiator to the OMS inbound endpoint and configure the OMS outbound connection to the Acceptor. The OMS must preserve ClOrdID (11) and ExecID (17). This version does not map changed IDs or combine clocks from separate FIXTester processes.
+DMA order forward measures sender submission to acceptor receipt. DMA Ack return and DMA fill return measure broker submission to sender receipt. Each partial and full fill has its own sample. Return measurements exclude the configured broker delay. All three include FIXTester buffering and decoding, network transit, and OMS handling. Warmup orders are excluded in both directions.
 
 DMA correlation counters
 Any nonzero counter makes correlation incomplete and the run fails. The latency rows include only matched samples.
-Unmatched sends or receives mean one side of a transfer has no matching event. Check both IDs and the order of events. Missing IDs and IDs longer than 128 bytes are invalid. Invalid timestamps mean receipt preceded submission.
-The tracker holds up to 65,536 active orders and 65,536 response identities. An acknowledged order still uses a slot until it closes. If you exceed capacity, check open orders and reduce the number in flight.
-The tracker detects recent duplicate events. Older duplicates can appear as unmatched events.
+Unmatched order sends count orders the initiator sent without a matching receipt at the acceptor. Unmatched order receives count orders the acceptor received without a matching send. Check ClOrdID (11).
+Unmatched response sends count broker replies without a matching receipt at the initiator. Unmatched response receives count replies without a matching broker send. Check ClOrdID (11) and ExecID (17).
+Duplicate events count repeated sends or receipts. Older duplicates can appear as unmatched events.
+Capacity exceeded means the tracker reached its limit of 65,536 active orders or 65,536 response identities. An acknowledged order still uses a slot until it closes. Reduce the number of orders in flight.
+Invalid IDs count missing identifiers and identifiers longer than 128 bytes. Invalid timestamps mean receipt preceded submission.

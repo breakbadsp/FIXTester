@@ -52,6 +52,12 @@ def check_workstation(page):
     page.locator("#ct-clear").click()
     expect(page.locator("#ct-save")).to_be_disabled()
     page.locator("#nav-load").click()
+    page.locator("#lt-guide-open").click()
+    fields = page.locator("#load-view label:not(:has([data-lt-prof]))")
+    for label in fields.all_text_contents():
+        page.locator("#lt-guide-search").fill(label.strip())
+        expect(page.locator("#lt-guide-body")).to_contain_text(label.strip())
+    page.locator("#lt-guide-close").click()
     expect(page.locator("#lt-flush-us")).to_have_value("0")
     expect(page.locator("#lt-busy-poll")).to_be_checked()
     presets = page.locator("#lt-preset-sel")
