@@ -412,14 +412,13 @@ fn print_latency_summary(report: &fixtester_desktop::load::BenchmarkReport) {
         }
     }
     let q = &report.ack_service;
-    let value = |us, n| q.display(us, if report.dma.is_some() { n } else { 1 });
     println!(
         "  End-to-end Ack latency (service):   p50={} | p95={} | p99={} | p99.9={} | max={}",
-        value(q.p50_us, 2),
-        value(q.p95_us, 20),
-        value(q.p99_us, 100),
-        value(q.p99_9_us, 1000),
-        value(q.max_us, 1),
+        q.display(q.p50_us, 1),
+        q.display(q.p95_us, 1),
+        q.display(q.p99_us, 1),
+        q.display(q.p99_9_us, 1),
+        q.display(q.max_us, 1),
     );
 }
 
@@ -428,8 +427,8 @@ fn print_dma_summary(dma: &fixtester_desktop::load::DmaReport) {
         println!(
             "  {name}: count={} p50={} p99={} max={}",
             q.count,
-            q.display(q.p50_us, 2),
-            q.display(q.p99_us, 100),
+            q.display(q.p50_us, 1),
+            q.display(q.p99_us, 1),
             q.display(q.max_us, 1)
         );
     }

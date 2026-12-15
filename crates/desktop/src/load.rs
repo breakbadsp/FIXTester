@@ -43,7 +43,8 @@ use broker::{
     BrokerCommand, BrokerOutcome, BrokerRunJob, run_broker_worker, run_persistent_broker_loop,
 };
 use initiator::{
-    InitiatorCommand, InitiatorOutcome, InitiatorRunJob, LiveCounters, run_initiator_worker,
+    InitiatorCommand, InitiatorOutcome, InitiatorRunJob, LiveCounters, STAGE_CONNECTING,
+    STAGE_DRAINING, STAGE_SENDING, STAGE_WAITING_BROKER, STAGE_WARMUP, run_initiator_worker,
     run_persistent_initiator_loop,
 };
 use metrics::{
@@ -82,6 +83,10 @@ pub struct SmokeOrderResult {
     pub dma_ack_return_us: Option<u64>,
     pub dma_fill_return_us: Option<u64>,
     pub dma_matched: bool,
+    #[serde(default)]
+    pub dma_translated: bool,
+    #[serde(default)]
+    pub broker_cl_ord_id: Option<String>,
     pub reject_reason: Option<String>,
 }
 
@@ -183,8 +188,13 @@ pub struct LoadStatus {
     pub sessions: Vec<LoadSessionSnapshot>,
     pub running: bool,
     pub smoke_running: bool,
+    pub dma: bool,
     pub phase: String,
+    pub waiting_for: String,
     pub elapsed_secs: f64,
+    pub drain_elapsed_secs: f64,
+    pub idle_secs: f64,
+    pub drain_timeout_secs: f64,
     pub planned_orders: u64,
     pub orders_sent: u64,
     pub warmup_orders: u64,
@@ -197,6 +207,9 @@ pub struct LoadStatus {
     pub inflight: u64,
     pub broker_received: u64,
     pub broker_sent: u64,
+    pub dma_forward_matched: u64,
+    pub dma_ack_matched: u64,
+    pub dma_fill_matched: u64,
     pub current_rate: f64,
     pub latest_p50_us: u64,
     pub latest_p99_us: u64,
@@ -214,8 +227,13 @@ impl Default for LoadStatus {
             sessions: Vec::new(),
             running: false,
             smoke_running: false,
+            dma: false,
             phase: "Idle".into(),
+            waiting_for: String::new(),
             elapsed_secs: 0.0,
+            drain_elapsed_secs: 0.0,
+            idle_secs: 0.0,
+            drain_timeout_secs: 0.0,
             planned_orders: 0,
             orders_sent: 0,
             warmup_orders: 0,
@@ -228,6 +246,9 @@ impl Default for LoadStatus {
             inflight: 0,
             broker_received: 0,
             broker_sent: 0,
+            dma_forward_matched: 0,
+            dma_ack_matched: 0,
+            dma_fill_matched: 0,
             current_rate: 0.0,
             latest_p50_us: 0,
             latest_p99_us: 0,
@@ -244,6 +265,9 @@ struct ActiveRun {
     started: Instant,
     planned_orders: u64,
     warmup_secs: f64,
+    drain_timeout_secs: f64,
+    dma: bool,
+    broker_expected: bool,
     smoke_mode: bool,
     active_profile_ids: Vec<i64>,
     live: Arc<LiveCounters>,
@@ -433,16 +457,36 @@ impl LoadCoordinator {
         let mut fp = 0u64;
         if let Some(active) = &self.active {
             let done = u64::from(active.done.load(Ordering::Acquire));
+            let stage = u64::from(active.live.stage.load(Ordering::Relaxed));
             let sent = active.live.orders_sent.load(Ordering::Relaxed);
             let acked = active.live.acked.load(Ordering::Relaxed);
+            let partials = active.live.partial_fills.load(Ordering::Relaxed);
             let fills = active.live.full_fills.load(Ordering::Relaxed);
+            let rej = active.live.rejected.load(Ordering::Relaxed);
+            let brk_rx = active.live.broker_received.load(Ordering::Relaxed);
             let brk = active.live.broker_sent.load(Ordering::Relaxed);
+            let dma_fwd = active.live.dma_forward_matched.load(Ordering::Relaxed);
+            let dma_ack = active.live.dma_ack_matched.load(Ordering::Relaxed);
+            let dma_fill = active.live.dma_fill_matched.load(Ordering::Relaxed);
+            let drain_tick = if done == 0 && stage == u64::from(STAGE_DRAINING) {
+                active.started.elapsed().as_secs()
+            } else {
+                0
+            };
             fp = fp
                 .wrapping_add(done.wrapping_mul(131))
+                .wrapping_add(stage.wrapping_mul(53))
                 .wrapping_add(sent.wrapping_mul(31))
                 .wrapping_add(acked.wrapping_mul(17))
+                .wrapping_add(partials.wrapping_mul(11))
                 .wrapping_add(fills.wrapping_mul(7))
-                .wrapping_add(brk);
+                .wrapping_add(rej.wrapping_mul(19))
+                .wrapping_add(brk_rx.wrapping_mul(23))
+                .wrapping_add(brk.wrapping_mul(3))
+                .wrapping_add(dma_fwd.wrapping_mul(37))
+                .wrapping_add(dma_ack.wrapping_mul(41))
+                .wrapping_add(dma_fill.wrapping_mul(43))
+                .wrapping_add(drain_tick.wrapping_mul(59));
         }
         if let Some(pool) = &self.pool {
             for snap in pool.snapshots() {
@@ -688,7 +732,7 @@ impl LoadCoordinator {
         smoke_cfg.orders.replace_pct = 0;
         smoke_cfg.orders.cancel_pct = 0;
         smoke_cfg.warmup_secs = 0.0;
-        smoke_cfg.drain_timeout_secs = smoke_cfg.drain_timeout_secs.max(3.0);
+        smoke_cfg.drain_timeout_secs = smoke_cfg.drain_timeout_secs.max(15.0);
         smoke_cfg.schedule = ScheduleKind::MaxBurst {
             count: unique_symbols.len() as u64,
         };
@@ -751,6 +795,9 @@ impl LoadCoordinator {
         let abort_c = Arc::clone(&abort);
         let done_c = Arc::clone(&done);
 
+        let smoke_dma = smoke_cfg.dma;
+        let smoke_drain_timeout_secs = smoke_cfg.drain_timeout_secs;
+        let broker_expected = !broker_dispatch.is_empty();
         let handle = thread::Builder::new()
             .name("fix-smoke-coord".into())
             .spawn(move || {
@@ -795,6 +842,9 @@ impl LoadCoordinator {
             started: Instant::now(),
             planned_orders,
             warmup_secs: 0.0,
+            drain_timeout_secs: smoke_drain_timeout_secs,
+            dma: smoke_dma,
+            broker_expected,
             smoke_mode: true,
             active_profile_ids,
             live,
@@ -878,6 +928,9 @@ impl LoadCoordinator {
             .planned_orders_per_initiator()
             .saturating_mul(init_pairs.len() as u64);
         let warmup_secs = config.warmup_secs;
+        let drain_timeout_secs = config.drain_timeout_secs;
+        let is_dma = config.dma;
+        let broker_expected = !acc_pairs.is_empty();
         let live = Arc::new(LiveCounters {
             dma: if config.dma {
                 Some(Mutex::new(dma::DmaTracker::new(dma::DMA_CAPACITY)?))
@@ -944,6 +997,9 @@ impl LoadCoordinator {
             started: Instant::now(),
             planned_orders,
             warmup_secs,
+            drain_timeout_secs,
+            dma: is_dma,
+            broker_expected,
             smoke_mode: false,
             active_profile_ids,
             live,
@@ -967,6 +1023,9 @@ impl LoadCoordinator {
             .planned_orders_per_initiator()
             .saturating_mul(init_dispatch.len() as u64);
         let warmup_secs = config.warmup_secs;
+        let drain_timeout_secs = config.drain_timeout_secs;
+        let is_dma = config.dma;
+        let broker_expected = !broker_dispatch.is_empty();
         let live = Arc::new(LiveCounters {
             dma: if config.dma {
                 Some(Mutex::new(dma::DmaTracker::new(dma::DMA_CAPACITY)?))
@@ -1040,6 +1099,9 @@ impl LoadCoordinator {
             started: Instant::now(),
             planned_orders,
             warmup_secs,
+            drain_timeout_secs,
+            dma: is_dma,
+            broker_expected,
             smoke_mode: false,
             active_profile_ids,
             live,
@@ -1080,17 +1142,29 @@ impl LoadCoordinator {
             .map_or_else(Vec::new, PersistentPool::snapshots);
 
         let Some(active) = &self.active else {
-            let phase = if sessions.is_empty() {
-                "Idle".into()
+            let (phase, waiting_for) = if sessions.is_empty() {
+                ("Idle".into(), String::new())
             } else if sessions.iter().all(|s| s.active) {
-                "Connected".into()
+                (
+                    "Connected".into(),
+                    "All FIX sessions are Active and ready.".into(),
+                )
             } else {
-                "Waiting for FIX".into()
+                let pending: Vec<String> = sessions
+                    .iter()
+                    .filter(|s| !s.active)
+                    .map(|s| format!("{} ({})", s.name, s.state))
+                    .collect();
+                (
+                    "Waiting for FIX".into(),
+                    format!("Waiting for FIX Logon: {}", pending.join(", ")),
+                )
             };
             return LoadStatus {
                 connected_profile_ids,
                 sessions,
                 phase,
+                waiting_for,
                 latest_report: shared.0,
                 latest_smoke: shared.1,
                 last_error: shared.2,
@@ -1101,20 +1175,127 @@ impl LoadCoordinator {
         let running = !active.done.load(Ordering::Acquire);
         let elapsed = active.started.elapsed().as_secs_f64();
         let orders_sent = active.live.orders_sent.load(Ordering::Relaxed);
+        let acked = active.live.acked.load(Ordering::Relaxed);
+        let partial_fills = active.live.partial_fills.load(Ordering::Relaxed);
+        let full_fills = active.live.full_fills.load(Ordering::Relaxed);
+        let rejected = active.live.rejected.load(Ordering::Relaxed);
+        let inflight = active.live.inflight.load(Ordering::Relaxed);
+        let broker_received = active.live.broker_received.load(Ordering::Relaxed);
+        let broker_sent = active.live.broker_sent.load(Ordering::Relaxed);
+        let dma_forward_matched = active.live.dma_forward_matched.load(Ordering::Relaxed);
+        let dma_ack_matched = active.live.dma_ack_matched.load(Ordering::Relaxed);
+        let dma_fill_matched = active.live.dma_fill_matched.load(Ordering::Relaxed);
+        let stage = active.live.stage.load(Ordering::Relaxed);
+        let now_ms = now().0;
+        let drain_started_ms = active.live.drain_started_ms.load(Ordering::Relaxed);
+        let last_activity_ms = active.live.last_activity_ms.load(Ordering::Relaxed);
+        #[allow(clippy::cast_precision_loss)]
+        let drain_elapsed_secs = if running && drain_started_ms > 0 {
+            now_ms.saturating_sub(drain_started_ms) as f64 / 1_000.0
+        } else {
+            0.0
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let idle_secs = if running && last_activity_ms > 0 {
+            now_ms.saturating_sub(last_activity_ms) as f64 / 1_000.0
+        } else {
+            0.0
+        };
+
         let phase = if !running {
             if !sessions.is_empty() && sessions.iter().all(|s| s.active) {
                 "Connected".into()
             } else {
                 "Complete".into()
             }
+        } else if stage == STAGE_CONNECTING || stage == STAGE_WAITING_BROKER {
+            "Waiting for FIX".into()
+        } else if stage == STAGE_DRAINING || active.stop.load(Ordering::Relaxed) {
+            if active.smoke_mode {
+                "Smoke Draining".into()
+            } else {
+                "Draining".into()
+            }
         } else if active.smoke_mode {
             "Smoke Test".into()
-        } else if active.stop.load(Ordering::Relaxed) {
-            "Draining".into()
-        } else if elapsed < active.warmup_secs {
+        } else if stage == STAGE_WARMUP || elapsed < active.warmup_secs {
             "Warmup".into()
         } else {
             "Running".into()
+        };
+
+        let waiting_for = if !running {
+            String::new()
+        } else if stage == STAGE_CONNECTING {
+            "Connecting Initiator FIX session and waiting for Logon…".into()
+        } else if stage == STAGE_WAITING_BROKER {
+            let pending: Vec<String> = sessions
+                .iter()
+                .filter(|s| !s.active)
+                .map(|s| format!("{} ({})", s.name, s.state))
+                .collect();
+            if pending.is_empty() {
+                "Waiting for Fast-Broker Acceptor FIX session to reach Active…".into()
+            } else {
+                format!("Waiting for FIX Logon: {}", pending.join(", "))
+            }
+        } else if stage == STAGE_DRAINING || active.stop.load(Ordering::Relaxed) {
+            let expected_at_broker = orders_sent.saturating_sub(rejected);
+            let awaiting_broker = if active.broker_expected {
+                expected_at_broker.saturating_sub(broker_received)
+            } else {
+                0
+            };
+            let awaiting_acks = orders_sent.saturating_sub(acked.saturating_add(rejected));
+            let idle_info = if active.drain_timeout_secs > 0.0 {
+                format!(
+                    "draining {:.1}s · idle {:.1}s / {:.0}s timeout",
+                    drain_elapsed_secs, idle_secs, active.drain_timeout_secs
+                )
+            } else {
+                format!("draining {drain_elapsed_secs:.1}s")
+            };
+            if active.dma && awaiting_broker > 0 {
+                format!(
+                    "Waiting for OMS to forward {awaiting_broker}/{expected_at_broker} order(s) to Broker (Broker rx {broker_received}, Ack {acked}, Full {full_fills}) · {idle_info}"
+                )
+            } else if awaiting_acks > 0 {
+                format!(
+                    "Waiting for {awaiting_acks}/{orders_sent} Ack(s) from OMS (Broker rx {broker_received}, Broker tx {broker_sent}, Ack {acked}, Full {full_fills}) · {idle_info}"
+                )
+            } else if inflight > 0 {
+                format!(
+                    "Waiting for {inflight} open order(s) to Fill/Close (Ack {acked}/{orders_sent}, Partial {partial_fills}, Full {full_fills}) · {idle_info}"
+                )
+            } else {
+                format!("Finalizing report… ({idle_info})")
+            }
+        } else if stage == STAGE_WARMUP || (!active.smoke_mode && elapsed < active.warmup_secs) {
+            format!(
+                "Warmup ({elapsed:.1}s / {:.1}s) · Sent {orders_sent}/{} · Ack {acked} · In-Flight {inflight}",
+                active.warmup_secs, active.planned_orders
+            )
+        } else if active.smoke_mode {
+            format!(
+                "Sending smoke orders ({orders_sent}/{}) · Broker rx {broker_received} · Ack {acked} · Full {full_fills}",
+                active.planned_orders
+            )
+        } else if active.planned_orders > 0 {
+            if active.dma {
+                format!(
+                    "Sending {orders_sent}/{} · Broker rx {broker_received} · DMA matched Fwd {dma_forward_matched} / Ack {dma_ack_matched} / Fill {dma_fill_matched}",
+                    active.planned_orders
+                )
+            } else {
+                format!(
+                    "Sending {orders_sent}/{} · Ack {acked} · Full {full_fills} · In-Flight {inflight}",
+                    active.planned_orders
+                )
+            }
+        } else {
+            format!(
+                "Fast-Broker listening · Received {broker_received} · Replies sent {broker_sent}"
+            )
         };
         #[allow(clippy::cast_precision_loss)]
         let current_rate = if elapsed > 0.05 {
@@ -1133,20 +1314,28 @@ impl LoadCoordinator {
             sessions,
             running,
             smoke_running: running && active.smoke_mode,
+            dma: active.dma,
             phase,
+            waiting_for,
             elapsed_secs: elapsed,
+            drain_elapsed_secs,
+            idle_secs,
+            drain_timeout_secs: active.drain_timeout_secs,
             planned_orders: active.planned_orders,
             orders_sent,
             warmup_orders: active.live.warmup_orders.load(Ordering::Relaxed),
-            acked: active.live.acked.load(Ordering::Relaxed),
-            partial_fills: active.live.partial_fills.load(Ordering::Relaxed),
-            full_fills: active.live.full_fills.load(Ordering::Relaxed),
+            acked,
+            partial_fills,
+            full_fills,
             replaces_sent: active.live.replaces_sent.load(Ordering::Relaxed),
             cancels_sent: active.live.cancels_sent.load(Ordering::Relaxed),
-            rejected: active.live.rejected.load(Ordering::Relaxed),
-            inflight: active.live.inflight.load(Ordering::Relaxed),
-            broker_received: active.live.broker_received.load(Ordering::Relaxed),
-            broker_sent: active.live.broker_sent.load(Ordering::Relaxed),
+            rejected,
+            inflight,
+            broker_received,
+            broker_sent,
+            dma_forward_matched,
+            dma_ack_matched,
+            dma_fill_matched,
             current_rate,
             latest_p50_us: active.live.latest_p50_us.load(Ordering::Relaxed),
             latest_p99_us: active.live.latest_p99_us.load(Ordering::Relaxed),
@@ -1296,6 +1485,7 @@ fn execute_coordinated_run(
         } else {
             Arc::clone(&broker_stop)
         };
+        let paired_with_initiators = !init_pairs.is_empty();
         let b_abort = Arc::clone(abort);
         let h = thread::Builder::new()
             .name(format!("fix-broker-{}", saved.id))
@@ -1310,6 +1500,7 @@ fn execute_coordinated_run(
                     live_c,
                     &ready,
                     readiness_c.as_deref(),
+                    paired_with_initiators,
                     &b_stop,
                     &b_abort,
                 )
@@ -1457,25 +1648,44 @@ fn dispatch_persistent_jobs(
     abort: &Arc<AtomicBool>,
 ) -> Result<(Vec<InitiatorOutcome>, Vec<BrokerOutcome>)> {
     let broker_stop = Arc::new(AtomicBool::new(false));
+    let paired_with_initiators = !inits.is_empty();
     let mut broker_rxs = Vec::with_capacity(brokers.len());
+    let mut broker_started_rxs = Vec::with_capacity(brokers.len());
     for (_, tx, _) in brokers {
+        let (started_tx, started_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let job = BrokerRunJob {
             run_tag: run_tag.to_owned(),
             broker_cfg: config.broker.clone(),
             batching: config.batching.clone(),
             live: Arc::clone(live),
+            paired_with_initiators,
             stop: if inits.is_empty() {
                 Arc::clone(stop)
             } else {
                 Arc::clone(&broker_stop)
             },
             abort: Arc::clone(abort),
+            started_tx,
             done_tx,
         };
         tx.send(BrokerCommand::StartRun(job))
             .map_err(|_| invalid("Persistent broker session stopped unexpectedly."))?;
+        broker_started_rxs.push(started_rx);
         broker_rxs.push(done_rx);
+    }
+
+    // Wait for every persistent broker to enter serve_connection_run BEFORE releasing initiators,
+    // preventing smoke/load orders from being dropped in the broker's idle loop.
+    let start_deadline = Instant::now() + Duration::from_secs(3);
+    for rx in broker_started_rxs {
+        let rem = start_deadline.saturating_duration_since(Instant::now());
+        if rx.recv_timeout(rem).is_err() {
+            broker_stop.store(true, Ordering::Relaxed);
+            return Err(invalid(
+                "Timed out waiting for persistent broker session to start run.",
+            ));
+        }
     }
 
     let mut init_rxs = Vec::with_capacity(inits.len());
@@ -1524,7 +1734,11 @@ fn execute_persistent_run(
     stop: &Arc<AtomicBool>,
     abort: &Arc<AtomicBool>,
 ) -> Result<BenchmarkReport> {
-    wait_for_pool_active(inits, brokers, stop, abort, Duration::from_secs(5))?;
+    live.stage.store(STAGE_WAITING_BROKER, Ordering::Relaxed);
+    wait_for_pool_active(inits, brokers, stop, abort, Duration::from_secs(15))?;
+    if inits.is_empty() {
+        live.stage.store(STAGE_SENDING, Ordering::Relaxed);
+    }
     let wall_start = Instant::now();
     let (init_outcomes, broker_outcomes) =
         dispatch_persistent_jobs(&run.tag, config, false, inits, brokers, live, stop, abort)?;
@@ -1550,7 +1764,11 @@ fn execute_persistent_smoke_run(
     stop: &Arc<AtomicBool>,
     abort: &Arc<AtomicBool>,
 ) -> Result<SmokeTestReport> {
-    wait_for_pool_active(inits, brokers, stop, abort, Duration::from_secs(5))?;
+    live.stage.store(STAGE_WAITING_BROKER, Ordering::Relaxed);
+    wait_for_pool_active(inits, brokers, stop, abort, Duration::from_secs(15))?;
+    if inits.is_empty() {
+        live.stage.store(STAGE_SENDING, Ordering::Relaxed);
+    }
     let wall_start = Instant::now();
     let (init_outcomes, broker_outcomes) =
         dispatch_persistent_jobs(&run.tag, config, true, inits, brokers, live, stop, abort)?;
@@ -1627,6 +1845,8 @@ fn execute_persistent_smoke_run(
                 dma_ack_return_us: dma_info.and_then(|d| d.ack_return_us),
                 dma_fill_return_us: dma_info.and_then(|d| d.fill_return_us),
                 dma_matched: dma_info.is_some_and(|d| d.matched),
+                dma_translated: dma_info.is_some_and(|d| d.translated),
+                broker_cl_ord_id: dma_info.and_then(|d| d.broker_cl_ord_id.clone()),
                 reject_reason: trace.reject_reason.clone(),
             });
         }
@@ -1675,10 +1895,18 @@ fn execute_persistent_smoke_run(
             ),
         )
     } else if config.dma {
+        let translated_note = if dma_diagnostics
+            .as_ref()
+            .is_some_and(DmaDiagnostics::has_translations)
+        {
+            " (OMS ID-translated)"
+        } else {
+            ""
+        };
         (
             true,
             format!(
-                "{orders_sent}/{orders_sent} symbols passed · {acked} acked, {filled} filled · DMA {dma_matched}/{dma_submitted} matched"
+                "{orders_sent}/{orders_sent} symbols passed · {acked} acked, {filled} filled · DMA {dma_matched}/{dma_submitted} matched{translated_note}"
             ),
         )
     } else {
@@ -1759,19 +1987,31 @@ fn finalize_benchmark_report(
         broker_outcomes,
         timing,
     )?;
-    if let Some(timing) = &report.dma
-        && timing.diagnostics.has_errors()
-    {
-        report.warnings.push(BenchmarkWarning {
-            severity: WarningSeverity::Critical,
-            code: "dma_correlation".into(),
-            title: "DMA correlation is incomplete".into(),
-            detail: format!(
-                "{} Only matched events contribute to DMA latency.",
-                timing.diagnostics.summary()
-            ),
-        });
-        report.status = "Failed".into();
+    if let Some(timing) = &report.dma {
+        if timing.diagnostics.has_translations() {
+            report.warnings.push(BenchmarkWarning {
+                severity: WarningSeverity::Info,
+                code: "dma_id_translated".into(),
+                title: "OMS translated FIX IDs (ClOrdID / ExecID)".into(),
+                detail: format!(
+                    "Correlated {} street order(s) and {} execution report(s) using OMS secondary tags / order attributes because the OMS rewrote ClOrdID (11) or ExecID (17).",
+                    timing.diagnostics.translated_order_matches,
+                    timing.diagnostics.translated_response_matches
+                ),
+            });
+        }
+        if timing.diagnostics.has_errors() {
+            report.warnings.push(BenchmarkWarning {
+                severity: WarningSeverity::Critical,
+                code: "dma_correlation".into(),
+                title: "DMA correlation is incomplete".into(),
+                detail: format!(
+                    "{} Only matched events contribute to DMA latency.",
+                    timing.diagnostics.summary()
+                ),
+            });
+            report.status = "Failed".into();
+        }
     }
 
     // Checkpoint final sequence numbers & persist benchmark report in SQLite.
@@ -3284,5 +3524,752 @@ mod tests {
                 assert!(!tags.iter().any(|(t, _)| *t == 109));
             }
         }
+    }
+
+    #[derive(Clone)]
+    #[allow(clippy::struct_excessive_bools)]
+    struct MockOmsConfig {
+        forward_delay: Duration,
+        return_delay: Duration,
+        pace_between_orders: Duration,
+        rewrite_cl_ord_id: bool,
+        emit_secondary_cl_ord_id: bool,
+        rewrite_exec_id: bool,
+        emit_secondary_exec_id: bool,
+        send_pending_new: bool,
+        reject_symbol: Option<String>,
+    }
+
+    struct MockOmsHandle {
+        client_addr: std::net::SocketAddr,
+        broker_addr: std::net::SocketAddr,
+        stop: Arc<AtomicBool>,
+        join: Option<JoinHandle<()>>,
+    }
+
+    impl MockOmsHandle {
+        fn stop(mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(h) = self.join.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn spawn_mock_oms(cfg: MockOmsConfig) -> MockOmsHandle {
+        use std::collections::{HashMap, VecDeque};
+
+        #[derive(Clone)]
+        struct PendingForward {
+            due: Instant,
+            client_cl_id: String,
+            street_cl_id: String,
+            sym: String,
+            side: String,
+            qty: String,
+            ord_type: String,
+            price: Option<String>,
+        }
+
+        #[derive(Clone)]
+        struct PendingReturn {
+            due: Instant,
+            client_cl_id: String,
+            ord_id: String,
+            exec_id: String,
+            broker_exec_id: String,
+            exec_type: String,
+            ord_status: String,
+            sym: String,
+            side: String,
+            qty: String,
+            leaves: String,
+            cum: String,
+            avg_px: String,
+            last_qty: Option<String>,
+            last_px: Option<String>,
+        }
+
+        let client_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        client_listener.set_nonblocking(true).unwrap();
+        let client_addr = client_listener.local_addr().unwrap();
+        // Reserve an ephemeral port for FIXTester's Fast-Broker acceptor.
+        let broker_addr = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+
+        let join = thread::spawn(move || {
+            let cli_prof = Profile {
+                name: "OMS-In".into(),
+                version: Version::Fix44,
+                sender: "OMS_IN".into(),
+                target: "CLI_IN".into(),
+                role: Role::Acceptor,
+                address: client_addr,
+                heartbeat: 30,
+            };
+            let brk_prof = Profile {
+                name: "OMS-Out".into(),
+                version: Version::Fix44,
+                sender: "OMS_OUT".into(),
+                target: "BRK_OUT".into(),
+                role: Role::Initiator,
+                address: broker_addr,
+                heartbeat: 30,
+            };
+            let batch = BatchingConfig {
+                batch_size: 1,
+                busy_poll: false,
+                ..BatchingConfig::default()
+            };
+
+            let mut cli_link: Option<wire::FastLink> = None;
+            let mut brk_link: Option<wire::FastLink> = None;
+            let mut cli_rx = wire::Receiver::new();
+            let mut brk_rx = wire::Receiver::new();
+            let mut cli_seq = fix_session::SequenceNumbers::default();
+            let mut brk_seq = fix_session::SequenceNumbers::default();
+            let mut street_to_client: HashMap<String, String> = HashMap::new();
+            let mut fwd_q: VecDeque<PendingForward> = VecDeque::new();
+            let mut ret_q: VecDeque<PendingReturn> = VecDeque::new();
+            let mut street_seq = 0u64;
+            let mut exec_seq = 0u64;
+            let mut next_forward_slot = Instant::now();
+
+            while !stop_c.load(Ordering::Relaxed) {
+                if cli_link.is_none()
+                    && let Ok((std_s, _)) = client_listener.accept()
+                {
+                    let _ = std_s.set_nonblocking(true);
+                    let stream = mio::net::TcpStream::from_std(std_s);
+                    if let Ok(l) = wire::FastLink::new_with_auto_match(
+                        stream,
+                        &cli_prof,
+                        cli_seq,
+                        batch.clone(),
+                        true,
+                    ) {
+                        cli_rx = wire::Receiver::new();
+                        cli_link = Some(l);
+                    }
+                }
+                if brk_link.is_none()
+                    && let Ok(stream) =
+                        wire::connect_nonblocking(broker_addr, Duration::from_millis(50))
+                    && let Ok(l) = wire::FastLink::new_with_auto_match(
+                        stream,
+                        &brk_prof,
+                        brk_seq,
+                        batch.clone(),
+                        true,
+                    )
+                {
+                    brk_rx = wire::Receiver::new();
+                    brk_link = Some(l);
+                }
+
+                // Read client inbound 35=D orders.
+                let mut cli_closed = false;
+                if let Some(ref mut cl) = cli_link {
+                    let res = cli_rx.read_and_process(cl, |msg_type, fields, cl_ref| {
+                        if msg_type != b"D" {
+                            return Ok(());
+                        }
+                        let client_cl_id = wire::tag_str(fields, 11).unwrap_or_default().to_owned();
+                        let sym = wire::tag_str(fields, 55).unwrap_or("AAPL").to_owned();
+                        let side = wire::tag_str(fields, 54).unwrap_or("1").to_owned();
+                        let qty = wire::tag_str(fields, 38).unwrap_or("100").to_owned();
+                        let ord_type = wire::tag_str(fields, 40).unwrap_or("2").to_owned();
+                        let price = wire::tag_str(fields, 44).map(ToOwned::to_owned);
+
+                        if cfg.reject_symbol.as_deref() == Some(sym.as_str()) {
+                            exec_seq += 1;
+                            let ex = format!("OMS-REJ-{exec_seq}");
+                            cl_ref.queue_app_frame(b"8", |body, _| {
+                                body.field(37, b"OMS-NONE");
+                                body.field(11, client_cl_id.as_bytes());
+                                body.field(17, ex.as_bytes());
+                                body.field(150, b"8");
+                                body.field(39, b"8");
+                                body.field(55, sym.as_bytes());
+                                body.field(54, side.as_bytes());
+                                body.field(38, qty.as_bytes());
+                                body.field(151, b"0");
+                                body.field(14, b"0");
+                                body.field(6, b"0");
+                                body.field(58, b"OMS Risk Limit Reject");
+                            })?;
+                            return Ok(());
+                        }
+
+                        if cfg.send_pending_new {
+                            exec_seq += 1;
+                            let ex = format!("OMS-PN-{exec_seq}");
+                            cl_ref.queue_app_frame(b"8", |body, _| {
+                                body.field(37, b"OMS-PENDING");
+                                body.field(11, client_cl_id.as_bytes());
+                                body.field(17, ex.as_bytes());
+                                body.field(150, b"A");
+                                body.field(39, b"A");
+                                body.field(55, sym.as_bytes());
+                                body.field(54, side.as_bytes());
+                                body.field(38, qty.as_bytes());
+                                body.field(151, qty.as_bytes());
+                                body.field(14, b"0");
+                                body.field(6, b"0");
+                            })?;
+                        }
+
+                        street_seq += 1;
+                        let street_cl_id = if cfg.rewrite_cl_ord_id {
+                            format!("OMS-ST-{street_seq}")
+                        } else {
+                            client_cl_id.clone()
+                        };
+                        street_to_client.insert(street_cl_id.clone(), client_cl_id.clone());
+                        let now_t = Instant::now();
+                        let base_due = now_t + cfg.forward_delay;
+                        let due = if cfg.pace_between_orders.is_zero() {
+                            base_due
+                        } else {
+                            let slotted = base_due.max(next_forward_slot);
+                            next_forward_slot = slotted + cfg.pace_between_orders;
+                            slotted
+                        };
+                        fwd_q.push_back(PendingForward {
+                            due,
+                            client_cl_id,
+                            street_cl_id,
+                            sym,
+                            side,
+                            qty,
+                            ord_type,
+                            price,
+                        });
+                        Ok(())
+                    });
+                    let _ = cl.flush_tx();
+                    if matches!(res, Ok(true) | Err(_)) || cl.is_disconnected() {
+                        cli_seq = cl.session.sequence_numbers();
+                        cli_closed = true;
+                    }
+                }
+                if cli_closed {
+                    cli_link = None;
+                }
+
+                // Forward due orders to street broker.
+                if let Some(ref mut bl) = brk_link
+                    && bl.is_active()
+                {
+                    let now_t = Instant::now();
+                    while let Some(front) = fwd_q.front() {
+                        if front.due > now_t {
+                            break;
+                        }
+                        let item = fwd_q.pop_front().unwrap();
+                        let _ = bl.queue_app_frame(b"D", |body, ts| {
+                            body.field(11, item.street_cl_id.as_bytes());
+                            if cfg.emit_secondary_cl_ord_id {
+                                body.field(526, item.client_cl_id.as_bytes());
+                            }
+                            body.field(55, item.sym.as_bytes());
+                            body.field(54, item.side.as_bytes());
+                            body.field(60, ts);
+                            body.field(38, item.qty.as_bytes());
+                            body.field(40, item.ord_type.as_bytes());
+                            if let Some(ref px) = item.price {
+                                body.field(44, px.as_bytes());
+                            }
+                        });
+                    }
+                    let _ = bl.flush_tx();
+                }
+
+                // Read street broker 35=8 execution reports.
+                let mut brk_closed = false;
+                if let Some(ref mut bl) = brk_link {
+                    let res = brk_rx.read_and_process(bl, |msg_type, fields, _| {
+                        if msg_type != b"8" {
+                            return Ok(());
+                        }
+                        let street_cl_id = wire::tag_str(fields, 11).unwrap_or_default();
+                        let client_cl_id = street_to_client
+                            .get(street_cl_id)
+                            .cloned()
+                            .unwrap_or_else(|| street_cl_id.to_owned());
+                        let broker_exec_id =
+                            wire::tag_str(fields, 17).unwrap_or_default().to_owned();
+                        exec_seq += 1;
+                        let exec_id = if cfg.rewrite_exec_id {
+                            format!("OMS-EX-{exec_seq}")
+                        } else {
+                            broker_exec_id.clone()
+                        };
+                        ret_q.push_back(PendingReturn {
+                            due: Instant::now() + cfg.return_delay,
+                            client_cl_id,
+                            ord_id: wire::tag_str(fields, 37).unwrap_or("ORD").to_owned(),
+                            exec_id,
+                            broker_exec_id,
+                            exec_type: wire::tag_str(fields, 150).unwrap_or("0").to_owned(),
+                            ord_status: wire::tag_str(fields, 39).unwrap_or("0").to_owned(),
+                            sym: wire::tag_str(fields, 55).unwrap_or("AAPL").to_owned(),
+                            side: wire::tag_str(fields, 54).unwrap_or("1").to_owned(),
+                            qty: wire::tag_str(fields, 38).unwrap_or("100").to_owned(),
+                            leaves: wire::tag_str(fields, 151).unwrap_or("0").to_owned(),
+                            cum: wire::tag_str(fields, 14).unwrap_or("0").to_owned(),
+                            avg_px: wire::tag_str(fields, 6).unwrap_or("0").to_owned(),
+                            last_qty: wire::tag_str(fields, 32).map(ToOwned::to_owned),
+                            last_px: wire::tag_str(fields, 31).map(ToOwned::to_owned),
+                        });
+                        Ok(())
+                    });
+                    let _ = bl.flush_tx();
+                    if matches!(res, Ok(true) | Err(_)) || bl.is_disconnected() {
+                        brk_seq = bl.session.sequence_numbers();
+                        brk_closed = true;
+                    }
+                }
+                if brk_closed {
+                    brk_link = None;
+                }
+
+                // Deliver due execution reports back to client.
+                if let Some(ref mut cl) = cli_link
+                    && cl.is_active()
+                {
+                    let now_t = Instant::now();
+                    while let Some(front) = ret_q.front() {
+                        if front.due > now_t {
+                            break;
+                        }
+                        let item = ret_q.pop_front().unwrap();
+                        let _ = cl.queue_app_frame(b"8", |body, _| {
+                            body.field(37, item.ord_id.as_bytes());
+                            body.field(11, item.client_cl_id.as_bytes());
+                            body.field(17, item.exec_id.as_bytes());
+                            if cfg.emit_secondary_exec_id {
+                                body.field(527, item.broker_exec_id.as_bytes());
+                            }
+                            body.field(150, item.exec_type.as_bytes());
+                            body.field(39, item.ord_status.as_bytes());
+                            body.field(55, item.sym.as_bytes());
+                            body.field(54, item.side.as_bytes());
+                            body.field(38, item.qty.as_bytes());
+                            body.field(151, item.leaves.as_bytes());
+                            body.field(14, item.cum.as_bytes());
+                            body.field(6, item.avg_px.as_bytes());
+                            if let Some(ref lq) = item.last_qty {
+                                body.field(32, lq.as_bytes());
+                            }
+                            if let Some(ref lp) = item.last_px {
+                                body.field(31, lp.as_bytes());
+                            }
+                        });
+                    }
+                    let _ = cl.flush_tx();
+                }
+
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        MockOmsHandle {
+            client_addr,
+            broker_addr,
+            stop,
+            join: Some(join),
+        }
+    }
+
+    fn setup_oms_profiles(store: &mut Store, oms: &MockOmsHandle) -> (i64, i64) {
+        let init_id = store
+            .save_profile(
+                None,
+                &Profile {
+                    name: "ClientToOMS".into(),
+                    version: Version::Fix44,
+                    sender: "CLI_IN".into(),
+                    target: "OMS_IN".into(),
+                    role: Role::Initiator,
+                    address: oms.client_addr,
+                    heartbeat: 30,
+                },
+            )
+            .unwrap();
+        let acc_id = store
+            .save_profile(
+                None,
+                &Profile {
+                    name: "BrokerFromOMS".into(),
+                    version: Version::Fix44,
+                    sender: "BRK_OUT".into(),
+                    target: "OMS_OUT".into(),
+                    role: Role::Acceptor,
+                    address: oms.broker_addr,
+                    heartbeat: 30,
+                },
+            )
+            .unwrap();
+        (init_id, acc_id)
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn realistic_oms_rewritten_ids_smoke_and_benchmark_populate_all_dma_columns() {
+        let oms = spawn_mock_oms(MockOmsConfig {
+            forward_delay: Duration::from_millis(45),
+            return_delay: Duration::from_millis(45),
+            pace_between_orders: Duration::ZERO,
+            rewrite_cl_ord_id: true,
+            emit_secondary_cl_ord_id: false,
+            rewrite_exec_id: true,
+            emit_secondary_exec_id: false,
+            send_pending_new: true,
+            reject_symbol: None,
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("oms_dma.sqlite3")).unwrap();
+        let (init_id, acc_id) = setup_oms_profiles(&mut store, &oms);
+
+        let mut coord = LoadCoordinator::default();
+        coord
+            .connect_sessions(&store, &[init_id], &[acc_id])
+            .unwrap();
+        let wait_active = Instant::now() + Duration::from_secs(10);
+        while !coord.status().sessions.iter().all(|s| s.active) {
+            assert!(Instant::now() < wait_active, "OMS sessions did not log on");
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        // 1. Smoke Test (1/sym) through realistic OMS that rewrites BOTH ClOrdID and ExecID.
+        let mut smoke_cfg = LoadConfig {
+            dma: true,
+            dma_pending_new: true,
+            initiator_profile_ids: vec![init_id],
+            acceptor_profile_ids: vec![acc_id],
+            orders: OrderMixConfig {
+                symbols: "AAPL,MSFT,NVDA".into(),
+                ..OrderMixConfig::default()
+            },
+            ..LoadConfig::default()
+        };
+        smoke_cfg.broker.partial_fills = 1;
+        smoke_cfg.broker.full_fill_remainder = true;
+        coord.start_smoke_test(&store, smoke_cfg).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while coord.is_running() {
+            assert!(Instant::now() < deadline, "OMS smoke test timed out");
+            thread::sleep(Duration::from_millis(15));
+        }
+        let st = coord.status();
+        assert!(st.last_error.is_none(), "{:?}", st.last_error);
+        let smoke = st.latest_smoke.expect("expected SmokeTestReport");
+        assert!(smoke.passed, "OMS smoke failed: {}", smoke.summary);
+        assert_eq!(smoke.orders_sent, 3);
+        assert_eq!(smoke.acked, 3);
+        assert_eq!(smoke.filled, 3);
+        assert!(
+            smoke.summary.contains("OMS ID-translated"),
+            "{}",
+            smoke.summary
+        );
+        for o in &smoke.orders {
+            assert_eq!(o.status, "Filled");
+            assert!(o.ack_us.is_some(), "missing New->Ack: {o:?}");
+            assert!(o.fill_us.is_some(), "missing New->Fill: {o:?}");
+            assert!(
+                o.dma_forward_us.is_some_and(|us| us >= 35_000),
+                "bad DMA Fwd: {o:?}"
+            );
+            assert!(
+                o.dma_ack_return_us.is_some_and(|us| us >= 35_000),
+                "bad DMA Ack: {o:?}"
+            );
+            assert!(
+                o.dma_fill_return_us.is_some_and(|us| us >= 35_000),
+                "bad DMA Fill: {o:?}"
+            );
+            assert!(o.dma_matched && o.dma_translated);
+            assert!(
+                o.broker_cl_ord_id
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("OMS-ST-"))
+            );
+        }
+
+        // 2. Immediately run a full DMA Load Benchmark (12 orders, < 100 samples) on the same persistent sessions.
+        let mut bench_cfg = LoadConfig {
+            name: "Realistic OMS DMA Run".into(),
+            dma: true,
+            dma_pending_new: true,
+            keep_connected: true,
+            initiator_profile_ids: vec![init_id],
+            acceptor_profile_ids: vec![acc_id],
+            schedule: ScheduleKind::MaxBurst { count: 12 },
+            warmup_secs: 0.0,
+            drain_timeout_secs: 10.0,
+            batching: BatchingConfig {
+                batch_size: 4,
+                busy_poll: false,
+                ..BatchingConfig::default()
+            },
+            sla: SlaTargets::default(),
+            ..LoadConfig::default()
+        };
+        bench_cfg.broker.partial_fills = 1;
+        bench_cfg.broker.full_fill_remainder = true;
+        coord.start(&store, bench_cfg).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while coord.is_running() {
+            assert!(Instant::now() < deadline, "OMS benchmark timed out");
+            thread::sleep(Duration::from_millis(15));
+        }
+        let st = coord.status();
+        assert!(st.last_error.is_none(), "{:?}", st.last_error);
+        let rep = st.latest_report.expect("expected BenchmarkReport");
+        assert_eq!(rep.status, "Passed", "warnings: {:?}", rep.warnings);
+        assert_eq!(rep.funnel.orders_sent, 12);
+        assert_eq!(rep.funnel.acked, 12);
+        assert_eq!(rep.funnel.full_fills, 12);
+        assert_eq!(rep.ack_service.count, 12);
+        let dma = rep.dma.as_ref().expect("expected DmaReport");
+        assert!(
+            !dma.diagnostics.has_errors(),
+            "{}",
+            dma.diagnostics.summary()
+        );
+        assert!(dma.diagnostics.has_translations());
+        assert_eq!(dma.order_forward.count, 12);
+        assert_eq!(dma.ack_return.count, 12);
+        assert_eq!(dma.fill_return.count, 24);
+        assert_eq!(dma.combined_ack.count, 12);
+        assert_eq!(dma.pending_new.as_ref().unwrap().count, 12);
+        assert!(dma.order_forward.p50_us >= 35_000);
+        assert!(dma.ack_return.p50_us >= 35_000);
+
+        // Even with < 100 samples, HTML report shows real measured latencies (never hides them behind '—').
+        let html = report::render_html_report(&rep);
+        assert!(html.contains("DMA correlation: complete"));
+        assert!(
+            !html.contains(">p99 —<"),
+            "small DMA run hid p99 KPI behind dash"
+        );
+
+        coord.disconnect_sessions();
+        oms.stop();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn slow_oms_exceeding_drain_timeout_completes_via_activity_drain_and_reports_waiting_status() {
+        // 8 orders paced 180ms apart = ~1.5s total drain, which is 3x the 0.5s drain_timeout_secs!
+        // Activity-resetting drain must keep waiting as long as responses keep arriving.
+        let oms = spawn_mock_oms(MockOmsConfig {
+            forward_delay: Duration::from_millis(60),
+            return_delay: Duration::from_millis(60),
+            pace_between_orders: Duration::from_millis(160),
+            rewrite_cl_ord_id: false,
+            emit_secondary_cl_ord_id: false,
+            rewrite_exec_id: false,
+            emit_secondary_exec_id: false,
+            send_pending_new: false,
+            reject_symbol: None,
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("slow_oms.sqlite3")).unwrap();
+        let (init_id, acc_id) = setup_oms_profiles(&mut store, &oms);
+
+        let mut coord = LoadCoordinator::default();
+        coord
+            .connect_sessions(&store, &[init_id], &[acc_id])
+            .unwrap();
+        let wait_active = Instant::now() + Duration::from_secs(10);
+        while !coord.status().sessions.iter().all(|s| s.active) {
+            assert!(Instant::now() < wait_active);
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        let mut cfg = LoadConfig {
+            name: "Slow OMS Activity Drain".into(),
+            dma: true,
+            keep_connected: true,
+            initiator_profile_ids: vec![init_id],
+            acceptor_profile_ids: vec![acc_id],
+            schedule: ScheduleKind::MaxBurst { count: 8 },
+            warmup_secs: 0.0,
+            drain_timeout_secs: 0.5,
+            batching: BatchingConfig {
+                batch_size: 1,
+                busy_poll: false,
+                ..BatchingConfig::default()
+            },
+            sla: SlaTargets::default(),
+            ..LoadConfig::default()
+        };
+        cfg.broker.partial_fills = 0;
+        cfg.broker.full_fill_remainder = true;
+
+        coord.start(&store, cfg).unwrap();
+        let mut saw_draining_phase = false;
+        let mut saw_waiting_detail = false;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while coord.is_running() {
+            assert!(Instant::now() < deadline, "slow OMS run timed out");
+            let st = coord.status();
+            if st.phase == "Draining" {
+                saw_draining_phase = true;
+            }
+            if st.waiting_for.contains("Waiting for") && st.waiting_for.contains("draining") {
+                saw_waiting_detail = true;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        assert!(
+            saw_draining_phase,
+            "expected phase to transition to Draining"
+        );
+        assert!(
+            saw_waiting_detail,
+            "expected live waiting_for to explain what FIXTester is waiting for"
+        );
+        let st = coord.status();
+        assert!(st.last_error.is_none(), "{:?}", st.last_error);
+        let rep = st.latest_report.expect("expected BenchmarkReport");
+        assert_eq!(rep.status, "Passed", "warnings: {:?}", rep.warnings);
+        assert!(
+            rep.duration_secs >= 1.1,
+            "expected slow drain >= 1.1s, got {:.2}s",
+            rep.duration_secs
+        );
+        assert_eq!(rep.funnel.orders_sent, 8);
+        assert_eq!(rep.funnel.acked, 8);
+        assert_eq!(rep.funnel.full_fills, 8);
+        assert_eq!(rep.funnel.unacked_or_orphan, 0);
+        let dma = rep.dma.as_ref().unwrap();
+        assert_eq!(dma.order_forward.count, 8);
+        assert_eq!(dma.ack_return.count, 8);
+        assert_eq!(dma.fill_return.count, 8);
+        assert!(
+            !dma.diagnostics.has_errors(),
+            "{}",
+            dma.diagnostics.summary()
+        );
+
+        coord.disconnect_sessions();
+        oms.stop();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn ack_only_smoke_finishes_promptly_and_oms_pre_broker_reject_preserves_dma_correlation() {
+        let oms = spawn_mock_oms(MockOmsConfig {
+            forward_delay: Duration::from_millis(30),
+            return_delay: Duration::from_millis(30),
+            pace_between_orders: Duration::ZERO,
+            rewrite_cl_ord_id: true,
+            emit_secondary_cl_ord_id: true,
+            rewrite_exec_id: true,
+            emit_secondary_exec_id: true,
+            send_pending_new: false,
+            reject_symbol: Some("BADSYM".into()),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("oms_ack_rej.sqlite3")).unwrap();
+        let (init_id, acc_id) = setup_oms_profiles(&mut store, &oms);
+
+        let mut coord = LoadCoordinator::default();
+        coord
+            .connect_sessions(&store, &[init_id], &[acc_id])
+            .unwrap();
+        let wait_active = Instant::now() + Duration::from_secs(10);
+        while !coord.status().sessions.iter().all(|s| s.active) {
+            assert!(Instant::now() < wait_active);
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        // 1. Ack-only Fast-Broker Smoke Test must finish promptly (NOT wait 15s for fills).
+        let mut smoke_cfg = LoadConfig {
+            dma: true,
+            initiator_profile_ids: vec![init_id],
+            acceptor_profile_ids: vec![acc_id],
+            orders: OrderMixConfig {
+                symbols: "AAPL,MSFT".into(),
+                ..OrderMixConfig::default()
+            },
+            ..LoadConfig::default()
+        };
+        smoke_cfg.broker.auto_ack = true;
+        smoke_cfg.broker.partial_fills = 0;
+        smoke_cfg.broker.full_fill_remainder = false;
+        let t0 = Instant::now();
+        coord.start_smoke_test(&store, smoke_cfg).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while coord.is_running() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(15));
+        }
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "Ack-only smoke hung waiting for non-existent fills: {elapsed:?}"
+        );
+        let smoke = coord.status().latest_smoke.unwrap();
+        assert!(smoke.passed, "ack-only smoke failed: {}", smoke.summary);
+        assert_eq!(smoke.acked, 2);
+        assert_eq!(smoke.filled, 0);
+        assert!(smoke.orders.iter().all(|o| o.ack_us.is_some()
+            && o.dma_forward_us.is_some()
+            && o.dma_ack_return_us.is_some()));
+
+        // 2. OMS pre-broker reject on BADSYM must NOT trigger DMA correlation errors for accepted AAPL orders.
+        let mut cfg = LoadConfig {
+            name: "OMS Reject + DMA".into(),
+            dma: true,
+            keep_connected: true,
+            initiator_profile_ids: vec![init_id],
+            acceptor_profile_ids: vec![acc_id],
+            schedule: ScheduleKind::MaxBurst { count: 4 },
+            warmup_secs: 0.0,
+            drain_timeout_secs: 5.0,
+            orders: OrderMixConfig {
+                symbols: "AAPL,BADSYM".into(),
+                ..OrderMixConfig::default()
+            },
+            sla: SlaTargets::default(),
+            ..LoadConfig::default()
+        };
+        cfg.broker.partial_fills = 0;
+        cfg.broker.full_fill_remainder = true;
+        coord.start(&store, cfg).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while coord.is_running() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(15));
+        }
+        let rep = coord.status().latest_report.unwrap();
+        assert_eq!(rep.funnel.orders_sent, 4);
+        assert_eq!(rep.funnel.acked, 2);
+        assert_eq!(rep.funnel.full_fills, 2);
+        assert_eq!(rep.funnel.rejected, 2);
+        let dma = rep.dma.as_ref().unwrap();
+        assert!(
+            !dma.diagnostics.has_errors(),
+            "{}",
+            dma.diagnostics.summary()
+        );
+        assert_eq!(dma.diagnostics.oms_rejected_orders, 2);
+        assert_eq!(dma.order_forward.count, 2);
+        assert_eq!(dma.ack_return.count, 2);
+        assert_eq!(dma.fill_return.count, 2);
+
+        coord.disconnect_sessions();
+        oms.stop();
     }
 }

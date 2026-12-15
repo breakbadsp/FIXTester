@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     mpsc,
 };
 use std::time::{Duration, Instant};
@@ -20,17 +20,26 @@ use crate::{Result, invalid};
 use super::config::{
     BatchingConfig, InjectionMode, LifecycleTrigger, LoadConfig, ScheduleKind, SideMix,
 };
-use super::dma::{DmaTracker, ReplyKind};
+use super::dma::{DmaTracker, OrderSignature, ReplyKind};
 use super::metrics::{
     SessionStats, StepSummary, TimeSeriesPoint, WorkerHistograms, new_hist, record_us,
 };
 use super::wire::{FastLink, FastRng, Receiver, connect_nonblocking, tag_str};
 use super::{BrokerReadiness, LoadSessionSnapshot};
 
+pub(super) const STAGE_CONNECTING: u8 = 0;
+pub(super) const STAGE_WAITING_BROKER: u8 = 1;
+pub(super) const STAGE_WARMUP: u8 = 2;
+pub(super) const STAGE_SENDING: u8 = 3;
+pub(super) const STAGE_DRAINING: u8 = 4;
+
 /// Lock-free live counters updated by workers for real-time UI dashboards.
 #[derive(Debug, Default)]
 pub struct LiveCounters {
     pub(super) dma: Option<std::sync::Mutex<DmaTracker>>,
+    pub stage: AtomicU8,
+    pub drain_started_ms: AtomicU64,
+    pub last_activity_ms: AtomicU64,
     pub orders_sent: AtomicU64,
     pub warmup_orders: AtomicU64,
     pub replaces_sent: AtomicU64,
@@ -41,6 +50,9 @@ pub struct LiveCounters {
     pub rejected: AtomicU64,
     pub broker_received: AtomicU64,
     pub broker_sent: AtomicU64,
+    pub dma_forward_matched: AtomicU64,
+    pub dma_ack_matched: AtomicU64,
+    pub dma_fill_matched: AtomicU64,
     pub inflight: AtomicU64,
     pub latest_p50_us: AtomicU64,
     pub latest_p99_us: AtomicU64,
@@ -363,6 +375,7 @@ struct InitiatorState {
     cancels_acked: u64,
     id_counter: u64,
     open_count: u64,
+    last_inbound_activity: Instant,
     smoke_mode: bool,
     smoke_traces: Vec<SmokeOrderTrace>,
     smoke_index: HashMap<String, usize>,
@@ -488,12 +501,14 @@ fn run_initiator_inner(
     stop: &Arc<AtomicBool>,
     abort: &Arc<AtomicBool>,
 ) -> Result<InitiatorOutcome> {
+    live.stage.store(STAGE_CONNECTING, Ordering::Relaxed);
     let (mut link, mut receiver) =
         connect_and_logon(&saved, seq, auto_match, &config.batching, abort)?;
 
     // Wait for all Fast-Broker acceptors in this run to have an Active FIX session
     // before sending any orders so a dead broker link never wastes a benchmark run.
     if let Some(readiness) = broker_readiness {
+        live.stage.store(STAGE_WAITING_BROKER, Ordering::Relaxed);
         let ready_deadline = Instant::now() + Duration::from_secs(5);
         while !readiness.all_active()
             && !stop.load(Ordering::Relaxed)
@@ -561,6 +576,15 @@ fn run_initiator_on_link(
     let sec_hist = new_hist()?;
     let mut plan = SchedulePlan::from_kind(&config.schedule, Instant::now())?;
     let run_start = Instant::now();
+    live.last_activity_ms.store(now().0, Ordering::Relaxed);
+    live.stage.store(
+        if config.warmup_secs > 0.0 && !smoke_mode {
+            STAGE_WARMUP
+        } else {
+            STAGE_SENDING
+        },
+        Ordering::Relaxed,
+    );
     if let Some(dma) = &live.dma {
         let mut tracker = dma
             .lock()
@@ -607,6 +631,7 @@ fn run_initiator_on_link(
         cancels_acked: 0,
         id_counter: 0,
         open_count: 0,
+        last_inbound_activity: run_start,
         smoke_mode,
         smoke_traces: Vec::new(),
         smoke_index: HashMap::new(),
@@ -838,6 +863,7 @@ fn update_init_state(
     guard.error = error;
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_active_and_drain(
     receiver: &mut Receiver,
     link: &mut FastLink,
@@ -846,8 +872,38 @@ fn run_active_and_drain(
     stop: &AtomicBool,
     abort: &AtomicBool,
 ) -> Result<()> {
-    let mut drain_deadline: Option<Instant> = None;
+    let mut drain_started: Option<Instant> = None;
+    let mut last_drain_activity = Instant::now();
+    let mut last_broker_rx = st.live.broker_received.load(Ordering::Relaxed);
+    let mut last_broker_tx = st.live.broker_sent.load(Ordering::Relaxed);
+    let ack_only_fast_broker = !st.config.acceptor_profile_ids.is_empty()
+        && st.config.broker.auto_ack
+        && !st.config.broker.full_fill_remainder
+        && st.config.broker.partial_fills == 0
+        && st.config.orders.cancel_pct == 0
+        && st.config.orders.replace_pct == 0;
+    let drain_idle_timeout = if st.config.drain_timeout_secs <= 0.0 {
+        Duration::ZERO
+    } else {
+        let base = Duration::from_secs_f64(st.config.drain_timeout_secs);
+        if !st.config.acceptor_profile_ids.is_empty() && st.config.broker.venue_delay_max_us > 0 {
+            base.max(
+                Duration::from_micros(st.config.broker.venue_delay_max_us) + Duration::from_secs(1),
+            )
+        } else {
+            base
+        }
+    };
+
     while !abort.load(Ordering::Relaxed) && !link.is_disconnected() {
+        let now_inst = Instant::now();
+        if drain_started.is_none()
+            && !st.smoke_mode
+            && st.live.stage.load(Ordering::Relaxed) == STAGE_WARMUP
+            && now_inst >= st.warmup_end
+        {
+            st.live.stage.store(STAGE_SENDING, Ordering::Relaxed);
+        }
         let second = st.run_start.elapsed().as_secs();
         if second != st.cur_sec_point.second {
             st.flush_second_bucket(plan.current_target_rate());
@@ -890,22 +946,47 @@ fn run_active_and_drain(
         }
 
         // Check transition into Drain phase.
-        if (stop.load(Ordering::Relaxed) || plan.finished) && drain_deadline.is_none() {
+        if (stop.load(Ordering::Relaxed) || plan.finished) && drain_started.is_none() {
             link.flush_tx()?;
             st.injection_secs = Some(plan.injection_secs(st.run_start.elapsed()));
             plan.finalize_current_step(Instant::now());
-            drain_deadline = Some(
-                Instant::now() + Duration::from_secs_f64(st.config.drain_timeout_secs.max(0.0)),
+            let started = Instant::now();
+            drain_started = Some(started);
+            last_drain_activity = started;
+            last_broker_rx = st.live.broker_received.load(Ordering::Relaxed);
+            last_broker_tx = st.live.broker_sent.load(Ordering::Relaxed);
+            st.live.stage.store(STAGE_DRAINING, Ordering::Relaxed);
+            let _ = st.live.drain_started_ms.compare_exchange(
+                0,
+                now().0,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
             );
+            st.live.last_activity_ms.store(now().0, Ordering::Relaxed);
         }
-        if let Some(deadline) = drain_deadline
-            && (st.open_count == 0 || Instant::now() >= deadline)
-        {
-            break;
+        if drain_started.is_some() {
+            let cur_broker_rx = st.live.broker_received.load(Ordering::Relaxed);
+            let cur_broker_tx = st.live.broker_sent.load(Ordering::Relaxed);
+            if st.last_inbound_activity > last_drain_activity {
+                last_drain_activity = st.last_inbound_activity;
+            }
+            if cur_broker_rx != last_broker_rx || cur_broker_tx != last_broker_tx {
+                last_broker_rx = cur_broker_rx;
+                last_broker_tx = cur_broker_tx;
+                last_drain_activity = Instant::now();
+                st.live.last_activity_ms.store(now().0, Ordering::Relaxed);
+            }
+            let ack_only_done = ack_only_fast_broker
+                && st.stats.acks.saturating_add(st.stats.rejects) >= st.stats.orders_sent;
+            let deadline = last_drain_activity + drain_idle_timeout;
+            if st.open_count == 0 || ack_only_done || Instant::now() >= deadline {
+                break;
+            }
         }
 
         let now = Instant::now();
-        let mut wait = if let Some(deadline) = drain_deadline {
+        let mut wait = if drain_started.is_some() {
+            let deadline = last_drain_activity + drain_idle_timeout;
             deadline
                 .saturating_duration_since(now)
                 .min(Duration::from_millis(5))
@@ -1005,14 +1086,19 @@ impl InitiatorState {
         }
 
         if let Some(dma) = &self.live.dma {
+            let side_str = if side == b'2' { "2" } else { "1" };
+            let price_str = (self.config.orders.order_type.trim() != "1")
+                .then(|| format!("{}.{:02}", price_cents / 100, price_cents % 100));
+            let sig = OrderSignature::new(&symbol, side_str, qty, price_str.as_deref());
             dma.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .order_sent(
+                .order_sent_with_meta(
                     &cl_ord_id,
                     sent_at,
                     warmup,
                     matches!(self.config.schedule, ScheduleKind::StepLadder { .. })
                         .then_some(step_idx as u64 + 1),
+                    Some(sig),
                 );
         }
 
@@ -1090,6 +1176,7 @@ impl InitiatorState {
         self.open_count += 1;
         self.live.orders_sent.fetch_add(1, Ordering::Relaxed);
         self.live.inflight.fetch_add(1, Ordering::Relaxed);
+        self.live.last_activity_ms.store(now().0, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1192,6 +1279,8 @@ impl InitiatorState {
         plan: &mut SchedulePlan,
     ) -> Result<()> {
         let recv_at = Instant::now();
+        self.last_inbound_activity = recv_at;
+        self.live.last_activity_ms.store(now().0, Ordering::Relaxed);
         if msg_type == b"8" {
             self.on_exec_report(fields, recv_at, link, plan)?;
         } else if msg_type == b"9" || msg_type == b"j" || msg_type == b"3" {
@@ -1217,7 +1306,11 @@ impl InitiatorState {
         let cl_id = tag_str(fields, 11).unwrap_or_default();
         let exec_type = fields.get(150).unwrap_or_default();
         let ord_status = fields.get(39).unwrap_or_default();
-        let timed = if let Some(dma) = &self.live.dma {
+        let last_qty: u64 = tag_str(fields, 32)
+            .and_then(|s| s.split('.').next())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if let Some(dma) = &self.live.dma {
             let mut tracker = dma
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1226,16 +1319,25 @@ impl InitiatorState {
                 return Ok(());
             }
             let kind = ReplyKind::from_report(exec_type, ord_status);
-            tracker.response_received(
+            let matched = tracker.response_received_with_meta(
                 cl_id,
                 tag_str(fields, 17).unwrap_or_default(),
+                tag_str(fields, 527),
                 kind,
+                last_qty,
                 recv_at,
                 matches!(ord_status, b"2" | b"4" | b"8"),
-            )
-        } else {
-            true
-        };
+            );
+            match matched {
+                Some(ReplyKind::Ack) => {
+                    self.live.dma_ack_matched.fetch_add(1, Ordering::Relaxed);
+                }
+                Some(ReplyKind::PartialFill | ReplyKind::FullFill) => {
+                    self.live.dma_fill_matched.fetch_add(1, Ordering::Relaxed);
+                }
+                None => {}
+            }
+        }
         let root_key = if self.orders.contains_key(cl_id) {
             std::borrow::Cow::Borrowed(cl_id)
         } else if let Some(r) = self.orig_to_root.get(cl_id) {
@@ -1277,7 +1379,7 @@ impl InitiatorState {
                 {
                     trace.ack_us = Some(svc_us);
                 }
-                if timed && !order.warmup {
+                if !order.warmup {
                     record_us(&mut self.hists.ack_service, svc_us);
                     record_us(&mut self.hists.ack_corrected, corr_us);
                     record_us(&mut self.sec_hist, svc_us);
@@ -1352,7 +1454,7 @@ impl InitiatorState {
             } else if matches!(ord_status, b"1" | b"2") || matches!(exec_type, b"1" | b"2" | b"F") {
                 if !order.first_fill_seen {
                     order.first_fill_seen = true;
-                    if timed && !order.warmup {
+                    if !order.warmup {
                         record_us(&mut self.hists.first_fill, svc_us);
                     }
                     if order.want_cancel
@@ -1373,7 +1475,7 @@ impl InitiatorState {
                         trace.full_filled = true;
                         trace.fill_us = Some(svc_us);
                     }
-                    if timed && !order.warmup {
+                    if !order.warmup {
                         record_us(&mut self.hists.full_fill, svc_us);
                     }
                     mark_terminal(order, &mut self.open_count, &self.live);

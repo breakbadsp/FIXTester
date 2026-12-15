@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::config::{LoadConfig, SlaTargets};
 
-pub(super) const MAX_HIST_US: u64 = 60_000_000; // 60 seconds in microseconds
+pub(super) const MAX_HIST_US: u64 = 600_000_000; // 10 minutes in microseconds
 const HIST_SIGFIGS: u8 = 3;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -322,13 +322,16 @@ pub fn build_log_buckets(hist: &Histogram<u64>) -> Vec<HistogramBucket> {
         (25_000, 50_000, "25–50ms"),
         (50_000, 100_000, "50–100ms"),
         (100_000, 500_000, "100–500ms"),
-        (500_000, MAX_HIST_US, ">500ms"),
+        (500_000, 1_000_000, "0.5–1s"),
+        (1_000_000, 5_000_000, "1–5s"),
+        (5_000_000, 30_000_000, "5–30s"),
+        (30_000_000, MAX_HIST_US, ">30s"),
     ];
     let total = hist.len();
     if total == 0 {
         return Vec::new();
     }
-    let mut counts = [0u64; 13];
+    let mut counts = [0u64; 16];
     for val in hist.iter_recorded() {
         let v = val.value_iterated_to();
         let c = val.count_at_value();

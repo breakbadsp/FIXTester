@@ -26,7 +26,7 @@ use crate::store::{SavedProfile, Store};
 use super::config::{
     BatchingConfig, BrokerCancelPolicy, BrokerReplacePolicy, FastBrokerConfig, PartialSplit,
 };
-use super::dma::ReplyKind;
+use super::dma::{OrderSignature, ReplyKind};
 use super::initiator::LiveCounters;
 use super::metrics::SessionStats;
 use super::wire::{FastLink, FastRng, Receiver, tag_str};
@@ -46,8 +46,10 @@ pub struct BrokerRunJob {
     pub broker_cfg: FastBrokerConfig,
     pub batching: BatchingConfig,
     pub live: Arc<LiveCounters>,
+    pub paired_with_initiators: bool,
     pub stop: Arc<AtomicBool>,
     pub abort: Arc<AtomicBool>,
+    pub started_tx: mpsc::Sender<()>,
     pub done_tx: mpsc::Sender<BrokerOutcome>,
 }
 
@@ -111,11 +113,22 @@ pub fn run_broker_worker(
     live: Arc<LiveCounters>,
     ready: &std::sync::mpsc::Sender<mio::Waker>,
     readiness: Option<&BrokerReadiness>,
+    paired_with_initiators: bool,
     stop: &Arc<AtomicBool>,
     abort: &Arc<AtomicBool>,
 ) -> BrokerOutcome {
     match run_broker_inner(
-        saved, &mut seq, auto_match, run_tag, broker_cfg, batching, live, ready, readiness, stop,
+        saved,
+        &mut seq,
+        auto_match,
+        run_tag,
+        broker_cfg,
+        batching,
+        live,
+        ready,
+        readiness,
+        paired_with_initiators,
+        stop,
         abort,
     ) {
         Ok(outcome) => outcome,
@@ -140,6 +153,7 @@ fn run_broker_inner(
     live: Arc<LiveCounters>,
     ready: &std::sync::mpsc::Sender<mio::Waker>,
     readiness: Option<&BrokerReadiness>,
+    paired_with_initiators: bool,
     stop: &Arc<AtomicBool>,
     abort: &Arc<AtomicBool>,
 ) -> Result<BrokerOutcome> {
@@ -163,8 +177,15 @@ fn run_broker_inner(
                     batching.clone(),
                     auto_match,
                 )?;
-                let conn_res =
-                    serve_connection(&mut link, &mut engine, saved.id, readiness, stop, abort);
+                let conn_res = serve_connection(
+                    &mut link,
+                    &mut engine,
+                    saved.id,
+                    readiness,
+                    paired_with_initiators,
+                    stop,
+                    abort,
+                );
                 if let Some(r) = readiness {
                     r.set_active(saved.id, false);
                 }
@@ -260,10 +281,12 @@ pub fn run_persistent_broker_loop(
                 active_link.set_batching(job.batching.clone());
                 active_link.reset_run_stats();
                 let mut engine = BrokerEngine::new(saved, &job.run_tag, job.broker_cfg, job.live);
+                let _ = job.started_tx.send(());
                 let res = serve_connection_run(
                     active_link,
                     &mut receiver,
                     &mut engine,
+                    job.paired_with_initiators,
                     &job.stop,
                     &job.abort,
                     shutdown,
@@ -308,6 +331,7 @@ pub fn run_persistent_broker_loop(
                     final_seq: seq,
                 }
             } else {
+                let _ = job.started_tx.send(());
                 BrokerOutcome {
                     stats: SessionStats {
                         error: Some(format!(
@@ -429,6 +453,7 @@ fn serve_connection(
     engine: &mut BrokerEngine,
     profile_id: i64,
     readiness: Option<&BrokerReadiness>,
+    paired_with_initiators: bool,
     stop: &AtomicBool,
     abort: &AtomicBool,
 ) -> Result<()> {
@@ -446,6 +471,9 @@ fn serve_connection(
             if let Some(r) = readiness {
                 r.set_active(profile_id, true);
             }
+        }
+        if stop.load(Ordering::Relaxed) && paired_with_initiators {
+            break;
         }
         engine.fire_due_replies(link)?;
         if link.should_flush_now() {
@@ -474,6 +502,7 @@ fn serve_connection_run(
     link: &mut FastLink,
     receiver: &mut Receiver,
     engine: &mut BrokerEngine,
+    paired_with_initiators: bool,
     stop: &AtomicBool,
     abort: &AtomicBool,
     shutdown: &AtomicBool,
@@ -487,6 +516,9 @@ fn serve_connection_run(
         })?;
         if closed {
             return Ok(true);
+        }
+        if stop.load(Ordering::Relaxed) && paired_with_initiators {
+            break;
         }
         engine.fire_due_replies(link)?;
         if link.should_flush_now() {
@@ -557,10 +589,32 @@ impl BrokerEngine {
             && let Some(dma) = &self.output.live.dma
         {
             let received = Instant::now();
-            dma.lock()
+            let cl_ord_id = tag_str(fields, 11).unwrap_or_default();
+            let sec_cl_id = tag_str(fields, 526).unwrap_or_default();
+            let link_id = tag_str(fields, 583).unwrap_or_default();
+            let symbol = tag_str(fields, 55).unwrap_or_default();
+            let side = tag_str(fields, 54).unwrap_or_default();
+            let qty: u64 = tag_str(fields, 38)
+                .and_then(|s| s.split('.').next())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let price = tag_str(fields, 44);
+            let sig = OrderSignature::new(symbol, side, qty, price);
+            let matched = dma
+                .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .order_received(tag_str(fields, 11).unwrap_or_default(), received);
+                .order_received_with_meta(cl_ord_id, received, &[sec_cl_id, link_id], Some(&sig));
+            if matched {
+                self.output
+                    .live
+                    .dma_forward_matched
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
+        self.output
+            .live
+            .last_activity_ms
+            .store(now().0, Ordering::Relaxed);
         match msg_type {
             b"D" => self.handle_new(fields, link),
             b"G" => self.handle_replace(fields, link),
@@ -926,10 +980,11 @@ impl BrokerOutput {
             let submitted = Instant::now();
             dma.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .response_sent(
+                .response_sent_with_qty(
                     &order.cl_ord_id,
                     std::str::from_utf8(exec_id).unwrap_or_default(),
                     kind,
+                    last_qty,
                     submitted,
                 );
         }
@@ -969,6 +1024,7 @@ impl BrokerOutput {
             }
         })?;
         self.live.broker_sent.fetch_add(1, Ordering::Relaxed);
+        self.live.last_activity_ms.store(now().0, Ordering::Relaxed);
         Ok(())
     }
 }

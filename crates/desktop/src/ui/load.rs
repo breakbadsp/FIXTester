@@ -764,12 +764,15 @@ impl LoadPanelState {
                 ui.add(
                     egui::DragValue::new(&mut self.config.drain_timeout_secs)
                         .speed(0.5)
-                        .range(0.0..=120.0),
+                        .range(0.0..=3_600.0),
+                )
+                .on_hover_text(
+                    "Inactivity timeout in seconds while waiting for open orders to finish. Resets whenever new replies arrive; 0 skips waiting.",
                 );
             });
             if ui
                 .checkbox(&mut self.config.dma, "DMA timing (one sender and one acceptor)")
-                .on_hover_text("Measures order forwarding and Ack/fill returns. Preserve ClOrdID and ExecID; automatically clears and disables Replace % and Cancel %.")
+                .on_hover_text("Measures order forwarding and Ack/fill returns. Supports exact ClOrdID/ExecID matching and automatic correlation when an OMS rewrites IDs; automatically clears and disables Replace % and Cancel %.")
                 .changed()
                 && self.config.dma
             {
@@ -1384,6 +1387,12 @@ fn draw_smoke_card(ui: &mut egui::Ui, smoke: &SmokeTestReport, p: &Palette) -> b
                 });
             });
             ui.label(&smoke.summary);
+            if let Some(diag) = &smoke.dma_diagnostics
+                && (diag.has_errors() || diag.has_translations() || diag.oms_rejected_orders > 0)
+            {
+                let col = if diag.has_errors() { p.warn } else { p.muted };
+                ui.label(RichText::new(diag.summary()).small().color(col));
+            }
             if !smoke.orders.is_empty() {
                 ui.add_space(4.0);
                 egui::ScrollArea::horizontal()
@@ -1399,6 +1408,7 @@ fn draw_smoke_card(ui: &mut egui::Ui, smoke: &SmokeTestReport, p: &Palette) -> b
                                 ui.label(RichText::new("Qty").small().color(p.muted));
                                 ui.label(RichText::new("Status").small().color(p.muted));
                                 ui.label(RichText::new("New→Ack").small().color(p.muted));
+                                ui.label(RichText::new("New→Fill").small().color(p.muted));
                                 if smoke.dma {
                                     ui.label(RichText::new("DMA Fwd").small().color(p.muted));
                                     ui.label(RichText::new("DMA Ack").small().color(p.muted));
@@ -1418,6 +1428,7 @@ fn draw_smoke_card(ui: &mut egui::Ui, smoke: &SmokeTestReport, p: &Palette) -> b
                                     };
                                     ui.label(RichText::new(&o.status).strong().color(st_col));
                                     ui.monospace(o.ack_us.map_or_else(|| "—".into(), fmt_us));
+                                    ui.monospace(o.fill_us.map_or_else(|| "—".into(), fmt_us));
                                     if smoke.dma {
                                         ui.monospace(
                                             o.dma_forward_us.map_or_else(|| "—".into(), fmt_us),
@@ -1429,10 +1440,23 @@ fn draw_smoke_card(ui: &mut egui::Ui, smoke: &SmokeTestReport, p: &Palette) -> b
                                             o.dma_fill_return_us.map_or_else(|| "—".into(), fmt_us),
                                         );
                                     }
-                                    ui.label(
-                                        RichText::new(o.reject_reason.as_deref().unwrap_or(""))
-                                            .color(p.sell_bright),
-                                    );
+                                    if let Some(rej) = &o.reject_reason {
+                                        ui.label(RichText::new(rej).color(p.sell_bright));
+                                    } else if let Some(brk_id) = &o.broker_cl_ord_id {
+                                        ui.label(
+                                            RichText::new(format!("Street 11={brk_id}"))
+                                                .small()
+                                                .color(p.muted),
+                                        );
+                                    } else if o.dma_translated {
+                                        ui.label(
+                                            RichText::new("OMS ExecID mapped")
+                                                .small()
+                                                .color(p.muted),
+                                        );
+                                    } else {
+                                        ui.label("");
+                                    }
                                     ui.end_row();
                                 }
                             });
@@ -1442,7 +1466,7 @@ fn draw_smoke_card(ui: &mut egui::Ui, smoke: &SmokeTestReport, p: &Palette) -> b
     dismissed
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn draw_live_bar(ui: &mut egui::Ui, status: &LoadStatus, p: &Palette) {
     egui::Frame::NONE
         .fill(p.surface)
@@ -1462,7 +1486,13 @@ fn draw_live_bar(ui: &mut egui::Ui, status: &LoadStatus, p: &Palette) {
                     .color(p.accent),
                 );
             });
-            let frac = if status.planned_orders > 0 {
+            let frac = if status.running
+                && (status.phase == "Draining" || status.phase == "Smoke Draining")
+                && status.orders_sent > 0
+            {
+                let done = status.orders_sent.saturating_sub(status.inflight);
+                (done as f32 / status.orders_sent as f32).clamp(0.0, 1.0)
+            } else if status.planned_orders > 0 {
                 (status.orders_sent as f32 / status.planned_orders as f32).clamp(0.0, 1.0)
             } else if status.running {
                 0.5
@@ -1473,9 +1503,36 @@ fn draw_live_bar(ui: &mut egui::Ui, status: &LoadStatus, p: &Palette) {
             if let Some(err) = &status.last_error {
                 ui.label(RichText::new(format!("Error: {err}")).color(p.sell_bright));
             } else {
+                if !status.waiting_for.is_empty() {
+                    let wait_col = if status.phase.contains("Draining")
+                        || status.phase == "Waiting for FIX"
+                    {
+                        p.warn
+                    } else {
+                        p.accent
+                    };
+                    ui.label(RichText::new(&status.waiting_for).small().strong().color(wait_col));
+                }
+                let dma_part = if status.dma {
+                    format!(
+                        " · Broker Rx/Tx {}/{} · DMA Matched Fwd/Ack/Fill {}/{}/{}",
+                        status.broker_received,
+                        status.broker_sent,
+                        status.dma_forward_matched,
+                        status.dma_ack_matched,
+                        status.dma_fill_matched
+                    )
+                } else if status.broker_received > 0 || status.broker_sent > 0 {
+                    format!(
+                        " · Broker Rx/Tx {}/{}",
+                        status.broker_received, status.broker_sent
+                    )
+                } else {
+                    String::new()
+                };
                 ui.label(
                     RichText::new(format!(
-                        "Sent {}/{} · Ack {} · Part {} · Full {} · Rep {} · Cxl {} · Rej {} · InFlight {} · Live p50/p99/p99.9 {}/{}/{}",
+                        "Sent {}/{} · Ack {} · Part {} · Full {} · Rep {} · Cxl {} · Rej {} · InFlight {}{} · Live p50/p99/p99.9 {}/{}/{}",
                         status.orders_sent,
                         status.planned_orders,
                         status.acked,
@@ -1485,6 +1542,7 @@ fn draw_live_bar(ui: &mut egui::Ui, status: &LoadStatus, p: &Palette) {
                         status.cancels_sent,
                         status.rejected,
                         status.inflight,
+                        dma_part,
                         fmt_us(status.latest_p50_us),
                         fmt_us(status.latest_p99_us),
                         fmt_us(status.latest_p99_9_us),
@@ -1554,13 +1612,13 @@ fn draw_report_body(
                 let delta = baseline
                     .and_then(|b| b.dma.as_ref())
                     .and_then(|base| base.paths().into_iter().find(|(name, _)| *name == label))
-                    .filter(|(_, other)| q.count >= 100 && other.count >= 100)
+                    .filter(|(_, other)| q.count >= 1 && other.count >= 1)
                     .map(|(_, other)| pct_delta_u64(q.p99_us, other.p99_us));
                 kpi_box(
                     ui,
                     p,
                     &format!("{label} p99"),
-                    &q.display(q.p99_us, 100),
+                    &q.display(q.p99_us, 1),
                     delta,
                 );
             }
@@ -1624,7 +1682,7 @@ fn draw_report_body(
         });
         ui.label(dma.coverage());
         ui.small(dma.diagnostics.summary());
-        ui.small("DMA excludes broker processing. A dash means too few samples. Interval p99 and SLA checks use all available samples.");
+        ui.small("DMA excludes broker processing. All measured samples are shown (with <100 samples, p99/p99.9 may equal the slowest reply).");
         draw_quantiles(ui, p, "DMA · HdrHistogram latency", dma.paths(), true);
         paint_dma_charts(ui, report, dma, p);
         if !dma.charts.is_empty() {
@@ -1695,7 +1753,7 @@ fn draw_quantiles<'a>(
     p: &Palette,
     title: &str,
     rows: impl IntoIterator<Item = (&'a str, &'a Quantiles)>,
-    dma: bool,
+    _dma: bool,
 ) {
     ui.add_space(6.0);
     ui.label(RichText::new(title).strong().color(p.accent));
@@ -1720,8 +1778,7 @@ fn draw_quantiles<'a>(
                         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                         ui.monospace(q.display(q.mean_us.round() as u64, 1));
                         for (us, n) in q.tail() {
-                            let text =
-                                RichText::new(q.display(us, if dma { n } else { 1 })).monospace();
+                            let text = RichText::new(q.display(us, 1)).monospace();
                             ui.label(if n == 100 {
                                 text.strong().color(p.accent)
                             } else {

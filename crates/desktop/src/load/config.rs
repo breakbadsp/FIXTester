@@ -334,7 +334,7 @@ impl Default for LoadConfig {
             schedule: ScheduleKind::default(),
             injection: InjectionMode::OpenLoop,
             warmup_secs: 1.0,
-            drain_timeout_secs: 5.0,
+            drain_timeout_secs: 30.0,
             batching: BatchingConfig::default(),
             orders: OrderMixConfig::default(),
             broker: FastBrokerConfig::default(),
@@ -403,10 +403,10 @@ impl LoadConfig {
             return Err(invalid("Warmup seconds must be between 0 and 3600."));
         }
         if self.drain_timeout_secs < 0.0
-            || self.drain_timeout_secs > 300.0
+            || self.drain_timeout_secs > 3_600.0
             || !self.drain_timeout_secs.is_finite()
         {
-            return Err(invalid("Drain timeout must be between 0 and 300 seconds."));
+            return Err(invalid("Drain timeout must be between 0 and 3600 seconds."));
         }
         if !self.initiator_profile_ids.is_empty() {
             validate_order_mix(&self.orders)?;
