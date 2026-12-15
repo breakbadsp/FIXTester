@@ -756,7 +756,9 @@ fn draw_load_quantiles_and_warnings(
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(format!(
-            "]  Sustained {:.0}/s · Peak {}/s · Sent {} · Full {}",
+            "]  Time {} · Sustained {:.0}/s · Peak {}/s · Sent {} · Full {}",
+            rep.total_test_secs()
+                .map_or_else(|| "—".into(), crate::load::fmt_secs),
             rep.sustained_orders_per_sec,
             rep.peak_orders_per_sec,
             rep.funnel.orders_sent,

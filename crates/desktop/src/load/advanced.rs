@@ -2,16 +2,20 @@ use std::fmt::Write as _;
 
 use super::measurements::{Bins, InitiatorData, Measurements};
 use super::report::html_esc;
-use super::{BenchmarkReport, InjectionMode, TimeSeriesPoint, fmt_us};
+use super::{BenchmarkReport, InjectionMode, TimeSeriesPoint, fmt_secs, fmt_us};
 
 pub(super) fn append_analysis(h: &mut String, r: &BenchmarkReport, data: &Measurements) {
     let mode = match r.config.injection {
         InjectionMode::OpenLoop => "Open loop".to_owned(),
         InjectionMode::ClosedLoop { max_inflight } => format!("Closed loop · limit {max_inflight}"),
     };
+    let total_time = r.completion_secs.map_or_else(
+        || format!("wall {:.2} s", r.duration_secs),
+        |secs| format!("total test time {} (1st sent → last reply)", fmt_secs(secs)),
+    );
     let _ = write!(
         h,
-        "<h2>Run {}</h2><p>{} · {} · warmup {:.2} s · drain timeout {:.2} s</p>",
+        "<h2>Run {}</h2><p>{} · {} · {total_time} · warmup {:.2} s · drain timeout {:.2} s</p>",
         html_esc(&r.id),
         html_esc(&r.status),
         mode,

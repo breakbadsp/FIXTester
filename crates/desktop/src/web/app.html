@@ -133,9 +133,13 @@ details.lt-collapse{border:1px solid var(--border);border-radius:5px;padding:6px
 details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:var(--accent-hi);user-select:none}
 .kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px}
 .kpi-card{background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:8px 10px}
+.kpi-card.kpi-primary{border-left:3px solid var(--accent)}
 .kpi-card .kl{font-size:10.5px;text-transform:uppercase;color:var(--muted)}
 .kpi-card .kv{font-size:17px;font-weight:700;font-family:var(--mono);color:var(--accent-hi);margin-top:2px}
 .kpi-card .kd{font-size:11px;font-family:var(--mono);margin-top:2px}
+.prog-row-active{background:var(--accent-bg)}
+.prog-row-base{background:var(--warn-bg)}
+.prog-bar-click{cursor:pointer}
 .prog-bar{height:8px;border-radius:999px;background:var(--recessed);border:1px solid var(--border);overflow:hidden;margin:6px 0}
 .prog-fill{height:100%;background:var(--accent);transition:width .18s}
 .chart-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(390px,1fr));gap:10px}
@@ -569,6 +573,7 @@ const S = {
   loadReports: [],
   selectedReportId: null,
   baselineReportId: '',
+  progressSameWorkload: null,
   selectedInitIds: new Set(),
   selectedAccIds: new Set(),
   authRequired: false,
@@ -2793,6 +2798,60 @@ function fmtUs(us) {
   return `${(us / 1000000).toFixed(2)} s`;
 }
 
+function fmtSecs(secs) {
+  if (secs == null || !Number.isFinite(secs) || secs <= 0) return '0.00 s';
+  if (secs < 0.001) return `${Math.round(secs * 1e6)} µs`;
+  if (secs < 1) return `${(secs * 1000).toFixed(2)} ms`;
+  if (secs < 60) return `${secs.toFixed(2)} s`;
+  const totalTenths = Math.round(secs * 10);
+  const mins = Math.floor(totalTenths / 600);
+  const rem = ((totalTenths % 600) / 10).toFixed(1);
+  return `${mins}m ${rem}s`;
+}
+
+function reportTotalSecs(r) {
+  if (!r) return null;
+  if (r.completion_secs != null && Number.isFinite(r.completion_secs)) return r.completion_secs;
+  const f = r.funnel || {};
+  const hadReplies = (f.acked || 0) > 0 || (f.partial_fills || 0) > 0 || (f.full_fills || 0) > 0 || (f.rejected || 0) > 0
+    || (r.sessions || []).some((s) => s.role === 'acceptor' && ((s.acks || 0) + (s.partial_fills || 0) + (s.full_fills || 0)) > 0);
+  return hadReplies ? r.duration_secs : null;
+}
+
+function timeDeltaInfo(curr, base) {
+  if (curr == null || base == null || base <= 0 || !Number.isFinite(curr) || !Number.isFinite(base)) return null;
+  const diff = curr - base;
+  const pct = (diff / base) * 100;
+  const improved = diff <= 0;
+  const sign = diff >= 0 ? '+' : '-';
+  const absTxt = fmtSecs(Math.abs(diff));
+  let factorTxt = '';
+  if (curr > 0) {
+    const ratio = base / curr;
+    if (ratio >= 1.05) factorTxt = ` · ${ratio.toFixed(2)}× faster`;
+    else if (ratio <= 0.95) factorTxt = ` · ${(curr / base).toFixed(2)}× slower`;
+  }
+  return { text: `${sign}${absTxt} (${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%${factorTxt})`, improved };
+}
+
+function timeDeltaBadge(curr, base) {
+  const info = timeDeltaInfo(curr, base);
+  if (!info) return '';
+  return `<div class="kd" style="color:${info.improved ? 'var(--buy)' : 'var(--sell)'}">${esc(info.text)}</div>`;
+}
+
+function reportSystemKey(r) {
+  return (r.sessions || [])
+    .map((s) => `${s.profile_id}:${s.role}`)
+    .sort()
+    .filter((v, i, a) => i === 0 || a[i - 1] !== v)
+    .join(',');
+}
+
+function reportWorkloadKey(r) {
+  return `${Boolean(r.config?.dma)}|${JSON.stringify(r.config?.schedule || {})}`;
+}
+
 const guideSections = $('lt-guide-body').textContent.trim().split(/\r?\n\r?\n/);
 function filterGuide() {
   const query = $('lt-guide-search').value.trim().toLowerCase();
@@ -3165,7 +3224,11 @@ async function refreshLoadPresets() {
 }
 
 const sessionLabel = (s) => `${s.name} · ${s.role} #${s.profile_id}`;
-const runLabel = (r) => `${new Date(r.started_ms).toISOString().replace('T',' ').replace('Z',' UTC')} · ${r.name} · ${Math.round(r.sustained_orders_per_sec)}/s · ${r.status}`;
+const runLabel = (r) => {
+  const t = reportTotalSecs(r);
+  const timePart = t != null ? ` · ${fmtSecs(t)}` : '';
+  return `${new Date(r.started_ms).toISOString().replace('T',' ').replace('Z',' UTC')} · ${r.name}${timePart} · ${Math.round(r.sustained_orders_per_sec)}/s · ${r.status}`;
+};
 
 async function refreshLoadReports(selectId = null) {
   try {
@@ -3266,7 +3329,7 @@ function renderSmokeReport(smoke) {
   card.innerHTML = `
     <div class="row" style="justify-content:space-between;margin-bottom:6px">
       <div><strong style="color:var(--accent-hi)">🧪 Smoke Test (1 order per symbol)</strong> ${pill}
-        <span class="muted mono" style="margin-left:6px;font-size:11px">${smoke.duration_secs.toFixed(2)}s</span>
+        <span class="muted mono" style="margin-left:6px;font-size:11px">${esc(fmtSecs(smoke.completion_secs ?? smoke.duration_secs))}</span>
       </div>
       <button class="sm" onclick="S.smokeDismissedAt=${smoke.started_ms};renderSmokeReport(null)">Dismiss</button>
     </div>
@@ -3497,6 +3560,132 @@ function dmaCharts(r, paths) {
     </div></div>`;
 }
 
+function svgProgressChart(series, currentRun, refRun) {
+  const w = 520, h = 160;
+  const times = series.map((x) => reportTotalSecs(x) || 0);
+  const maxT = Math.max(0.0001, ...times);
+  const n = series.length;
+  const plotL = 26, plotR = w - 16, plotW = plotR - plotL, top = 22, bottom = 128, plotH = bottom - top;
+  const slot = plotW / n;
+  const barW = Math.max(10, Math.min(44, slot * 0.62));
+  const refT = reportTotalSecs(refRun);
+  const refY = refT != null ? (bottom - (refT / maxT) * plotH).toFixed(1) : null;
+  let bars = '', linePts = '';
+  series.forEach((x, i) => {
+    const t = times[i];
+    const cx = plotL + slot * (i + 0.5);
+    const bh = Math.max(2, (t / maxT) * plotH);
+    const y = bottom - bh;
+    const isCur = x.id === currentRun.id;
+    const isRef = x.id === refRun.id;
+    const fill = isCur ? 'var(--accent)' : (isRef ? 'var(--warn)' : 'var(--rx)');
+    const opacity = isCur || isRef ? '0.95' : '0.6';
+    const label = `#${i + 1}`;
+    const tip = `${label} · ${x.name} · ${fmtSecs(t)} · ${(x.funnel?.orders_sent || 0).toLocaleString()} orders · ${Math.round(x.sustained_orders_per_sec)}/s`;
+    bars += `<g class="prog-bar-click" data-prog-select="${esc(x.id)}">
+      <title>${esc(tip)}</title>
+      <rect x="${(cx - barW / 2).toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" fill="${fill}" fill-opacity="${opacity}" rx="3"/>
+      ${n <= 12 || isCur || isRef ? `<text x="${cx.toFixed(1)}" y="${Math.max(12, y - 4).toFixed(1)}" fill="${isCur ? 'var(--accent-hi)' : 'var(--text)'}" font-size="9.5" text-anchor="middle">${esc(fmtSecs(t))}</text>` : ''}
+      <text x="${cx.toFixed(1)}" y="${bottom + 14}" fill="${isCur ? 'var(--accent-hi)' : 'var(--muted)'}" font-weight="${isCur ? '700' : '400'}" font-size="9.5" text-anchor="middle">${label}</text>
+    </g>`;
+    linePts += `${cx.toFixed(1)},${y.toFixed(1)} `;
+  });
+  const refLine = refY != null
+    ? `<line x1="${plotL}" y1="${refY}" x2="${plotR}" y2="${refY}" stroke="var(--warn)" stroke-width="1.2" stroke-dasharray="4,3"/>`
+    : '';
+  const unit = maxT < 1 ? 'ms' : 's';
+  const yMax = maxT < 1 ? maxT * 1000 : maxT;
+  return `<svg viewBox="-46 0 ${w + 60} ${h}" width="100%" style="max-height:175px">
+    ${yAxis(yMax, unit, top, bottom)}
+    ${refLine}
+    ${bars}
+    <polyline fill="none" stroke="var(--accent-hi)" stroke-width="1.5" stroke-opacity="0.7" points="${linePts}" pointer-events="none"/>
+  </svg>`;
+}
+
+function renderProgressCard(r, base) {
+  const sysKey = reportSystemKey(r);
+  const sameSystem = S.loadReports.filter((x) => reportSystemKey(x) === sysKey && reportTotalSecs(x) != null);
+  if (sameSystem.length < 2) return '';
+  const wKey = reportWorkloadKey(r);
+  const sameWorkload = sameSystem.filter((x) => reportWorkloadKey(x) === wKey);
+  const hasMixed = sameWorkload.length < sameSystem.length;
+  const useSameWorkload = S.progressSameWorkload !== null
+    ? S.progressSameWorkload
+    : sameWorkload.length >= 2;
+  const chosen = (useSameWorkload && sameWorkload.length >= 2) ? sameWorkload : sameSystem;
+  const series = chosen.slice().sort((a, b) => a.started_ms - b.started_ms);
+  const refRun = (base && series.some((x) => x.id === base.id)) ? base : series[0];
+  const refIsBase = Boolean(base && refRun.id === base.id);
+  const refColLabel = refIsBase ? 'vs Base' : 'vs First';
+  const refT = reportTotalSecs(refRun);
+  const headlineRef = refRun.id !== r.id ? refRun : series[0];
+  const headlineCur = refRun.id !== r.id ? r : series[series.length - 1];
+  const headlineDelta = timeDeltaInfo(reportTotalSecs(headlineCur), reportTotalSecs(headlineRef));
+  const sysName = (r.sessions || []).map((s) => s.name).join(' · ') || r.name;
+  const rowsHtml = series.map((x, i) => {
+    const t = reportTotalSecs(x);
+    const isCur = x.id === r.id;
+    const isRef = x.id === refRun.id;
+    const isBase = Boolean(base && x.id === base.id);
+    const rowCls = isCur ? 'prog-row-active' : (isBase ? 'prog-row-base' : '');
+    const vsRef = isRef
+      ? `<span class="muted">${refIsBase ? 'baseline' : 'first'}</span>`
+      : (() => {
+          const d = timeDeltaInfo(t, refT);
+          return d ? `<span style="color:${d.improved ? 'var(--buy)' : 'var(--sell)'}">${esc(d.text)}</span>` : '—';
+        })();
+    const vsPrev = i === 0
+      ? '<span class="muted">—</span>'
+      : (() => {
+          const prevT = reportTotalSecs(series[i - 1]);
+          if (t == null || prevT == null || prevT <= 0) return '—';
+          const diff = t - prevT;
+          const sign = diff >= 0 ? '+' : '-';
+          return `<span style="color:${diff <= 0 ? 'var(--buy)' : 'var(--sell)'}">${sign}${esc(fmtSecs(Math.abs(diff)))}</span>`;
+        })();
+    const p99Us = x.dma
+      ? (x.dma.combined_ack?.count > 0 ? x.dma.combined_ack.p99_us : (x.dma.order_forward?.p99_us || 0))
+      : (x.ack_service?.p99_us || 0);
+    const stamp = new Date(x.started_ms).toISOString().slice(5, 19).replace('T', ' ');
+    const badges = `${isCur ? ' <span class="pill buy">current</span>' : ''}${isBase ? ' <span class="pill warn">base</span>' : ''}`;
+    return `<tr class="${rowCls}">
+      <td class="mono">#${i + 1}</td>
+      <td class="mono muted">${esc(stamp)}</td>
+      <td><a href="#" data-prog-select="${esc(x.id)}" style="color:var(--text);text-decoration:none;font-weight:${isCur ? '700' : '500'}">${esc(x.name)}</a>${badges}</td>
+      <td class="mono">${(x.funnel?.orders_sent || 0).toLocaleString()}</td>
+      <td class="mono" style="font-weight:700;color:var(--accent-hi)">${esc(fmtSecs(t))}</td>
+      <td class="mono">${vsRef}</td>
+      <td class="mono">${vsPrev}</td>
+      <td class="mono">${Math.round(x.sustained_orders_per_sec).toLocaleString()}/s</td>
+      <td class="mono">${p99Us > 0 ? esc(fmtUs(p99Us)) : '—'}</td>
+      <td class="mono">
+        ${isCur ? '<span class="muted">viewing</span>' : `<button class="sm" data-prog-select="${esc(x.id)}">View</button> <button class="sm" data-prog-base="${esc(x.id)}">${isBase ? 'Clear base' : 'Base'}</button>`}
+      </td>
+    </tr>`;
+  }).join('');
+  return `<div class="card">
+    <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:6px">
+      <div class="row" style="gap:8px;flex-wrap:wrap">
+        <strong style="color:var(--accent-hi)">Benchmark Progress · Same Test System</strong>
+        <span class="pill">${series.length} runs</span>
+        <span class="muted" style="font-size:11.5px">${esc(sysName)}</span>
+      </div>
+      <div class="row" style="gap:10px;flex-wrap:wrap">
+        ${headlineDelta ? `<span class="mono" style="font-size:12px"><b>${esc(fmtSecs(reportTotalSecs(headlineRef)))}</b> → <b>${esc(fmtSecs(reportTotalSecs(headlineCur)))}</b> <span style="color:${headlineDelta.improved ? 'var(--buy)' : 'var(--sell)'};font-weight:700">${esc(headlineDelta.text)}</span></span>` : ''}
+        ${hasMixed && sameWorkload.length >= 2 ? `<label class="lt-chk" style="font-size:11.5px"><input id="lt-prog-same-workload" type="checkbox" ${useSameWorkload ? 'checked' : ''}> Same workload only (${sameWorkload.length}/${sameSystem.length})</label>` : ''}
+      </div>
+    </div>
+    ${svgProgressChart(series, r, refRun)}
+    <div style="overflow:auto;margin-top:6px">
+      <table>
+        <thead><tr><th>#</th><th>UTC</th><th>Run</th><th>Orders</th><th>Total Time</th><th>${refColLabel}</th><th>vs Prev</th><th>Sustained</th><th>p99</th><th>Compare</th></tr></thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    </div>
+  </div>`;
+}
+
 function renderLoadReport() {
   const el = $('lt-report-body');
   const r = S.loadReports.find((x) => x.id === S.selectedReportId);
@@ -3505,6 +3694,13 @@ function renderLoadReport() {
     return;
   }
   const base = S.baselineReportId ? S.loadReports.find((x) => x.id === S.baselineReportId) : null;
+  const totalSecs = reportTotalSecs(r);
+  const baseTotalSecs = base ? reportTotalSecs(base) : null;
+  const totalTimeSub = r.completion_secs != null
+    ? (Math.abs(r.duration_secs - r.completion_secs) >= 0.05
+      ? `1st sent → last reply · wall ${fmtSecs(r.duration_secs)}`
+      : '1st sent → last reply')
+    : (totalSecs != null ? 'wall time (legacy run)' : 'no responses received');
   const statusCls = r.status === 'Passed' ? 'buy' : (r.status.includes('Fail') ? 'sell' : 'warn');
   const warnsHtml = r.warnings.length
     ? r.warnings.map((w) => `<div class="warn-box ${esc(w.severity)}"><strong>[${esc(w.severity.toUpperCase())}] ${esc(w.title)}</strong><div style="margin-top:2px">${esc(w.detail)}</div></div>`).join('')
@@ -3548,15 +3744,14 @@ function renderLoadReport() {
 
   el.innerHTML = `
     <div class="card">
-      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px;flex-wrap:wrap;gap:6px">
         <div><strong style="font-size:15px">${esc(r.name)}</strong> <span class="pill ${statusCls}">${esc(r.status)}</span></div>
-        <span class="muted mono" style="font-size:11px">Run ${esc(r.id)} · Duration ${r.duration_secs.toFixed(2)}s · Steady ${r.steady_secs.toFixed(2)}s</span>
+        <span class="muted mono" style="font-size:11px">Run ${esc(r.id)}${totalSecs != null ? ` · Total Time ${esc(fmtSecs(totalSecs))}` : ''} · Wall ${r.duration_secs.toFixed(2)}s · Steady ${r.steady_secs.toFixed(2)}s</span>
       </div>
       ${warnsHtml}
     </div>
-    ${slaHtml}
-    ${r.dma ? `<div class="card"><strong>DMA correlation: ${dmaDiagHasErrors(r.dma.diagnostics) ? 'incomplete' : 'complete'}</strong><details><summary>Correlation counters</summary>${Object.entries(r.dma.diagnostics).map(([key, value]) => `<div>${esc(key.replaceAll('_', ' '))}: ${esc(value)}</div>`).join('')}</details></div>` : ''}
     <div class="kpi-grid">
+      <div class="kpi-card kpi-primary"><div class="kl">Total Test Time</div><div class="kv">${totalSecs != null ? esc(fmtSecs(totalSecs)) : '—'}</div><div class="kd muted">${esc(totalTimeSub)}</div>${baseTotalSecs != null ? timeDeltaBadge(totalSecs, baseTotalSecs) : ''}</div>
       <div class="kpi-card"><div class="kl">Sustained Rate</div><div class="kv">${Math.round(r.sustained_orders_per_sec).toLocaleString()}/s</div>${base ? deltaBadge(r.sustained_orders_per_sec, base.sustained_orders_per_sec, false) : ''}</div>
       <div class="kpi-card"><div class="kl">Peak 1s Rate</div><div class="kv">${r.peak_orders_per_sec.toLocaleString()}/s</div>${base ? deltaBadge(r.peak_orders_per_sec, base.peak_orders_per_sec, false) : ''}</div>
       ${d ? dmaCards : `
@@ -3568,6 +3763,9 @@ function renderLoadReport() {
       <div class="kpi-card"><div class="kl">Total FIX Frames</div><div class="kv">${(r.total_tx_msgs + r.total_rx_msgs).toLocaleString()}</div><div class="kd muted">TX ${r.total_tx_msgs.toLocaleString()} · RX ${r.total_rx_msgs.toLocaleString()}</div></div>
       <div class="kpi-card"><div class="kl">Order Funnel</div><div class="kv">${r.funnel.orders_sent.toLocaleString()}</div><div class="kd muted">Ack ${r.funnel.acked} · Fill ${r.funnel.full_fills} · Rej ${r.funnel.rejected}</div></div>
     </div>
+    ${renderProgressCard(r, base)}
+    ${slaHtml}
+    ${r.dma ? `<div class="card"><strong>DMA correlation: ${dmaDiagHasErrors(r.dma.diagnostics) ? 'incomplete' : 'complete'}</strong><details><summary>Correlation counters</summary>${Object.entries(r.dma.diagnostics).map(([key, value]) => `<div>${esc(key.replaceAll('_', ' '))}: ${esc(value)}</div>`).join('')}</details></div>` : ''}
     ${d ? `<div class="card">
       ${d.submitted ? `Matched ${d.matched}/${d.submitted} sends (${(100*d.matched/d.submitted).toFixed(2)}%, including warmup) · Open with Ack ${d.open_acked} · Awaiting Ack ${d.awaiting_ack}` : ''}
       <p>DMA times exclude broker processing. All measured samples are shown (with &lt;100 samples, p99/p99.9 may equal the slowest reply).</p></div>
@@ -3613,6 +3811,22 @@ function renderLoadReport() {
     </div>
     ${rejHtml}
   `;
+  const wlChk = $('lt-prog-same-workload');
+  if (wlChk) wlChk.onchange = (e) => { S.progressSameWorkload = e.target.checked; renderLoadReport(); };
+  el.querySelectorAll('[data-prog-select]').forEach((node) => {
+    node.onclick = (e) => {
+      e.preventDefault();
+      renderRunHistory(node.dataset.progSelect);
+    };
+  });
+  el.querySelectorAll('[data-prog-base]').forEach((node) => {
+    node.onclick = (e) => {
+      e.preventDefault();
+      const id = node.dataset.progBase;
+      S.baselineReportId = S.baselineReportId === id ? '' : id;
+      renderRunHistory(S.selectedReportId);
+    };
+  });
 }
 
 async function downloadReport(fmt) {

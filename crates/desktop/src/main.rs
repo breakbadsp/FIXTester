@@ -369,6 +369,15 @@ fn run_headless_load(database: &Path, cli: &CliArgs) -> Result<()> {
         "FIXTester Load Benchmark: {} [{}]",
         report.name, report.status
     );
+    if let Some(secs) = report.completion_secs {
+        println!(
+            "  Total Time: {} (1st sent -> last reply) | Wall: {:.2}s",
+            fixtester_desktop::load::fmt_secs(secs),
+            report.duration_secs,
+        );
+    } else {
+        println!("  Wall Duration: {:.2}s", report.duration_secs);
+    }
     println!(
         "  Sustained: {:.0} ord/s | Peak 1s: {} ord/s | Sent: {} | Acked: {} | Full Fills: {} | Rejected: {}",
         report.sustained_orders_per_sec,

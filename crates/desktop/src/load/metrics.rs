@@ -170,6 +170,8 @@ pub struct BenchmarkReport {
     pub name: String,
     pub started_ms: u64,
     pub duration_secs: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_secs: Option<f64>,
     pub steady_secs: f64,
     pub status: String,
     pub sla_passed: bool,
@@ -198,6 +200,49 @@ pub struct BenchmarkReport {
 }
 
 impl BenchmarkReport {
+    /// Total time from first message sent to last response received.
+    /// Falls back to wall `duration_secs` for legacy reports that received replies.
+    pub fn total_test_secs(&self) -> Option<f64> {
+        if let Some(secs) = self.completion_secs {
+            return Some(secs);
+        }
+        let had_replies = self.funnel.acked > 0
+            || self.funnel.partial_fills > 0
+            || self.funnel.full_fills > 0
+            || self.funnel.rejected > 0
+            || self.sessions.iter().any(|s| {
+                s.role == "acceptor" && (s.acks > 0 || s.partial_fills > 0 || s.full_fills > 0)
+            });
+        had_replies.then_some(self.duration_secs)
+    }
+
+    /// Canonical key identifying the test system (sorted session profiles and roles).
+    pub fn system_key(&self) -> Vec<(i64, String)> {
+        let mut key: Vec<(i64, String)> = self
+            .sessions
+            .iter()
+            .map(|s| (s.profile_id, s.role.clone()))
+            .collect();
+        key.sort();
+        key.dedup();
+        key
+    }
+
+    /// Key identifying the benchmark workload (DMA mode + schedule).
+    pub fn workload_key(&self) -> String {
+        format!("{}|{}", self.config.dma, self.config.schedule.label())
+    }
+
+    /// Human-readable label for the test system's sessions.
+    pub fn system_label(&self) -> String {
+        let names: Vec<&str> = self.sessions.iter().map(|s| s.name.as_str()).collect();
+        if names.is_empty() {
+            self.name.clone()
+        } else {
+            names.join(" · ")
+        }
+    }
+
     pub fn lifecycle(&self) -> Vec<(&'static str, &Quantiles)> {
         let mut rows = vec![
             ("New → Ack (Service)", &self.ack_service),
@@ -669,4 +714,50 @@ pub fn fmt_us(us: u64) -> String {
     } else {
         format!("{us} µs")
     }
+}
+
+pub fn fmt_secs(secs: f64) -> String {
+    if !secs.is_finite() || secs <= 0.0 {
+        return "0.00 s".into();
+    }
+    if secs < 0.001 {
+        format!("{:.0} µs", secs * 1_000_000.0)
+    } else if secs < 1.0 {
+        format!("{:.2} ms", secs * 1_000.0)
+    } else if secs < 60.0 {
+        format!("{secs:.2} s")
+    } else {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let total_tenths = (secs * 10.0).round() as u64;
+        let mins = total_tenths / 600;
+        #[allow(clippy::cast_precision_loss)]
+        let rem_secs = (total_tenths % 600) as f64 / 10.0;
+        format!("{mins}m {rem_secs:.1}s")
+    }
+}
+
+/// Formats a completion-time delta (`curr` vs `base`), returning `(label, improved)`.
+/// Lower time is better (`improved == true` when `curr <= base`).
+pub fn fmt_time_delta(curr: f64, base: f64) -> Option<(String, bool)> {
+    if !curr.is_finite() || !base.is_finite() || base <= 0.0 {
+        return None;
+    }
+    let diff = curr - base;
+    let pct = (diff / base) * 100.0;
+    let improved = diff <= 0.0;
+    let sign = if diff >= 0.0 { "+" } else { "-" };
+    let abs_diff = fmt_secs(diff.abs());
+    let speedup = if curr > 0.0 {
+        let ratio = base / curr;
+        if ratio >= 1.05 {
+            format!(" · {ratio:.2}× faster")
+        } else if ratio <= 0.95 {
+            format!(" · {:.2}× slower", curr / base)
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    Some((format!("{sign}{abs_diff} ({pct:+.1}%{speedup})"), improved))
 }

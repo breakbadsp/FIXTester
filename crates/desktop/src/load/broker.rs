@@ -38,6 +38,8 @@ const LISTEN_TOKEN: Token = Token(0);
 pub struct BrokerOutcome {
     pub stats: SessionStats,
     pub final_seq: SequenceNumbers,
+    pub first_order_at: Option<Instant>,
+    pub last_reply_at: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -88,6 +90,7 @@ struct BrokerOutput {
     exec_prefix: String,
     exec_seq: u64,
     live: Arc<LiveCounters>,
+    last_reply_at: Option<Instant>,
 }
 
 struct BrokerEngine {
@@ -100,6 +103,7 @@ struct BrokerEngine {
     timers: BinaryHeap<Reverse<(Instant, PlannedReply)>>,
     stats: SessionStats,
     order_seq: u64,
+    first_order_at: Option<Instant>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -138,6 +142,8 @@ pub fn run_broker_worker(
                 ..SessionStats::for_profile(saved)
             },
             final_seq: seq,
+            first_order_at: None,
+            last_reply_at: None,
         },
     }
 }
@@ -214,6 +220,8 @@ fn run_broker_inner(
     Ok(BrokerOutcome {
         stats: engine.stats,
         final_seq: *seq,
+        first_order_at: engine.first_order_at,
+        last_reply_at: engine.output.last_reply_at,
     })
 }
 
@@ -329,6 +337,8 @@ pub fn run_persistent_broker_loop(
                 BrokerOutcome {
                     stats: engine.stats,
                     final_seq: seq,
+                    first_order_at: engine.first_order_at,
+                    last_reply_at: engine.output.last_reply_at,
                 }
             } else {
                 let _ = job.started_tx.send(());
@@ -341,6 +351,8 @@ pub fn run_persistent_broker_loop(
                         ..SessionStats::for_profile(saved)
                     },
                     final_seq: seq,
+                    first_order_at: None,
+                    last_reply_at: None,
                 }
             };
             let _ = job.done_tx.send(outcome);
@@ -556,6 +568,7 @@ impl BrokerEngine {
                 exec_prefix: format!("EX{}-{run_tag}-", saved.id),
                 live,
                 exec_seq: 0,
+                last_reply_at: None,
             },
             order_id_prefix: format!("BRK{}-{run_tag}-", saved.id),
             cfg: broker_cfg,
@@ -565,6 +578,7 @@ impl BrokerEngine {
             timers: BinaryHeap::new(),
             stats: SessionStats::for_profile(saved),
             order_seq: 0,
+            first_order_at: None,
         }
     }
     fn next_delay(&mut self) -> Duration {
@@ -616,9 +630,18 @@ impl BrokerEngine {
             .last_activity_ms
             .store(now().0, Ordering::Relaxed);
         match msg_type {
-            b"D" => self.handle_new(fields, link),
-            b"G" => self.handle_replace(fields, link),
-            b"F" => self.handle_cancel(fields, link),
+            b"D" => {
+                self.first_order_at.get_or_insert_with(Instant::now);
+                self.handle_new(fields, link)
+            }
+            b"G" => {
+                self.first_order_at.get_or_insert_with(Instant::now);
+                self.handle_replace(fields, link)
+            }
+            b"F" => {
+                self.first_order_at.get_or_insert_with(Instant::now);
+                self.handle_cancel(fields, link)
+            }
             _ => Ok(()),
         }
     }
@@ -939,6 +962,7 @@ impl BrokerEngine {
             body.field(58, reason.as_bytes());
         });
         self.stats.rejects += 1;
+        self.output.last_reply_at = Some(Instant::now());
         self.output.live.broker_sent.fetch_add(1, Ordering::Relaxed);
         res
     }
@@ -1023,6 +1047,7 @@ impl BrokerOutput {
                 body.field(58, msg.as_bytes());
             }
         })?;
+        self.last_reply_at = Some(Instant::now());
         self.live.broker_sent.fetch_add(1, Ordering::Relaxed);
         self.live.last_activity_ms.store(now().0, Ordering::Relaxed);
         Ok(())
