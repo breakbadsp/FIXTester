@@ -420,7 +420,7 @@ fn append_kpis(h: &mut String, r: &BenchmarkReport) {
     ];
     if let Some(dma) = &r.dma {
         for (name, q) in dma.paths() {
-            cards.push((name, format!("p99 {}", q.display(q.p99_us, 100))));
+            cards.push((name, format!("p99 {}", q.display(q.p99_us, 1))));
         }
     } else {
         cards.extend([
@@ -494,7 +494,7 @@ fn append_quantile_table(h: &mut String, r: &BenchmarkReport) {
             html_esc(&dma.coverage()),
             html_esc(&dma.diagnostics.summary())
         );
-        h.push_str("<p>DMA times exclude broker processing. Forward + Ack return pairs the two intervals for each order. Latency excludes warmup. A dash means too few samples. Displayed p99, p99.9 and p99.99 require 100, 1,000 and 10,000 samples. Interval charts and SLA checks use all available samples.</p>");
+        h.push_str("<p>DMA times exclude broker processing. Forward + Ack return pairs the two intervals for each order. Latency excludes warmup. All measured samples are displayed (with fewer than 100 samples, p99/p99.9 may equal the slowest reply).</p>");
         quantile_group(h, "DMA · HdrHistogram latency", dma.paths(), true);
         append_dma_charts(h, r, dma);
         if !dma.charts.is_empty() {
@@ -531,7 +531,7 @@ fn quantile_group<'a>(
     h.push_str("</tbody></table></div>");
 }
 
-fn append_quantile_row(h: &mut String, name: &str, q: &Quantiles, dma: bool) {
+fn append_quantile_row(h: &mut String, name: &str, q: &Quantiles, _dma: bool) {
     if q.count == 0 {
         let _ = write!(
             h,
@@ -550,12 +550,12 @@ fn append_quantile_row(h: &mut String, name: &str, q: &Quantiles, dma: bool) {
         fmt_us(q.min_us),
         fmt_us(mean_u),
         fmt_us(std_u),
-        q.display(q.p50_us, if dma { 2 } else { 1 }),
-        q.display(q.p90_us, if dma { 10 } else { 1 }),
-        q.display(q.p95_us, if dma { 20 } else { 1 }),
-        q.display(q.p99_us, if dma { 100 } else { 1 }),
-        q.display(q.p99_9_us, if dma { 1000 } else { 1 }),
-        q.display(q.p99_99_us, if dma { 10000 } else { 1 }),
+        q.display(q.p50_us, 1),
+        q.display(q.p90_us, 1),
+        q.display(q.p95_us, 1),
+        q.display(q.p99_us, 1),
+        q.display(q.p99_9_us, 1),
+        q.display(q.p99_99_us, 1),
         fmt_us(q.max_us),
     );
 }

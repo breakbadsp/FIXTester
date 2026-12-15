@@ -563,6 +563,7 @@ fn draw_load_config_pane(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
     frame.render_widget(p, area);
 }
 
+#[allow(clippy::too_many_lines)]
 fn draw_load_results_pane(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
@@ -598,18 +599,33 @@ fn draw_load_results_pane(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
             Style::default().fg(SELL),
         ));
     } else {
+        let dma_extra = if st.dma {
+            format!(
+                " · BrkRx {} · DMA Fwd/Ack/Fill {}/{}/{}",
+                st.broker_received, st.dma_forward_matched, st.dma_ack_matched, st.dma_fill_matched
+            )
+        } else if st.broker_received > 0 || st.broker_sent > 0 {
+            format!(" · BrkRx/Tx {}/{}", st.broker_received, st.broker_sent)
+        } else {
+            String::new()
+        };
         live_lines.push(Line::raw(format!(
-            " Ack {} · Part {} · Full {} · Rep {} · Cxl {} · Rej {} · Live p50/p99/p99.9 {}/{}/{}",
+            " Ack {} · Part {} · Full {} · Rej {}{} · Live p50/p99/p99.9 {}/{}/{}",
             st.acked,
             st.partial_fills,
             st.full_fills,
-            st.replaces_sent,
-            st.cancels_sent,
             st.rejected,
+            dma_extra,
             fmt_us(st.latest_p50_us),
             fmt_us(st.latest_p99_us),
             fmt_us(st.latest_p99_9_us),
         )));
+        if !st.waiting_for.is_empty() {
+            live_lines.push(Line::styled(
+                format!(" {}", st.waiting_for),
+                Style::default().fg(ACCENT_HI),
+            ));
+        }
     }
     let live_box = Paragraph::new(live_lines).block(
         Block::default()
@@ -638,15 +654,14 @@ fn draw_load_results_pane(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
 
 fn load_timing_rows(lines: &mut Vec<Line<'_>>, rep: &crate::load::BenchmarkReport) {
     let row = |label: &str, q: &crate::load::Quantiles| {
-        let value = |us, n| q.display(us, if rep.dma.is_some() { n } else { 1 });
         Line::raw(format!(
             " {label:<27} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9}",
             q.count,
-            value(q.p50_us, 2),
-            value(q.p95_us, 20),
-            value(q.p99_us, 100),
-            value(q.p99_9_us, 1000),
-            value(q.max_us, 1)
+            q.display(q.p50_us, 1),
+            q.display(q.p95_us, 1),
+            q.display(q.p99_us, 1),
+            q.display(q.p99_9_us, 1),
+            q.display(q.max_us, 1)
         ))
     };
     lines.push(Line::styled(

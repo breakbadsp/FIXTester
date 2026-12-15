@@ -37,10 +37,10 @@ Set the number of seconds to exclude from latency measurements at the start of t
 Set warmup to 0 to measure startup. If all orders go out during warmup, the report has no latency samples.
 
 Drain Timeout (s) or Drain(s)
-Set the maximum time in seconds that each initiator waits for open orders to close. The timer starts when the schedule ends or you choose Stop (Drain). The initiator stops sending new orders and continues to process replies.
-The wait ends as soon as all orders close. For example, set the timeout to 5 seconds. If the last fill arrives after 1 second, the initiator skips the remaining 4 seconds.
-At timeout, the report counts open orders as Unacked (Orphan), even if they received an Ack. The timeout does not cancel orders at the peer.
-Set the timeout to 0 to skip the wait. Abort ends the run without waiting. Allow enough time for the last expected fill. Outside DMA mode, time spent waiting reduces Sustained Rate.
+Set the inactivity timeout in seconds that each initiator waits for open orders to close after the schedule ends or you choose Stop (Drain). The initiator stops sending new orders and continues to process replies; the inactivity timer resets whenever new replies or broker events arrive so slow systems can finish cleanly.
+The wait ends as soon as all orders close (or reach Ack on an Ack-only Fast-Broker). During Drain, the Live Benchmark Engine bar displays exactly what FIXTester is waiting for (OMS forwarding to Broker, Acks, or Fills/Closures) along with elapsed drain and idle times.
+At timeout, the report counts remaining open orders as Unacked (Orphan), even if they received an Ack, and still displays all recorded latency samples. The timeout does not cancel orders at the peer.
+Set the timeout to 0 to skip the wait. Abort ends the run immediately and still produces a report with all results collected so far. Outside DMA mode, time spent waiting reduces Sustained Rate.
 
 3. Batching & Transport
 Batch Size (frames) sets how many FIX messages trigger a write. Flush Interval (µs) sets how long a smaller batch can wait. On desktop, use Flush µs. Set it to 0 to flush at the next opportunity. 1,000 µs equals 1 ms.
@@ -183,14 +183,14 @@ Export HTML for charts, CSV for latency and one-second data, or JSON for the ful
 
 DMA timing (one sender and one acceptor; preserve ClOrdID and ExecID)
 Enable DMA timing (one sender and one acceptor) to measure order and reply times through the OMS. Select one Initiator and one Fast-Broker Acceptor in the same run. Enabling DMA automatically clears Replace % and Cancel % to 0 and disables those controls.
-Connect the Initiator to the OMS inbound endpoint and configure the OMS outbound connection to the Acceptor. The OMS must preserve ClOrdID (11) and ExecID (17). This version does not map changed IDs or combine clocks from separate FIXTester processes.
+Connect the Initiator to the OMS inbound endpoint and configure the OMS outbound connection to the Acceptor. Exact ClOrdID (11) and ExecID (17) preservation gives exact 1-to-1 correlation; if an OMS rewrites ClOrdID or ExecID, FIXTester automatically correlates via SecondaryClOrdID (526) / ClOrdLinkID (583), SecondaryExecID (527), or order attributes and per-order reply sequence (reported in correlation diagnostics).
 DMA order forward measures sender submission to acceptor receipt. DMA Ack return and DMA fill return measure broker submission to sender receipt. Each partial and full fill has its own sample. Return measurements exclude the configured broker delay. All three include FIXTester buffering and decoding, network transit, and OMS handling. Warmup orders are excluded in both directions.
 
 Forward + Ack return adds the two times for each matched order before calculating percentiles. It excludes the time from broker receipt to Ack submission. Broker processing shows that time and the times to first and full fill submission. These times include broker delay. A single full fill is also the first fill.
 Enable DMA · Measure optional OMS Pending New (150=A) (desktop: Measure OMS Pending New (150=A)) to time the first Pending New (150=A) from order submission. It uses ClOrdID only. It can arrive before the broker receives the order. It is optional and cannot replace the broker Ack. FIXTester uses its own clock for all measurements.
-The end-to-end section includes broker processing. Scheduled Ack also includes late submission. On new runs, replies that fail DMA matching do not contribute to these latency samples.
+The end-to-end section includes broker processing. Scheduled Ack also includes late submission. End-to-end latencies always record every received reply outside warmup even if DMA correlation is partial.
 DMA Sustained Rate includes warmup orders and excludes startup and drain. For a completed paced run, FIXTester uses at least the scheduled duration. Time charts group samples by receipt second. Rate charts use the number of orders sent in that second. Ladder steps use the original send step, even for late replies.
-The tables show p99 from 100 samples, p99.9 from 1,000 and p99.99 from 10,000. Interval charts, SLA checks, CSV and JSON use all available samples. With fewer than 100 samples, p99 can equal the slowest sample.
+All measured DMA samples are shown in KPI cards, tables, charts, SLA checks, CSV and JSON regardless of run size or response speed. With fewer than 100 samples, p99 can equal the slowest sample.
 
 DMA correlation counters
 Matched sends include new orders, broker Acks and fill reports, including warmup. Extra receives and duplicate events can still fail a run with 100% of sends matched. Open orders with an Ack and orders awaiting an Ack are separate counts.

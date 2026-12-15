@@ -211,18 +211,31 @@ def run_case(binary, destination, rewrite, browser, headless=False):
             assert report and not status["last_error"], status
         assert report["funnel"]["orders_sent"] == report["funnel"]["acked"] == report["funnel"]["full_fills"] == 20
         dma = report["dma"]
+        error_keys = (
+            "unmatched_order_sends",
+            "unmatched_order_receives",
+            "unmatched_response_sends",
+            "unmatched_response_receives",
+            "duplicate_events",
+            "capacity_exceeded",
+            "invalid_ids",
+            "invalid_timestamps",
+        )
+        assert not any(dma["diagnostics"].get(k, 0) for k in error_keys), dma
+        assert report["status"] == "Passed", report["status"]
+        for name, count, floor in [("order_forward", 20, 5000), ("ack_return", 20, 7000), ("fill_return", 40, 7000)]:
+            assert dma[name]["count"] == count and dma[name]["min_us"] >= floor, dma
         if rewrite == "none":
-            assert not any(dma["diagnostics"].values()), dma
-            for name, count, floor in [("order_forward", 20, 5000), ("ack_return", 20, 7000), ("fill_return", 40, 7000)]:
-                assert dma[name]["count"] == count and dma[name]["min_us"] >= floor, dma
+            assert dma["diagnostics"].get("translated_order_matches", 0) == 0, dma
+            assert dma["diagnostics"].get("translated_response_matches", 0) == 0, dma
             if browser:
                 inspect_browser(url, destination / "web-dma.png")
-        else:
-            assert report["status"] == "Failed", report["status"]
-            assert dma["ack_return"]["count"] == dma["fill_return"]["count"] == 0, dma
-            assert dma["order_forward"]["count"] == (0 if rewrite == "order" else 20), dma
-            assert dma["diagnostics"]["unmatched_response_receives"] == 60, dma
-            assert any(w["code"] == "dma_correlation" for w in report["warnings"])
+        elif rewrite == "order":
+            assert dma["diagnostics"]["translated_order_matches"] == 20, dma
+            assert any(w["code"] == "dma_id_translated" for w in report["warnings"])
+        elif rewrite == "exec":
+            assert dma["diagnostics"]["translated_response_matches"] == 60, dma
+            assert any(w["code"] == "dma_id_translated" for w in report["warnings"])
         for format in ["json", "csv", "html"]:
             with urllib.request.urlopen(f"{url}/api/load/reports/{report['id']}/export?format={format}", timeout=5) as response:
                 exported = response.read()

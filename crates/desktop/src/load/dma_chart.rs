@@ -160,7 +160,7 @@ impl super::DmaReport {
                     q.tail()
                         .into_iter()
                         .enumerate()
-                        .filter_map(|(i, (us, n))| (q.count >= n).then_some((i as u64, us)))
+                        .filter_map(|(i, (us, _))| (q.count >= 1).then_some((i as u64, us)))
                         .collect()
                 })
                 .collect(),

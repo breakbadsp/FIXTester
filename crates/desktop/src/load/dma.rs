@@ -11,6 +11,7 @@ pub(super) const DMA_CAPACITY: usize = 65_536;
 const ID_BYTES_MAX: usize = 128;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DmaDiagnostics {
     pub unmatched_order_sends: u64,
     pub unmatched_order_receives: u64,
@@ -20,6 +21,9 @@ pub struct DmaDiagnostics {
     pub capacity_exceeded: u64,
     pub invalid_ids: u64,
     pub invalid_timestamps: u64,
+    pub translated_order_matches: u64,
+    pub translated_response_matches: u64,
+    pub oms_rejected_orders: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -60,8 +64,12 @@ impl DmaDiagnostics {
         .any(|count| *count != 0)
     }
 
+    pub fn has_translations(&self) -> bool {
+        self.translated_order_matches > 0 || self.translated_response_matches > 0
+    }
+
     pub fn summary(&self) -> String {
-        format!(
+        let mut out = format!(
             "Unmatched order send/receive: {}/{}; unmatched response send/receive: {}/{}; duplicate events: {}; capacity exceeded: {}; invalid IDs: {}; invalid timestamps: {}.",
             self.unmatched_order_sends,
             self.unmatched_order_receives,
@@ -71,7 +79,24 @@ impl DmaDiagnostics {
             self.capacity_exceeded,
             self.invalid_ids,
             self.invalid_timestamps,
-        )
+        );
+        if self.has_translations() {
+            use std::fmt::Write as _;
+            let _ = write!(
+                out,
+                " OMS ID-translated matches (order/response): {}/{}.",
+                self.translated_order_matches, self.translated_response_matches
+            );
+        }
+        if self.oms_rejected_orders > 0 {
+            use std::fmt::Write as _;
+            let _ = write!(
+                out,
+                " OMS pre-broker rejects: {}.",
+                self.oms_rejected_orders
+            );
+        }
+        out
     }
 }
 
@@ -141,8 +166,47 @@ impl ReplyKind {
             b"2" => Some(Self::FullFill),
             b"F" if status == b"2" => Some(Self::FullFill),
             b"1" | b"F" => Some(Self::PartialFill),
+            b"" => match status {
+                b"0" => Some(Self::Ack),
+                b"1" => Some(Self::PartialFill),
+                b"2" => Some(Self::FullFill),
+                _ => None,
+            },
             _ => None,
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct OrderSignature {
+    symbol: String,
+    side: String,
+    qty: u64,
+    price_e4: Option<i64>,
+}
+
+impl OrderSignature {
+    pub fn new(symbol: &str, side: &str, qty: u64, price: Option<&str>) -> Self {
+        let price_e4 = price
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| {
+                #[allow(clippy::cast_possible_truncation)]
+                let scaled = (v * 10_000.0).round() as i64;
+                scaled
+            });
+        Self {
+            symbol: symbol.trim().to_owned(),
+            side: side.trim().to_owned(),
+            qty,
+            price_e4,
+        }
+    }
+
+    fn base_key(&self) -> (String, String, u64) {
+        (self.symbol.clone(), self.side.clone(), self.qty)
     }
 }
 
@@ -150,6 +214,7 @@ impl ReplyKind {
 struct ReplyTiming {
     sent: Instant,
     kind: ReplyKind,
+    last_qty: u64,
     received: bool,
 }
 
@@ -158,12 +223,14 @@ struct OrderTiming {
     sent: Instant,
     warmup: bool,
     received: Option<Instant>,
+    street_cl_ord_id: Option<String>,
     first_fill_sent: bool,
     pending_start: Option<Instant>,
     step: Option<u64>,
     terminal: bool,
     pending_responses: usize,
     replies: HashMap<String, ReplyTiming>,
+    reply_order: VecDeque<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -172,14 +239,22 @@ pub(super) struct DmaOrderSummary {
     pub ack_return_us: Option<u64>,
     pub fill_return_us: Option<u64>,
     pub matched: bool,
+    pub translated: bool,
+    pub broker_cl_ord_id: Option<String>,
 }
 
 #[derive(Debug)]
 pub(super) struct DmaTracker {
     capacity: usize,
     orders: HashMap<String, OrderTiming>,
+    street_to_client: HashMap<String, String>,
+    pending_by_sig: HashMap<OrderSignature, VecDeque<String>>,
+    pending_by_base: HashMap<(String, String, u64), VecDeque<String>>,
+    pending_sig_entries: usize,
     completed: HashSet<String>,
     completed_order: VecDeque<String>,
+    completed_street: HashSet<String>,
+    completed_street_order: VecDeque<String>,
     response_count: usize,
     record_per_order: bool,
     per_order: HashMap<String, DmaOrderSummary>,
@@ -205,8 +280,14 @@ impl DmaTracker {
         Ok(Self {
             capacity,
             orders: HashMap::new(),
+            street_to_client: HashMap::new(),
+            pending_by_sig: HashMap::new(),
+            pending_by_base: HashMap::new(),
+            pending_sig_entries: 0,
             completed: HashSet::new(),
             completed_order: VecDeque::new(),
+            completed_street: HashSet::new(),
+            completed_street_order: VecDeque::new(),
             response_count: 0,
             record_per_order: false,
             per_order: HashMap::new(),
@@ -258,7 +339,19 @@ impl DmaTracker {
         true
     }
 
+    #[cfg(test)]
     pub fn order_sent(&mut self, id: &str, at: Instant, warmup: bool, step: Option<u64>) {
+        self.order_sent_with_meta(id, at, warmup, step, None);
+    }
+
+    pub fn order_sent_with_meta(
+        &mut self,
+        id: &str,
+        at: Instant,
+        warmup: bool,
+        step: Option<u64>,
+        signature: Option<OrderSignature>,
+    ) {
         self.submitted += 1;
         if !self.valid_id(id) {
             return;
@@ -274,60 +367,190 @@ impl DmaTracker {
                     sent: at,
                     warmup,
                     received: None,
+                    street_cl_ord_id: None,
                     step,
                     first_fill_sent: false,
                     pending_start: (self.pending.is_some() && !warmup).then_some(at),
                     terminal: false,
                     pending_responses: 0,
                     replies: HashMap::new(),
+                    reply_order: VecDeque::new(),
                 },
             );
+            if let Some(sig) = signature {
+                if self.pending_sig_entries >= self.capacity.saturating_mul(2) {
+                    self.prune_pending_sigs();
+                }
+                let base = sig.base_key();
+                self.pending_by_sig
+                    .entry(sig)
+                    .or_default()
+                    .push_back(id.into());
+                self.pending_by_base
+                    .entry(base)
+                    .or_default()
+                    .push_back(id.into());
+                self.pending_sig_entries += 1;
+            }
         }
     }
 
+    #[cfg(test)]
     pub fn order_received(&mut self, id: &str, at: Instant) {
-        if !self.valid_id(id) {
-            return;
+        let _ = self.order_received_with_meta(id, at, &[], None);
+    }
+
+    fn prune_pending_sigs(&mut self) {
+        let orders = &self.orders;
+        self.pending_by_sig.retain(|_, q| {
+            q.retain(|id| orders.get(id).is_some_and(|o| o.received.is_none()));
+            !q.is_empty()
+        });
+        self.pending_by_base.retain(|_, q| {
+            q.retain(|id| orders.get(id).is_some_and(|o| o.received.is_none()));
+            !q.is_empty()
+        });
+        self.pending_sig_entries = self.pending_by_sig.values().map(VecDeque::len).sum();
+    }
+
+    fn pop_pending_by_sig(&mut self, sig: &OrderSignature, at: Instant) -> Option<String> {
+        let queue = self.pending_by_sig.get_mut(sig)?;
+        while let Some(candidate) = queue.pop_front() {
+            if let Some(order) = self.orders.get(&candidate)
+                && order.received.is_none()
+                && order.sent <= at
+            {
+                if queue.is_empty() {
+                    self.pending_by_sig.remove(sig);
+                }
+                return Some(candidate);
+            }
         }
-        let Some(order) = self.orders.get_mut(id) else {
-            if self.completed.contains(id) {
-                self.diagnostics.duplicate_events += 1;
+        self.pending_by_sig.remove(sig);
+        None
+    }
+
+    fn pop_pending_by_base(&mut self, base: &(String, String, u64), at: Instant) -> Option<String> {
+        let queue = self.pending_by_base.get_mut(base)?;
+        while let Some(candidate) = queue.pop_front() {
+            if let Some(order) = self.orders.get(&candidate)
+                && order.received.is_none()
+                && order.sent <= at
+            {
+                if queue.is_empty() {
+                    self.pending_by_base.remove(base);
+                }
+                return Some(candidate);
+            }
+        }
+        self.pending_by_base.remove(base);
+        None
+    }
+
+    pub fn order_received_with_meta(
+        &mut self,
+        id: &str,
+        at: Instant,
+        secondary_ids: &[&str],
+        signature: Option<&OrderSignature>,
+    ) -> bool {
+        if !self.valid_id(id) {
+            return false;
+        }
+        let (client_id, translated): (String, bool) = if self.orders.contains_key(id) {
+            (id.into(), false)
+        } else if let Some(existing) = self.street_to_client.get(id) {
+            (existing.clone(), false)
+        } else if self.completed.contains(id) || self.completed_street.contains(id) {
+            self.diagnostics.duplicate_events += 1;
+            return false;
+        } else if let Some(&alt) = secondary_ids
+            .iter()
+            .find(|&&alt| !alt.is_empty() && self.orders.contains_key(alt))
+        {
+            (alt.into(), true)
+        } else if let Some(sig) = signature {
+            let base = sig.base_key();
+            if let Some(cid) = self
+                .pop_pending_by_sig(sig, at)
+                .or_else(|| self.pop_pending_by_base(&base, at))
+            {
+                (cid, true)
             } else {
                 self.diagnostics.unmatched_order_receives += 1;
+                return false;
             }
-            return;
+        } else {
+            self.diagnostics.unmatched_order_receives += 1;
+            return false;
+        };
+
+        let Some(order) = self.orders.get_mut(&client_id) else {
+            self.diagnostics.unmatched_order_receives += 1;
+            return false;
         };
         if order.received.is_some() {
             self.diagnostics.duplicate_events += 1;
-            return;
+            return false;
         }
         order.received = Some(at);
+        if translated {
+            order.street_cl_ord_id = Some(id.into());
+            self.street_to_client.insert(id.into(), client_id.clone());
+            self.diagnostics.translated_order_matches += 1;
+        }
         if let Some(elapsed) = at.checked_duration_since(order.sent) {
             self.matched += 1;
             if self.record_per_order {
-                let entry = self.per_order.entry(id.into()).or_default();
+                let entry = self.per_order.entry(client_id).or_default();
                 entry.forward_us = Some(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX));
                 entry.matched = true;
+                if translated {
+                    entry.translated = true;
+                    entry.broker_cl_ord_id = Some(id.into());
+                }
             }
             if !order.warmup {
                 self.forward.record(elapsed, at, self.start, order.step);
             }
+            true
         } else {
             self.diagnostics.invalid_timestamps += 1;
+            false
         }
     }
 
+    #[cfg(test)]
     pub fn response_sent(&mut self, id: &str, exec: &str, kind: ReplyKind, at: Instant) {
+        self.response_sent_with_qty(id, exec, kind, 0, at);
+    }
+
+    pub fn response_sent_with_qty(
+        &mut self,
+        id: &str,
+        exec: &str,
+        kind: ReplyKind,
+        last_qty: u64,
+        at: Instant,
+    ) {
         self.submitted += 1;
         if !self.valid_id(id) || !self.valid_id(exec) {
             return;
         }
-        let Some(order) = self.orders.get_mut(id) else {
-            if self.completed.contains(id) {
+        let client_key = if self.orders.contains_key(id) {
+            std::borrow::Cow::Borrowed(id)
+        } else if let Some(mapped) = self.street_to_client.get(id) {
+            std::borrow::Cow::Owned(mapped.clone())
+        } else {
+            if self.completed.contains(id) || self.completed_street.contains(id) {
                 self.diagnostics.duplicate_events += 1;
             } else {
                 self.diagnostics.unmatched_response_sends += 1;
             }
+            return;
+        };
+        let Some(order) = self.orders.get_mut(client_key.as_ref()) else {
+            self.diagnostics.unmatched_response_sends += 1;
             return;
         };
         if order.replies.contains_key(exec) {
@@ -360,15 +583,17 @@ impl DmaTracker {
                 ReplyTiming {
                     sent: at,
                     kind,
+                    last_qty,
                     received: false,
                 },
             );
+            order.reply_order.push_back(exec.into());
             order.pending_responses += 1;
             self.response_count += 1;
         }
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[cfg(test)]
     pub fn response_received(
         &mut self,
         id: &str,
@@ -377,15 +602,45 @@ impl DmaTracker {
         at: Instant,
         terminal: bool,
     ) -> bool {
-        let mut matched = false;
+        self.response_received_inner(id, exec, None, kind, 0, at, terminal, false)
+            .is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn response_received_with_meta(
+        &mut self,
+        id: &str,
+        exec: &str,
+        secondary_exec: Option<&str>,
+        kind: Option<ReplyKind>,
+        last_qty: u64,
+        at: Instant,
+        terminal: bool,
+    ) -> Option<ReplyKind> {
+        self.response_received_inner(id, exec, secondary_exec, kind, last_qty, at, terminal, true)
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn response_received_inner(
+        &mut self,
+        id: &str,
+        exec: &str,
+        secondary_exec: Option<&str>,
+        kind: Option<ReplyKind>,
+        last_qty: u64,
+        at: Instant,
+        terminal: bool,
+        allow_translation: bool,
+    ) -> Option<ReplyKind> {
+        let mut matched_kind = None;
         if kind.is_none() && !terminal {
-            return false;
+            return None;
         }
         if !self.valid_id(id) {
-            return false;
+            return None;
         }
-        if kind.is_some() && !self.valid_id(exec) {
-            return false;
+        if kind.is_some() && !allow_translation && !self.valid_id(exec) {
+            return None;
         }
         let Some(order) = self.orders.get_mut(id) else {
             if self.completed.contains(id) {
@@ -393,66 +648,142 @@ impl DmaTracker {
             } else if kind.is_some() {
                 self.diagnostics.unmatched_response_receives += 1;
             }
-            return false;
+            return None;
         };
         order.terminal |= terminal;
+        // An OMS risk/validation reject before routing to the broker closes the order cleanly.
+        if terminal && kind.is_none() && order.received.is_none() && order.pending_responses == 0 {
+            self.diagnostics.oms_rejected_orders += 1;
+            self.retire(id);
+            return None;
+        }
         if let Some(kind) = kind {
-            match order.replies.get_mut(exec) {
-                Some(reply) if reply.kind == kind && !reply.received => {
-                    reply.received = true;
-                    order.pending_responses -= 1;
-                    if let Some(elapsed) = at.checked_duration_since(reply.sent) {
-                        self.matched += 1;
-                        matched = true;
-                        if self.record_per_order {
-                            let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-                            let entry = self.per_order.entry(id.into()).or_default();
-                            entry.matched = true;
-                            if kind == ReplyKind::Ack {
-                                entry.ack_return_us = Some(us);
-                            } else {
-                                entry.fill_return_us = Some(us);
-                            }
-                        }
-                        if !order.warmup {
-                            let step = order.step;
-                            if kind == ReplyKind::Ack {
-                                self.ack.record(elapsed, at, self.start, step);
-                                if let Some(received) = order.received
-                                    && received <= reply.sent
-                                    && let Some(forward) =
-                                        received.checked_duration_since(order.sent)
-                                {
-                                    self.combined
-                                        .record(forward + elapsed, at, self.start, step);
-                                }
-                            } else {
-                                self.fill.record(elapsed, at, self.start, step);
-                                let split = if kind == ReplyKind::FullFill {
-                                    &mut self.full
-                                } else {
-                                    &mut self.partial
-                                };
-                                split.record(elapsed, at, self.start, step);
-                            }
-                        }
-                    } else {
-                        self.diagnostics.invalid_timestamps += 1;
-                    }
+            let mut translated = false;
+            let resolved_key: Option<String> = if let Some(reply) = order.replies.get(exec) {
+                if reply.kind == kind && !reply.received {
+                    Some(exec.into())
+                } else if reply.received {
+                    self.diagnostics.duplicate_events += 1;
+                    None
+                } else {
+                    self.diagnostics.unmatched_response_receives += 1;
+                    None
                 }
-                Some(reply) if reply.received => self.diagnostics.duplicate_events += 1,
-                _ => self.diagnostics.unmatched_response_receives += 1,
+            } else if let Some(sec) = secondary_exec
+                && !sec.is_empty()
+                && let Some(reply) = order.replies.get(sec)
+            {
+                if reply.kind == kind && !reply.received {
+                    translated = true;
+                    Some(sec.into())
+                } else if reply.received {
+                    self.diagnostics.duplicate_events += 1;
+                    None
+                } else {
+                    self.diagnostics.unmatched_response_receives += 1;
+                    None
+                }
+            } else if allow_translation {
+                // Real OMSs often generate their own client-side ExecID (tag 17).
+                // Match FIFO within the same order by ReplyKind (preferring exact last_qty for fills).
+                let qty_match = if last_qty > 0 && kind != ReplyKind::Ack {
+                    order.reply_order.iter().find(|k| {
+                        order.replies.get(*k).is_some_and(|r| {
+                            !r.received && r.kind == kind && r.last_qty == last_qty && r.sent <= at
+                        })
+                    })
+                } else {
+                    None
+                };
+                let kind_match = qty_match.or_else(|| {
+                    order.reply_order.iter().find(|k| {
+                        order
+                            .replies
+                            .get(*k)
+                            .is_some_and(|r| !r.received && r.kind == kind && r.sent <= at)
+                    })
+                });
+                if let Some(k) = kind_match {
+                    translated = true;
+                    Some(k.clone())
+                } else {
+                    self.diagnostics.unmatched_response_receives += 1;
+                    None
+                }
+            } else {
+                self.diagnostics.unmatched_response_receives += 1;
+                None
+            };
+
+            if let Some(key) = resolved_key
+                && let Some(reply) = order.replies.get_mut(&key)
+            {
+                reply.received = true;
+                order.pending_responses -= 1;
+                if translated {
+                    self.diagnostics.translated_response_matches += 1;
+                }
+                if let Some(elapsed) = at.checked_duration_since(reply.sent) {
+                    self.matched += 1;
+                    matched_kind = Some(kind);
+                    if self.record_per_order {
+                        let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+                        let entry = self.per_order.entry(id.into()).or_default();
+                        entry.matched = true;
+                        if translated {
+                            entry.translated = true;
+                        }
+                        if kind == ReplyKind::Ack {
+                            entry.ack_return_us = Some(us);
+                        } else {
+                            entry.fill_return_us = Some(us);
+                        }
+                    }
+                    if !order.warmup {
+                        let step = order.step;
+                        if kind == ReplyKind::Ack {
+                            self.ack.record(elapsed, at, self.start, step);
+                            if let Some(received) = order.received
+                                && received <= reply.sent
+                                && let Some(forward) = received.checked_duration_since(order.sent)
+                            {
+                                self.combined
+                                    .record(forward + elapsed, at, self.start, step);
+                            }
+                        } else {
+                            self.fill.record(elapsed, at, self.start, step);
+                            let split = if kind == ReplyKind::FullFill {
+                                &mut self.full
+                            } else {
+                                &mut self.partial
+                            };
+                            split.record(elapsed, at, self.start, step);
+                        }
+                    }
+                } else {
+                    self.diagnostics.invalid_timestamps += 1;
+                }
             }
         }
         if order.terminal && order.received.is_some() && order.pending_responses == 0 {
             self.retire(id);
         }
-        matched
+        matched_kind
     }
 
     fn retire(&mut self, id: &str) {
         if let Some(order) = self.orders.remove(id) {
             self.response_count -= order.replies.len();
+            if let Some(street_id) = order.street_cl_ord_id {
+                self.street_to_client.remove(&street_id);
+                if self.completed_street_order.len() == self.capacity
+                    && let Some(old) = self.completed_street_order.pop_front()
+                {
+                    self.completed_street.remove(&old);
+                }
+                self.completed_street.insert(street_id.clone());
+                self.completed_street_order.push_back(street_id);
+            }
             if self.completed_order.len() == self.capacity
                 && let Some(old) = self.completed_order.pop_front()
             {
@@ -460,6 +791,11 @@ impl DmaTracker {
             }
             self.completed.insert(id.into());
             self.completed_order.push_back(id.into());
+            if self.orders.is_empty() {
+                self.pending_by_sig.clear();
+                self.pending_by_base.clear();
+                self.pending_sig_entries = 0;
+            }
         }
     }
 

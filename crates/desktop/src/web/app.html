@@ -340,7 +340,7 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
             </div>
             <div class="lt-field">
               <label>Drain Timeout (s)</label>
-              <input id="lt-drain" type="number" min="0" step="0.5" value="5">
+              <input id="lt-drain" type="number" min="0" max="3600" step="0.5" value="30">
             </div>
           </div>
           <label class="lt-chk"><input type="checkbox" id="lt-dma"> DMA timing (one sender and one acceptor; preserve ClOrdID and ExecID)</label>
@@ -484,6 +484,7 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
           <div id="lt-live-rate" class="mono" style="font-size:13px;color:var(--accent-hi)">0 ord/s</div>
         </div>
         <div class="prog-bar"><div id="lt-prog-fill" class="prog-fill" style="width:0%"></div></div>
+        <div id="lt-live-wait" style="display:none;font-size:12px;margin:4px 0;font-weight:600"></div>
         <div id="lt-live-stats" class="row mono muted" style="font-size:11.5px;gap:12px">
           Configure parameters on the left and click ▶ Start Load Test or 🧪 Smoke Test (1/sym).
         </div>
@@ -3089,7 +3090,7 @@ function applyLoadConfig(c) {
   $('lt-dma').checked = !!c.dma;
   $('lt-pending-new').checked = !!c.dma_pending_new;
   $('lt-keep-connected').checked = !!c.keep_connected;
-  $('lt-drain').value = c.drain_timeout_secs ?? 5;
+  $('lt-drain').value = c.drain_timeout_secs ?? 30;
   if (c.batching) {
     $('lt-batch-size').value = c.batching.batch_size ?? 16;
     $('lt-flush-us').value = c.batching.flush_interval_us ?? 0;
@@ -3206,6 +3207,20 @@ function renderRunHistory(selectedId) {
   renderLoadReport();
 }
 
+function dmaDiagHasErrors(diag) {
+  if (!diag) return false;
+  return [
+    'unmatched_order_sends',
+    'unmatched_order_receives',
+    'unmatched_response_sends',
+    'unmatched_response_receives',
+    'duplicate_events',
+    'capacity_exceeded',
+    'invalid_ids',
+    'invalid_timestamps',
+  ].some((k) => (diag[k] || 0) !== 0);
+}
+
 function renderSmokeReport(smoke) {
   const card = $('lt-smoke-card');
   if (!smoke || S.smokeDismissedAt === smoke.started_ms) {
@@ -3224,6 +3239,11 @@ function renderSmokeReport(smoke) {
          <td class="mono">${o.dma_ack_return_us != null ? fmtUs(o.dma_ack_return_us) : '—'}</td>
          <td class="mono">${o.dma_fill_return_us != null ? fmtUs(o.dma_fill_return_us) : '—'}</td>`
       : '';
+    const noteHtml = o.reject_reason
+      ? `<span style="color:var(--sell)">${esc(o.reject_reason)}</span>`
+      : (o.broker_cl_ord_id
+        ? `<span class="muted mono" style="font-size:11px">Street 11=${esc(o.broker_cl_ord_id)}</span>`
+        : (o.dma_translated ? '<span class="muted" style="font-size:11px">OMS ExecID mapped</span>' : ''));
     return `<tr>
       <td class="mono"><b>${esc(o.symbol)}</b></td>
       <td class="mono">${esc(o.cl_ord_id)}</td>
@@ -3232,10 +3252,17 @@ function renderSmokeReport(smoke) {
       <td class="mono">${esc(o.price || 'MKT')}</td>
       <td><span class="pill ${stCls}">${esc(o.status)}</span></td>
       <td class="mono">${o.ack_us != null ? fmtUs(o.ack_us) : '—'}</td>
+      <td class="mono">${o.fill_us != null ? fmtUs(o.fill_us) : '—'}</td>
       ${dmaCells}
-      <td style="color:var(--sell)">${esc(o.reject_reason || '')}</td>
+      <td>${noteHtml}</td>
     </tr>`;
   }).join('');
+  const diag = smoke.dma_diagnostics;
+  const diagHtml = diag && (dmaDiagHasErrors(diag) || (diag.translated_order_matches || 0) > 0 || (diag.translated_response_matches || 0) > 0 || (diag.oms_rejected_orders || 0) > 0)
+    ? `<details style="margin:6px 0;font-size:11.5px"><summary class="muted">DMA correlation diagnostics</summary><div class="mono muted" style="margin-top:4px">${
+        Object.entries(diag).map(([k, v]) => `${esc(k.replaceAll('_', ' '))}: ${esc(v)}`).join(' · ')
+      }</div></details>`
+    : '';
   card.innerHTML = `
     <div class="row" style="justify-content:space-between;margin-bottom:6px">
       <div><strong style="color:var(--accent-hi)">🧪 Smoke Test (1 order per symbol)</strong> ${pill}
@@ -3244,8 +3271,9 @@ function renderSmokeReport(smoke) {
       <button class="sm" onclick="S.smokeDismissedAt=${smoke.started_ms};renderSmokeReport(null)">Dismiss</button>
     </div>
     <div style="margin-bottom:6px;font-size:12px">${esc(smoke.summary)}</div>
+    ${diagHtml}
     ${rows ? `<div style="overflow:auto"><table>
-      <thead><tr><th>Symbol</th><th>ClOrdID</th><th>Side</th><th>Qty</th><th>Price</th><th>Status</th><th>New→Ack</th>${dmaCols}<th>Note</th></tr></thead>
+      <thead><tr><th>Symbol</th><th>ClOrdID</th><th>Side</th><th>Qty</th><th>Price</th><th>Status</th><th>New→Ack</th><th>New→Fill</th>${dmaCols}<th>Note</th></tr></thead>
       <tbody>${rows}</tbody>
     </table></div>` : ''}
   `;
@@ -3273,13 +3301,31 @@ async function refreshLoadStatus() {
     $('lt-abort').style.display = st.running ? '' : 'none';
     const pp = $('lt-phase-pill');
     pp.textContent = st.phase;
-    pp.className = 'pill ' + (st.running || st.phase === 'Connected' ? 'buy' : (st.last_error ? 'sell' : (st.phase === 'Waiting for FIX' ? 'warn' : (st.phase === 'Complete' ? 'rx' : ''))));
+    const isWaitPhase = st.phase === 'Waiting for FIX' || st.phase === 'Draining' || st.phase === 'Smoke Draining';
+    pp.className = 'pill ' + (st.last_error ? 'sell' : (isWaitPhase ? 'warn' : (st.running || st.phase === 'Connected' ? 'buy' : (st.phase === 'Complete' ? 'rx' : ''))));
     $('lt-live-rate').textContent = `${Math.round(st.current_rate).toLocaleString()} ord/s · ${st.elapsed_secs.toFixed(1)}s`;
-    const pct = st.planned_orders > 0 ? Math.min(100, (st.orders_sent / st.planned_orders) * 100) : (st.running ? 50 : 0);
+    const pct = (st.running && (st.phase === 'Draining' || st.phase === 'Smoke Draining') && st.orders_sent > 0)
+      ? Math.min(100, ((Math.max(0, st.orders_sent - st.inflight)) / st.orders_sent) * 100)
+      : (st.planned_orders > 0 ? Math.min(100, (st.orders_sent / st.planned_orders) * 100) : (st.running ? 50 : 0));
     $('lt-prog-fill').style.width = `${pct.toFixed(1)}%`;
+    const waitEl = $('lt-live-wait');
+    if (st.waiting_for && !st.last_error) {
+      waitEl.style.display = '';
+      waitEl.style.color = isWaitPhase ? 'var(--warn)' : 'var(--accent-hi)';
+      waitEl.textContent = st.waiting_for;
+    } else {
+      waitEl.style.display = 'none';
+      waitEl.textContent = '';
+    }
     if (st.last_error) {
       $('lt-live-stats').innerHTML = `<span style="color:var(--sell)">Error: ${esc(st.last_error)}</span>`;
     } else if (st.running || st.orders_sent > 0 || st.broker_received > 0) {
+      const dmaExtra = st.dma
+        ? `<span>Broker Rx/Tx: <b>${(st.broker_received || 0).toLocaleString()}/${(st.broker_sent || 0).toLocaleString()}</b></span>
+           <span>DMA Matched (Fwd/Ack/Fill): <b>${(st.dma_forward_matched || 0).toLocaleString()}/${(st.dma_ack_matched || 0).toLocaleString()}/${(st.dma_fill_matched || 0).toLocaleString()}</b></span>`
+        : ((st.broker_received > 0 || st.broker_sent > 0)
+          ? `<span>Broker Rx/Tx: <b>${st.broker_received.toLocaleString()}/${st.broker_sent.toLocaleString()}</b></span>`
+          : '');
       $('lt-live-stats').innerHTML = `
         <span>Sent: <b>${st.orders_sent.toLocaleString()}</b>/${st.planned_orders.toLocaleString()}</span>
         <span>Ack: <b>${st.acked.toLocaleString()}</b></span>
@@ -3289,6 +3335,7 @@ async function refreshLoadStatus() {
         <span>Cxl: <b>${st.cancels_sent.toLocaleString()}</b></span>
         <span>Rej: <b>${st.rejected.toLocaleString()}</b></span>
         <span>In-Flight: <b>${st.inflight.toLocaleString()}</b></span>
+        ${dmaExtra}
         <span>Live p50/p99/p99.9: <b>${fmtUs(st.latest_p50_us)} / ${fmtUs(st.latest_p99_us)} / ${fmtUs(st.latest_p99_9_us)}</b></span>
       `;
     } else if (hasConn) {
@@ -3440,7 +3487,7 @@ function dmaCharts(r, paths) {
   const rates = new Map(r.time_series.map(p => [p.second,p.tx_orders]));
   const steps = new Map(r.capacity_ladder.map(p => [p.step_index,p.target_rate]));
   const tails = paths.map(([,key]) => ['p50','p90','p95','p99','p99_9','p99_99','max']
-    .flatMap((p,i) => d[key].count >= [2,10,20,100,1000,10000,1][i] ? [[i,d[key][p+'_us']]] : []));
+    .flatMap((p,i) => d[key].count >= 1 ? [[i,d[key][p+'_us']]] : []));
   return `<div class="card">${legend}<div class="chart-grid">
     ${plot('DMA latency by percentile',tails,['p50','p90','p95','p99','p99.9','p99.99','Max'])}
     ${plot('DMA p99 by receipt second',charts.map(c => c.seconds.map(p => [p.index,p.p99_us])))}
@@ -3485,13 +3532,13 @@ function renderLoadReport() {
     <strong style="color:var(--accent-hi)">${title}</strong><div style="overflow:auto;margin-top:6px"><table>
     <thead><tr><th>Lifecycle Hop</th><th>Count</th><th>Min</th><th>Mean</th><th>StdDev</th><th>p50</th><th>p90</th><th>p95</th><th>p99</th><th>p99.9</th><th>p99.99</th><th>Max</th></tr></thead>
     <tbody>${rows.map(([name,q]) => `<tr><td>${esc(name)}</td><td>${q.count.toLocaleString()}</td>${
-      ['min_us','mean_us','stddev_us','p50_us','p90_us','p95_us','p99_us','p99_9_us','p99_99_us','max_us'].map((key,i) =>
-        `<td class="mono">${q.count < (d ? [1,1,1,2,10,20,100,1000,10000,1][i] : 1) ? '—' : fmtUs(Math.round(q[key]))}</td>`).join('')
+      ['min_us','mean_us','stddev_us','p50_us','p90_us','p95_us','p99_us','p99_9_us','p99_99_us','max_us'].map((key) =>
+        `<td class="mono">${q.count < 1 ? '—' : fmtUs(Math.round(q[key]))}</td>`).join('')
     }</tr>`).join('')}</tbody></table></div></div>`;
   const dmaCards = paths.map(([name,key]) => {
     const q = d[key], prev = base?.dma?.[key];
-    return `<div class="kpi-card"><div class="kl">${name} p99</div><div class="kv">${q.count >= 100 ? fmtUs(q.p99_us) : '—'}</div>
-      ${q.count >= 100 && prev?.count >= 100 ? deltaBadge(q.p99_us, prev.p99_us, true) : ''}</div>`;
+    return `<div class="kpi-card"><div class="kl">${name} p99</div><div class="kv">${q.count >= 1 ? fmtUs(q.p99_us) : '—'}</div>
+      ${q.count >= 1 && prev?.count >= 1 ? deltaBadge(q.p99_us, prev.p99_us, true) : ''}</div>`;
   }).join('');
   const rejEntries = Object.entries(r.reject_reasons || {});
   const rejHtml = rejEntries.length ? `<div class="card"><strong style="color:var(--sell)">Reject Reasons Breakdown</strong>
@@ -3508,7 +3555,7 @@ function renderLoadReport() {
       ${warnsHtml}
     </div>
     ${slaHtml}
-    ${r.dma ? `<div class="card"><strong>DMA correlation: ${Object.values(r.dma.diagnostics).some((n) => n !== 0) ? 'incomplete' : 'complete'}</strong><details><summary>Correlation counters</summary>${Object.entries(r.dma.diagnostics).map(([key, value]) => `<div>${esc(key.replaceAll('_', ' '))}: ${esc(value)}</div>`).join('')}</details></div>` : ''}
+    ${r.dma ? `<div class="card"><strong>DMA correlation: ${dmaDiagHasErrors(r.dma.diagnostics) ? 'incomplete' : 'complete'}</strong><details><summary>Correlation counters</summary>${Object.entries(r.dma.diagnostics).map(([key, value]) => `<div>${esc(key.replaceAll('_', ' '))}: ${esc(value)}</div>`).join('')}</details></div>` : ''}
     <div class="kpi-grid">
       <div class="kpi-card"><div class="kl">Sustained Rate</div><div class="kv">${Math.round(r.sustained_orders_per_sec).toLocaleString()}/s</div>${base ? deltaBadge(r.sustained_orders_per_sec, base.sustained_orders_per_sec, false) : ''}</div>
       <div class="kpi-card"><div class="kl">Peak 1s Rate</div><div class="kv">${r.peak_orders_per_sec.toLocaleString()}/s</div>${base ? deltaBadge(r.peak_orders_per_sec, base.peak_orders_per_sec, false) : ''}</div>
@@ -3523,7 +3570,7 @@ function renderLoadReport() {
     </div>
     ${d ? `<div class="card">
       ${d.submitted ? `Matched ${d.matched}/${d.submitted} sends (${(100*d.matched/d.submitted).toFixed(2)}%, including warmup) · Open with Ack ${d.open_acked} · Awaiting Ack ${d.awaiting_ack}` : ''}
-      <p>DMA times exclude broker processing. A dash means too few samples. Interval p99 and SLA checks use all available samples.</p></div>
+      <p>DMA times exclude broker processing. All measured samples are shown (with &lt;100 samples, p99/p99.9 may equal the slowest reply).</p></div>
       ${timingTable('DMA · HdrHistogram latency', paths.map(([name,key]) => [name,d[key]]))}
       ${dmaCharts(r,paths)}
       ${d.charts?.length ? timingTable('Broker processing · receipt to submission', [
