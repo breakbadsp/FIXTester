@@ -36,7 +36,8 @@ pub use dma::{DmaDiagnostics, DmaReport};
 pub use dma_chart::{DMA_COLORS, DmaChart, DmaPlot, DmaPoint};
 pub use metrics::{
     BenchmarkReport, BenchmarkWarning, HistogramBucket, OrderFunnel, Quantiles, SessionStats,
-    SlaCheck, StepSummary, TailPoint, TimeSeriesPoint, WarningSeverity, fmt_us,
+    SlaCheck, StepSummary, TailPoint, TimeSeriesPoint, WarningSeverity, fmt_secs, fmt_time_delta,
+    fmt_us,
 };
 
 use broker::{
@@ -95,6 +96,8 @@ pub struct SmokeOrderResult {
 pub struct SmokeTestReport {
     pub started_ms: u64,
     pub duration_secs: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_secs: Option<f64>,
     pub passed: bool,
     pub summary: String,
     pub dma: bool,
@@ -1773,6 +1776,17 @@ fn execute_persistent_smoke_run(
     let (init_outcomes, broker_outcomes) =
         dispatch_persistent_jobs(&run.tag, config, true, inits, brokers, live, stop, abort)?;
     let duration_secs = wall_start.elapsed().as_secs_f64().max(0.001);
+    let completion_secs = init_outcomes
+        .iter()
+        .filter_map(|o| o.first_sent_at)
+        .min()
+        .zip(
+            init_outcomes
+                .iter()
+                .filter_map(|o| o.last_response_at)
+                .max(),
+        )
+        .map(|(start, end)| end.saturating_duration_since(start).as_secs_f64());
 
     if let Ok(store) = open_store() {
         checkpoint_outcomes(&store, &init_outcomes, &broker_outcomes);
@@ -1919,6 +1933,7 @@ fn execute_persistent_smoke_run(
     Ok(SmokeTestReport {
         started_ms: run.started_ms,
         duration_secs,
+        completion_secs,
         passed,
         summary,
         dma: config.dma,
@@ -2162,6 +2177,22 @@ fn assemble_report(
         "Passed".into()
     };
 
+    let completion_secs = if inits.is_empty() {
+        brokers
+            .iter()
+            .filter_map(|o| o.first_order_at)
+            .min()
+            .zip(brokers.iter().filter_map(|o| o.last_reply_at).max())
+            .map(|(start, end)| end.saturating_duration_since(start).as_secs_f64())
+    } else {
+        inits
+            .iter()
+            .filter_map(|o| o.first_sent_at)
+            .min()
+            .zip(inits.iter().filter_map(|o| o.last_response_at).max())
+            .map(|(start, end)| end.saturating_duration_since(start).as_secs_f64())
+    };
+
     Ok(BenchmarkReport {
         measurement_version: Some(measurements::VERSION),
         id: run.report_id(),
@@ -2172,6 +2203,7 @@ fn assemble_report(
         },
         started_ms: run.started_ms,
         duration_secs,
+        completion_secs,
         steady_secs: if steady_secs > 0.0 {
             steady_secs
         } else {
@@ -4271,5 +4303,98 @@ mod tests {
 
         coord.disconnect_sessions();
         oms.stop();
+    }
+
+    #[test]
+    fn fmt_secs_and_time_delta_format_human_readable_benchmarks() {
+        assert_eq!(fmt_secs(0.0), "0.00 s");
+        assert_eq!(fmt_secs(0.000_42), "420 µs");
+        assert_eq!(fmt_secs(0.125), "125.00 ms");
+        assert_eq!(fmt_secs(4.321), "4.32 s");
+        assert_eq!(fmt_secs(83.4), "1m 23.4s");
+
+        let (faster, ok) = fmt_time_delta(3.0, 6.0).unwrap();
+        assert!(ok);
+        assert!(faster.contains("-3.00 s"), "{faster}");
+        assert!(faster.contains("-50.0%"), "{faster}");
+        assert!(faster.contains("2.00× faster"), "{faster}");
+
+        let (slower, ok) = fmt_time_delta(6.0, 3.0).unwrap();
+        assert!(!ok);
+        assert!(slower.contains("+3.00 s"), "{slower}");
+        assert!(slower.contains("+100.0%"), "{slower}");
+        assert!(slower.contains("2.00× slower"), "{slower}");
+
+        assert!(fmt_time_delta(1.0, 0.0).is_none());
+    }
+
+    #[test]
+    fn completion_secs_measures_first_sent_to_last_response_excluding_idle_drain() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("completion.sqlite3")).unwrap();
+        let pair = store.create_loopback_pair().unwrap();
+
+        // Configure a broker with 1 partial fill and NO full fill so orders stay open
+        // and sit through the 0.6s idle drain timeout after the last reply arrives.
+        let config = LoadConfig {
+            name: "Completion Time Check".into(),
+            initiator_profile_ids: vec![pair.initiator_id],
+            acceptor_profile_ids: vec![pair.acceptor_id],
+            schedule: ScheduleKind::MaxBurst { count: 20 },
+            injection: InjectionMode::OpenLoop,
+            warmup_secs: 0.0,
+            drain_timeout_secs: 0.6,
+            broker: FastBrokerConfig {
+                auto_ack: true,
+                partial_fills: 1,
+                full_fill_remainder: false,
+                ..FastBrokerConfig::default()
+            },
+            ..LoadConfig::default()
+        };
+        let mut coord = LoadCoordinator::default();
+        coord.start(&store, config).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while coord.is_running() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let rep = coord.status().latest_report.unwrap();
+        assert_eq!(rep.funnel.orders_sent, 20);
+        assert_eq!(rep.funnel.acked, 20);
+        assert_eq!(rep.funnel.partial_fills, 20);
+        let comp = rep
+            .completion_secs
+            .expect("expected completion_secs to be recorded");
+        assert!(comp > 0.0, "expected positive completion_secs, got {comp}");
+        assert!(
+            rep.duration_secs >= 0.55,
+            "expected wall duration to include idle drain, got {:.3}s",
+            rep.duration_secs
+        );
+        assert!(
+            comp < rep.duration_secs - 0.3,
+            "expected completion_secs ({comp:.4}s) to exclude idle drain timeout (wall {:.4}s)",
+            rep.duration_secs
+        );
+        assert_eq!(rep.total_test_secs(), Some(comp));
+
+        // Legacy reports (no completion_secs) never fall back to drain-inclusive wall time.
+        let mut legacy = rep.clone();
+        legacy.completion_secs = None;
+        assert_eq!(legacy.total_test_secs(), None);
+
+        // Exports include Total Test Time.
+        let html = report::render_html_report(&rep);
+        assert!(html.contains("Total Test Time"), "HTML missing KPI card");
+        assert!(
+            html.contains("1st sent → last reply"),
+            "HTML missing completion time note"
+        );
+        let csv = report::render_csv_report(&rep);
+        assert!(
+            csv.contains("# TotalTestTimeSecs,"),
+            "CSV missing TotalTestTimeSecs header"
+        );
     }
 }

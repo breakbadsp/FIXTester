@@ -88,6 +88,8 @@ pub struct InitiatorOutcome {
     pub cancels_acked: u64,
     pub steady_secs: f64,
     pub injection_secs: f64,
+    pub first_sent_at: Option<Instant>,
+    pub last_response_at: Option<Instant>,
     pub open_acked: u64,
     pub smoke_traces: Vec<SmokeOrderTrace>,
 }
@@ -366,6 +368,8 @@ struct InitiatorState {
     cur_sec_point: TimeSeriesPoint,
     run_start: Instant,
     injection_secs: Option<f64>,
+    first_sent_at: Option<Instant>,
+    last_response_at: Option<Instant>,
     warmup_end: Instant,
     steady_start: Option<Instant>,
     reject_reasons: BTreeMap<String, u64>,
@@ -398,6 +402,8 @@ fn error_outcome(saved: &SavedProfile, seq: SequenceNumbers, msg: String) -> Ini
         cancels_acked: 0,
         steady_secs: 0.0,
         injection_secs: 0.0,
+        first_sent_at: None,
+        last_response_at: None,
         open_acked: 0,
         smoke_traces: Vec::new(),
     }
@@ -623,6 +629,8 @@ fn run_initiator_on_link(
         cur_sec_point: TimeSeriesPoint::default(),
         run_start,
         injection_secs: None,
+        first_sent_at: None,
+        last_response_at: None,
         warmup_end,
         steady_start: None,
         reject_reasons: BTreeMap::new(),
@@ -673,6 +681,8 @@ fn run_initiator_on_link(
         injection_secs: st
             .injection_secs
             .unwrap_or_else(|| run_start.elapsed().as_secs_f64()),
+        first_sent_at: st.first_sent_at,
+        last_response_at: st.last_response_at,
         open_acked: st.orders.values().filter(|o| o.acked).count() as u64,
         smoke_traces: st.smoke_traces,
     })
@@ -1025,6 +1035,7 @@ impl InitiatorState {
         step_idx: usize,
     ) -> Result<()> {
         let sent_at = Instant::now();
+        self.first_sent_at.get_or_insert(sent_at);
         let drift_us = u64::try_from(sent_at.saturating_duration_since(scheduled_at).as_micros())
             .unwrap_or(u64::MAX);
         if drift_us > 1_000 {
@@ -1284,6 +1295,9 @@ impl InitiatorState {
         if msg_type == b"8" {
             self.on_exec_report(fields, recv_at, link, plan)?;
         } else if msg_type == b"9" || msg_type == b"j" || msg_type == b"3" {
+            if self.first_sent_at.is_some() {
+                self.last_response_at = Some(recv_at);
+            }
             self.stats.rejects += 1;
             self.cur_sec_point.rx_rejects += 1;
             self.live.rejected.fetch_add(1, Ordering::Relaxed);
@@ -1315,6 +1329,9 @@ impl InitiatorState {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if exec_type == b"A" || (exec_type.is_empty() && ord_status == b"A") {
+                if self.orders.contains_key(cl_id) || cl_id.starts_with(&self.cl_id_prefix) {
+                    self.last_response_at = Some(recv_at);
+                }
                 tracker.pending_new(cl_id, recv_at);
                 return Ok(());
             }
@@ -1357,7 +1374,12 @@ impl InitiatorState {
         let mut trigger_cancel = false;
         let mut became_terminal = false;
 
+        if cl_id.starts_with(&self.cl_id_prefix) {
+            self.last_response_at = Some(recv_at);
+        }
+
         if let Some(order) = self.orders.get_mut(root_key.as_ref()) {
+            self.last_response_at = Some(recv_at);
             let svc_us =
                 u64::try_from(recv_at.saturating_duration_since(order.sent_at).as_micros())
                     .unwrap_or(u64::MAX);

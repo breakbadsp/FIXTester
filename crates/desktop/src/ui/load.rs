@@ -7,7 +7,8 @@ use fixtester_desktop::load::{
     BatchingConfig, BenchmarkReport, BrokerCancelPolicy, BrokerReplacePolicy, CaptureMode,
     DMA_COLORS, DmaReport, FastBrokerConfig, HistogramBucket, InjectionMode, LifecycleTrigger,
     LoadConfig, LoadCoordinator, LoadPreset, LoadStatus, OrderMixConfig, PartialSplit, Quantiles,
-    ScheduleKind, SideMix, SmokeTestReport, WarningSeverity, fmt_us, report as load_report,
+    ScheduleKind, SideMix, SmokeTestReport, WarningSeverity, fmt_secs, fmt_time_delta, fmt_us,
+    report as load_report,
 };
 use fixtester_desktop::store::{SavedProfile, Store};
 use fixtester_desktop::transport::Sessions;
@@ -29,6 +30,7 @@ pub(super) struct LoadPanelState {
     smoke_dismissed_at: Option<u64>,
     guide_search: Option<String>,
     history_profile: Option<i64>,
+    progress_same_workload: Option<bool>,
     export: Option<std::thread::JoinHandle<fixtester_desktop::Result<PathBuf>>>,
     pub(super) sla_p99_text: String,
     pub(super) sla_rate_text: String,
@@ -70,6 +72,7 @@ impl Default for LoadPanelState {
             smoke_dismissed_at: None,
             guide_search: None,
             history_profile: None,
+            progress_same_workload: None,
             export: None,
         }
     }
@@ -1085,15 +1088,33 @@ impl LoadPanelState {
             .reports
             .iter()
             .find(|r| Some(&r.id) == self.baseline_report_id.as_ref());
+        let mut action = ProgressAction::default();
         egui::ScrollArea::vertical()
             .id_salt(("load_report_scroll", &self.selected_report_id))
             .show(ui, |ui| {
                 if let Some(report) = selected {
-                    draw_report_body(ui, report, baseline, p);
+                    action = draw_report_body(
+                        ui,
+                        report,
+                        baseline,
+                        &self.reports,
+                        &mut self.progress_same_workload,
+                        p,
+                    );
                 } else {
                     ui.label(RichText::new("Run a load test to see saved reports.").color(p.muted));
                 }
             });
+        if let Some(id) = action.select_id {
+            self.selected_report_id = Some(id);
+        }
+        if let Some(id) = action.toggle_base_id {
+            if self.baseline_report_id.as_deref() == Some(id.as_str()) {
+                self.baseline_report_id = None;
+            } else {
+                self.baseline_report_id = Some(id);
+            }
+        }
     }
 
     fn draw_session_filter(&mut self, ui: &mut egui::Ui) {
@@ -1306,10 +1327,14 @@ impl LoadPanelState {
 fn run_label(r: &BenchmarkReport) -> String {
     let mut buffer = [0; 21];
     let time = fix_codec::write_utc_timestamp(fix_codec::UtcMillis(r.started_ms), &mut buffer);
+    let dur_part = r
+        .total_test_secs()
+        .map_or_else(String::new, |s| format!(" · {}", fmt_secs(s)));
     format!(
-        "{} UTC · {} · {:.0}/s · {}",
+        "{} UTC · {}{} · {:.0}/s · {}",
         String::from_utf8_lossy(time),
         r.name,
+        dur_part,
         r.sustained_orders_per_sec,
         r.status
     )
@@ -1375,10 +1400,12 @@ fn draw_smoke_card(ui: &mut egui::Ui, smoke: &SmokeTestReport, p: &Palette) -> b
                     accent,
                 );
                 ui.label(
-                    RichText::new(format!("{:.2}s", smoke.duration_secs))
-                        .monospace()
-                        .small()
-                        .color(p.muted),
+                    RichText::new(fmt_secs(
+                        smoke.completion_secs.unwrap_or(smoke.duration_secs),
+                    ))
+                    .monospace()
+                    .small()
+                    .color(p.muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Dismiss").clicked() {
@@ -1555,13 +1582,21 @@ fn draw_live_bar(ui: &mut egui::Ui, status: &LoadStatus, p: &Palette) {
         });
 }
 
+#[derive(Default)]
+struct ProgressAction {
+    select_id: Option<String>,
+    toggle_base_id: Option<String>,
+}
+
 #[allow(clippy::too_many_lines)]
 fn draw_report_body(
     ui: &mut egui::Ui,
     report: &BenchmarkReport,
     baseline: Option<&BenchmarkReport>,
+    reports: &[BenchmarkReport],
+    progress_same_workload: &mut Option<bool>,
     p: &Palette,
-) {
+) -> ProgressAction {
     // 1. Warnings
     if report.warnings.is_empty() {
         ui.label(
@@ -1591,7 +1626,30 @@ fn draw_report_body(
 
     // 2. KPI summary strip
     ui.add_space(4.0);
+    let total_secs = report.total_test_secs();
+    let total_val = total_secs.map_or_else(|| "—".into(), fmt_secs);
+    let total_sub = match report.completion_secs {
+        Some(secs) if (report.duration_secs - secs).abs() >= 0.05 => {
+            format!("1st→last · wall {}", fmt_secs(report.duration_secs))
+        }
+        Some(_) => "1st sent → last reply".into(),
+        None if total_secs.is_some() => "wall time".into(),
+        None => "no responses".into(),
+    };
+    let total_delta = total_secs
+        .zip(baseline.and_then(BenchmarkReport::total_test_secs))
+        .and_then(|(curr, base)| fmt_time_delta(curr, base))
+        .map(|(txt, ok)| (txt, if ok { p.buy } else { p.sell_bright }));
     ui.horizontal_wrapped(|ui| {
+        kpi_box_detail(
+            ui,
+            p,
+            "Total Test Time",
+            &total_val,
+            Some(&total_sub),
+            total_delta,
+            true,
+        );
         kpi_box(
             ui,
             p,
@@ -1653,6 +1711,10 @@ fn draw_report_body(
             );
         }
     });
+
+    // 2b. Benchmark Progress across runs on the same test system
+    let progress_action =
+        draw_progress_section(ui, report, baseline, reports, progress_same_workload, p);
 
     // 3. SLA Checks
     if !report.sla_checks.is_empty() {
@@ -1746,6 +1808,314 @@ fn draw_report_body(
                 ui.end_row();
             }
         });
+    progress_action
+}
+
+#[allow(clippy::too_many_lines)]
+fn draw_progress_section(
+    ui: &mut egui::Ui,
+    report: &BenchmarkReport,
+    baseline: Option<&BenchmarkReport>,
+    reports: &[BenchmarkReport],
+    same_workload_pref: &mut Option<bool>,
+    p: &Palette,
+) -> ProgressAction {
+    let mut action = ProgressAction::default();
+    let sys_key = report.system_key();
+    let same_system: Vec<&BenchmarkReport> = reports
+        .iter()
+        .filter(|r| r.system_key() == sys_key && r.total_test_secs().is_some())
+        .collect();
+    if same_system.len() < 2 {
+        return action;
+    }
+    let w_key = report.workload_key();
+    let same_workload: Vec<&BenchmarkReport> = same_system
+        .iter()
+        .copied()
+        .filter(|r| r.workload_key() == w_key)
+        .collect();
+    let has_mixed = same_workload.len() < same_system.len();
+    let mut use_same = same_workload_pref.unwrap_or(same_workload.len() >= 2);
+    let mut series = if use_same && same_workload.len() >= 2 {
+        same_workload.clone()
+    } else {
+        same_system.clone()
+    };
+    series.sort_by_key(|r| r.started_ms);
+
+    let ref_run = baseline
+        .filter(|b| series.iter().any(|r| r.id == b.id))
+        .unwrap_or(series[0]);
+    let ref_is_base = baseline.is_some_and(|b| b.id == ref_run.id);
+
+    ui.add_space(6.0);
+    section_frame(
+        ui,
+        p,
+        &format!(
+            "Benchmark Progress · Same System ({}, {} runs)",
+            report.system_label(),
+            series.len()
+        ),
+        |ui| {
+            let (head_ref, head_cur) = if ref_run.id == report.id {
+                (series[0], series[series.len() - 1])
+            } else {
+                (ref_run, report)
+            };
+            ui.horizontal_wrapped(|ui| {
+                if let (Some(t0), Some(t1)) =
+                    (head_ref.total_test_secs(), head_cur.total_test_secs())
+                {
+                    ui.monospace(format!("{} → {}", fmt_secs(t0), fmt_secs(t1)));
+                    if let Some((delta, improved)) = fmt_time_delta(t1, t0) {
+                        ui.label(
+                            RichText::new(delta)
+                                .monospace()
+                                .strong()
+                                .color(if improved { p.buy } else { p.sell_bright }),
+                        );
+                    }
+                }
+                if has_mixed && same_workload.len() >= 2 {
+                    let lbl = format!(
+                        "Same workload only ({}/{})",
+                        same_workload.len(),
+                        same_system.len()
+                    );
+                    if ui.checkbox(&mut use_same, lbl).changed() {
+                        *same_workload_pref = Some(use_same);
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            paint_progress_chart(ui, &series, report, ref_run, p);
+            ui.add_space(4.0);
+            draw_progress_table(
+                ui,
+                &series,
+                report,
+                baseline,
+                ref_run,
+                ref_is_base,
+                p,
+                &mut action,
+            );
+        },
+    );
+    action
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn draw_progress_table(
+    ui: &mut egui::Ui,
+    series: &[&BenchmarkReport],
+    current: &BenchmarkReport,
+    baseline: Option<&BenchmarkReport>,
+    ref_run: &BenchmarkReport,
+    ref_is_base: bool,
+    p: &Palette,
+    action: &mut ProgressAction,
+) {
+    let ref_t = ref_run.total_test_secs();
+    egui::ScrollArea::horizontal()
+        .id_salt("lt_progress_tbl")
+        .show(ui, |ui| {
+            egui::Grid::new("lt_progress_grid")
+                .striped(true)
+                .spacing([10.0, 3.0])
+                .show(ui, |ui| {
+                    let ref_hdr = if ref_is_base { "vs Base" } else { "vs First" };
+                    for h in [
+                        "#",
+                        "Run",
+                        "Orders",
+                        "Total Time",
+                        ref_hdr,
+                        "vs Prev",
+                        "Rate",
+                        "p99",
+                        "",
+                    ] {
+                        ui.label(RichText::new(h).small().color(p.muted));
+                    }
+                    ui.end_row();
+                    for (idx, run) in series.iter().enumerate() {
+                        let t = run.total_test_secs();
+                        let is_cur = run.id == current.id;
+                        let is_base = baseline.is_some_and(|b| b.id == run.id);
+                        ui.monospace(format!("#{}", idx + 1));
+                        let mut name = run.name.clone();
+                        if is_cur {
+                            name.push_str(" [current]");
+                        } else if is_base {
+                            name.push_str(" [base]");
+                        }
+                        let name_txt = if is_cur {
+                            RichText::new(name).strong().color(p.accent)
+                        } else if is_base {
+                            RichText::new(name).strong().color(p.warn)
+                        } else {
+                            RichText::new(name)
+                        };
+                        ui.label(name_txt);
+                        ui.monospace(run.funnel.orders_sent.to_string());
+                        ui.label(
+                            RichText::new(t.map_or_else(|| "—".into(), fmt_secs))
+                                .monospace()
+                                .strong()
+                                .color(p.accent),
+                        );
+                        if run.id == ref_run.id {
+                            ui.label(
+                                RichText::new(if ref_is_base { "baseline" } else { "first" })
+                                    .small()
+                                    .color(p.muted),
+                            );
+                        } else if let Some((txt, ok)) =
+                            t.zip(ref_t).and_then(|(c, b)| fmt_time_delta(c, b))
+                        {
+                            ui.label(RichText::new(txt).monospace().small().color(if ok {
+                                p.buy
+                            } else {
+                                p.sell_bright
+                            }));
+                        } else {
+                            ui.monospace("—");
+                        }
+                        if idx == 0 {
+                            ui.monospace("—");
+                        } else if let (Some(curr), Some(prev)) =
+                            (t, series[idx - 1].total_test_secs())
+                        {
+                            let diff = curr - prev;
+                            let sign = if diff >= 0.0 { "+" } else { "-" };
+                            ui.label(
+                                RichText::new(format!("{sign}{}", fmt_secs(diff.abs())))
+                                    .monospace()
+                                    .small()
+                                    .color(if diff <= 0.0 { p.buy } else { p.sell_bright }),
+                            );
+                        } else {
+                            ui.monospace("—");
+                        }
+                        ui.monospace(format!("{:.0}/s", run.sustained_orders_per_sec));
+                        let p99_us = run.dma.as_ref().map_or(run.ack_service.p99_us, |d| {
+                            if d.combined_ack.count > 0 {
+                                d.combined_ack.p99_us
+                            } else {
+                                d.order_forward.p99_us
+                            }
+                        });
+                        ui.monospace(if p99_us > 0 {
+                            fmt_us(p99_us)
+                        } else {
+                            "—".into()
+                        });
+                        ui.horizontal(|ui| {
+                            if !is_cur {
+                                if ui.small_button("View").clicked() {
+                                    action.select_id = Some(run.id.clone());
+                                }
+                                let lbl = if is_base { "Clear" } else { "Base" };
+                                if ui.small_button(lbl).clicked() {
+                                    action.toggle_base_id = Some(run.id.clone());
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+        });
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::too_many_lines
+)]
+fn paint_progress_chart(
+    ui: &mut egui::Ui,
+    series: &[&BenchmarkReport],
+    current: &BenchmarkReport,
+    ref_run: &BenchmarkReport,
+    p: &Palette,
+) {
+    let desired = Vec2::new(ui.available_width().max(260.0), 120.0);
+    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 5.0, p.surface);
+    painter.rect_stroke(
+        rect,
+        5.0,
+        Stroke::new(1.0, p.border),
+        egui::StrokeKind::Inside,
+    );
+    let max_t = series
+        .iter()
+        .filter_map(|r| r.total_test_secs())
+        .fold(0.0001_f64, f64::max) as f32;
+    let plot = Rect::from_min_max(
+        rect.left_top() + Vec2::new(50.0, 18.0),
+        rect.right_bottom() - Vec2::new(12.0, 18.0),
+    );
+    let (axis_max, unit) = if max_t < 1.0 {
+        (max_t * 1000.0, "ms")
+    } else {
+        (max_t, "s")
+    };
+    paint_y_axis(painter, plot, axis_max, unit, p.muted, false);
+    if let Some(ref_t) = ref_run.total_test_secs() {
+        let ry = plot.bottom() - (ref_t as f32 / max_t) * plot.height();
+        painter.hline(plot.x_range(), ry, Stroke::new(1.0, p.warn));
+    }
+    let slot = plot.width() / series.len().max(1) as f32;
+    let bar_w = (slot * 0.58).clamp(8.0, 38.0);
+    let mut trend_pts = Vec::with_capacity(series.len());
+    for (idx, run) in series.iter().enumerate() {
+        let t = run.total_test_secs().unwrap_or(0.0) as f32;
+        let cx = plot.left() + slot * (idx as f32 + 0.5);
+        let h = ((t / max_t) * plot.height()).max(2.0);
+        let y0 = plot.bottom() - h;
+        let is_cur = run.id == current.id;
+        let is_ref = run.id == ref_run.id;
+        let fill = if is_cur {
+            p.accent
+        } else if is_ref {
+            p.warn
+        } else {
+            p.rx
+        };
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(cx - bar_w * 0.5, y0),
+                Pos2::new(cx + bar_w * 0.5, plot.bottom()),
+            ),
+            2.0,
+            fill,
+        );
+        if series.len() <= 10 || is_cur || is_ref {
+            painter.text(
+                Pos2::new(cx, (y0 - 7.0).max(rect.top() + 8.0)),
+                egui::Align2::CENTER_CENTER,
+                fmt_secs(f64::from(t)),
+                egui::FontId::monospace(8.5),
+                if is_cur { p.accent } else { p.text },
+            );
+        }
+        painter.text(
+            Pos2::new(cx, rect.bottom() - 9.0),
+            egui::Align2::CENTER_CENTER,
+            format!("#{}", idx + 1),
+            egui::FontId::monospace(9.0),
+            if is_cur { p.accent } else { p.muted },
+        );
+        trend_pts.push(Pos2::new(cx, y0));
+    }
+    if trend_pts.len() >= 2 {
+        painter.add(egui::Shape::line(trend_pts, Stroke::new(1.5, p.accent)));
+    }
 }
 
 fn draw_quantiles<'a>(
@@ -1854,9 +2224,34 @@ fn paint_dma_charts(ui: &mut egui::Ui, report: &BenchmarkReport, dma: &DmaReport
 }
 
 fn kpi_box(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str, delta: Option<String>) {
+    kpi_box_detail(
+        ui,
+        p,
+        label,
+        value,
+        None,
+        delta.map(|d| (d, p.muted)),
+        false,
+    );
+}
+
+fn kpi_box_detail(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    label: &str,
+    value: &str,
+    subtitle: Option<&str>,
+    delta: Option<(String, Color32)>,
+    primary: bool,
+) {
+    let stroke = if primary {
+        Stroke::new(1.5, p.accent)
+    } else {
+        Stroke::new(1.0, p.border)
+    };
     egui::Frame::NONE
         .fill(p.surface)
-        .stroke(Stroke::new(1.0, p.border))
+        .stroke(stroke)
         .corner_radius(egui::CornerRadius::same(6))
         .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
@@ -1868,8 +2263,11 @@ fn kpi_box(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str, delta: Opti
                     .size(15.0)
                     .color(p.accent),
             );
-            if let Some(d) = delta {
-                ui.label(RichText::new(d).monospace().small().color(p.muted));
+            if let Some(sub) = subtitle {
+                ui.label(RichText::new(sub).small().color(p.muted));
+            }
+            if let Some((d, col)) = delta {
+                ui.label(RichText::new(d).monospace().small().color(col));
             }
         });
 }

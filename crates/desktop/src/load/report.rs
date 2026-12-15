@@ -8,7 +8,7 @@ use crate::{Result, invalid};
 
 use super::config::{LoadPreset, builtin_load_presets};
 use super::measurements::{Measurements, VERSION};
-use super::metrics::{BenchmarkReport, Quantiles, WarningSeverity, fmt_us};
+use super::metrics::{BenchmarkReport, Quantiles, WarningSeverity, fmt_secs, fmt_us};
 
 const KIND_LOAD_PRESET: &str = "load_preset";
 
@@ -160,6 +160,19 @@ pub fn render_csv_report(report: &BenchmarkReport) -> String {
         "# Schedule,{}",
         csv_esc(&report.config.schedule.label())
     );
+    if let Some(secs) = report.completion_secs {
+        let _ = writeln!(
+            out,
+            "# TotalTestTimeSecs,{secs:.6},WallDurationSecs,{:.3},SteadySecs,{:.3}",
+            report.duration_secs, report.steady_secs,
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "# WallDurationSecs,{:.3},SteadySecs,{:.3}",
+            report.duration_secs, report.steady_secs,
+        );
+    }
     let _ = writeln!(
         out,
         "# SustainedOrdPerSec,{:.2},PeakOrdPerSec,{},OrdersSent,{},Acked,{},FullFills,{},Rejected,{},Unreconciled,{}",
@@ -345,6 +358,10 @@ fn render_html(r: &BenchmarkReport, data: Option<&Measurements>) -> String {
     let badge_cls = if r.status == "Passed" { "pass" } else { "fail" };
     let badge_txt = html_esc(&r.status);
 
+    let test_time_note = match r.completion_secs {
+        Some(secs) => format!("Total Time: {} (1st sent → last reply) · ", fmt_secs(secs)),
+        None => String::new(),
+    };
     let _ = write!(
         h,
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
@@ -369,7 +386,7 @@ fn render_html(r: &BenchmarkReport, data: Option<&Measurements>) -> String {
         .card{{overflow:auto;background:#111517;border:1px solid #202a2e;border-radius:6px;padding:12px;margin:10px 0}}\
         </style></head><body><div class=\"wrap\">\
         <h1>FIXTester {title} — {} <span class=\"badge {badge_cls}\">{badge_txt}</span></h1>\
-        <p style=\"color:#7f948e\">Schedule: {} · Batch: {} · TCP_NODELAY: {} · Duration: {:.2}s (Steady: {:.2}s)</p>",
+        <p style=\"color:#7f948e\">{test_time_note}Schedule: {} · Batch: {} · TCP_NODELAY: {} · Wall: {:.2}s (Steady: {:.2}s)</p>",
         html_esc(&r.name),
         html_esc(&r.name),
         html_esc(&r.config.schedule.label()),
@@ -407,7 +424,9 @@ fn append_kpis(h: &mut String, r: &BenchmarkReport) {
             fmt_us(us)
         }
     };
+    let total_time = r.total_test_secs().map_or_else(|| "—".into(), fmt_secs);
     let mut cards = vec![
+        ("Total Test Time", total_time),
         (
             "Sustained Rate",
             format!("{:.0} ord/s", r.sustained_orders_per_sec),
