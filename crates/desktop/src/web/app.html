@@ -2811,11 +2811,8 @@ function fmtSecs(secs) {
 
 function reportTotalSecs(r) {
   if (!r) return null;
-  if (r.completion_secs != null && Number.isFinite(r.completion_secs)) return r.completion_secs;
-  const f = r.funnel || {};
-  const hadReplies = (f.acked || 0) > 0 || (f.partial_fills || 0) > 0 || (f.full_fills || 0) > 0 || (f.rejected || 0) > 0
-    || (r.sessions || []).some((s) => s.role === 'acceptor' && ((s.acks || 0) + (s.partial_fills || 0) + (s.full_fills || 0)) > 0);
-  return hadReplies ? r.duration_secs : null;
+  // Legacy reports have no completion_secs: wall duration includes idle drain, so return null.
+  return r.completion_secs != null && Number.isFinite(r.completion_secs) ? r.completion_secs : null;
 }
 
 function timeDeltaInfo(curr, base) {

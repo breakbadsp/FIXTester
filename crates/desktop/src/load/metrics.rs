@@ -201,19 +201,10 @@ pub struct BenchmarkReport {
 
 impl BenchmarkReport {
     /// Total time from first message sent to last response received.
-    /// Falls back to wall `duration_secs` for legacy reports that received replies.
+    /// `None` for legacy reports: wall `duration_secs` includes idle drain, so it
+    /// must not be compared with drain-excluded totals.
     pub fn total_test_secs(&self) -> Option<f64> {
-        if let Some(secs) = self.completion_secs {
-            return Some(secs);
-        }
-        let had_replies = self.funnel.acked > 0
-            || self.funnel.partial_fills > 0
-            || self.funnel.full_fills > 0
-            || self.funnel.rejected > 0
-            || self.sessions.iter().any(|s| {
-                s.role == "acceptor" && (s.acks > 0 || s.partial_fills > 0 || s.full_fills > 0)
-            });
-        had_replies.then_some(self.duration_secs)
+        self.completion_secs
     }
 
     /// Canonical key identifying the test system (sorted session profiles and roles).

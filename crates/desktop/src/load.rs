@@ -4379,16 +4379,9 @@ mod tests {
         );
         assert_eq!(rep.total_test_secs(), Some(comp));
 
-        // Legacy fallback when completion_secs is None but replies exist vs no replies.
+        // Legacy reports (no completion_secs) never fall back to drain-inclusive wall time.
         let mut legacy = rep.clone();
         legacy.completion_secs = None;
-        assert_eq!(legacy.total_test_secs(), Some(legacy.duration_secs));
-        legacy.funnel = OrderFunnel::default();
-        for s in &mut legacy.sessions {
-            s.acks = 0;
-            s.partial_fills = 0;
-            s.full_fills = 0;
-        }
         assert_eq!(legacy.total_test_secs(), None);
 
         // Exports include Total Test Time.
