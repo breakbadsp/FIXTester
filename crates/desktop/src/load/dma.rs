@@ -100,7 +100,31 @@ impl DmaDiagnostics {
     }
 }
 
+const FORWARD_CHART: &str = "Order forward";
+const ACK_CHART: &str = "Ack return";
+const FILL_CHART: &str = "Fill return";
+const COMBINED_CHART: &str = "Forward + Ack return";
+
 impl DmaReport {
+    /// DMA p99 of each path for orders sent in one ladder step.
+    pub(super) fn step_p99(&self, step_index: usize) -> super::capacity::StepDma {
+        let p99 = |name: &str| {
+            self.charts
+                .iter()
+                .find(|c| c.name == name)?
+                .steps
+                .iter()
+                .find(|p| p.index == step_index as u64)
+                .map(|p| p.p99_us)
+        };
+        super::capacity::StepDma {
+            forward_p99_us: p99(FORWARD_CHART),
+            ack_return_p99_us: p99(ACK_CHART),
+            fill_return_p99_us: p99(FILL_CHART),
+            combined_p99_us: p99(COMBINED_CHART),
+        }
+    }
+
     pub fn paths(&self) -> Vec<(&'static str, &Quantiles)> {
         let mut rows = vec![
             ("DMA order forward", &self.order_forward),
@@ -838,12 +862,12 @@ impl DmaTracker {
             broker_full_fill: extract_quantiles(&self.broker_full),
             pending_new: self.pending.as_ref().map(extract_quantiles),
             charts: vec![
-                self.forward.chart("Order forward"),
-                self.ack.chart("Ack return"),
-                self.fill.chart("Fill return"),
+                self.forward.chart(FORWARD_CHART),
+                self.ack.chart(ACK_CHART),
+                self.fill.chart(FILL_CHART),
                 self.partial.chart("Partial fill return"),
                 self.full.chart("Full fill return"),
-                self.combined.chart("Forward + Ack return"),
+                self.combined.chart(COMBINED_CHART),
             ],
             submitted: self.submitted,
             matched: self.matched,
@@ -964,6 +988,41 @@ mod tests {
             assert_eq!(r.charts[1].steps[1].p99_us, 80);
             assert!(!r.diagnostics.has_errors());
         }
+    }
+
+    #[test]
+    fn step_p99_reads_each_path_by_send_step_and_marks_missing_samples() {
+        let t = Instant::now();
+        let mut tracker = DmaTracker::new(4).unwrap();
+        tracker.start(t, false).unwrap();
+        for (id, step, forward_us) in [("A", 1, 30), ("B", 2, 90)] {
+            tracker.order_sent(id, t, false, Some(step));
+            tracker.order_received(id, t + Duration::from_micros(forward_us));
+        }
+        tracker.response_sent("A", "A1", ReplyKind::Ack, t + Duration::from_micros(100));
+        tracker.response_received(
+            "A",
+            "A1",
+            Some(ReplyKind::Ack),
+            t + Duration::from_micros(150),
+            false,
+        );
+        let r = tracker.report();
+        assert_eq!(
+            r.step_p99(1),
+            crate::load::capacity::StepDma {
+                forward_p99_us: Some(30),
+                ack_return_p99_us: Some(50),
+                fill_return_p99_us: None,
+                combined_p99_us: Some(80),
+            }
+        );
+        let late = r.step_p99(2);
+        assert_eq!(
+            (late.forward_p99_us, late.ack_return_p99_us),
+            (Some(90), None)
+        );
+        assert_eq!(r.step_p99(3), crate::load::capacity::StepDma::default());
     }
 
     #[test]

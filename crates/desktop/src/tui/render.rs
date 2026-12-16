@@ -701,6 +701,57 @@ fn load_timing_rows(lines: &mut Vec<Line<'_>>, rep: &crate::load::BenchmarkRepor
     }
 }
 
+fn load_capacity_rows(
+    lines: &mut Vec<Line<'_>>,
+    steps: &[crate::load::StepSummary],
+    capacity: Option<&crate::load::capacity::Capacity>,
+) {
+    if steps.is_empty() {
+        return;
+    }
+    lines.push(Line::styled(
+        " Capacity Ladder",
+        Style::default().fg(ACCENT),
+    ));
+    if let Some(cap) = capacity {
+        let col = if cap.limit_found { WARN } else { RX };
+        lines.push(Line::styled(
+            format!(" {}", cap.summary),
+            Style::default().fg(col),
+        ));
+    }
+    let (head, rows) = crate::load::capacity::table(steps);
+    let widths: Vec<usize> = head
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            rows.iter()
+                .map(|r| r[i].chars().count())
+                .chain([h.chars().count()])
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let fmt = |cells: Vec<&str>| {
+        cells
+            .iter()
+            .zip(&widths)
+            .map(|(c, w)| format!("{c:>w$}"))
+            .collect::<Vec<_>>()
+            .join("  ")
+    };
+    lines.push(Line::styled(
+        format!(" {}", fmt(head.clone())),
+        Style::default().fg(MUTED),
+    ));
+    for row in &rows {
+        lines.push(Line::raw(format!(
+            " {}",
+            fmt(row.iter().map(String::as_str).collect())
+        )));
+    }
+}
+
 fn load_interval_rows(lines: &mut Vec<Line<'_>>, rep: &crate::load::BenchmarkReport, chart: usize) {
     if let Some(path) = rep.dma.as_ref().and_then(|d| d.charts.get(chart)) {
         lines.push(Line::raw(format!(
@@ -777,6 +828,7 @@ fn draw_load_quantiles_and_warnings(
         ));
     }
     load_timing_rows(&mut lines, rep);
+    load_capacity_rows(&mut lines, &rep.capacity_ladder, rep.capacity.as_ref());
     load_interval_rows(&mut lines, rep, chart);
     let max_scroll = u16::try_from(lines.len())
         .unwrap_or(u16::MAX)
@@ -832,4 +884,39 @@ fn draw_ascii_histogram(
             .border_style(Style::default().fg(ACCENT)),
     );
     frame.render_widget(widget, area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::load::{SlaTargets, StepSummary, capacity};
+
+    #[test]
+    fn capacity_rows_show_the_summary_and_one_aligned_row_per_step() {
+        let mut steps: Vec<StepSummary> = [(1, 100, 400), (2, 200, 4_000)]
+            .map(|(i, rate, p99)| StepSummary {
+                step_index: i,
+                target_rate: rate,
+                achieved_rate: 100.0 * f64::from(u32::try_from(i).unwrap()),
+                orders_sent: rate,
+                p99_us: p99,
+                ..StepSummary::default()
+            })
+            .to_vec();
+        let sla = SlaTargets {
+            max_p99_ack_us: Some(1_000),
+            ..SlaTargets::default()
+        };
+        let cap = capacity::evaluate(&sla, &mut steps, true);
+        let mut lines = Vec::new();
+        load_capacity_rows(&mut lines, &steps, cap.as_ref());
+        let text: Vec<String> = lines.iter().map(ToString::to_string).collect();
+        assert_eq!(text.len(), 5, "{text:?}");
+        assert!(text[1].starts_with(" Max sustained rate: 100 ord/s"));
+        assert!(text[3].contains("PASS") && text[4].contains("FAIL"));
+        // Columns are right-aligned, so each verdict ends where its header ends.
+        let end =
+            |line: &str, word: &str| line[..line.find(word).unwrap()].chars().count() + word.len();
+        assert_eq!(end(&text[3], "PASS"), end(&text[2], "Verdict"));
+    }
 }

@@ -71,6 +71,18 @@ pub struct StepSummary {
     pub p99_us: u64,
     pub p99_9_us: u64,
     pub rejects: u64,
+    #[serde(default)]
+    pub pacing_slips: u64,
+    #[serde(default)]
+    pub max_pacing_drift_us: u64,
+    #[serde(default)]
+    pub backpressure_events: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dma: Option<super::capacity::StepDma>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<super::capacity::StepVerdict>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -192,6 +204,8 @@ pub struct BenchmarkReport {
     pub tail_curve: Vec<TailPoint>,
     pub time_series: Vec<TimeSeriesPoint>,
     pub capacity_ladder: Vec<StepSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<super::capacity::Capacity>,
     pub sessions: Vec<SessionStats>,
     pub reject_reasons: BTreeMap<String, u64>,
     pub warnings: Vec<BenchmarkWarning>,

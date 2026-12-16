@@ -27,6 +27,9 @@ use super::metrics::{
 use super::wire::{FastLink, FastRng, Receiver, connect_nonblocking, tag_str};
 use super::{BrokerReadiness, LoadSessionSnapshot};
 
+/// A send this far behind its scheduled time counts as a pacing slip.
+const PACING_SLIP_US: u64 = 1_000;
+
 pub(super) const STAGE_CONNECTING: u8 = 0;
 pub(super) const STAGE_WAITING_BROKER: u8 = 1;
 pub(super) const STAGE_WARMUP: u8 = 2;
@@ -165,6 +168,27 @@ struct RateStep {
     hist: hdrhistogram::Histogram<u64>,
     actual_sent: u64,
     actual_rejects: u64,
+    pacing_slips: u64,
+    max_pacing_drift_us: u64,
+    /// Link backpressure counter at this step's last send.
+    backpressure_seen: u64,
+}
+
+impl RateStep {
+    fn new(rate_per_sec: u64, target_orders: u64, step_secs: f64) -> Result<Self> {
+        Ok(Self {
+            rate_per_sec,
+            target_orders,
+            step_secs,
+            actual_elapsed_secs: 0.0,
+            hist: new_hist()?,
+            actual_sent: 0,
+            actual_rejects: 0,
+            pacing_slips: 0,
+            max_pacing_drift_us: 0,
+            backpressure_seen: 0,
+        })
+    }
 }
 
 impl SchedulePlan {
@@ -184,15 +208,7 @@ impl SchedulePlan {
             } => {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let rate = ((count as f64) / duration_secs.max(0.01)).round().max(1.0) as u64;
-                steps.push(RateStep {
-                    rate_per_sec: rate,
-                    target_orders: count,
-                    step_secs: duration_secs,
-                    actual_elapsed_secs: 0.0,
-                    hist: new_hist()?,
-                    actual_sent: 0,
-                    actual_rejects: 0,
-                });
+                steps.push(RateStep::new(rate, count, duration_secs)?);
             }
             ScheduleKind::TargetRate {
                 rate_per_sec,
@@ -200,15 +216,7 @@ impl SchedulePlan {
             } => {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let target_orders = ((rate_per_sec as f64) * duration_secs).round().max(1.0) as u64;
-                steps.push(RateStep {
-                    rate_per_sec,
-                    target_orders,
-                    step_secs: duration_secs,
-                    actual_elapsed_secs: 0.0,
-                    hist: new_hist()?,
-                    actual_sent: 0,
-                    actual_rejects: 0,
-                });
+                steps.push(RateStep::new(rate_per_sec, target_orders, duration_secs)?);
             }
             ScheduleKind::StepLadder {
                 start_rate,
@@ -221,15 +229,7 @@ impl SchedulePlan {
                 while r <= end_rate && steps.len() < 256 {
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                     let target_orders = ((r as f64) * step_secs).round().max(1.0) as u64;
-                    steps.push(RateStep {
-                        rate_per_sec: r,
-                        target_orders,
-                        step_secs,
-                        actual_elapsed_secs: 0.0,
-                        hist: new_hist()?,
-                        actual_sent: 0,
-                        actual_rejects: 0,
-                    });
+                    steps.push(RateStep::new(r, target_orders, step_secs)?);
                     match r.checked_add(inc) {
                         Some(next) if next > r => r = next,
                         _ => break,
@@ -238,15 +238,7 @@ impl SchedulePlan {
             }
             ScheduleKind::MaxBurst { count } => {
                 is_burst = true;
-                steps.push(RateStep {
-                    rate_per_sec: 0,
-                    target_orders: count,
-                    step_secs: 0.0,
-                    actual_elapsed_secs: 0.0,
-                    hist: new_hist()?,
-                    actual_sent: 0,
-                    actual_rejects: 0,
-                });
+                steps.push(RateStep::new(0, count, 0.0)?);
             }
         }
         Ok(Self {
@@ -340,6 +332,16 @@ impl SchedulePlan {
         deadline
             .saturating_duration_since(now)
             .min(Duration::from_millis(5))
+    }
+
+    fn record_pacing(&mut self, step_idx: usize, drift_us: u64, backpressure_events: u64) {
+        if let Some(step) = self.steps.get_mut(step_idx) {
+            if drift_us > PACING_SLIP_US {
+                step.pacing_slips += 1;
+                step.max_pacing_drift_us = step.max_pacing_drift_us.max(drift_us);
+            }
+            step.backpressure_seen = backpressure_events;
+        }
     }
 
     fn record_sent(&mut self, step_idx: usize) {
@@ -945,8 +947,9 @@ fn run_active_and_drain(
                 {
                     break;
                 }
-                st.send_new_order(link, scheduled_at, step_idx)?;
+                let drift_us = st.send_new_order(link, scheduled_at, step_idx)?;
                 plan.record_sent(step_idx);
+                plan.record_pacing(step_idx, drift_us, link.backpressure_events);
                 sent_batch += 1;
             }
         }
@@ -1033,12 +1036,12 @@ impl InitiatorState {
         link: &mut FastLink,
         scheduled_at: Instant,
         step_idx: usize,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let sent_at = Instant::now();
         self.first_sent_at.get_or_insert(sent_at);
         let drift_us = u64::try_from(sent_at.saturating_duration_since(scheduled_at).as_micros())
             .unwrap_or(u64::MAX);
-        if drift_us > 1_000 {
+        if drift_us > PACING_SLIP_US {
             self.stats.pacing_slips += 1;
             self.stats.max_pacing_drift_us = self.stats.max_pacing_drift_us.max(drift_us);
         }
@@ -1188,7 +1191,7 @@ impl InitiatorState {
         self.live.orders_sent.fetch_add(1, Ordering::Relaxed);
         self.live.inflight.fetch_add(1, Ordering::Relaxed);
         self.live.last_activity_ms.store(now().0, Ordering::Relaxed);
-        Ok(())
+        Ok(drift_us)
     }
 
     fn fire_delayed_actions(&mut self, link: &mut FastLink, now_inst: Instant) -> Result<()> {
@@ -1576,6 +1579,8 @@ fn build_step_summaries(plan: &SchedulePlan) -> Vec<StepSummary> {
     if plan.steps.len() <= 1 {
         return Vec::new();
     }
+    // The link counts backpressure for the whole run; each step gets the events since the previous step's last send.
+    let mut backpressure_before = 0;
     plan.steps
         .iter()
         .enumerate()
@@ -1612,6 +1617,16 @@ fn build_step_summaries(plan: &SchedulePlan) -> Vec<StepSummary> {
                     s.hist.value_at_quantile(0.999)
                 },
                 rejects: s.actual_rejects,
+                pacing_slips: s.pacing_slips,
+                max_pacing_drift_us: s.max_pacing_drift_us,
+                backpressure_events: if s.actual_sent == 0 {
+                    0
+                } else {
+                    let delta = s.backpressure_seen.saturating_sub(backpressure_before);
+                    backpressure_before = s.backpressure_seen;
+                    delta
+                },
+                ..StepSummary::default()
             }
         })
         .collect()
@@ -1810,6 +1825,44 @@ mod tests {
             plan.next_due(due + Duration::from_micros(50)),
             Some((due, 1))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ladder_steps_keep_their_own_pacing_slips_and_backpressure() -> Result<()> {
+        let mut plan = SchedulePlan::from_kind(
+            &ScheduleKind::StepLadder {
+                start_rate: 10,
+                end_rate: 40,
+                step_rate: 10,
+                step_secs: 1.0,
+            },
+            Instant::now(),
+        )?;
+        // Step 1: on time, 2 backpressure events. Step 2: no sends. Step 3: two slips, 3 more events.
+        plan.steps[0].actual_elapsed_secs = 0.5;
+        plan.steps[2].actual_rejects = 1;
+        for (step, drift_us, backpressure) in [
+            (0, 0, 1),
+            (0, PACING_SLIP_US, 2),
+            (2, PACING_SLIP_US + 1, 2),
+            (2, 7_000, 5),
+            (3, 0, 5),
+        ] {
+            plan.record_sent(step);
+            plan.record_pacing(step, drift_us, backpressure);
+        }
+        let steps = build_step_summaries(&plan);
+        let got: Vec<_> = steps
+            .iter()
+            .map(|s| (s.pacing_slips, s.max_pacing_drift_us, s.backpressure_events))
+            .collect();
+        assert_eq!(got, [(0, 0, 2), (0, 0, 0), (2, 7_000, 3), (0, 0, 0)]);
+        let counts: Vec<_> = steps
+            .iter()
+            .map(|s| (s.orders_sent, s.achieved_rate, s.rejects))
+            .collect();
+        assert_eq!(counts, [(2, 4.0, 0), (0, 0.0, 0), (2, 2.0, 1), (1, 1.0, 0)]);
         Ok(())
     }
 }

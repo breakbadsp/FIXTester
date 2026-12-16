@@ -185,6 +185,7 @@ pub fn render_csv_report(report: &BenchmarkReport) -> String {
         report.funnel.unacked_or_orphan,
     );
     append_csv_quantiles(&mut out, report);
+    append_csv_capacity(&mut out, report);
     if let Some(dma) = &report.dma {
         append_csv_dma(&mut out, report, dma);
     }
@@ -209,6 +210,41 @@ pub fn render_csv_report(report: &BenchmarkReport) -> String {
         );
     }
     out
+}
+
+fn append_csv_capacity(out: &mut String, report: &BenchmarkReport) {
+    if report.capacity_ladder.is_empty() {
+        return;
+    }
+    out.push_str("\n# Capacity Ladder\n");
+    if let Some(cap) = &report.capacity {
+        let _ = writeln!(out, "# {}", csv_esc(&cap.summary));
+    }
+    out.push_str("step,target_rate,achieved_rate,orders_sent,ack_p50_us,ack_p99_us,dma_forward_p99_us,dma_ack_return_p99_us,dma_combined_p99_us,dma_fill_return_p99_us,rejects,pacing_slips,max_pacing_drift_us,backpressure_events,verdict,reason\n");
+    let opt = |v: Option<u64>| v.map_or_else(String::new, |v| v.to_string());
+    for s in &report.capacity_ladder {
+        let d = s.dma.clone().unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "{},{},{:.1},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            s.step_index,
+            s.target_rate,
+            s.achieved_rate,
+            s.orders_sent,
+            s.p50_us,
+            s.p99_us,
+            opt(d.forward_p99_us),
+            opt(d.ack_return_p99_us),
+            opt(d.combined_p99_us),
+            opt(d.fill_return_p99_us),
+            s.rejects,
+            s.pacing_slips,
+            s.max_pacing_drift_us,
+            s.backpressure_events,
+            s.verdict.map_or("", super::capacity::StepVerdict::label),
+            csv_esc(&s.failures.join("; ")),
+        );
+    }
 }
 
 fn append_csv_dma(out: &mut String, report: &BenchmarkReport, dma: &super::DmaReport) {
@@ -399,6 +435,7 @@ fn render_html(r: &BenchmarkReport, data: Option<&Measurements>) -> String {
     append_kpis(&mut h, r);
     append_warnings(&mut h, r);
     append_sla_table(&mut h, r);
+    append_capacity_table(&mut h, r);
     if r.dma.is_some() {
         append_quantile_table(&mut h, r);
     }
@@ -577,6 +614,35 @@ fn append_quantile_row(h: &mut String, name: &str, q: &Quantiles, _dma: bool) {
         q.display(q.p99_99_us, 1),
         fmt_us(q.max_us),
     );
+}
+
+fn append_capacity_table(h: &mut String, r: &BenchmarkReport) {
+    if r.capacity_ladder.is_empty() {
+        return;
+    }
+    h.push_str("<h2>Capacity Ladder</h2>");
+    if let Some(cap) = &r.capacity {
+        let cls = if cap.limit_found { "warn" } else { "info" };
+        let _ = write!(
+            h,
+            "<div class=\"{cls}\" id=\"capacity-summary\">{}</div>",
+            html_esc(&cap.summary)
+        );
+    }
+    let (head, rows) = super::capacity::table(&r.capacity_ladder);
+    h.push_str("<table><thead><tr>");
+    for name in head {
+        let _ = write!(h, "<th>{name}</th>");
+    }
+    h.push_str("</tr></thead><tbody>");
+    for row in rows {
+        h.push_str("<tr>");
+        for cell in row {
+            let _ = write!(h, "<td>{}</td>", html_esc(&cell));
+        }
+        h.push_str("</tr>");
+    }
+    h.push_str("</tbody></table>");
 }
 
 fn append_svg_charts(h: &mut String, r: &BenchmarkReport) {

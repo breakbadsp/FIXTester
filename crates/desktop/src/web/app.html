@@ -3498,6 +3498,30 @@ function svgTimeSeriesChart(series) {
   </svg>`;
 }
 
+function capacityLadderCard(r) {
+  const steps = r.capacity_ladder || [];
+  if (!steps.length) return '';
+  const dma = steps.some((s) => s.dma);
+  const us = (v) => (v ? esc(fmtUs(v)) : '—');
+  const verdict = (v) => v
+    ? `<span class="pill ${v === 'pass' ? 'buy' : 'sell'}">${{pass: 'PASS', fail: 'FAIL', generator_limited: 'GENERATOR'}[v]}</span>`
+    : '—';
+  const cap = r.capacity;
+  return `<div class="card">
+    <strong style="color:var(--accent-hi)">Capacity Ladder</strong>
+    ${cap ? `<div id="capacity-summary" class="warn-box${cap.limit_found ? '' : ' info'}" style="margin:6px 0">${esc(cap.summary)}</div>` : ''}
+    <div style="overflow:auto"><table><thead><tr><th>Step</th><th>Target/s</th><th>Achieved/s</th><th>Sent</th><th>Ack p50</th><th>Ack p99</th>
+      ${dma ? '<th>Fwd p99</th><th>Ack ret p99</th><th>Fwd+Ack p99</th><th>Fill ret p99</th>' : ''}
+      <th>Rejects</th><th>Slips</th><th>Max drift</th><th>TCP backpressure</th><th>Verdict</th><th>Reason</th></tr></thead>
+    <tbody>${steps.map((s) => `<tr><td class="mono">${s.step_index}</td><td class="mono">${s.target_rate}</td>
+      <td class="mono">${Math.round(s.achieved_rate)}</td><td class="mono">${s.orders_sent}</td>
+      <td class="mono">${us(s.p50_us)}</td><td class="mono">${us(s.p99_us)}</td>
+      ${dma ? [s.dma?.forward_p99_us, s.dma?.ack_return_p99_us, s.dma?.combined_p99_us, s.dma?.fill_return_p99_us].map((v) => `<td class="mono">${us(v)}</td>`).join('') : ''}
+      <td class="mono">${s.rejects}</td><td class="mono">${s.pacing_slips ?? 0}</td><td class="mono">${us(s.max_pacing_drift_us)}</td>
+      <td class="mono">${s.backpressure_events ?? 0}</td><td>${verdict(s.verdict)}</td><td>${esc((s.failures || []).join('; '))}</td></tr>`).join('')}
+    </tbody></table></div></div>`;
+}
+
 function svgLadderChart(steps) {
   if (!steps || !steps.length) return '';
   const w = 520, h = 190;
@@ -3762,6 +3786,7 @@ function renderLoadReport() {
     </div>
     ${renderProgressCard(r, base)}
     ${slaHtml}
+    ${capacityLadderCard(r)}
     ${r.dma ? `<div class="card"><strong>DMA correlation: ${dmaDiagHasErrors(r.dma.diagnostics) ? 'incomplete' : 'complete'}</strong><details><summary>Correlation counters</summary>${Object.entries(r.dma.diagnostics).map(([key, value]) => `<div>${esc(key.replaceAll('_', ' '))}: ${esc(value)}</div>`).join('')}</details></div>` : ''}
     ${d ? `<div class="card">
       ${d.submitted ? `Matched ${d.matched}/${d.submitted} sends (${(100*d.matched/d.submitted).toFixed(2)}%, including warmup) · Open with Ack ${d.open_acked} · Awaiting Ack ${d.awaiting_ack}` : ''}

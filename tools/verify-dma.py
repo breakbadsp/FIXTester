@@ -55,7 +55,7 @@ def change_ids(frame, forward, rewrite):
 
 
 class Forwarder:
-    def __init__(self, broker, rewrite):
+    def __init__(self, broker, rewrite, delays=(0.005, 0.007)):
         self.listener = socket.socket()
         self.listener.bind(("127.0.0.1", 0))
         self.listener.listen(1)
@@ -63,6 +63,7 @@ class Forwarder:
         self.address = self.listener.getsockname()
         self.broker = broker
         self.rewrite = rewrite
+        self.delays = delays
         self.stopping = threading.Event()
         self.streams = []
         self.errors = []
@@ -96,7 +97,7 @@ class Forwarder:
                     if len(data) < size:
                         break
                     frame, data = data[:size], data[size:]
-                    time.sleep(0.005 if forward else 0.007)
+                    time.sleep(self.delays[0] if forward else self.delays[1])
                     target.sendall(change_ids(frame, forward, self.rewrite))
         except Exception as error:
             if not self.stopping.is_set():
@@ -245,6 +246,79 @@ def run_case(binary, destination, rewrite, browser, headless=False):
         print("headless" if headless else rewrite, report["status"], json.dumps(dma), flush=True)
 
 
+def run_ladder(binary, destination, browser):
+    """The proxy forwards one frame each 10 ms (under 100 frames/s), so a ladder of 25, 150 and 275 orders/s
+    must pass step 1 and fail step 2 on the order-forward limit."""
+    destination.mkdir()
+    with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+        log = stack.enter_context((destination / "app.log").open("w"))
+        process = subprocess.Popen([binary, "--web", "--data-dir", directory, "--listen", "127.0.0.1:0"],
+                                   stdout=subprocess.PIPE, stderr=log, text=True)
+        stack.callback(stop, process)
+        assert select.select([process.stdout], [], [], 10)[0], "No web startup output"
+        url = process.stdout.readline().strip().split()[-1]
+        broker_address = unused_address()
+        proxy = Forwarder(broker_address, "none", delays=(0.01, 0))
+        stack.callback(proxy.close)
+        ids = []
+        for role, sender, target, address in [
+            ("initiator", "DMA_CLIENT", "DMA_BROKER", proxy.address),
+            ("acceptor", "DMA_BROKER", "DMA_CLIENT", broker_address),
+        ]:
+            ids.append(api(url, "/api/profiles", dict(id=None, name=role, version="FIX.4.4", sender=sender,
+                       target=target, role=role, address=f"{address[0]}:{address[1]}", heartbeat=30))["id"])
+        config = api(url, "/api/load/presets")[0]["config"]
+        config.update(name="DMA capacity ladder", dma=True, initiator_profile_ids=ids[:1], acceptor_profile_ids=ids[1:],
+                      warmup_secs=0, drain_timeout_secs=15, sla=dict(dma_forward_p99_us=50000))
+        config["schedule"] = dict(type="step_ladder", start_rate=25, end_rate=275, step_rate=125, step_secs=2)
+        config["injection"] = dict(type="open_loop")
+        config["orders"].update(replace_pct=0, cancel_pct=0)
+        config["broker"].update(partial_fills=0, full_fill_remainder=True, auto_ack=True,
+                                venue_delay_min_us=0, venue_delay_max_us=0)
+        api(url, "/api/load/start", config)
+        deadline = time.monotonic() + 40
+        while True:
+            status = api(url, "/api/load/status")
+            if not status["running"]:
+                break
+            assert time.monotonic() < deadline, "Ladder run timed out"
+            time.sleep(0.1)
+        report = status["latest_report"]
+        assert report and not status["last_error"], status
+        steps = report["capacity_ladder"]
+        assert [s["target_rate"] for s in steps] == [25, 150, 275], steps
+        assert [s["verdict"] for s in steps] == ["pass", "fail", "fail"], steps
+        assert steps[0]["dma"]["forward_p99_us"] >= 10000, steps[0]
+        assert any(f.startswith("DMA forward p99 ") for f in steps[1]["failures"]), steps[1]
+        capacity = report["capacity"]
+        assert capacity["max_rate_per_sec"] == 25 and capacity["limit_found"], capacity
+        assert capacity["summary"].startswith("Max sustained rate: 25 ord/s (DMA forward p99 ≤ 50.00 ms). Step 2 (150 ord/s) failed: DMA forward p99 "), capacity
+        exports = {}
+        for format in ["json", "csv", "html"]:
+            with urllib.request.urlopen(f"{url}/api/load/reports/{report['id']}/export?format={format}", timeout=5) as response:
+                exports[format] = response.read().decode()
+            (destination / f"report.{format}").write_text(exports[format])
+        assert "<h2>Capacity Ladder</h2>" in exports["html"] and "Max sustained rate: 25 ord/s" in exports["html"]
+        assert "\n# Capacity Ladder\n# Max sustained rate: 25 ord/s" in exports["csv"]
+        if browser:
+            from playwright.sync_api import expect, sync_playwright
+
+            with sync_playwright() as playwright:
+                chromium = playwright.chromium.launch(executable_path=shutil.which("chromium") or shutil.which("google-chrome"))
+                page = chromium.new_page(viewport={"width": 1440, "height": 1000})
+                errors = []
+                page.on("pageerror", lambda error: errors.append(str(error)))
+                page.goto(url)
+                page.locator("#nav-load").click()
+                expect(page.locator("#capacity-summary")).to_contain_text("Max sustained rate: 25 ord/s")
+                expect(page.get_by_role("columnheader", name="Fwd p99", exact=True)).to_be_visible()
+                page.screenshot(path=str(destination / "web-ladder.png"), full_page=True)
+                assert not errors, errors
+                chromium.close()
+        assert not proxy.errors, proxy.errors
+        print("ladder", capacity["summary"], flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -256,6 +330,7 @@ def main():
     for rewrite in ["none", "order", "exec"]:
         run_case(binary, options.out / rewrite, rewrite, options.browser and rewrite == "none")
     run_case(binary, options.out / "headless", "none", False, headless=True)
+    run_ladder(binary, options.out / "ladder", options.browser)
 
 
 if __name__ == "__main__":
