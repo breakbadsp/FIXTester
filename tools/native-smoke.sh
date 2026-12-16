@@ -60,12 +60,7 @@ if [[ "$mode" == alma ]]; then
             cargo test --locked --release -p fixtester-desktop'
 
     binary=$tmp/release/fixtester
-    max_glibc=$(objdump -T "$binary" | sed -n 's/.*(GLIBC_\([0-9.]*\)).*/\1/p' | sort -V | tail -n 1)
-    if [[ -z "$max_glibc" || $(printf '%s\n' "$max_glibc" 2.28 | sort -V | tail -n 1) != 2.28 ]]; then
-        echo "Unexpected maximum glibc symbol version: $max_glibc" >&2
-        exit 1
-    fi
-    echo "Maximum glibc symbol version: $max_glibc"
+    tools/check-glibc.sh "$binary" 2.28
     needed=$(objdump -p "$binary" | awk '$1 == "NEEDED" {print $2}')
     echo "$needed"
     if echo "$needed" | grep -qiE 'lib(GL|EGL|GLX|vulkan|drm|gbm)'; then
@@ -360,5 +355,5 @@ mkdir -p "$tmp/web-data"
         echo "Verified FIXTester --web end-to-end FIX loopback + auth on bare AlmaLinux 8."'
 
 if [[ "$mode" == alma && -n "${2:-}" ]]; then
-    install -m 0755 "$binary" "$2"
+    install -D -m 0755 "$binary" "$2"
 fi
