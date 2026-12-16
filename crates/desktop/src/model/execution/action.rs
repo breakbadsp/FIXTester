@@ -109,7 +109,7 @@ impl Action {
         )
     }
 
-    pub(super) fn msg_type(self) -> &'static str {
+    pub(crate) fn msg_type(self) -> &'static str {
         if self.cancel_reject().is_some() {
             "9"
         } else {
@@ -125,7 +125,7 @@ impl Action {
         }
     }
 
-    pub(super) fn status(self, version: Version) -> &'static str {
+    pub(crate) fn status(self, version: Version) -> &'static str {
         match self {
             Acknowledge => "0",
             PartialFill => "1",
@@ -145,7 +145,7 @@ impl Action {
         }
     }
 
-    pub(super) fn exec_type(self, version: Version, status: &str, fill_type: &str) -> String {
+    pub(crate) fn exec_type(self, version: Version, status: &str, fill_type: &str) -> String {
         match self {
             Restate => "D",
             Replace => "5",
@@ -160,7 +160,7 @@ impl Action {
         .into()
     }
 
-    pub(super) fn transaction(self) -> &'static str {
+    pub(crate) fn transaction(self) -> &'static str {
         match self {
             Bust => "1",
             Correct => "2",
@@ -173,7 +173,7 @@ impl Action {
         TRADE.contains(&self)
     }
 
-    pub(super) fn has_trade_values(self) -> bool {
+    pub(crate) fn has_trade_values(self) -> bool {
         matches!(self, PartialFill | FullFill | Correct)
     }
 }

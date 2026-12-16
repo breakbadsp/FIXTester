@@ -111,6 +111,73 @@ struct Worker {
     status: Arc<Mutex<Status>>,
     send: SyncSender<Command>,
     thread: JoinHandle<()>,
+    automated: bool,
+}
+
+enum Offer {
+    Inactive,
+    Full(Command),
+    Closed,
+}
+
+/// Queues a command for an active session.
+fn offer(
+    stop: &AtomicBool,
+    status: &Mutex<Status>,
+    send: &SyncSender<Command>,
+    command: Command,
+) -> std::result::Result<(), Offer> {
+    let status = status
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if stop.load(Ordering::Relaxed) || status.phase != Phase::Link(State::Active) {
+        return Err(Offer::Inactive);
+    }
+    // The acceptor changes phase under this lock before it drains commands.
+    send.try_send(command).map_err(|error| match error {
+        std::sync::mpsc::TrySendError::Full(command) => Offer::Full(command),
+        std::sync::mpsc::TrySendError::Disconnected(_) => Offer::Closed,
+    })
+}
+
+/// Sends application messages on one running session from another thread.
+#[derive(Debug, Clone)]
+pub struct Handle {
+    stop: Arc<AtomicBool>,
+    status: Arc<Mutex<Status>>,
+    send: SyncSender<Command>,
+}
+
+impl Handle {
+    pub fn active(&self) -> bool {
+        !self.stop.load(Ordering::Relaxed)
+            && self
+                .status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .phase
+                == Phase::Link(State::Active)
+    }
+
+    /// Waits up to one second for the session to take the message.
+    pub fn send(&self, message: Application) -> Result<()> {
+        let mut command = Command::App(Box::new(SendRequest {
+            message: Send::Tags(message),
+            additional: String::new(),
+        }));
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            match offer(&self.stop, &self.status, &self.send, command) {
+                Ok(()) => return Ok(()),
+                Err(Offer::Full(back)) if std::time::Instant::now() < deadline => {
+                    command = back;
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(Offer::Inactive) => return Err(invalid("The session is not active.")),
+                Err(_) => return Err(invalid("The session did not accept the message.")),
+            }
+        }
+    }
 }
 
 impl Worker {
@@ -143,6 +210,25 @@ impl Sessions {
         self.workers
             .get(&id)
             .is_some_and(|worker| !worker.thread.is_finished())
+    }
+
+    /// A send handle for a running session.
+    pub fn handle(&self, id: i64) -> Result<Handle> {
+        let worker = self
+            .workers
+            .get(&id)
+            .filter(|worker| !worker.thread.is_finished())
+            .ok_or_else(|| invalid("Start the session in Workstation first."))?;
+        Ok(Handle {
+            stop: Arc::clone(&worker.stop),
+            status: Arc::clone(&worker.status),
+            send: worker.send.clone(),
+        })
+    }
+
+    /// Whether the session started with execution automation rules.
+    pub fn is_automated(&self, id: i64) -> bool {
+        self.workers.get(&id).is_some_and(|worker| worker.automated)
     }
 
     pub fn is_stopping(&self, id: i64) -> bool {
@@ -224,6 +310,7 @@ impl Sessions {
                 "Eight sessions are already running. Stop one to start another.",
             ));
         }
+        let automated = rules.is_some();
         let matching = options.auto_match || options.auto_match_once;
         let checkpoint = store.checkpoint(saved.id)?;
         if checkpoint.reset == Reset::Unconfirmed {
@@ -277,6 +364,7 @@ impl Sessions {
                 status,
                 send,
                 thread,
+                automated,
             },
         );
         Ok(())
@@ -380,18 +468,10 @@ impl Sessions {
             .workers
             .get(&id)
             .ok_or_else(|| invalid("Start the selected session."))?;
-        let status = worker
-            .status
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if worker.stop.load(Ordering::Relaxed) || status.phase != Phase::Link(State::Active) {
-            return Err(invalid("The selected session is not active."));
-        }
-        // The acceptor changes phase under this lock before it drains commands.
-        worker
-            .send
-            .try_send(command)
-            .map_err(|_| invalid("The session cannot accept another command."))
+        offer(&worker.stop, &worker.status, &worker.send, command).map_err(|error| match error {
+            Offer::Inactive => invalid("The selected session is not active."),
+            Offer::Full(_) | Offer::Closed => invalid("The session cannot accept another command."),
+        })
     }
 
     pub fn require_stopped(&self, id: i64) -> Result<()> {

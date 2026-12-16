@@ -2212,6 +2212,98 @@ fn counterparty_import_inspect_save_and_replay_offline() {
 }
 
 #[test]
+fn oms_regression_runs_from_the_conformance_tab_and_shows_each_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ui = Driver::new(&dir.path().join("oms.db"));
+    let inbound = TcpListener::bind("127.0.0.1:0").unwrap();
+    let venue_address = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let client = Profile {
+        name: "OMS client".into(),
+        version: Version::Fix44,
+        role: Role::Initiator,
+        sender: "CLIENT".into(),
+        target: "OMSIN".into(),
+        address: inbound.local_addr().unwrap(),
+        heartbeat: 30,
+    };
+    let venue = Profile {
+        name: "OMS venue".into(),
+        version: Version::Fix44,
+        role: Role::Acceptor,
+        sender: "VENUE".into(),
+        target: "OMSOUT".into(),
+        address: venue_address,
+        heartbeat: 30,
+    };
+    let mut saved = Vec::new();
+    for profile in [&client, &venue] {
+        let id = ui.workspace.store.save_profile(None, profile).unwrap();
+        saved.push(fixtester_desktop::store::SavedProfile {
+            id,
+            profile: profile.clone(),
+        });
+    }
+    ui.workspace.profiles = ui.workspace.store.profiles().unwrap();
+    for profile in &saved {
+        let workspace = &mut ui.workspace;
+        workspace
+            .sessions
+            .start(&workspace.store, profile.clone())
+            .unwrap();
+    }
+    let mut client_wire = Wire::new(accept(&inbound), &client);
+    client_wire.receive(b"A", 1);
+    client_wire.logon(1, false);
+    let since = Instant::now();
+    let stream = loop {
+        if let Ok(stream) = std::net::TcpStream::connect(venue_address) {
+            break stream;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(4),
+            "No venue listener."
+        );
+        thread::sleep(Duration::from_millis(15));
+    };
+    let mut venue_wire = Wire::new(stream, &venue);
+    venue_wire.logon(1, false);
+    venue_wire.receive(b"A", 1);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = std::sync::Arc::clone(&stop);
+    let relay = thread::spawn(move || wire::relay(client_wire, venue_wire, false, &flag));
+
+    ui.click("FIX Conformance");
+    ui.click("OMS regression (DMA) · sends FIX");
+    for (combo, name) in [
+        ("Client initiator", "OMS client"),
+        ("Venue acceptor", "OMS venue"),
+    ] {
+        let id = ui.wait_for(accesskit::Role::ComboBox, combo);
+        ui.action(id, accesskit::Action::Click);
+        ui.click(name);
+    }
+    let id = ui.wait_for(accesskit::Role::ComboBox, "All scenarios");
+    ui.action(id, accesskit::Action::Click);
+    ui.click("Acknowledged order fills in one execution");
+    ui.click("Run OMS regression");
+    ui.wait_for(accesskit::Role::Label, "1 passed · 0 failed");
+    let case = ui.wait_for(
+        accesskit::Role::DisclosureTriangle,
+        "Pass · Acknowledged order fills in one execution",
+    );
+    ui.action(case, accesskit::Action::Click);
+    ui.wait_for(
+        accesskit::Role::Label,
+        "Each request and reply was relayed once.",
+    );
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    relay.join().unwrap();
+}
+
+#[test]
 fn dma_toggle_clears_replace_and_cancel_and_smoke_test_keeps_sessions_connected() {
     let dir = tempfile::tempdir().unwrap();
     let mut ui = Driver::new(&dir.path().join("dma_smoke.db"));

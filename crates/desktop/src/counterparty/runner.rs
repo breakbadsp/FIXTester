@@ -1,4 +1,4 @@
-use super::{Results, Source, Tap, active, analyze, input, live};
+use super::{Results, Source, Tap, active, analyze, input, live, oms};
 use crate::{
     Result, invalid,
     load::LoadCoordinator,
@@ -31,6 +31,7 @@ pub enum Command {
     Baseline {
         generation: u64,
     },
+    Suite(oms::Config),
     Stop,
     Clear,
 }
@@ -50,6 +51,7 @@ struct State {
     stop: bool,
     report: Option<Arc<Results>>,
     baseline: Option<fixreagent::Coverage>,
+    suite: Option<Arc<oms::SuiteReport>>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -77,6 +79,9 @@ impl Lab {
     }
     pub fn report(&self) -> Option<Arc<Results>> {
         self.state().report.clone()
+    }
+    pub fn suite(&self) -> Option<Arc<oms::SuiteReport>> {
+        self.state().suite.clone()
     }
     pub fn stop(&self) {
         self.state().stop = true;
@@ -162,35 +167,70 @@ impl Lab {
         active: Option<i64>,
         work: impl FnOnce(&Self) -> Result<(Recording, String)> + Send + 'static,
     ) -> Result<()> {
+        let reset = |s: &mut State| {
+            s.report = None;
+            s.status.generation += 1;
+            s.status.comparison.clear();
+        };
+        self.spawn(
+            active,
+            format!("{source:?} in progress"),
+            reset,
+            move |lab| match work(lab)
+                .and_then(|(log, message)| Ok((analyze(log, source)?, message)))
+            {
+                Ok((report, message)) => {
+                    lab.publish(report);
+                    message
+                }
+                Err(e) => format!("Test error · {e}"),
+            },
+        )
+    }
+
+    fn start_suite(
+        &self,
+        legs: oms::Legs,
+        options: oms::Options,
+        scenarios: Vec<oms::Scenario>,
+    ) -> Result<()> {
+        let reset = |s: &mut State| s.suite = None;
+        self.spawn(None, "OMS regression starting".into(), reset, move |lab| {
+            let report = oms::run_suite(lab, &legs, &options, &scenarios);
+            let message = report.summary();
+            lab.state().suite = Some(Arc::new(report));
+            message
+        })
+    }
+
+    /// Runs one task on a background thread. `reset` runs under the state lock before the task
+    /// can publish. The task returns the final status message.
+    fn spawn(
+        &self,
+        active: Option<i64>,
+        message: String,
+        reset: impl FnOnce(&mut State),
+        job: impl FnOnce(&Self) -> String + Send + 'static,
+    ) -> Result<()> {
         let mut s = self.state();
         if s.status.busy {
             return Err(invalid("Stop the current counterparty task first."));
         }
+        reset(&mut s);
         let lab = self.clone();
         std::thread::Builder::new()
             .name("counterparty".into())
             .spawn(move || {
-                let result =
-                    work(&lab).and_then(|(log, message)| Ok((analyze(log, source)?, message)));
-                let message = match result {
-                    Ok((report, message)) => {
-                        lab.publish(report);
-                        message
-                    }
-                    Err(e) => format!("Test error · {e}"),
-                };
+                let message = job(&lab);
                 let mut state = lab.state();
                 state.status.busy = false;
                 state.status.active = None;
                 state.status.message = message;
             })?;
-        s.report = None;
-        s.status.generation += 1;
-        s.status.comparison.clear();
         s.stop = false;
         s.status.busy = true;
         s.status.active = active;
-        s.status.message = format!("{source:?} in progress");
+        s.status.message = message;
         Ok(())
     }
 }
@@ -204,6 +244,25 @@ impl Store {
     ) -> Result<active::Preview> {
         active::preview(self, &profile(self, id)?, scenario, reply_ms)
     }
+    fn suite(&self, sessions: &Sessions, config: &oms::Config) -> Result<()> {
+        if config.client == config.venue {
+            return Err(invalid("Choose two different sessions."));
+        }
+        let client = profile(self, config.client)?;
+        let venue = profile(self, config.venue)?;
+        let options = config.options(&client, &venue)?;
+        if sessions.is_automated(venue.id) {
+            return Err(invalid(
+                "Restart the venue session without execution automation. The suite sends each venue reply.",
+            ));
+        }
+        let legs = oms::Legs {
+            client: (client, sessions.handle(config.client)?),
+            venue: (venue, sessions.handle(config.venue)?),
+        };
+        self.lab.start_suite(legs, options, config.scenarios())
+    }
+
     pub fn counterparty(
         &self,
         sessions: &Sessions,
@@ -256,6 +315,7 @@ impl Store {
                 })
             }
             Command::Baseline { generation } => lab.baseline(generation),
+            Command::Suite(config) => self.suite(sessions, &config),
             Command::Stop => {
                 lab.stop();
                 Ok(())

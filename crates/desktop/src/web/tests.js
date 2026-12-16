@@ -44,6 +44,7 @@ async function refreshTests() {
     ct('status').textContent = status.message;
     ct('comparison').textContent = status.comparison;
     ct('stop').hidden = !status.busy;
+    await refreshOms(status);
     for (const id of ['history', 'live', 'import', 'preview', 'run', 'clear', 'replay'])
       ct(id).disabled = status.busy;
     if (status.generation !== tests.generation) {
@@ -289,6 +290,70 @@ ct('run').onclick = testAction(async () => {
   const plan = tests.plan;
   forgetPlan();
   if (plan) await testsCommand('run', plan);
+});
+function omsProfiles() {
+  const list = S.snap?.profiles || [];
+  const options = (role) =>
+    list
+      .filter((p) => p.role === role)
+      .map((p) => `<option value="${p.id}">${esc(p.name)} · ${esc(p.phase)}</option>`)
+      .join('') || `<option value="">No ${role.toLowerCase()} sessions</option>`;
+  const key = list.map((p) => `${p.id}${p.role}${p.name}${p.phase}`).join();
+  if (tests.omsProfiles === key) return;
+  tests.omsProfiles = key;
+  for (const [id, role] of [
+    ['oms-client', 'Initiator'],
+    ['oms-venue', 'Acceptor'],
+  ]) {
+    const prior = ct(id).value;
+    ct(id).innerHTML = options(role);
+    if (prior && [...ct(id).options].some((o) => o.value === prior)) ct(id).value = prior;
+  }
+}
+function renderOms(report) {
+  ct('oms-summary').textContent = report
+    ? `${report.client} (${report.client_version}) → OMS → ${report.venue} (${report.venue_version}) · ` +
+      ['Pass', 'Fail', 'Inconclusive', 'Skipped']
+        .map((o) => `${report.results.filter((r) => r.outcome === o).length} ${testLabel(o).toLowerCase()}`)
+        .join(' · ')
+    : '';
+  ct('oms-results').innerHTML = (report?.results || [])
+    .map(
+      (r) => `<details class="oms-case"><summary>${testPill(r.outcome)} <strong>${esc(r.title)}</strong>
+      <span class="muted">${esc(r.reason)}</span></summary>
+      ${r.notes.map((n) => `<div class="warn-box">${esc(n)}</div>`).join('')}
+      <pre class="mono wrap">${r.transcript
+        .map((l) => `${String(l.ms).padStart(5)} ms ${l.leg.padEnd(6)} ${l.sent ? '→' : '←'} ${esc(l.raw)}`)
+        .join('\n')}</pre></details>`,
+    )
+    .join('');
+}
+async function refreshOms(status) {
+  omsProfiles();
+  ct('oms-run').disabled = status.busy;
+  if (tests.omsMessage === status.message && tests.omsBusy === status.busy) return;
+  tests.omsMessage = status.message;
+  tests.omsBusy = status.busy;
+  const data = await api('/api/tests/oms');
+  if (!ct('oms-case').options.length)
+    ct('oms-case').innerHTML =
+      '<option value="">All scenarios</option>' +
+      data.catalogue.map((s) => `<option value="${s.scenario}">${esc(s.title)}</option>`).join('');
+  renderOms(data.report);
+}
+ct('oms-run').onclick = testAction(async () => {
+  const only = ct('oms-case').value || null;
+  await testsCommand('suite', {
+    client: Number(ct('oms-client').value),
+    venue: Number(ct('oms-venue').value),
+    symbol: ct('oms-symbol').value,
+    side: ct('oms-side').value,
+    qty: Number(ct('oms-qty').value),
+    price: ct('oms-price').value,
+    extra: ct('oms-extra').value,
+    reply_ms: Number(ct('oms-ms').value),
+    only,
+  });
 });
 setInterval(() => {
   if (S.view === 'tests') refreshTests();

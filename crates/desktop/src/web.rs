@@ -258,6 +258,7 @@ pub(crate) fn build_router(state: WebState) -> Router {
             get(api::tests_status).post(api::tests_command),
         )
         .route("/api/tests/results", get(api::tests_results))
+        .route("/api/tests/oms", get(api::tests_oms))
         .route("/api/tests/detail", get(api::tests_detail))
         .route("/api/tests/preview", get(api::tests_preview))
         .route(
@@ -929,6 +930,65 @@ mod tests {
             .unwrap();
         assert_eq!(csv_resp.status(), StatusCode::OK);
         engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn web_api_lists_oms_scenarios_and_accepts_the_suite_command_shape() {
+        use axum::body::to_bytes;
+
+        async fn call(app: &Router, method: &str, uri: &str, body: String) -> (StatusCode, String) {
+            let resp = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("web_oms.sqlite3")).unwrap();
+        let app = build_router(WebState::new(engine, None, false, false));
+        let mut ids = Vec::new();
+        for (name, role, port) in [("Client", "initiator", 9876), ("Venue", "acceptor", 9877)] {
+            let body = format!(
+                r#"{{"id":null,"name":"{name}","version":"FIX.4.4","sender":"S{port}","target":"T{port}","role":"{role}","address":"127.0.0.1:{port}","heartbeat":30}}"#
+            );
+            let (status, text) = call(&app, "POST", "/api/profiles", body).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            let created: serde_json::Value = serde_json::from_str(&text).unwrap();
+            ids.push(created["id"].as_i64().unwrap());
+        }
+
+        let (status, text) = call(&app, "GET", "/api/tests/oms", String::new()).await;
+        assert_eq!(status, StatusCode::OK);
+        let oms: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(oms["catalogue"].as_array().unwrap().len(), 19);
+        assert_eq!(oms["catalogue"][0]["scenario"], "new_ack");
+        assert!(oms["report"].is_null());
+
+        // The same JSON shape that tests.js posts.
+        let body = format!(
+            r#"{{"op":"suite","client":{},"venue":{},"symbol":"AAPL","side":"1","qty":100,"price":"100.25","extra":"1=ACC","reply_ms":5000,"only":"full_fill"}}"#,
+            ids[0], ids[1]
+        );
+        let (status, text) = call(&app, "POST", "/api/tests", body).await;
+        assert!(
+            status.is_client_error() && status != StatusCode::UNPROCESSABLE_ENTITY,
+            "{status}"
+        );
+        assert!(
+            text.contains("Start the session in Workstation first."),
+            "{text}"
+        );
     }
 
     #[tokio::test]

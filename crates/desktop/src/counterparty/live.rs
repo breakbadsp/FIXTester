@@ -10,11 +10,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// One captured event: when, which profile, which connection, and what.
+pub(crate) type Captured = (Instant, i64, ConnectionId, EventKind);
+
 #[derive(Debug, Default)]
 pub(crate) struct Tap {
-    profile: AtomicI64,
+    /// The profiles under capture. 0 is an empty slot.
+    profiles: [AtomicI64; 2],
     next: AtomicU64,
-    sender: Mutex<Option<SyncSender<(Instant, ConnectionId, EventKind)>>>,
+    sender: Mutex<Option<SyncSender<Captured>>>,
 }
 
 pub(crate) struct Connection {
@@ -24,6 +28,38 @@ pub(crate) struct Connection {
 }
 
 impl Tap {
+    fn watches(&self, id: i64) -> bool {
+        self.profiles
+            .iter()
+            .any(|p| p.load(Ordering::Acquire) == id)
+    }
+
+    /// Capture both profiles into a new queue. A full queue drops the sender, so the receiver
+    /// sees a disconnect instead of a hidden gap.
+    pub(super) fn attach(&self, ids: [i64; 2]) -> mpsc::Receiver<Captured> {
+        let (tx, rx) = mpsc::sync_channel(1024);
+        *self
+            .sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
+        for (slot, id) in self.profiles.iter().zip(ids) {
+            slot.store(id, Ordering::Release);
+        }
+        rx
+    }
+
+    /// Stop the capture. Returns whether the queue was still connected.
+    pub(super) fn detach(&self) -> bool {
+        for slot in &self.profiles {
+            slot.store(0, Ordering::Release);
+        }
+        self.sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .is_some()
+    }
+
     pub(crate) fn connect(self: &Arc<Self>, id: i64) -> Connection {
         let c = Connection {
             tap: self.clone(),
@@ -40,7 +76,7 @@ impl Connection {
         self.emit_at(Instant::now(), event);
     }
     fn emit_at(&self, at: Instant, event: impl FnOnce() -> EventKind) {
-        if self.tap.profile.load(Ordering::Acquire) != self.id {
+        if !self.tap.watches(self.id) {
             return;
         }
         let mut tx = self
@@ -48,7 +84,7 @@ impl Connection {
             .sender
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.tap.profile.load(Ordering::Acquire) != self.id {
+        if !self.tap.watches(self.id) {
             return;
         }
         let mut kind = event();
@@ -57,7 +93,7 @@ impl Connection {
         }
         if tx
             .as_ref()
-            .is_some_and(|s| s.try_send((at, self.number, kind)).is_err())
+            .is_some_and(|s| s.try_send((at, self.id, self.number, kind)).is_err())
         {
             // Disconnect instead of blocking the FIX worker or hiding a dropped frame.
             *tx = None;
@@ -67,7 +103,7 @@ impl Connection {
         self.emit(|| EventKind::Tick);
     }
     pub(crate) fn read(&self, mut bytes: &[u8]) {
-        if self.tap.profile.load(Ordering::Acquire) != self.id {
+        if !self.tap.watches(self.id) {
             return;
         }
         // Observe all completed frames in this read before any automatic reply or database write.
@@ -123,12 +159,8 @@ impl Drop for Connection {
 pub(super) fn observe(lab: &Lab, saved: &SavedProfile) -> (Recording, String) {
     let start = Instant::now();
     let mut last = start;
-    let (tx, rx) = mpsc::sync_channel(512);
     let tap = &lab.tap;
-    *tap.sender
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
-    tap.profile.store(saved.id, Ordering::Release);
+    let rx = tap.attach([saved.id, 0]);
     let mut log = input::empty(saved);
     let mut total = 0;
     let mut dirty = false;
@@ -136,16 +168,10 @@ pub(super) fn observe(lab: &Lab, saved: &SavedProfile) -> (Recording, String) {
     let mut draining = false;
     let status = loop {
         if !draining && lab.stopped() {
-            tap.profile.store(0, Ordering::Release);
-            draining = tap
-                .sender
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-                .is_some();
+            draining = tap.detach();
         }
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok((instant, connection, kind)) => {
+            Ok((instant, _, connection, kind)) => {
                 let ms =
                     u64::try_from(instant.duration_since(start).as_millis()).unwrap_or(u64::MAX);
                 log.header.end_ms = ms;
@@ -184,10 +210,7 @@ pub(super) fn observe(lab: &Lab, saved: &SavedProfile) -> (Recording, String) {
             last = Instant::now();
         }
     };
-    tap.profile.store(0, Ordering::Release);
-    *tap.sender
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    tap.detach();
     (log, status.into())
 }
 

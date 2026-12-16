@@ -389,6 +389,43 @@ A new analysis replaces the current in-memory recording. Web clients on the
 same host share it. **Save recording** includes original bytes, even when
 the Inspector masks values. Protect the file as you would a FIX session log.
 
+### OMS regression (DMA)
+
+**OMS regression (DMA)** checks the order state machine of a DMA OMS from
+both sides. FIXTester is the client on the OMS inbound leg and the venue on
+its outbound leg. It runs 19 scenarios, one order each: acknowledgement,
+fills, venue reject, cancel and replace with their pending states and
+rejects, fills while a cancel or replace is pending, unsolicited cancel,
+done for day, expiry, restatement, trade bust, and trade correction.
+
+1. Save an initiator profile that connects to the OMS inbound port and an
+   acceptor profile for the OMS outbound session.
+2. Start both in Workstation. Start the venue without execution automation.
+   The suite sends every venue reply.
+3. Open the panel, select both sessions, and enter the symbol, side,
+   quantity, limit price and any tags the OMS needs for routing, for example
+   `1=ACCOUNT;100=XNAS`. A standard tag goes only on requests whose FIX
+   dictionary defines it. A custom tag goes on every request.
+
+A scenario passes when the OMS forwards each request to the venue with the
+same terms and a linked ClOrdID/OrigClOrdID chain, and relays each venue
+reply to the client exactly once with the same ExecType, OrdStatus,
+quantities, AvgPx and last fill, the client's ClOrdID chain, and an
+ExecRefID that names the client's ExecID. The two legs can use different FIX
+versions. The suite compares meaning, for example FIX 4.4 `150=F` against
+FIX 4.2 `150=1`/`2` with `20=0`.
+
+Constraints:
+
+- Use dedicated sessions. The suite treats every application message on
+  them as part of the current scenario, so other traffic fails it.
+- Extra pending reports (`39=A`, `6` or `E`) that the OMS sends on its own
+  are notes. Any other extra message fails the scenario.
+- The quantity must be a multiple of 10, so each expected AvgPx is an exact
+  decimal.
+- Session sequence numbers stay with the Workstation sessions. A failed
+  scenario can leave its order open in the OMS.
+
 ## History and storage
 
 The timeline searches the selected profile for tags, values, summaries,
