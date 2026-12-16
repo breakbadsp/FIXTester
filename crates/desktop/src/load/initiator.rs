@@ -348,9 +348,15 @@ impl SchedulePlan {
 
     fn injection_secs(&self, elapsed: Duration) -> f64 {
         if self.finished {
+            // After a stop at the first failing step, only the steps that ran count.
+            let ran = if self.stopped_early {
+                self.cur_step + 1
+            } else {
+                self.steps.len()
+            };
             elapsed
                 .as_secs_f64()
-                .max(self.steps.iter().map(|s| s.step_secs).sum())
+                .max(self.steps.iter().take(ran).map(|s| s.step_secs).sum())
         } else {
             elapsed.as_secs_f64()
         }
@@ -2084,6 +2090,8 @@ mod tests {
         plan.poll_release(&gate, start + Duration::from_secs(2));
         assert!(plan.finished && plan.stopped_early);
         assert_eq!(build_step_summaries(&plan).len(), 1);
+        // The DMA run rate uses the one step that ran, not the three planned.
+        assert!((plan.injection_secs(Duration::from_millis(500)) - 1.0).abs() < f64::EPSILON);
         Ok(())
     }
 
