@@ -45,6 +45,8 @@ enum Fault {
     TrailingPending,
     /// The OMS sends a pending report to the venue.
     VenuePending,
+    /// The OMS sends its own pending acks and drops the venue's pending reports.
+    LocalPendingDropRelay,
 }
 
 /// A DMA OMS: it rewrites ClOrdID, OrderID, and ExecID values and converts between the FIX
@@ -118,6 +120,7 @@ impl Oms {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // One relay rule after another, as an OMS applies them.
     fn request(&mut self, out: &Out) -> Vec<(Leg, Msg)> {
         let mut sent = Vec::new();
         let mut fields = out.fields.clone();
@@ -141,7 +144,10 @@ impl Oms {
         } else {
             self.live.clone_from(&client_id);
         }
-        if self.fault == Fault::LocalPending {
+        if matches!(
+            self.fault,
+            Fault::LocalPending | Fault::LocalPendingDropRelay
+        ) {
             let status = match out.kind {
                 "D" => "A",
                 "F" => "6",
@@ -259,6 +265,9 @@ impl Oms {
             ("correct", _) => "G".into(),
             _ => get(&fields, 150).unwrap_or_default().to_owned(),
         };
+        if self.fault == Fault::LocalPendingDropRelay && matches!(exec_type.as_str(), "6" | "E") {
+            return vec![];
+        }
         set(&mut fields, 150, &exec_type);
         if self.client == Version::Fix42 {
             let transaction = match meaning {
@@ -1047,4 +1056,25 @@ fn a_passing_scenario_ends_one_settle_window_after_its_last_reply() {
     assert!(!run.done(2 + SETTLE_MS - 1));
     assert!(run.done(2 + SETTLE_MS));
     assert!(run.verdict().pass, "{}", run.verdict().reason);
+}
+
+#[test]
+fn a_local_pending_ack_never_stands_in_for_a_dropped_relay() {
+    for (scenario, awaited) in [
+        (Scenario::Cancel, "No ExecutionReport Pending cancel"),
+        (Scenario::Replace, "No ExecutionReport Pending replace"),
+        (
+            Scenario::FillWhileCancelPending,
+            "No ExecutionReport Pending cancel",
+        ),
+    ] {
+        let v = verdict(
+            Version::Fix44,
+            Version::Fix44,
+            scenario,
+            Fault::LocalPendingDropRelay,
+        );
+        assert!(!v.pass, "{scenario:?} passed");
+        assert!(v.reason.starts_with(awaited), "{scenario:?}: {}", v.reason);
+    }
 }

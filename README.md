@@ -420,7 +420,11 @@ Constraints:
 - Use dedicated sessions. The suite treats every application message on
   them as part of the current scenario, so other traffic fails it.
 - Extra pending reports (`39=A`, `6` or `E`) that the OMS sends on its own
-  are notes. Any other extra message fails the scenario.
+  are notes. Any other extra message fails the scenario. A pending report
+  that reaches the client before FIXTester sends the venue's pending reply
+  cannot count as its relay. If the OMS's own ack arrives after that reply,
+  the two copies look the same, so a missing relay of a pending report can
+  go unseen in that case.
 - The quantity must be a multiple of 10, so each expected AvgPx is an exact
   decimal.
 - Session sequence numbers stay with the Workstation sessions. A failed

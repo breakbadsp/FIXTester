@@ -262,6 +262,7 @@ impl<'a> Run<'a> {
                     self.waiting = Some((Wait::Venue(request), deadline));
                 }
                 Step::Venue(reply) => {
+                    self.settle_local_pending();
                     let report = self.order.apply(reply);
                     let exec_id = self.next_id("E");
                     if report.action.has_trade_values()
@@ -390,6 +391,24 @@ impl<'a> Run<'a> {
             ));
         }
         Taken::Empty
+    }
+
+    /// A pending report that reached the client before a venue reply was sent cannot relay that
+    /// reply. It becomes a note, so a dropped relay times out instead of passing.
+    fn settle_local_pending(&mut self) {
+        let inbox = &mut self.inbox[Leg::Client.index()];
+        let mut kept = VecDeque::with_capacity(inbox.len());
+        while let Some(msg) = inbox.pop_front() {
+            if msg.local_pending() {
+                self.notes.push(format!(
+                    "Extra pending report on the client leg: {}",
+                    msg.summary()
+                ));
+            } else {
+                kept.push_back(msg);
+            }
+        }
+        *inbox = kept;
     }
 
     /// Fails on any message left after the last step, except an extra pending report.
