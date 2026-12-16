@@ -7,6 +7,7 @@ pub mod config;
 mod dma;
 mod dma_chart;
 pub mod initiator;
+mod ladder;
 mod measurements;
 pub mod metrics;
 pub mod report;
@@ -218,6 +219,10 @@ pub struct LoadStatus {
     pub latest_p50_us: u64,
     pub latest_p99_us: u64,
     pub latest_p99_9_us: u64,
+    /// Capacity Ladder rows of the running Step Ladder, one for each finished step.
+    pub capacity_ladder: Vec<StepSummary>,
+    /// Max sustained rate so far, when the steps drain and so have final verdicts.
+    pub capacity: Option<capacity::Capacity>,
     pub latest_report: Option<BenchmarkReport>,
     pub latest_smoke: Option<SmokeTestReport>,
     pub last_error: Option<String>,
@@ -257,6 +262,8 @@ impl Default for LoadStatus {
             latest_p50_us: 0,
             latest_p99_us: 0,
             latest_p99_9_us: 0,
+            capacity_ladder: Vec::new(),
+            capacity: None,
             latest_report: None,
             latest_smoke: None,
             last_error: None,
@@ -935,12 +942,14 @@ impl LoadCoordinator {
         let drain_timeout_secs = config.drain_timeout_secs;
         let is_dma = config.dma;
         let broker_expected = !acc_pairs.is_empty();
+        let init_ids: Vec<i64> = init_pairs.iter().map(|(p, _, _)| p.id).collect();
         let live = Arc::new(LiveCounters {
             dma: if config.dma {
                 Some(Mutex::new(dma::DmaTracker::new(dma::DMA_CAPACITY)?))
             } else {
                 None
             },
+            ladder: ladder::LadderGate::new(&config, &init_ids),
             ..LiveCounters::default()
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -1030,12 +1039,14 @@ impl LoadCoordinator {
         let drain_timeout_secs = config.drain_timeout_secs;
         let is_dma = config.dma;
         let broker_expected = !broker_dispatch.is_empty();
+        let init_ids: Vec<i64> = init_dispatch.iter().map(|(id, _, _)| *id).collect();
         let live = Arc::new(LiveCounters {
             dma: if config.dma {
                 Some(Mutex::new(dma::DmaTracker::new(dma::DMA_CAPACITY)?))
             } else {
                 None
             },
+            ladder: ladder::LadderGate::new(&config, &init_ids),
             ..LiveCounters::default()
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -1308,6 +1319,7 @@ impl LoadCoordinator {
             0.0
         };
 
+        let (capacity_ladder, capacity) = active.live.ladder.snapshot();
         LoadStatus {
             active_profile_ids: if running {
                 active.active_profile_ids.clone()
@@ -1344,6 +1356,8 @@ impl LoadCoordinator {
             latest_p50_us: active.live.latest_p50_us.load(Ordering::Relaxed),
             latest_p99_us: active.live.latest_p99_us.load(Ordering::Relaxed),
             latest_p99_9_us: active.live.latest_p99_9_us.load(Ordering::Relaxed),
+            capacity_ladder,
+            capacity,
             latest_report: shared.0,
             latest_smoke: shared.1,
             last_error: shared.2,
@@ -1531,9 +1545,14 @@ fn execute_coordinated_run(
         let readiness_c = broker_readiness.clone();
         let stop_c = Arc::clone(stop);
         let abort_c = Arc::clone(abort);
+        let member = ladder::LadderMember {
+            live: Arc::clone(live),
+            profile_id: saved.id,
+        };
         let h = thread::Builder::new()
             .name(format!("fix-load-{}", saved.id))
             .spawn(move || {
+                let _member = member;
                 run_initiator_worker(
                     saved,
                     seq,
@@ -2110,19 +2129,7 @@ fn assemble_report(
                         .iter_mut()
                         .find(|x| x.step_index == s.step_index)
                     {
-                        acc.target_rate = acc.target_rate.saturating_add(s.target_rate);
-                        acc.achieved_rate += s.achieved_rate;
-                        acc.orders_sent = acc.orders_sent.saturating_add(s.orders_sent);
-                        acc.p50_us = acc.p50_us.max(s.p50_us);
-                        acc.p99_us = acc.p99_us.max(s.p99_us);
-                        acc.p99_9_us = acc.p99_9_us.max(s.p99_9_us);
-                        acc.rejects = acc.rejects.saturating_add(s.rejects);
-                        acc.pacing_slips = acc.pacing_slips.saturating_add(s.pacing_slips);
-                        acc.max_pacing_drift_us =
-                            acc.max_pacing_drift_us.max(s.max_pacing_drift_us);
-                        acc.backpressure_events = acc
-                            .backpressure_events
-                            .saturating_add(s.backpressure_events);
+                        acc.absorb(s);
                     } else {
                         step_summaries.push(s.clone());
                     }
@@ -2348,6 +2355,8 @@ mod tests {
                 end_rate: 10,
                 step_rate: 5,
                 step_secs: 0.2,
+                drain_secs: 0.0,
+                stop_at_first_fail: false,
             },
             injection: InjectionMode::ClosedLoop { max_inflight: 1 },
             broker: FastBrokerConfig {
@@ -2395,9 +2404,240 @@ mod tests {
         let csv = report::render_csv_report(&report);
         assert!(csv.contains("\n# Capacity Ladder\n# Max sustained rate: 5 ord/s"));
         assert!(
-            csv.contains("\n2,10,0.0,0,0,0,,,,,0,0,0,0,FAIL,Rate 0.0% of target < 90.0%\n"),
+            csv.contains("\n2,10,0.0,0,0,0,,,,,0,0,0,0,,,FAIL,Rate 0.0% of target < 90.0%\n"),
             "{csv}"
         );
+    }
+
+    fn drained_ladder(
+        store: &Store,
+        start_rate: u64,
+        drain_secs: f64,
+        stop_at_first_fail: bool,
+        sla: SlaTargets,
+        broker: FastBrokerConfig,
+    ) -> LoadConfig {
+        let pair = store.create_loopback_pair().unwrap();
+        LoadConfig {
+            initiator_profile_ids: vec![pair.initiator_id],
+            acceptor_profile_ids: vec![pair.acceptor_id],
+            schedule: ScheduleKind::StepLadder {
+                start_rate,
+                end_rate: start_rate * 3,
+                step_rate: start_rate,
+                step_secs: 0.3,
+                drain_secs,
+                stop_at_first_fail,
+            },
+            broker,
+            sla,
+            warmup_secs: 0.0,
+            drain_timeout_secs: 0.1,
+            ..LoadConfig::default()
+        }
+    }
+
+    /// Runs to the end and returns the report and the live rows seen while the run was active.
+    fn run_ladder(store: &Store, config: LoadConfig) -> (BenchmarkReport, Vec<StepSummary>) {
+        let mut coord = LoadCoordinator::default();
+        coord.start(store, config).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut live = Vec::new();
+        loop {
+            let status = coord.status();
+            if !status.running {
+                return (status.latest_report.unwrap(), live);
+            }
+            if status.capacity_ladder.len() > live.len() {
+                live = status.capacity_ladder;
+            }
+            assert!(Instant::now() < deadline, "ladder did not finish");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn no_fills() -> FastBrokerConfig {
+        FastBrokerConfig {
+            partial_fills: 0,
+            full_fill_remainder: false,
+            ..FastBrokerConfig::default()
+        }
+    }
+
+    #[test]
+    fn stop_at_first_fail_needs_a_drain_and_the_drain_has_a_range() {
+        let config = |drain_secs: f64, stop_at_first_fail: bool| LoadConfig {
+            initiator_profile_ids: vec![1],
+            schedule: ScheduleKind::StepLadder {
+                start_rate: 10,
+                end_rate: 20,
+                step_rate: 10,
+                step_secs: 1.0,
+                drain_secs,
+                stop_at_first_fail,
+            },
+            ..LoadConfig::default()
+        };
+        assert!(config(5.0, true).validate().is_ok());
+        assert!(config(0.0, false).validate().is_ok());
+        assert!(config(3_600.0, false).validate().is_ok());
+        assert!(config(0.0, true).validate().is_err());
+        assert_eq!(
+            config(0.0, false).schedule.label(),
+            "Ladder 10→20/s (+10 every 1s)"
+        );
+        assert_eq!(
+            config(5.0, true).schedule.label(),
+            "Ladder 10→20/s (+10 every 1s, drain ≤ 5s)"
+        );
+        for bad in [-1.0, 3_600.5, f64::NAN] {
+            assert!(config(bad, false).validate().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn drained_ladder_judges_each_step_live_and_keeps_drain_time_out_of_the_step_rate() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("drain.sqlite3")).unwrap();
+        let sla = SlaTargets {
+            max_p99_ack_us: Some(200_000),
+            min_sustained_rate_pct: Some(90.0),
+            ..SlaTargets::default()
+        };
+        let config = drained_ladder(&store, 20, 2.0, false, sla, no_fills());
+        let (report, live) = run_ladder(&store, config);
+        assert_eq!(report.capacity_ladder.len(), 3);
+        for step in &report.capacity_ladder {
+            let drain = step.drain.as_ref().unwrap();
+            assert_eq!(
+                drain.open_orders, 0,
+                "step {} did not drain",
+                step.step_index
+            );
+            assert!(drain.secs < 2.0);
+            // 6, 12, 18 orders in a 0.3 s window: the drain wait after the window does not count.
+            assert!((step.achieved_rate - step.target_rate as f64).abs() < 0.01);
+            assert_eq!(step.verdict, Some(capacity::StepVerdict::Pass));
+        }
+        assert_eq!(report.capacity.unwrap().max_rate_per_sec, Some(60));
+        // Rows 1 and 2 were judged while later steps still ran.
+        assert!(live.len() >= 2, "live rows: {}", live.len());
+        assert_eq!(live[0].verdict, Some(capacity::StepVerdict::Pass));
+        assert_eq!(live[0].orders_sent, 6);
+    }
+
+    #[test]
+    fn drained_ladder_joins_every_initiator_at_each_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("join.sqlite3")).unwrap();
+        let mut config = drained_ladder(&store, 20, 2.0, false, SlaTargets::default(), no_fills());
+        let second = store.create_loopback_pair().unwrap();
+        config.initiator_profile_ids.push(second.initiator_id);
+        config.acceptor_profile_ids.push(second.acceptor_id);
+        let (report, live) = run_ladder(&store, config);
+        let sent: Vec<u64> = report
+            .capacity_ladder
+            .iter()
+            .map(|s| s.orders_sent)
+            .collect();
+        assert_eq!(sent, [12, 24, 36]);
+        assert!(!live.is_empty());
+        assert_eq!((live[0].target_rate, live[0].orders_sent), (40, 12));
+    }
+
+    #[test]
+    fn stop_at_first_fail_ends_the_run_after_the_first_failing_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("stop.sqlite3")).unwrap();
+        let sla = SlaTargets {
+            max_p99_ack_us: Some(1),
+            ..SlaTargets::default()
+        };
+        let config = drained_ladder(&store, 20, 2.0, true, sla, no_fills());
+        let (report, _) = run_ladder(&store, config);
+        assert_eq!(report.capacity_ladder.len(), 1);
+        assert_eq!(report.funnel.orders_sent, 6);
+        assert_eq!(
+            report.capacity_ladder[0].verdict,
+            Some(capacity::StepVerdict::Fail)
+        );
+        let cap = report.capacity.unwrap();
+        assert_eq!((cap.max_rate_per_sec, cap.limit_found), (None, true));
+    }
+
+    #[test]
+    fn a_step_whose_orders_get_no_reply_fails_at_the_drain_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("silent.sqlite3")).unwrap();
+        let silent = FastBrokerConfig {
+            auto_ack: false,
+            ..no_fills()
+        };
+        let config = drained_ladder(&store, 20, 0.3, false, SlaTargets::default(), silent);
+        let (report, _) = run_ladder(&store, config);
+        // Without Stop at First Failing Step the run goes on. Each step counts only its own open orders.
+        let open: Vec<u64> = report
+            .capacity_ladder
+            .iter()
+            .map(|s| s.drain.as_ref().unwrap().open_orders)
+            .collect();
+        assert_eq!(open, [6, 12, 18]);
+        let step = &report.capacity_ladder[0];
+        assert_eq!(step.failures, vec!["6 orders did not drain in 0.3 s"]);
+        assert_eq!(step.verdict, Some(capacity::StepVerdict::Fail));
+    }
+
+    #[test]
+    fn a_step_drains_when_the_oms_rejects_every_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("reject.sqlite3")).unwrap();
+        let reject = FastBrokerConfig {
+            reject_pct: 100,
+            ..no_fills()
+        };
+        let config = drained_ladder(&store, 20, 2.0, false, SlaTargets::default(), reject);
+        let (report, _) = run_ladder(&store, config);
+        assert_eq!(report.funnel.rejected, 36);
+        for step in &report.capacity_ladder {
+            let drain = step.drain.as_ref().unwrap();
+            assert_eq!(drain.open_orders, 0);
+            assert!(drain.secs < 2.0, "{}", drain.secs);
+        }
+    }
+
+    #[test]
+    fn dma_ladder_drains_each_step_when_every_hop_is_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("dma.sqlite3")).unwrap();
+        let mut config = drained_ladder(&store, 20, 2.0, false, SlaTargets::default(), no_fills());
+        config.dma = true;
+        let (report, live) = run_ladder(&store, config);
+        assert_eq!(report.capacity_ladder.len(), 3);
+        for step in &report.capacity_ladder {
+            let drain = step.drain.as_ref().unwrap();
+            assert_eq!(drain.open_orders, 0);
+            // The DMA check runs at once and then every 10 ms, not only at the drain limit.
+            assert!(
+                drain.secs < 1.0,
+                "step {} drained in {}",
+                step.step_index,
+                drain.secs
+            );
+            assert!(step.dma.as_ref().unwrap().forward_p99_us.is_some());
+        }
+        assert!(live[0].dma.as_ref().unwrap().forward_p99_us.is_some());
+    }
+
+    #[test]
+    fn kept_sessions_run_the_drained_ladder_through_the_same_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("kept.sqlite3")).unwrap();
+        let mut config = drained_ladder(&store, 20, 2.0, false, SlaTargets::default(), no_fills());
+        config.keep_connected = true;
+        let (report, live) = run_ladder(&store, config);
+        assert_eq!(report.capacity_ladder.len(), 3);
+        assert_eq!(live[0].verdict, Some(capacity::StepVerdict::Pass));
     }
 
     #[test]
@@ -2575,6 +2815,8 @@ mod tests {
                 end_rate: 100_000_000,
                 step_rate: 1,
                 step_secs: 1.0,
+                drain_secs: 0.0,
+                stop_at_first_fail: false,
             },
             ..LoadConfig::default()
         };

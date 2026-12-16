@@ -75,6 +75,11 @@ impl PathTiming {
         }
     }
 
+    /// p99 of the orders sent in one ladder step, or `None` when the step has no samples.
+    pub fn step_p99(&self, step: u64) -> Option<u64> {
+        self.steps.get(&step).map(bins_p99)
+    }
+
     pub fn chart(&self, name: &str) -> DmaChart {
         let mut seconds = self.seconds.clone();
         if !self.current.is_empty() {
@@ -83,21 +88,10 @@ impl PathTiming {
         let steps = self
             .steps
             .iter()
-            .map(|(&index, bins)| {
-                let count: u64 = bins.values().sum();
-                let mut rank = count - count / 100;
-                let p99_us = bins
-                    .iter()
-                    .find_map(|(&upper, &n)| {
-                        rank = rank.saturating_sub(n);
-                        (rank == 0).then_some(upper)
-                    })
-                    .unwrap_or_default();
-                DmaPoint {
-                    index,
-                    count,
-                    p99_us,
-                }
+            .map(|(&index, bins)| DmaPoint {
+                index,
+                count: bins.values().sum(),
+                p99_us: bins_p99(bins),
             })
             .collect();
         DmaChart {
@@ -107,6 +101,17 @@ impl PathTiming {
             steps,
         }
     }
+}
+
+fn bins_p99(bins: &BTreeMap<u64, u64>) -> u64 {
+    let count: u64 = bins.values().sum();
+    let mut rank = count - count / 100;
+    bins.iter()
+        .find_map(|(&upper, &n)| {
+            rank = rank.saturating_sub(n);
+            (rank == 0).then_some(upper)
+        })
+        .unwrap_or_default()
 }
 
 pub const DMA_COLORS: [&str; 6] = [
@@ -228,5 +233,23 @@ impl super::DmaReport {
             ));
         }
         plots
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_p99_drops_the_slowest_one_percent_of_the_step() -> crate::Result<()> {
+        let mut path = PathTiming::new()?;
+        let start = Instant::now();
+        for us in 1..=200 {
+            path.record(Duration::from_micros(us), start, start, Some(1));
+        }
+        // 200 samples: p99 is the 198th value.
+        assert_eq!(path.step_p99(1), Some(198));
+        assert_eq!(path.step_p99(2), None);
+        Ok(())
     }
 }

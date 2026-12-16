@@ -27,6 +27,9 @@ Max Burst sends the Order Count as fast as possible. On desktop, enter Burst ord
 Capacity Step Ladder
 Start Rate (ord/s) sets the first rate. Step Increment (ord/s) adds to the rate after each interval. End Rate (ord/s) sets the highest allowed rate. Seconds per Step sets the length of each interval.
 On desktop, use Start, End, Step and Sec/step. For example, start at 500, end at 1,500 and add 500 every 3 seconds. The initiator targets 500, 1,000 and 1,500 orders/s for 3 seconds each.
+Drain between Steps (s) makes each step wait, after its last send, until every order of the step has a reply. In DMA mode, the step also waits until every order reached the broker and every broker reply reached the initiator. Fills that the broker did not send are not awaited. Then the next step starts, so a slow step does not add its queue to the next step. The value is the longest wait. A step whose orders do not drain in that time fails with "N orders did not drain in X s". The drain time is not part of the step rate. 0 starts the next step at once.
+Stop at First Failing Step ends the run after the first step that does not pass. It needs Drain between Steps, because late replies change a step's p99 until the step drains.
+With multiple initiators and Drain between Steps, every initiator waits until all initiators have drained the step.
 
 Injection Mode
 Open-Loop follows the schedule even if replies slow down. Closed-Loop (Max In-Flight) pauses new orders when the initiator reaches Max In-Flight Orders. A full fill, cancellation or rejection of a new order frees a slot. An acknowledgement (Ack) alone leaves the order open.
@@ -164,14 +167,16 @@ The table shows one row for each Step Ladder step. Target/s and Achieved/s add a
 Each step uses the SLA latency limits, Max Reject Rate and Min Rate Achieved. Max Open Orders applies only to the whole run. A latency limit with no samples fails the step. Steps do not change the run status.
 Verdict shows PASS, FAIL or GENERATOR. GENERATOR means that an open-loop step missed Min Rate Achieved with no TCP backpressure. The socket accepted every write, so FIXTester could not send fast enough. That step does not measure the OMS. With TCP backpressure, or in Closed-Loop mode, a missed rate is a FAIL. Reason lists each failed limit.
 Slips and Max drift count new orders sent more than 1 ms late in that step. Late sends alone do not fail a step.
+Drain shows how long the step took to drain. Drain time that grows from step to step shows the OMS queue growing.
+While a Step Ladder runs, the live view adds a row each time a step ends. With Drain between Steps, each live row has its final verdict and the live view shows the Max sustained rate so far. Without it, the verdicts come in the report at the end of the run, because late replies can still change a step.
 Max sustained rate is the target rate of the last step before the first step that did not pass. A later step that passes does not count. "Every step passed" means the OMS limit is above End Rate. "OMS limit was not reached" means a GENERATOR step stopped the search. The report shows no Max sustained rate when no per-step limit is set.
 
 Find the OMS limit
 1. Enable DMA timing. Select one initiator and one Fast-Broker acceptor. Set Replace % and Cancel % to 0, and set the broker venue delay to 0 or to a fixed value.
 2. Select Open-Loop and Capacity Step Ladder. Set the DMA p99 limits to your latency budget. Keep Min Rate Achieved set, for example 95%. Set Warmup to 0 or to less than one step.
-3. Use steps of 10 seconds or more, so that queues have time to grow. Run a wide ladder, then repeat with small steps around the failed step.
+3. Use steps of 10 seconds or more, so that queues have time to grow. Run a wide ladder, then repeat with small steps around the failed step. Set Drain between Steps, for example 10 seconds, so that each step starts with an empty OMS. Set Stop at First Failing Step to end the run at the limit.
 4. To find the FIXTester limit, run the same ladder from the initiator straight to the acceptor, with no OMS. Only OMS results below that rate are valid.
-5. Confirm the result with Sustained Target Rate at that rate for 60 seconds or more. The run must pass all SLA checks.
+5. Confirm the result with Sustained Target Rate at that rate for 60 seconds or more. The run must pass all SLA checks. A drain lets the OMS recover between steps, so a ladder result shows what the OMS handles for one step length, not for a long time.
 
 Per-Session Telemetry and Total FIX Frames
 Session and Role identify the profile and its function. The Orders column counts new orders sent. An acceptor can show zero here even when it receives orders.

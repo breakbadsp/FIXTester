@@ -635,8 +635,18 @@ fn draw_load_results_pane(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
     );
     frame.render_widget(live_box, rows[0]);
 
-    // Quantiles + Warnings
-    if let Some(rep) = &app.load_report {
+    // Quantiles + Warnings, or the ladder rows of the running Step Ladder.
+    if st.running && !st.capacity_ladder.is_empty() {
+        let mut lines = Vec::new();
+        load_capacity_rows(&mut lines, &st.capacity_ladder, st.capacity.as_ref());
+        let live = Paragraph::new(lines).block(
+            Block::default()
+                .title(" Live Capacity Ladder ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(BUY)),
+        );
+        frame.render_widget(live, rows[1]);
+    } else if let Some(rep) = &app.load_report {
         draw_load_quantiles_and_warnings(frame, rep, rows[1], app.load_scroll, app.load_chart);
         draw_ascii_histogram(frame, rep, rows[2], app.load_chart);
     } else {

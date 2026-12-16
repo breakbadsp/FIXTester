@@ -220,13 +220,13 @@ fn append_csv_capacity(out: &mut String, report: &BenchmarkReport) {
     if let Some(cap) = &report.capacity {
         let _ = writeln!(out, "# {}", csv_esc(&cap.summary));
     }
-    out.push_str("step,target_rate,achieved_rate,orders_sent,ack_p50_us,ack_p99_us,dma_forward_p99_us,dma_ack_return_p99_us,dma_combined_p99_us,dma_fill_return_p99_us,rejects,pacing_slips,max_pacing_drift_us,backpressure_events,verdict,reason\n");
+    out.push_str("step,target_rate,achieved_rate,orders_sent,ack_p50_us,ack_p99_us,dma_forward_p99_us,dma_ack_return_p99_us,dma_combined_p99_us,dma_fill_return_p99_us,rejects,pacing_slips,max_pacing_drift_us,backpressure_events,drain_secs,drain_open_orders,verdict,reason\n");
     let opt = |v: Option<u64>| v.map_or_else(String::new, |v| v.to_string());
     for s in &report.capacity_ladder {
         let d = s.dma.clone().unwrap_or_default();
         let _ = writeln!(
             out,
-            "{},{},{:.1},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{:.1},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             s.step_index,
             s.target_rate,
             s.achieved_rate,
@@ -241,6 +241,12 @@ fn append_csv_capacity(out: &mut String, report: &BenchmarkReport) {
             s.pacing_slips,
             s.max_pacing_drift_us,
             s.backpressure_events,
+            s.drain
+                .as_ref()
+                .map_or_else(String::new, |d| format!("{:.3}", d.secs)),
+            s.drain
+                .as_ref()
+                .map_or_else(String::new, |d| d.open_orders.to_string()),
             s.verdict.map_or("", super::capacity::StepVerdict::label),
             csv_esc(&s.failures.join("; ")),
         );
