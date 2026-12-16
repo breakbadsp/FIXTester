@@ -34,6 +34,15 @@ pub struct StepDma {
     pub combined_p99_us: Option<u64>,
 }
 
+/// The wait after a step for its orders to drain, when Drain between steps is on.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct StepDrain {
+    /// Time from the end of the step until it drained, or the drain limit.
+    pub secs: f64,
+    /// Orders of the step that had no reply, or a DMA hop in flight, at the drain limit.
+    pub open_orders: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Capacity {
     /// Target rate of the last step before the first step that did not pass.
@@ -48,15 +57,18 @@ pub struct Capacity {
 pub fn evaluate(sla: &SlaTargets, steps: &mut [StepSummary], open_loop: bool) -> Option<Capacity> {
     let limits = latency_limits(sla);
     let checks_rate = sla.max_reject_pct.is_some() || sla.min_sustained_rate_pct.is_some();
-    if limits.is_empty() && !checks_rate {
+    let drains = steps.iter().any(|s| s.drain.is_some());
+    if limits.is_empty() && !checks_rate && !drains {
         return None;
     }
     for step in steps.iter_mut() {
         step.failures = failures(sla, step);
         // Open-loop sends wait only for the socket. With no backpressure, a missed rate is
         // FIXTester's own limit. A closed-loop run waits for OMS replies by design.
+        // Orders that never drained mean that the OMS did not answer, whatever the send rate was.
         let lagged = open_loop
             && step.backpressure_events == 0
+            && step.drain.as_ref().is_none_or(|d| d.open_orders == 0)
             && rate_pct(sla, step).is_some_and(|(pct, min)| pct < min);
         step.verdict = Some(if lagged {
             StepVerdict::GeneratorLimited
@@ -132,6 +144,14 @@ fn latency_limits(sla: &SlaTargets) -> Vec<(&'static str, u64)> {
 #[allow(clippy::cast_precision_loss)]
 fn failures(sla: &SlaTargets, step: &StepSummary) -> Vec<String> {
     let mut out = Vec::new();
+    if let Some(drain) = &step.drain
+        && drain.open_orders > 0
+    {
+        out.push(format!(
+            "{} orders did not drain in {:.1} s",
+            drain.open_orders, drain.secs
+        ));
+    }
     let mut check = |name: &str, actual: Option<u64>, limit: u64| match actual {
         None => out.push(format!("{name} p99 has no samples")),
         Some(us) if us > limit => {
@@ -191,6 +211,7 @@ fn rate_pct(sla: &SlaTargets, step: &StepSummary) -> Option<(f64, f64)> {
 /// Column headers and formatted cells of the Capacity Ladder table.
 pub fn table(steps: &[StepSummary]) -> (Vec<&'static str>, Vec<Vec<String>>) {
     let dma = steps.iter().any(|s| s.dma.is_some());
+    let drains = steps.iter().any(|s| s.drain.is_some());
     let mut head = vec![
         "Step",
         "Target/s",
@@ -202,14 +223,11 @@ pub fn table(steps: &[StepSummary]) -> (Vec<&'static str>, Vec<Vec<String>>) {
     if dma {
         head.extend(["Fwd p99", "Ack ret p99", "Fwd+Ack p99", "Fill ret p99"]);
     }
-    head.extend([
-        "Rejects",
-        "Slips",
-        "Max drift",
-        "TCP backpressure",
-        "Verdict",
-        "Reason",
-    ]);
+    head.extend(["Rejects", "Slips", "Max drift", "TCP backpressure"]);
+    if drains {
+        head.push("Drain");
+    }
+    head.extend(["Verdict", "Reason"]);
     let us = |v: Option<u64>| v.filter(|&v| v > 0).map_or_else(|| "—".into(), fmt_us);
     let rows = steps
         .iter()
@@ -239,6 +257,15 @@ pub fn table(steps: &[StepSummary]) -> (Vec<&'static str>, Vec<Vec<String>>) {
                 s.pacing_slips.to_string(),
                 us(Some(s.max_pacing_drift_us)),
                 s.backpressure_events.to_string(),
+            ]);
+            if drains {
+                row.push(
+                    s.drain
+                        .as_ref()
+                        .map_or_else(|| "—".into(), |d| format!("{:.2} s", d.secs)),
+                );
+            }
+            row.extend([
                 s.verdict.map_or("—", StepVerdict::label).into(),
                 s.failures.join("; "),
             ]);
@@ -500,11 +527,70 @@ mod tests {
         assert_eq!(cell("Verdict"), "PASS");
     }
 
+    fn drained(mut s: StepSummary, secs: f64, open_orders: u64) -> StepSummary {
+        s.drain = Some(StepDrain { secs, open_orders });
+        s
+    }
+
+    #[test]
+    fn a_step_that_does_not_drain_fails_even_when_its_latency_passes() {
+        let mut steps = vec![
+            drained(step(1, 100, 400), 0.25, 0),
+            drained(step(2, 200, 400), 5.0, 12),
+        ];
+        let cap = evaluate(&ack_limit(1_000), &mut steps, true).unwrap();
+        assert_eq!(
+            verdicts(&steps),
+            vec![Some(StepVerdict::Pass), Some(StepVerdict::Fail)]
+        );
+        assert_eq!(steps[1].failures, vec!["12 orders did not drain in 5.0 s"]);
+        assert_eq!((cap.max_rate_per_sec, cap.limit_found), (Some(100), true));
+    }
+
+    #[test]
+    fn undrained_orders_make_a_missed_rate_an_oms_failure_not_generator_lag() {
+        let mut slow = drained(step(1, 100, 400), 5.0, 3);
+        slow.achieved_rate = 50.0;
+        let mut steps = vec![slow];
+        evaluate(&ack_limit(1_000), &mut steps, true);
+        assert_eq!(steps[0].verdict, Some(StepVerdict::Fail));
+    }
+
+    #[test]
+    fn drain_alone_gives_a_verdict_without_sla_limits() {
+        let mut steps = vec![
+            drained(step(1, 100, 400), 1.0, 0),
+            drained(step(2, 200, 400), 2.0, 1),
+        ];
+        let cap = evaluate(&SlaTargets::default(), &mut steps, true).unwrap();
+        assert_eq!(cap.max_rate_per_sec, Some(100));
+        assert!(
+            cap.summary
+                .starts_with("Max sustained rate: 100 ord/s (no latency limit). Step 2")
+        );
+    }
+
+    #[test]
+    fn table_adds_the_drain_column_only_when_steps_drained() {
+        let mut steps = vec![step(1, 100, 400)];
+        assert!(!table(&steps).0.contains(&"Drain"));
+        steps[0] = drained(step(1, 100, 400), 0.5, 0);
+        let (head, rows) = table(&steps);
+        assert_eq!(head.len(), rows[0].len());
+        assert_eq!(
+            rows[0][head.iter().position(|h| *h == "Drain").unwrap()],
+            "0.50 s"
+        );
+    }
+
     #[test]
     fn reports_saved_before_step_verdicts_still_load() {
         let old = r#"{"step_index":1,"target_rate":100,"achieved_rate":99.0,"orders_sent":99,
             "p50_us":10,"p99_us":20,"p99_9_us":30,"rejects":0}"#;
         let s: StepSummary = serde_json::from_str(old).unwrap();
-        assert_eq!((s.pacing_slips, s.verdict, s.dma), (0, None, None));
+        assert_eq!(
+            (s.pacing_slips, s.verdict, s.dma, s.drain),
+            (0, None, None, None)
+        );
     }
 }

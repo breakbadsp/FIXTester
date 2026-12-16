@@ -17,6 +17,7 @@ use crate::model::now;
 use crate::store::{SavedProfile, Store};
 use crate::{Result, invalid};
 
+use super::capacity::StepDrain;
 use super::config::{
     BatchingConfig, InjectionMode, LifecycleTrigger, LoadConfig, ScheduleKind, SideMix,
 };
@@ -40,6 +41,7 @@ pub(super) const STAGE_DRAINING: u8 = 4;
 #[derive(Debug, Default)]
 pub struct LiveCounters {
     pub(super) dma: Option<std::sync::Mutex<DmaTracker>>,
+    pub(super) ladder: super::ladder::LadderGate,
     pub stage: AtomicU8,
     pub drain_started_ms: AtomicU64,
     pub last_activity_ms: AtomicU64,
@@ -128,6 +130,8 @@ struct LiveOrder {
     warmup: bool,
     step_idx: usize,
     acked: bool,
+    /// First Ack, fill, reject, or cancel seen: the order no longer holds its step's drain.
+    answered: bool,
     first_fill_seen: bool,
     terminal: bool,
     want_replace: bool,
@@ -158,6 +162,25 @@ struct SchedulePlan {
     finished: bool,
     is_burst: bool,
     count_interval: Option<f64>,
+    /// Drain between steps: the longest wait for a finished step's orders to drain.
+    drain_limit: Option<Duration>,
+    phase: StepPhase,
+    /// Steps whose send window ended and that are not yet reported to the ladder gate.
+    ended: Vec<usize>,
+    /// The gate ended the run after a step that did not pass.
+    stopped_early: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepPhase {
+    Sending,
+    /// The current step's send window ended at `since`; wait for its orders to drain.
+    Draining {
+        since: Instant,
+        next_dma_check: Instant,
+    },
+    /// The current step is reported; wait for the gate to release the next step.
+    Waiting,
 }
 
 struct RateStep {
@@ -172,6 +195,9 @@ struct RateStep {
     max_pacing_drift_us: u64,
     /// Link backpressure counter at this step's last send.
     backpressure_seen: u64,
+    /// Orders of this step that got their first reply.
+    answered: u64,
+    drain: Option<StepDrain>,
 }
 
 impl RateStep {
@@ -187,6 +213,8 @@ impl RateStep {
             pacing_slips: 0,
             max_pacing_drift_us: 0,
             backpressure_seen: 0,
+            answered: 0,
+            drain: None,
         })
     }
 }
@@ -201,6 +229,7 @@ impl SchedulePlan {
     fn from_kind(kind: &ScheduleKind, start: Instant) -> Result<Self> {
         let mut steps = Vec::new();
         let mut is_burst = false;
+        let mut drain_limit = None;
         match *kind {
             ScheduleKind::CountInDuration {
                 count,
@@ -223,7 +252,10 @@ impl SchedulePlan {
                 end_rate,
                 step_rate,
                 step_secs,
+                drain_secs,
+                ..
             } => {
+                drain_limit = (drain_secs > 0.0).then(|| Duration::from_secs_f64(drain_secs));
                 let mut r = start_rate;
                 let inc = step_rate.max(1);
                 while r <= end_rate && steps.len() < 256 {
@@ -255,6 +287,10 @@ impl SchedulePlan {
                 } => Some(*duration_secs / *count as f64),
                 _ => None,
             },
+            drain_limit,
+            phase: StepPhase::Sending,
+            ended: Vec::new(),
+            stopped_early: false,
         })
     }
 
@@ -271,12 +307,26 @@ impl SchedulePlan {
     }
 
     fn next_due(&mut self, now: Instant) -> Option<(Instant, usize)> {
+        if self.phase != StepPhase::Sending {
+            return None;
+        }
         while let Some(step) = self.steps.get(self.cur_step) {
             let elapsed = now.saturating_duration_since(self.step_start).as_secs_f64();
             let ladder = self.steps.len() > 1;
             if ladder && elapsed >= step.step_secs {
-                self.step_start += Duration::from_secs_f64(step.step_secs);
+                // The step rate uses the send window only, never the drain after it.
+                let window = Duration::from_secs_f64(step.step_secs);
                 self.steps[self.cur_step].actual_elapsed_secs = step.step_secs;
+                if self.drain_limit.is_some() {
+                    let since = self.step_start + window;
+                    self.phase = StepPhase::Draining {
+                        since,
+                        next_dma_check: since,
+                    };
+                    return None;
+                }
+                self.ended.push(self.cur_step);
+                self.step_start += window;
                 self.cur_step += 1;
                 self.sent_in_step = 0;
                 continue;
@@ -321,6 +371,10 @@ impl SchedulePlan {
         if self.is_burst {
             return Duration::ZERO;
         }
+        if self.phase != StepPhase::Sending {
+            // Drain checks and the gate release need no socket event, so poll them often.
+            return Duration::from_millis(1);
+        }
         let Some(step) = self.steps.get(self.cur_step) else {
             return Duration::ZERO;
         };
@@ -342,6 +396,23 @@ impl SchedulePlan {
             }
             step.backpressure_seen = backpressure_events;
         }
+    }
+
+    /// Starts the next step once the gate released it, or ends the run when the gate says stop.
+    fn poll_release(&mut self, gate: &super::ladder::LadderGate, now: Instant) {
+        if self.phase != StepPhase::Waiting || gate.released() <= self.cur_step {
+            return;
+        }
+        if gate.stop_requested() {
+            self.stopped_early = true;
+            self.finished = true;
+            return;
+        }
+        self.cur_step += 1;
+        self.sent_in_step = 0;
+        self.step_start = now;
+        self.phase = StepPhase::Sending;
+        self.finished = self.cur_step >= self.steps.len();
     }
 
     fn record_sent(&mut self, step_idx: usize) {
@@ -715,6 +786,10 @@ pub fn run_persistent_initiator_loop(
 
     while !shutdown.load(Ordering::Relaxed) {
         if let Ok(InitiatorCommand::StartRun(job)) = cmd_rx.try_recv() {
+            let member = super::ladder::LadderMember {
+                live: Arc::clone(&job.live),
+                profile_id: saved.id,
+            };
             let outcome = if let Some(ref mut active_link) = link
                 && active_link.is_active()
                 && !active_link.is_disconnected()
@@ -762,6 +837,7 @@ pub fn run_persistent_initiator_loop(
                     ),
                 )
             };
+            drop(member);
             let _ = job.done_tx.send(outcome);
             continue;
         }
@@ -954,6 +1030,10 @@ fn run_active_and_drain(
             }
         }
 
+        if !stop.load(Ordering::Relaxed) && !plan.finished {
+            st.advance_ladder(plan, Instant::now());
+        }
+
         if link.should_flush_now() {
             link.flush_tx()?;
         }
@@ -1019,6 +1099,65 @@ fn run_active_and_drain(
 }
 
 impl InitiatorState {
+    /// Reports finished steps to the ladder gate, drains the current step, and starts the
+    /// next step when the gate releases it.
+    fn advance_ladder(&mut self, plan: &mut SchedulePlan, now: Instant) {
+        let gate = &self.live.ladder;
+        let dma = self.live.dma.as_ref();
+        for idx in std::mem::take(&mut plan.ended) {
+            gate.arrive(self.saved.id, step_summary(plan, idx), dma);
+        }
+        match plan.phase {
+            StepPhase::Sending => {}
+            StepPhase::Draining {
+                since,
+                next_dma_check,
+            } => {
+                let idx = plan.cur_step;
+                let step = &plan.steps[idx];
+                let limit = plan.drain_limit.unwrap_or_default();
+                let timed_out = now >= since + limit;
+                let replied = step.answered >= step.actual_sent;
+                let mut drained = replied && dma.is_none();
+                if replied && !drained && (now >= next_dma_check || timed_out) {
+                    // Scanning the DMA tracker costs a lock and a pass over open orders, so limit it.
+                    drained = self.dma_in_flight(idx).is_empty();
+                    plan.phase = StepPhase::Draining {
+                        since,
+                        next_dma_check: now + Duration::from_millis(10),
+                    };
+                }
+                if drained || timed_out {
+                    let open_orders = if drained { 0 } else { self.open_in_step(idx) };
+                    plan.steps[idx].drain = Some(StepDrain {
+                        secs: now.saturating_duration_since(since).as_secs_f64(),
+                        open_orders,
+                    });
+                    plan.phase = StepPhase::Waiting;
+                    gate.arrive(self.saved.id, step_summary(plan, idx), dma);
+                }
+            }
+            StepPhase::Waiting => plan.poll_release(gate, now),
+        }
+    }
+
+    fn dma_in_flight(&self, idx: usize) -> Vec<String> {
+        dma_in_flight(self.live.dma.as_ref(), &self.cl_id_prefix, idx)
+    }
+
+    /// Orders of step `idx` with no reply yet, or with a DMA hop in flight. Each counts once.
+    fn open_in_step(&self, idx: usize) -> u64 {
+        let mut open: std::collections::HashSet<String> =
+            self.dma_in_flight(idx).into_iter().collect();
+        open.extend(
+            self.orders
+                .iter()
+                .filter(|(_, o)| o.step_idx == idx && !o.answered)
+                .map(|(id, _)| id.clone()),
+        );
+        open.len() as u64
+    }
+
     fn next_cl_ord_id(&mut self, prefix: &str) -> String {
         self.id_counter += 1;
         let mut digits = itoa::Buffer::new();
@@ -1171,6 +1310,7 @@ impl InitiatorState {
                 warmup,
                 step_idx,
                 acked: false,
+                answered: false,
                 first_fill_seen: false,
                 terminal: false,
                 want_replace,
@@ -1520,6 +1660,12 @@ impl InitiatorState {
                     }
                 }
             }
+            if !order.answered && (order.acked || order.first_fill_seen || order.terminal) {
+                order.answered = true;
+                if let Some(step) = plan.steps.get_mut(order.step_idx) {
+                    step.answered += 1;
+                }
+            }
         }
 
         if became_terminal {
@@ -1575,13 +1721,38 @@ fn mark_terminal(order: &mut LiveOrder, open_count: &mut u64, live: &LiveCounter
     }
 }
 
+/// DMA orders with ClOrdID `prefix` sent in step `idx` (0-based) that have a hop still in flight.
+fn dma_in_flight(
+    dma: Option<&std::sync::Mutex<DmaTracker>>,
+    prefix: &str,
+    idx: usize,
+) -> Vec<String> {
+    dma.map_or_else(Vec::new, |dma| {
+        dma.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .step_in_flight(idx as u64 + 1, prefix)
+            .map(str::to_owned)
+            .collect()
+    })
+}
+
+fn step_summary(plan: &SchedulePlan, idx: usize) -> StepSummary {
+    build_step_summaries(plan).swap_remove(idx)
+}
+
 fn build_step_summaries(plan: &SchedulePlan) -> Vec<StepSummary> {
     if plan.steps.len() <= 1 {
         return Vec::new();
     }
     // The link counts backpressure for the whole run; each step gets the events since the previous step's last send.
     let mut backpressure_before = 0;
-    plan.steps
+    // Steps after a stop at the first failing step never ran.
+    let ran = if plan.stopped_early {
+        plan.cur_step + 1
+    } else {
+        plan.steps.len()
+    };
+    plan.steps[..ran.min(plan.steps.len())]
         .iter()
         .enumerate()
         .map(|(i, s)| {
@@ -1626,6 +1797,7 @@ fn build_step_summaries(plan: &SchedulePlan) -> Vec<StepSummary> {
                     backpressure_before = s.backpressure_seen;
                     delta
                 },
+                drain: s.drain.clone(),
                 ..StepSummary::default()
             }
         })
@@ -1812,6 +1984,8 @@ mod tests {
                 end_rate: 4,
                 step_rate: 2,
                 step_secs: 1.0,
+                drain_secs: 0.0,
+                stop_at_first_fail: false,
             },
             start,
         )?;
@@ -1829,6 +2003,91 @@ mod tests {
     }
 
     #[test]
+    fn a_drained_step_starts_only_after_every_initiator_reported_the_last_one() -> Result<()> {
+        let schedule = ScheduleKind::StepLadder {
+            start_rate: 2,
+            end_rate: 4,
+            step_rate: 2,
+            step_secs: 1.0,
+            drain_secs: 5.0,
+            stop_at_first_fail: false,
+        };
+        let config = LoadConfig {
+            schedule: schedule.clone(),
+            ..LoadConfig::default()
+        };
+        let gate = super::super::ladder::LadderGate::new(&config, &[1, 2]);
+        let start = Instant::now();
+        let mut plan = SchedulePlan::from_kind(&schedule, start)?;
+        plan.record_sent(0);
+        plan.record_sent(0);
+        let end = start + Duration::from_secs(1);
+        // The send window ended: no more sends, and the window alone sets the step rate.
+        assert_eq!(plan.next_due(end + Duration::from_millis(1)), None);
+        assert!(matches!(plan.phase, StepPhase::Draining { since, .. } if since == end));
+        assert!((plan.steps[0].actual_elapsed_secs - 1.0).abs() < f64::EPSILON);
+
+        plan.phase = StepPhase::Waiting;
+        gate.arrive(1, step_summary(&plan, 0), None);
+        let later = end + Duration::from_secs(2);
+        plan.poll_release(&gate, later);
+        assert_eq!((plan.phase, plan.cur_step), (StepPhase::Waiting, 0));
+        gate.arrive(2, step_summary(&plan, 0), None);
+        plan.poll_release(&gate, later);
+        assert_eq!((plan.phase, plan.cur_step), (StepPhase::Sending, 1));
+        // Step 2 starts at the release, not at the end of step 1's window.
+        assert_eq!(plan.next_due(later), Some((later, 1)));
+        Ok(())
+    }
+
+    #[test]
+    fn dma_drain_checks_the_initiators_own_orders_of_the_zero_based_step() {
+        let tracker = std::sync::Mutex::new(DmaTracker::new(8).unwrap());
+        {
+            let mut t = tracker.lock().unwrap();
+            let at = Instant::now();
+            // Ladder steps are 1-based in the tracker.
+            t.order_sent("L1-run-N1", at, false, Some(2));
+            t.order_sent("L2-run-N2", at, false, Some(2));
+            t.order_sent("L1-run-N3", at, false, Some(1));
+        }
+        assert_eq!(dma_in_flight(Some(&tracker), "L1-run-", 1), ["L1-run-N1"]);
+        assert_eq!(dma_in_flight(Some(&tracker), "L1-run-", 0), ["L1-run-N3"]);
+        assert_eq!(dma_in_flight(None, "L1-run-", 1), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_stop_from_the_gate_ends_the_plan_and_drops_the_steps_that_never_ran() -> Result<()> {
+        let schedule = ScheduleKind::StepLadder {
+            start_rate: 2,
+            end_rate: 6,
+            step_rate: 2,
+            step_secs: 1.0,
+            drain_secs: 5.0,
+            stop_at_first_fail: true,
+        };
+        let config = LoadConfig {
+            schedule: schedule.clone(),
+            sla: crate::load::config::SlaTargets {
+                min_sustained_rate_pct: Some(90.0),
+                ..Default::default()
+            },
+            ..LoadConfig::default()
+        };
+        let gate = super::super::ladder::LadderGate::new(&config, &[1]);
+        let start = Instant::now();
+        let mut plan = SchedulePlan::from_kind(&schedule, start)?;
+        assert_eq!(plan.next_due(start + Duration::from_secs(1)), None);
+        plan.phase = StepPhase::Waiting;
+        // Step 1 sent nothing, so it misses its rate and fails.
+        gate.arrive(1, step_summary(&plan, 0), None);
+        plan.poll_release(&gate, start + Duration::from_secs(2));
+        assert!(plan.finished && plan.stopped_early);
+        assert_eq!(build_step_summaries(&plan).len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn ladder_steps_keep_their_own_pacing_slips_and_backpressure() -> Result<()> {
         let mut plan = SchedulePlan::from_kind(
             &ScheduleKind::StepLadder {
@@ -1836,6 +2095,8 @@ mod tests {
                 end_rate: 40,
                 step_rate: 10,
                 step_secs: 1.0,
+                drain_secs: 0.0,
+                stop_at_first_fail: false,
             },
             Instant::now(),
         )?;

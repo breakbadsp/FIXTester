@@ -327,6 +327,13 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
               <label>Seconds per Step</label>
               <input id="lt-step-secs" type="number" min="0.5" step="0.5" value="5">
             </div>
+            <div class="lt-field lt-sched-grp" data-for="step_ladder">
+              <label title="After each step, wait up to this long for its orders to get replies before the next step starts. 0 starts the next step at once.">Drain between Steps (s)</label>
+              <input id="lt-step-drain" type="number" min="0" max="3600" step="0.5" value="0">
+            </div>
+            <div class="lt-field lt-sched-grp" data-for="step_ladder">
+              <label title="Needs Drain between Steps: a step's verdict is final only after it drains."><input id="lt-step-stop" type="checkbox"> Stop at First Failing Step</label>
+            </div>
             <div class="lt-field">
               <label>Injection Mode</label>
               <select id="lt-inj-mode">
@@ -492,6 +499,7 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
         <div id="lt-live-stats" class="row mono muted" style="font-size:11.5px;gap:12px">
           Configure parameters on the left and click ▶ Start Load Test or 🧪 Smoke Test (1/sym).
         </div>
+        <div id="lt-live-ladder"></div>
       </div>
 
       <div id="lt-smoke-card" class="card" style="display:none"></div>
@@ -2922,7 +2930,15 @@ function updateSchedVisibility() {
     el.style.display = el.dataset.for.split(' ').includes(mode) ? '' : 'none';
   });
   $('lt-inflight-wrap').style.display = $('lt-inj-mode').value === 'closed_loop' ? '' : 'none';
+  syncLadderStop();
   syncDmaControls();
+}
+
+// Stop at First Failing Step needs a drain: a step's verdict is final only after it drains.
+function syncLadderStop() {
+  const drains = Number($('lt-step-drain').value) > 0;
+  $('lt-step-stop').disabled = !drains;
+  if (!drains) $('lt-step-stop').checked = false;
 }
 
 function renderLoadSessionPickers() {
@@ -3032,7 +3048,9 @@ function readLoadConfig() {
       end_rate: Math.max(1, Number($('lt-step-end').value) || 1000),
       step_rate: Math.max(1, Number($('lt-step-inc').value) || 100),
       step_secs: Math.max(0.5, Number($('lt-step-secs').value) || 3),
+      drain_secs: Math.max(0, Number($('lt-step-drain').value) || 0),
     };
+    schedule.stop_at_first_fail = schedule.drain_secs > 0 && $('lt-step-stop').checked;
   } else {
     schedule = { type: 'max_burst', count: Math.max(1, Number($('lt-count').value) || 1) };
   }
@@ -3137,6 +3155,9 @@ function applyLoadConfig(c) {
     if (c.schedule.end_rate != null) $('lt-step-end').value = c.schedule.end_rate;
     if (c.schedule.step_rate != null) $('lt-step-inc').value = c.schedule.step_rate;
     if (c.schedule.step_secs != null) $('lt-step-secs').value = c.schedule.step_secs;
+    $('lt-step-drain').value = c.schedule.drain_secs || 0;
+    $('lt-step-stop').checked = !!c.schedule.stop_at_first_fail;
+    syncLadderStop();
   }
   if (c.injection) {
     $('lt-inj-mode').value = c.injection.type || 'open_loop';
@@ -3404,6 +3425,7 @@ async function refreshLoadStatus() {
         ? '<span style="color:var(--buy)">✓ All Load Studio FIX sessions are Active. Click 🧪 Smoke Test or ▶ Start Load Test to run immediately without reconnecting.</span>'
         : '<span style="color:var(--warn)">⏳ Waiting for all selected FIX sessions to complete Logon before running tests.</span>';
     }
+    $('lt-live-ladder').innerHTML = st.running ? capacityLadderCard(st, 'live-capacity-summary') : '';
     renderSmokeReport(st.latest_smoke);
     if (S.loadWasRunning && !st.running) {
       if (st.latest_report) await refreshLoadReports(st.latest_report.id);
@@ -3498,10 +3520,11 @@ function svgTimeSeriesChart(series) {
   </svg>`;
 }
 
-function capacityLadderCard(r) {
+function capacityLadderCard(r, summaryId = 'capacity-summary') {
   const steps = r.capacity_ladder || [];
   if (!steps.length) return '';
   const dma = steps.some((s) => s.dma);
+  const drains = steps.some((s) => s.drain);
   const us = (v) => (v ? esc(fmtUs(v)) : '—');
   const verdict = (v) => v
     ? `<span class="pill ${v === 'pass' ? 'buy' : 'sell'}">${{pass: 'PASS', fail: 'FAIL', generator_limited: 'GENERATOR'}[v]}</span>`
@@ -3509,16 +3532,16 @@ function capacityLadderCard(r) {
   const cap = r.capacity;
   return `<div class="card">
     <strong style="color:var(--accent-hi)">Capacity Ladder</strong>
-    ${cap ? `<div id="capacity-summary" class="warn-box${cap.limit_found ? '' : ' info'}" style="margin:6px 0">${esc(cap.summary)}</div>` : ''}
+    ${cap ? `<div id="${summaryId}" class="warn-box${cap.limit_found ? '' : ' info'}" style="margin:6px 0">${esc(cap.summary)}</div>` : ''}
     <div style="overflow:auto"><table><thead><tr><th>Step</th><th>Target/s</th><th>Achieved/s</th><th>Sent</th><th>Ack p50</th><th>Ack p99</th>
       ${dma ? '<th>Fwd p99</th><th>Ack ret p99</th><th>Fwd+Ack p99</th><th>Fill ret p99</th>' : ''}
-      <th>Rejects</th><th>Slips</th><th>Max drift</th><th>TCP backpressure</th><th>Verdict</th><th>Reason</th></tr></thead>
+      <th>Rejects</th><th>Slips</th><th>Max drift</th><th>TCP backpressure</th>${drains ? '<th>Drain</th>' : ''}<th>Verdict</th><th>Reason</th></tr></thead>
     <tbody>${steps.map((s) => `<tr><td class="mono">${s.step_index}</td><td class="mono">${s.target_rate}</td>
       <td class="mono">${Math.round(s.achieved_rate)}</td><td class="mono">${s.orders_sent}</td>
       <td class="mono">${us(s.p50_us)}</td><td class="mono">${us(s.p99_us)}</td>
       ${dma ? [s.dma?.forward_p99_us, s.dma?.ack_return_p99_us, s.dma?.combined_p99_us, s.dma?.fill_return_p99_us].map((v) => `<td class="mono">${us(v)}</td>`).join('') : ''}
       <td class="mono">${s.rejects}</td><td class="mono">${s.pacing_slips ?? 0}</td><td class="mono">${us(s.max_pacing_drift_us)}</td>
-      <td class="mono">${s.backpressure_events ?? 0}</td><td>${verdict(s.verdict)}</td><td>${esc((s.failures || []).join('; '))}</td></tr>`).join('')}
+      <td class="mono">${s.backpressure_events ?? 0}</td>${drains ? `<td class="mono">${s.drain ? `${s.drain.secs.toFixed(2)} s` : '—'}</td>` : ''}<td>${verdict(s.verdict)}</td><td>${esc((s.failures || []).join('; '))}</td></tr>`).join('')}
     </tbody></table></div></div>`;
 }
 
@@ -3872,6 +3895,7 @@ document.querySelectorAll('[data-view]').forEach((b) => b.onclick = () => setVie
 $('lt-sched-type').onchange = updateSchedVisibility;
 $('lt-inj-mode').onchange = updateSchedVisibility;
 $('lt-dma').onchange = syncDmaControls;
+$('lt-step-drain').oninput = syncLadderStop;
 updateSchedVisibility();
 $('lt-preset-load').onclick = () => {
   const p = S.loadPresets[Number($('lt-preset-sel').value)];

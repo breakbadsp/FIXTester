@@ -246,9 +246,10 @@ def run_case(binary, destination, rewrite, browser, headless=False):
         print("headless" if headless else rewrite, report["status"], json.dumps(dma), flush=True)
 
 
-def run_ladder(binary, destination, browser):
+def run_ladder(binary, destination, browser, drain=False):
     """The proxy forwards one frame each 10 ms (under 100 frames/s), so a ladder of 25, 150 and 275 orders/s
-    must pass step 1 and fail step 2 on the order-forward limit."""
+    must pass step 1 and fail step 2 on the order-forward limit. With `drain`, each step waits for its
+    queue to empty, and the run stops after step 2 because Stop at First Failing Step is on."""
     destination.mkdir()
     with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         log = stack.enter_context((destination / "app.log").open("w"))
@@ -270,24 +271,66 @@ def run_ladder(binary, destination, browser):
         config = api(url, "/api/load/presets")[0]["config"]
         config.update(name="DMA capacity ladder", dma=True, initiator_profile_ids=ids[:1], acceptor_profile_ids=ids[1:],
                       warmup_secs=0, drain_timeout_secs=15, sla=dict(dma_forward_p99_us=50000))
-        config["schedule"] = dict(type="step_ladder", start_rate=25, end_rate=275, step_rate=125, step_secs=2)
+        config["schedule"] = dict(type="step_ladder", start_rate=25, end_rate=275, step_rate=125, step_secs=2,
+                                  drain_secs=10 if drain else 0, stop_at_first_fail=drain)
         config["injection"] = dict(type="open_loop")
         config["orders"].update(replace_pct=0, cancel_pct=0)
         config["broker"].update(partial_fills=0, full_fill_remainder=True, auto_ack=True,
                                 venue_delay_min_us=0, venue_delay_max_us=0)
+        live_page = None
+        if browser and drain:
+            from playwright.sync_api import expect, sync_playwright
+
+            playwright = stack.enter_context(sync_playwright())
+            chromium = playwright.chromium.launch(executable_path=shutil.which("chromium") or shutil.which("google-chrome"))
+            stack.callback(chromium.close)
+            live_page = chromium.new_page(viewport={"width": 1440, "height": 1000})
+            errors = []
+            live_page.on("pageerror", lambda error: errors.append(str(error)))
+            live_page.goto(url)
+            live_page.locator("#nav-load").click()
+            # The form sends the drain options, and Stop needs a drain.
+            live_page.select_option("#lt-sched-type", "step_ladder")
+            live_page.fill("#lt-step-drain", "10")
+            live_page.check("#lt-step-stop")
+            schedule = live_page.evaluate("readLoadConfig().schedule")
+            assert (schedule["drain_secs"], schedule["stop_at_first_fail"]) == (10, True), schedule
+            live_page.fill("#lt-step-drain", "0")
+            expect(live_page.locator("#lt-step-stop")).to_be_disabled()
+            expect(live_page.locator("#lt-step-stop")).not_to_be_checked()
+            assert live_page.evaluate("readLoadConfig().schedule.stop_at_first_fail") is False
         api(url, "/api/load/start", config)
         deadline = time.monotonic() + 40
+        live_rows = []
         while True:
             status = api(url, "/api/load/status")
             if not status["running"]:
                 break
+            if len(status["capacity_ladder"]) > len(live_rows):
+                live_rows = status["capacity_ladder"]
+                if live_page:
+                    expect(live_page.locator("#lt-live-ladder")).to_contain_text("PASS")
+                    live_page.screenshot(path=str(destination / "web-live-ladder.png"), full_page=True)
             assert time.monotonic() < deadline, "Ladder run timed out"
             time.sleep(0.1)
         report = status["latest_report"]
         assert report and not status["last_error"], status
         steps = report["capacity_ladder"]
-        assert [s["target_rate"] for s in steps] == [25, 150, 275], steps
-        assert [s["verdict"] for s in steps] == ["pass", "fail", "fail"], steps
+        if drain:
+            # Step 1 is judged live while step 2 runs. Step 2 fails, so step 3 never starts.
+            assert live_rows and live_rows[0]["verdict"] == "pass", live_rows
+            assert [s["target_rate"] for s in steps] == [25, 150], steps
+            assert [s["verdict"] for s in steps] == ["pass", "fail"], steps
+            assert all(s["drain"]["open_orders"] == 0 for s in steps), steps
+            # The proxy holds about 100 of the 300 orders of step 2, so that step drains for about a second.
+            assert steps[1]["drain"]["secs"] > 0.3, steps[1]
+            assert abs(steps[1]["achieved_rate"] - 150) < 1, steps[1]
+            if live_page:
+                assert not errors, errors
+                live_page.close()
+        else:
+            assert [s["target_rate"] for s in steps] == [25, 150, 275], steps
+            assert [s["verdict"] for s in steps] == ["pass", "fail", "fail"], steps
         assert steps[0]["dma"]["forward_p99_us"] >= 10000, steps[0]
         assert any(f.startswith("DMA forward p99 ") for f in steps[1]["failures"]), steps[1]
         capacity = report["capacity"]
@@ -300,7 +343,7 @@ def run_ladder(binary, destination, browser):
             (destination / f"report.{format}").write_text(exports[format])
         assert "<h2>Capacity Ladder</h2>" in exports["html"] and "Max sustained rate: 25 ord/s" in exports["html"]
         assert "\n# Capacity Ladder\n# Max sustained rate: 25 ord/s" in exports["csv"]
-        if browser:
+        if browser and not drain:
             from playwright.sync_api import expect, sync_playwright
 
             with sync_playwright() as playwright:
@@ -331,6 +374,7 @@ def main():
         run_case(binary, options.out / rewrite, rewrite, options.browser and rewrite == "none")
     run_case(binary, options.out / "headless", "none", False, headless=True)
     run_ladder(binary, options.out / "ladder", options.browser)
+    run_ladder(binary, options.out / "ladder-drain", options.browser, drain=True)
 
 
 if __name__ == "__main__":

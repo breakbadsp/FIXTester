@@ -346,6 +346,31 @@ impl DmaTracker {
         self.per_order.get(id)
     }
 
+    /// DMA p99 of each path for orders sent in one ladder step (1-based), from the live data.
+    pub(super) fn step_p99(&self, step: u64) -> super::capacity::StepDma {
+        super::capacity::StepDma {
+            forward_p99_us: self.forward.step_p99(step),
+            ack_return_p99_us: self.ack.step_p99(step),
+            fill_return_p99_us: self.fill.step_p99(step),
+            combined_p99_us: self.combined.step_p99(step),
+        }
+    }
+
+    /// Client order IDs that start with `prefix`, were sent in `step` (1-based), and still
+    /// have a DMA hop in flight: not yet seen at the broker, or a broker reply not yet received.
+    pub(super) fn step_in_flight<'a>(
+        &'a self,
+        step: u64,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = &'a str> + 'a {
+        self.orders.iter().filter_map(move |(id, o)| {
+            (o.step == Some(step)
+                && id.starts_with(prefix)
+                && (o.received.is_none() || o.pending_responses > 0))
+                .then_some(id.as_str())
+        })
+    }
+
     pub fn pending_new(&mut self, id: &str, at: Instant) {
         if let (Some(hist), Some(order)) = (&mut self.pending, self.orders.get_mut(id))
             && let Some(start) = order.pending_start.take()
@@ -1023,6 +1048,35 @@ mod tests {
             (Some(90), None)
         );
         assert_eq!(r.step_p99(3), crate::load::capacity::StepDma::default());
+        for (step, index) in [(1, 1), (2, 2), (3, 3)] {
+            assert_eq!(tracker.step_p99(step), r.step_p99(index));
+        }
+    }
+
+    #[test]
+    fn step_in_flight_lists_own_orders_of_the_step_until_every_hop_is_back() {
+        let t = Instant::now();
+        let mut tracker = DmaTracker::new(8).unwrap();
+        for (id, step) in [("L1-a", 1), ("L1-b", 1), ("L2-c", 1), ("L1-d", 2)] {
+            tracker.order_sent(id, t, false, Some(step));
+        }
+        let open = |tr: &DmaTracker| {
+            let mut ids: Vec<String> = tr.step_in_flight(1, "L1-").map(str::to_owned).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(open(&tracker), ["L1-a", "L1-b"]);
+        // Seen at the broker and no reply sent yet: no hop in flight.
+        tracker.order_received("L1-a", t);
+        assert_eq!(open(&tracker), ["L1-b"]);
+        // A broker reply on the wire is a hop in flight until the client receives it.
+        tracker.response_sent("L1-a", "E1", ReplyKind::Ack, t);
+        assert_eq!(open(&tracker), ["L1-a", "L1-b"]);
+        tracker.response_received("L1-a", "E1", Some(ReplyKind::Ack), t, false);
+        assert_eq!(open(&tracker), ["L1-b"]);
+        // An OMS reject before routing retires the order.
+        tracker.response_received("L1-b", "R1", None, t, true);
+        assert_eq!(open(&tracker), Vec::<String>::new());
     }
 
     #[test]

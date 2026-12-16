@@ -80,9 +80,34 @@ pub struct StepSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dma: Option<super::capacity::StepDma>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain: Option<super::capacity::StepDrain>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<super::capacity::StepVerdict>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failures: Vec<String>,
+}
+
+impl StepSummary {
+    /// Adds the same step from another initiator. Rates and counts add; latencies keep the worst.
+    pub(super) fn absorb(&mut self, other: &Self) {
+        self.target_rate = self.target_rate.saturating_add(other.target_rate);
+        self.achieved_rate += other.achieved_rate;
+        self.orders_sent = self.orders_sent.saturating_add(other.orders_sent);
+        self.p50_us = self.p50_us.max(other.p50_us);
+        self.p99_us = self.p99_us.max(other.p99_us);
+        self.p99_9_us = self.p99_9_us.max(other.p99_9_us);
+        self.rejects = self.rejects.saturating_add(other.rejects);
+        self.pacing_slips = self.pacing_slips.saturating_add(other.pacing_slips);
+        self.max_pacing_drift_us = self.max_pacing_drift_us.max(other.max_pacing_drift_us);
+        self.backpressure_events = self
+            .backpressure_events
+            .saturating_add(other.backpressure_events);
+        if let Some(theirs) = &other.drain {
+            let mine = self.drain.get_or_insert_with(Default::default);
+            mine.secs = mine.secs.max(theirs.secs);
+            mine.open_orders = mine.open_orders.saturating_add(theirs.open_orders);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -3,12 +3,13 @@ use std::path::PathBuf;
 
 use egui::{self, Color32, Pos2, Rect, RichText, Stroke, Vec2};
 use fix_session::Role;
+use fixtester_desktop::load::capacity::Capacity;
 use fixtester_desktop::load::{
     BatchingConfig, BenchmarkReport, BrokerCancelPolicy, BrokerReplacePolicy, CaptureMode,
     DMA_COLORS, DmaReport, FastBrokerConfig, HistogramBucket, InjectionMode, LifecycleTrigger,
     LoadConfig, LoadCoordinator, LoadPreset, LoadStatus, OrderMixConfig, PartialSplit, Quantiles,
-    ScheduleKind, SideMix, SmokeTestReport, WarningSeverity, fmt_secs, fmt_time_delta, fmt_us,
-    report as load_report,
+    ScheduleKind, SideMix, SmokeTestReport, StepSummary, WarningSeverity, fmt_secs, fmt_time_delta,
+    fmt_us, report as load_report,
 };
 use fixtester_desktop::store::{SavedProfile, Store};
 use fixtester_desktop::transport::Sessions;
@@ -672,6 +673,8 @@ impl LoadPanelState {
                         end_rate: 5_000,
                         step_rate: 500,
                         step_secs: 5.0,
+                        drain_secs: 0.0,
+                        stop_at_first_fail: false,
                     },
                     3 => ScheduleKind::MaxBurst { count: 10_000 },
                     _ => ScheduleKind::CountInDuration {
@@ -716,6 +719,8 @@ impl LoadPanelState {
                     end_rate,
                     step_rate,
                     step_secs,
+                    drain_secs,
+                    stop_at_first_fail,
                 } => {
                     ui.horizontal(|ui| {
                         ui.label("Start:");
@@ -732,6 +737,23 @@ impl LoadPanelState {
                                 .speed(0.5)
                                 .range(0.5..=600.0),
                         );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Drain between steps (s):")
+                            .on_hover_text("After each step, wait up to this long for its orders to get replies before the next step starts. 0 starts the next step at once.");
+                        ui.add(
+                            egui::DragValue::new(drain_secs)
+                                .speed(0.5)
+                                .range(0.0..=600.0),
+                        );
+                        if *drain_secs <= 0.0 {
+                            *stop_at_first_fail = false;
+                        }
+                        ui.add_enabled(
+                            *drain_secs > 0.0,
+                            egui::Checkbox::new(stop_at_first_fail, "Stop at first failing step"),
+                        )
+                        .on_disabled_hover_text("Needs Drain between steps: a step's verdict is final only after it drains.");
                     });
                 }
                 ScheduleKind::MaxBurst { count } => {
@@ -1579,6 +1601,15 @@ fn draw_live_bar(ui: &mut egui::Ui, status: &LoadStatus, p: &Palette) {
                     .color(p.muted),
                 );
             }
+            if status.running {
+                draw_capacity_ladder(
+                    ui,
+                    &status.capacity_ladder,
+                    status.capacity.as_ref(),
+                    "lt_live_capacity",
+                    p,
+                );
+            }
         });
 }
 
@@ -1736,7 +1767,13 @@ fn draw_report_body(
         });
     }
 
-    draw_capacity_ladder(ui, report, p);
+    draw_capacity_ladder(
+        ui,
+        &report.capacity_ladder,
+        report.capacity.as_ref(),
+        "lt_capacity",
+        p,
+    );
 
     if let Some(dma) = &report.dma {
         ui.strong(if dma.diagnostics.has_errors() {
@@ -2120,41 +2157,45 @@ fn paint_progress_chart(
     }
 }
 
-fn draw_capacity_ladder(ui: &mut egui::Ui, report: &BenchmarkReport, p: &Palette) {
-    if report.capacity_ladder.is_empty() {
+fn draw_capacity_ladder(
+    ui: &mut egui::Ui,
+    steps: &[StepSummary],
+    capacity: Option<&Capacity>,
+    id: &str,
+    p: &Palette,
+) {
+    if steps.is_empty() {
         return;
     }
     ui.add_space(6.0);
     ui.label(RichText::new("Capacity Ladder").strong().color(p.accent));
-    if let Some(cap) = &report.capacity {
+    if let Some(cap) = capacity {
         ui.label(RichText::new(&cap.summary).color(if cap.limit_found { p.warn } else { p.text }));
     }
-    let (head, rows) = fixtester_desktop::load::capacity::table(&report.capacity_ladder);
+    let (head, rows) = fixtester_desktop::load::capacity::table(steps);
     egui::ScrollArea::horizontal()
-        .id_salt("lt_capacity_scroll")
+        .id_salt((id, "scroll"))
         .show(ui, |ui| {
-            egui::Grid::new("lt_capacity_grid")
-                .striped(true)
-                .show(ui, |ui| {
-                    for h in &head {
-                        ui.strong(*h);
+            egui::Grid::new((id, "grid")).striped(true).show(ui, |ui| {
+                for h in &head {
+                    ui.strong(*h);
+                }
+                ui.end_row();
+                for row in rows {
+                    for (h, cell) in head.iter().zip(row) {
+                        match (*h, cell.as_str()) {
+                            ("Verdict", "PASS") => {
+                                ui.label(RichText::new(cell).strong().color(p.buy))
+                            }
+                            ("Verdict", "FAIL" | "GENERATOR") => {
+                                ui.label(RichText::new(cell).strong().color(p.sell_bright))
+                            }
+                            _ => ui.monospace(cell),
+                        };
                     }
                     ui.end_row();
-                    for row in rows {
-                        for (h, cell) in head.iter().zip(row) {
-                            match (*h, cell.as_str()) {
-                                ("Verdict", "PASS") => {
-                                    ui.label(RichText::new(cell).strong().color(p.buy))
-                                }
-                                ("Verdict", "FAIL" | "GENERATOR") => {
-                                    ui.label(RichText::new(cell).strong().color(p.sell_bright))
-                                }
-                                _ => ui.monospace(cell),
-                            };
-                        }
-                        ui.end_row();
-                    }
-                });
+                }
+            });
         });
 }
 

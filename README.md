@@ -79,8 +79,12 @@ PASS, FAIL, or GENERATOR verdict for each step. It also shows
 "Max sustained rate: N ord/s", which is the last step before the first
 step that did not pass. GENERATOR marks a step where FIXTester could not
 send at the target rate while the OMS drained TCP without backpressure.
-That step does not measure the OMS. The **Find the OMS limit** section of
-the in-app guide gives the full procedure.
+That step does not measure the OMS. Set **Drain between Steps** to start
+each step only after the OMS has replied to every order of the previous
+step. A step that does not drain in that time fails. **Stop at First
+Failing Step** ends the run at the limit. The live view adds a row as each
+step ends. The **Find the OMS limit** section of the in-app guide gives the
+full procedure.
 
 For a DMA test through an OMS, enable **DMA timing**, select one Initiator
 and one Fast-Broker Acceptor, and set Replace % and Cancel % to zero. The

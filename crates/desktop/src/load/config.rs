@@ -20,6 +20,13 @@ pub enum ScheduleKind {
         end_rate: u64,
         step_rate: u64,
         step_secs: f64,
+        /// Longest wait after each step for its orders to drain before the next step
+        /// starts. 0 starts the next step at once.
+        #[serde(default)]
+        drain_secs: f64,
+        /// End the run after the first step that does not pass. Needs `drain_secs`.
+        #[serde(default)]
+        stop_at_first_fail: bool,
     },
     /// Send `count` orders as fast as TCP allows (burst absorption test).
     MaxBurst { count: u64 },
@@ -53,6 +60,7 @@ impl ScheduleKind {
                 end_rate,
                 step_rate,
                 step_secs,
+                ..
             } => {
                 let mut total = 0u64;
                 let mut rate = start_rate;
@@ -88,7 +96,18 @@ impl ScheduleKind {
                 end_rate,
                 step_rate,
                 step_secs,
-            } => format!("Ladder {start_rate}→{end_rate}/s (+{step_rate} every {step_secs:.0}s)"),
+                drain_secs,
+                ..
+            } => {
+                let drain = if drain_secs > 0.0 {
+                    format!(", drain ≤ {drain_secs:.0}s")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "Ladder {start_rate}→{end_rate}/s (+{step_rate} every {step_secs:.0}s{drain})"
+                )
+            }
             Self::MaxBurst { count } => format!("Max burst ({count} orders)"),
         }
     }
@@ -429,6 +448,21 @@ impl LoadConfig {
 
 const MAX_LADDER_STEPS: u64 = 256;
 
+fn validate_ladder_drain(drain_secs: f64, stop_at_first_fail: bool) -> Result<()> {
+    if !drain_secs.is_finite() || !(0.0..=3_600.0).contains(&drain_secs) {
+        return Err(invalid(
+            "Drain between steps must be between 0 and 3600 seconds.",
+        ));
+    }
+    // Late replies change a step's p99 until the step drains, so its verdict is final only after a drain.
+    if stop_at_first_fail && drain_secs <= 0.0 {
+        return Err(invalid(
+            "Stop at first failing step needs Drain between steps greater than 0.",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_schedule(schedule: &ScheduleKind) -> Result<()> {
     match *schedule {
         ScheduleKind::CountInDuration {
@@ -464,7 +498,10 @@ fn validate_schedule(schedule: &ScheduleKind) -> Result<()> {
             end_rate,
             step_rate,
             step_secs,
+            drain_secs,
+            stop_at_first_fail,
         } => {
+            validate_ladder_drain(drain_secs, stop_at_first_fail)?;
             if start_rate == 0
                 || end_rate < start_rate
                 || step_rate == 0
@@ -651,6 +688,8 @@ pub fn builtin_load_presets() -> Vec<LoadPreset> {
                     end_rate: 5_000,
                     step_rate: 500,
                     step_secs: 3.0,
+                    drain_secs: 0.0,
+                    stop_at_first_fail: false,
                 },
                 warmup_secs: 1.0,
                 drain_timeout_secs: 5.0,
