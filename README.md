@@ -72,6 +72,16 @@ a run:
   saved run history with Baseline Diff comparison, and standalone offline
   **HTML / JSON / CSV** report exports.
 
+To find the highest rate that an OMS sustains within a latency budget, run
+an open-loop **Capacity Step Ladder** with SLA limits set. The SLA limits
+apply to each step, and the report shows a **Capacity Ladder** table with a
+PASS, FAIL, or GENERATOR verdict for each step. It also shows
+"Max sustained rate: N ord/s", which is the last step before the first
+step that did not pass. GENERATOR marks a step where FIXTester could not
+send at the target rate while the OMS drained TCP without backpressure.
+That step does not measure the OMS. The **Find the OMS limit** section of
+the in-app guide gives the full procedure.
+
 For a DMA test through an OMS, enable **DMA timing**, select one Initiator
 and one Fast-Broker Acceptor, and set Replace % and Cancel % to zero. The
 Initiator connects to the OMS inbound endpoint. Configure the OMS outbound
@@ -84,7 +94,9 @@ configuration, set `"dma": true`; old configurations keep DMA timing off.
 
 Run `python3 tools/verify-dma.py target/release/fixtester --out /tmp/dma-check`
 to check both directions through a proxy with fixed delays, then check
-that changed order IDs and execution IDs fail correlation. Add `--browser`
+that changed order IDs and execution IDs fail correlation. The script also
+runs a Step Ladder through a proxy that forwards fewer than 100 frames/s,
+and checks each step verdict and the Max sustained rate. Add `--browser`
 with Playwright and Chromium installed to check the web controls and
 report. Use a new output directory. The guide in Load & Benchmark gives
 the tracker bounds and the meaning of each correlation counter.

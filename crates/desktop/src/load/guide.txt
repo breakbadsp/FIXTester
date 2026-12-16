@@ -95,7 +95,7 @@ Reject % (0-100) sets the chance that the broker rejects a new order instead of 
 Leave a service level agreement (SLA) field blank to skip that check. A limit of 0 is an active limit.
 End-to-end Ack p99 (µs) limits the 99th percentile from order submission to Ack receipt. It includes broker processing.
 In DMA mode, set independent limits with DMA order forward p99 (µs), DMA Ack return p99 (µs), DMA all fill returns p99 (µs), and DMA forward + Ack return p99 (µs). Leave a limit blank or disabled to omit that check. A configured latency check fails if it has no samples. Clear the end-to-end limit if the broker does not send Acks.
-Min Rate Achieved (%) sets the minimum Sustained Rate as a percentage of the combined target (Min Rate %). At 1,000 orders/s, 95% means at least 950 orders/s. This check applies to Count in Duration and Target Rate.
+Min Rate Achieved (%) sets the minimum Sustained Rate as a percentage of the combined target (Min Rate %). At 1,000 orders/s, 95% means at least 950 orders/s. This check applies to Count in Duration and Target Rate, and to each Step Ladder step.
 Max Reject Rate (%) limits rejects as a percentage of new orders sent (Max Rej %).
 Max Open Orders limits the number of orders still open at the end of the run. Set Max Open to 0 to require all orders to close.
 
@@ -157,7 +157,21 @@ With multiple initiators, the chart adds order counts and shows the highest init
 
 Capacity Ladder — Hockey-Stick Curve (Rate vs p50 / p99)
 The web chart shows p50 and p99 Ack time at each Step Ladder target rate. If p99 rises sharply between 5,000 and 6,000 orders/s, repeat with smaller steps in that range.
-Check the achieved rate and rejects for each step in the JSON report. A target on the chart does not prove the system sustained that rate.
+A target on the chart does not prove the system sustained that rate. Use the Capacity Ladder table.
+
+Capacity Ladder
+The table shows one row for each Step Ladder step. Target/s and Achieved/s add all initiators. Ack p50 and Ack p99 are end-to-end times and include broker processing. In DMA mode, Fwd p99, Ack ret p99, Fwd+Ack p99 and Fill ret p99 show the DMA p99 of the orders sent in that step. A dash means no samples.
+Each step uses the SLA latency limits, Max Reject Rate and Min Rate Achieved. Max Open Orders applies only to the whole run. A latency limit with no samples fails the step. Steps do not change the run status.
+Verdict shows PASS, FAIL or GENERATOR. GENERATOR means that an open-loop step missed Min Rate Achieved with no TCP backpressure. The socket accepted every write, so FIXTester could not send fast enough. That step does not measure the OMS. With TCP backpressure, or in Closed-Loop mode, a missed rate is a FAIL. Reason lists each failed limit.
+Slips and Max drift count new orders sent more than 1 ms late in that step. Late sends alone do not fail a step.
+Max sustained rate is the target rate of the last step before the first step that did not pass. A later step that passes does not count. "Every step passed" means the OMS limit is above End Rate. "OMS limit was not reached" means a GENERATOR step stopped the search. The report shows no Max sustained rate when no per-step limit is set.
+
+Find the OMS limit
+1. Enable DMA timing. Select one initiator and one Fast-Broker acceptor. Set Replace % and Cancel % to 0, and set the broker venue delay to 0 or to a fixed value.
+2. Select Open-Loop and Capacity Step Ladder. Set the DMA p99 limits to your latency budget. Keep Min Rate Achieved set, for example 95%. Set Warmup to 0 or to less than one step.
+3. Use steps of 10 seconds or more, so that queues have time to grow. Run a wide ladder, then repeat with small steps around the failed step.
+4. To find the FIXTester limit, run the same ladder from the initiator straight to the acceptor, with no OMS. Only OMS results below that rate are valid.
+5. Confirm the result with Sustained Target Rate at that rate for 60 seconds or more. The run must pass all SLA checks.
 
 Per-Session Telemetry and Total FIX Frames
 Session and Role identify the profile and its function. The Orders column counts new orders sent. An acceptor can show zero here even when it receives orders.

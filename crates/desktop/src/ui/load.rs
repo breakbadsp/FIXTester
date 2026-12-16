@@ -1736,6 +1736,8 @@ fn draw_report_body(
         });
     }
 
+    draw_capacity_ladder(ui, report, p);
+
     if let Some(dma) = &report.dma {
         ui.strong(if dma.diagnostics.has_errors() {
             "DMA correlation incomplete"
@@ -2116,6 +2118,44 @@ fn paint_progress_chart(
     if trend_pts.len() >= 2 {
         painter.add(egui::Shape::line(trend_pts, Stroke::new(1.5, p.accent)));
     }
+}
+
+fn draw_capacity_ladder(ui: &mut egui::Ui, report: &BenchmarkReport, p: &Palette) {
+    if report.capacity_ladder.is_empty() {
+        return;
+    }
+    ui.add_space(6.0);
+    ui.label(RichText::new("Capacity Ladder").strong().color(p.accent));
+    if let Some(cap) = &report.capacity {
+        ui.label(RichText::new(&cap.summary).color(if cap.limit_found { p.warn } else { p.text }));
+    }
+    let (head, rows) = fixtester_desktop::load::capacity::table(&report.capacity_ladder);
+    egui::ScrollArea::horizontal()
+        .id_salt("lt_capacity_scroll")
+        .show(ui, |ui| {
+            egui::Grid::new("lt_capacity_grid")
+                .striped(true)
+                .show(ui, |ui| {
+                    for h in &head {
+                        ui.strong(*h);
+                    }
+                    ui.end_row();
+                    for row in rows {
+                        for (h, cell) in head.iter().zip(row) {
+                            match (*h, cell.as_str()) {
+                                ("Verdict", "PASS") => {
+                                    ui.label(RichText::new(cell).strong().color(p.buy))
+                                }
+                                ("Verdict", "FAIL" | "GENERATOR") => {
+                                    ui.label(RichText::new(cell).strong().color(p.sell_bright))
+                                }
+                                _ => ui.monospace(cell),
+                            };
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
 }
 
 fn draw_quantiles<'a>(

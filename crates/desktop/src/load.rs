@@ -2,6 +2,7 @@
 
 mod advanced;
 pub mod broker;
+pub mod capacity;
 pub mod config;
 mod dma;
 mod dma_chart;
@@ -2116,6 +2117,12 @@ fn assemble_report(
                         acc.p99_us = acc.p99_us.max(s.p99_us);
                         acc.p99_9_us = acc.p99_9_us.max(s.p99_9_us);
                         acc.rejects = acc.rejects.saturating_add(s.rejects);
+                        acc.pacing_slips = acc.pacing_slips.saturating_add(s.pacing_slips);
+                        acc.max_pacing_drift_us =
+                            acc.max_pacing_drift_us.max(s.max_pacing_drift_us);
+                        acc.backpressure_events = acc
+                            .backpressure_events
+                            .saturating_add(s.backpressure_events);
                     } else {
                         step_summaries.push(s.clone());
                     }
@@ -2150,6 +2157,16 @@ fn assemble_report(
     let ack_histogram = build_log_buckets(&merged.ack_service);
     let tail_curve = build_tail_curve(&merged.ack_service, &merged.ack_corrected);
 
+    if let Some(dma) = &dma {
+        for step in &mut step_summaries {
+            step.dma = Some(dma.step_p99(step.step_index));
+        }
+    }
+    let capacity = capacity::evaluate(
+        &config.sla,
+        &mut step_summaries,
+        config.injection == InjectionMode::OpenLoop,
+    );
     let target_rate = planned_target_rate(config, inits.len());
     let (sla_passed, sla_checks) = evaluate_sla(
         &config.sla,
@@ -2228,6 +2245,7 @@ fn assemble_report(
         tail_curve,
         time_series,
         capacity_ladder: step_summaries,
+        capacity,
         sessions,
         reject_reasons,
         warnings,
@@ -2357,6 +2375,91 @@ mod tests {
         let steps = &raw["measurements"]["initiators"][0]["step_ack_us"];
         assert_eq!(steps[0][0][1], 1);
         assert_eq!(steps[1], serde_json::json!([]));
+        // Step 2 sent nothing, so it misses the default 90% rate limit and caps capacity at step 1.
+        let first = &report.capacity_ladder[0];
+        assert_eq!(first.orders_sent, 1);
+        assert!(first.p50_us > 0 && first.p99_us >= first.p50_us && first.p99_9_us >= first.p99_us);
+        let verdicts: Vec<_> = report.capacity_ladder.iter().map(|s| s.verdict).collect();
+        assert_eq!(
+            verdicts,
+            [
+                Some(capacity::StepVerdict::Pass),
+                Some(capacity::StepVerdict::Fail)
+            ]
+        );
+        let cap = report.capacity.as_ref().unwrap();
+        assert_eq!((cap.max_rate_per_sec, cap.limit_found), (Some(5), true));
+        let html = report::render_html_report(&report);
+        assert!(html.contains("<h2>Capacity Ladder</h2>"));
+        assert!(html.contains("Max sustained rate: 5 ord/s (Ack p99 ≤ 25.00 ms). Step 2 (10 ord/s) failed: Rate 0.0% of target &lt; 90.0%."));
+        let csv = report::render_csv_report(&report);
+        assert!(csv.contains("\n# Capacity Ladder\n# Max sustained rate: 5 ord/s"));
+        assert!(
+            csv.contains("\n2,10,0.0,0,0,0,,,,,0,0,0,0,FAIL,Rate 0.0% of target < 90.0%\n"),
+            "{csv}"
+        );
+    }
+
+    #[test]
+    fn ladder_steps_from_each_initiator_are_summed_before_the_verdict() {
+        let outcome = |rate: u64, slips: u64, drift_us: u64, backpressure: u64| InitiatorOutcome {
+            stats: SessionStats::default(),
+            final_seq: fix_session::SequenceNumbers::default(),
+            histograms: None,
+            time_series: Vec::new(),
+            step_summaries: vec![
+                StepSummary {
+                    step_index: 1,
+                    target_rate: rate,
+                    #[allow(clippy::cast_precision_loss)]
+                    achieved_rate: rate as f64,
+                    orders_sent: rate,
+                    p99_us: 100,
+                    pacing_slips: slips,
+                    max_pacing_drift_us: drift_us,
+                    backpressure_events: backpressure,
+                    ..StepSummary::default()
+                },
+                StepSummary {
+                    step_index: 2,
+                    target_rate: rate * 2,
+                    achieved_rate: 0.0,
+                    ..StepSummary::default()
+                },
+            ],
+            step_ack_us: Vec::new(),
+            reject_reasons: BTreeMap::new(),
+            warmup_orders: 0,
+            replaces_acked: 0,
+            cancels_acked: 0,
+            steady_secs: 1.0,
+            injection_secs: 1.0,
+            first_sent_at: None,
+            last_response_at: None,
+            open_acked: 0,
+            smoke_traces: Vec::new(),
+        };
+        let report = assemble_report(
+            &RunIdentity::new(1, 1),
+            1.0,
+            &LoadConfig::default(),
+            &[outcome(100, 3, 9_000, 0), outcome(150, 1, 2_000, 4)],
+            &[],
+            None,
+        )
+        .unwrap();
+        let step = &report.capacity_ladder[0];
+        assert_eq!((step.target_rate, step.orders_sent), (250, 250));
+        assert_eq!(
+            (
+                step.pacing_slips,
+                step.max_pacing_drift_us,
+                step.backpressure_events
+            ),
+            (4, 9_000, 4)
+        );
+        assert_eq!(step.verdict, Some(capacity::StepVerdict::Pass));
+        assert_eq!(report.capacity.unwrap().max_rate_per_sec, Some(250));
     }
 
     #[test]
