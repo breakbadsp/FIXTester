@@ -8,6 +8,7 @@ pub use context::{Context, Source};
 pub use defaults::{
     ExecutionActionDefaults, ExecutionDefaults, OrderCalculationBase, PopulatedReport,
 };
+pub(crate) use defaults::{format_qty, parse_qty};
 
 use fix_codec::UtcMillis;
 use fix_dict::Version;

@@ -704,6 +704,14 @@ pub async fn tests_results(State(s): State<WebState>) -> Result<Json<serde_json:
     }).await
 }
 
+pub async fn tests_oms(State(s): State<WebState>) -> Json<serde_json::Value> {
+    let report = s.engine.counterparty_lab().suite();
+    Json(serde_json::json!({
+        "catalogue": crate::counterparty::oms::Scenario::catalogue(),
+        "report": report.as_deref(),
+    }))
+}
+
 #[derive(Deserialize)]
 pub struct EvidenceQuery {
     id: u64,

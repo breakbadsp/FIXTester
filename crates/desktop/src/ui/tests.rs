@@ -2,10 +2,11 @@ use std::io::{Read, Write};
 
 use super::{Workspace, WorkspaceView};
 use egui::{ComboBox, RichText, ScrollArea, Ui};
+use fix_session::Role;
 use fixreagent::{Mode, Outcome, Scenario, Version};
 use fixtester_desktop::{
     Result,
-    counterparty::{Command, Lab, MAX_BYTES, Preview, Results, verdict},
+    counterparty::{Command, Lab, MAX_BYTES, Preview, Results, oms, verdict},
     invalid,
 };
 
@@ -36,7 +37,97 @@ pub(super) struct Panel {
     preview: Option<Preview>,
     notice: String,
     prepare: bool,
+    oms: OmsForm,
 }
+
+struct OmsForm {
+    open: bool,
+    client: Option<i64>,
+    venue: Option<i64>,
+    symbol: String,
+    side: String,
+    qty: u64,
+    price: String,
+    extra: String,
+    deadline: u64,
+    only: Option<oms::Scenario>,
+}
+
+impl Default for OmsForm {
+    fn default() -> Self {
+        Self {
+            open: false,
+            client: None,
+            venue: None,
+            symbol: "AAPL".into(),
+            side: "1".into(),
+            qty: 100,
+            price: "100.25".into(),
+            extra: String::new(),
+            deadline: 5000,
+            only: None,
+        }
+    }
+}
+
+impl OmsForm {
+    fn terms(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Symbol");
+            ui.add(egui::TextEdit::singleline(&mut self.symbol).desired_width(80.0));
+            ComboBox::from_id_salt("oms_side")
+                .selected_text(if self.side == "2" { "Sell" } else { "Buy" })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.side, "1".into(), "Buy");
+                    ui.selectable_value(&mut self.side, "2".into(), "Sell");
+                });
+        });
+        ui.horizontal(|ui| {
+            ui.label("Quantity");
+            ui.add(
+                egui::DragValue::new(&mut self.qty)
+                    .range(10..=1_000_000_000)
+                    .speed(10),
+            );
+            ui.label("Limit price");
+            ui.add(egui::TextEdit::singleline(&mut self.price).desired_width(80.0));
+        });
+        ui.add(
+            egui::TextEdit::singleline(&mut self.extra)
+                .hint_text("Additional tags: 1=ACCOUNT;100=XNAS")
+                .desired_width(ui.available_width()),
+        );
+        ui.add(
+            egui::DragValue::new(&mut self.deadline)
+                .range(1..=60000)
+                .prefix("Deadline ")
+                .suffix(" ms"),
+        );
+        ComboBox::from_id_salt("oms_case")
+            .selected_text(self.only.map_or("All scenarios", oms::Scenario::title))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.only, None, "All scenarios");
+                for scenario in oms::Scenario::ALL {
+                    ui.selectable_value(&mut self.only, Some(scenario), scenario.title());
+                }
+            });
+    }
+
+    fn config(&self) -> Option<oms::Config> {
+        Some(oms::Config {
+            client: self.client?,
+            venue: self.venue?,
+            symbol: self.symbol.clone(),
+            side: self.side.clone(),
+            qty: self.qty,
+            price: self.price.clone(),
+            extra: self.extra.clone(),
+            reply_ms: self.deadline,
+            only: self.only,
+        })
+    }
+}
+
 impl Default for Panel {
     fn default() -> Self {
         Self {
@@ -57,6 +148,7 @@ impl Default for Panel {
             preview: None,
             notice: String::new(),
             prepare: false,
+            oms: OmsForm::default(),
         }
     }
 }
@@ -121,6 +213,11 @@ impl Workspace {
                     {
                         self.test_preview(ui, id);
                     }
+                    ui.separator();
+                    ui.toggle_value(&mut self.tests.oms.open, "OMS regression (DMA) · sends FIX");
+                    if self.tests.oms.open {
+                        self.oms_form(ui);
+                    }
                 });
                 ui.label(&status.message);
                 if !status.comparison.is_empty() {
@@ -173,6 +270,38 @@ impl Workspace {
             self.test_command(Command::Clear);
         }
     }
+    fn oms_form(&mut self, ui: &mut Ui) {
+        ui.label(
+            "Start both sessions in Workstation. Start the venue without execution automation. \
+             Use dedicated sessions: every application message on them counts as part of the current scenario.",
+        );
+        let form = &mut self.tests.oms;
+        for (label, role, choice) in [
+            ("Client initiator", Role::Initiator, &mut form.client),
+            ("Venue acceptor", Role::Acceptor, &mut form.venue),
+        ] {
+            let name = self
+                .profiles
+                .iter()
+                .find(|p| Some(p.id) == *choice)
+                .map_or("Select session", |p| p.profile.name.as_str());
+            ComboBox::from_label(label)
+                .selected_text(name)
+                .show_ui(ui, |ui| {
+                    for p in self.profiles.iter().filter(|p| p.profile.role == role) {
+                        ui.selectable_value(choice, Some(p.id), &p.profile.name);
+                    }
+                });
+        }
+        form.terms(ui);
+        if ui.button("Run OMS regression").clicked() {
+            match form.config() {
+                Some(config) => self.test_command(Command::Suite(config)),
+                None => self.tests.notice = "Select a client and a venue session.".into(),
+            }
+        }
+    }
+
     fn test_preview(&mut self, ui: &mut Ui, id: i64) {
         let panel = &mut self.tests;
         ui.label("Dedicated initiator only. Fresh TCP connection at sequence 1. The peer sequence can change.");
@@ -274,8 +403,58 @@ impl Panel {
             }
         }
     }
+    fn oms_results(ui: &mut Ui, lab: &Lab) {
+        let Some(report) = lab.suite() else {
+            return;
+        };
+        ui.strong("OMS regression (DMA)");
+        ui.label(format!(
+            "{} ({}) → OMS → {} ({}) · {}",
+            report.client,
+            report.client_version,
+            report.venue,
+            report.venue_version,
+            report.summary()
+        ));
+        ScrollArea::vertical()
+            .id_salt("oms_results")
+            .max_height(320.0)
+            .show(ui, |ui| {
+                for r in &report.results {
+                    let color = match r.outcome {
+                        oms::Outcome::Pass => egui::Color32::from_rgb(0x3f, 0xb9, 0x50),
+                        oms::Outcome::Fail => egui::Color32::from_rgb(0xf8, 0x51, 0x49),
+                        oms::Outcome::Inconclusive => egui::Color32::ORANGE,
+                        oms::Outcome::Skipped => egui::Color32::GRAY,
+                    };
+                    let title =
+                        RichText::new(format!("{:?} · {}", r.outcome, r.title)).color(color);
+                    egui::CollapsingHeader::new(title)
+                        .id_salt(("oms", r.scenario))
+                        .show(ui, |ui| {
+                            ui.label(&r.reason);
+                            for note in &r.notes {
+                                ui.colored_label(egui::Color32::ORANGE, note);
+                            }
+                            for line in &r.transcript {
+                                let text = format!(
+                                    "{:>5} ms {:?} {} {}",
+                                    line.ms,
+                                    line.leg,
+                                    if line.sent { "→" } else { "←" },
+                                    line.raw
+                                );
+                                ui.add(egui::Label::new(RichText::new(text).monospace()).wrap());
+                            }
+                        });
+                }
+            });
+        ui.separator();
+    }
+
     pub(super) fn results(&mut self, ui: &mut Ui, lab: &Lab) {
         ui.heading("FIX Conformance");
+        Self::oms_results(ui, lab);
         let Ok(r) = lab.report_at(self.generation) else {
             ui.label("Analyze history, import a recording or observe a running session. These actions send no FIX messages.");
             ui.label("Results stay in memory until replaced or cleared.");

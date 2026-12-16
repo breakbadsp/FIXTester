@@ -63,6 +63,12 @@
   #tests-view details {
     margin: 10px 0;
   }
+  #tests-view .oms-case pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: 360px;
+    overflow: auto;
+  }
   #tests-view summary {
     cursor: pointer;
   }
@@ -128,6 +134,48 @@
         <button id="ct-preview">Preview test</button>
         <div id="ct-plan" class="wrap"></div>
         <button id="ct-run" class="danger" hidden>Run test</button>
+      </div>
+    </details>
+    <details id="ct-oms">
+      <summary class="danger-text">OMS regression (DMA) · sends FIX</summary>
+      <div class="stack">
+        <p>
+          Start both sessions in Workstation first. The client initiator connects to the OMS inbound port. The
+          OMS outbound session connects to the venue acceptor. Start the venue without execution automation.
+          Use dedicated sessions: every application message on them counts as part of the current scenario.
+        </p>
+        <div class="row" style="flex-wrap: wrap">
+          <label>Client <select id="ct-oms-client" aria-label="Client initiator"></select></label>
+          <label>Venue <select id="ct-oms-venue" aria-label="Venue acceptor"></select></label>
+        </div>
+        <div class="row" style="flex-wrap: wrap">
+          <label>Symbol <input id="ct-oms-symbol" value="AAPL" style="width: 90px" /></label>
+          <label
+            >Side
+            <select id="ct-oms-side">
+              <option value="1">Buy</option>
+              <option value="2">Sell</option>
+            </select></label
+          >
+          <label
+            >Quantity <input id="ct-oms-qty" type="number" value="100" min="10" step="10" style="width: 90px"
+          /></label>
+          <label>Limit price <input id="ct-oms-price" value="100.25" style="width: 90px" /></label>
+          <label
+            >Deadline (ms)
+            <input id="ct-oms-ms" type="number" value="5000" min="1" max="60000" style="width: 85px"
+          /></label>
+        </div>
+        <label
+          >Additional tags (Tag=Value;)
+          <input id="ct-oms-extra" placeholder="1=ACCOUNT;100=XNAS" style="width: 100%"
+        /></label>
+        <div class="row" style="flex-wrap: wrap">
+          <select id="ct-oms-case" aria-label="OMS scenario"></select>
+          <button id="ct-oms-run" class="danger">Run OMS regression</button>
+        </div>
+        <div id="ct-oms-summary" class="wrap"></div>
+        <div id="ct-oms-results"></div>
       </div>
     </details>
     <button id="ct-stop" class="warn" hidden>Stop</button>

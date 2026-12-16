@@ -103,7 +103,7 @@ impl Application {
         Self::new(version, kind, fields)
     }
 
-    fn new(version: Version, kind: &str, fields: Vec<(u32, String)>) -> Result<Self> {
+    pub(crate) fn new(version: Version, kind: &str, fields: Vec<(u32, String)>) -> Result<Self> {
         let dict = version.dictionary();
         if kind.is_empty()
             || kind.len() > 16
