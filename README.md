@@ -463,6 +463,11 @@ tools/native-smoke.sh alma-asan
 tools/native-smoke.sh host /tmp/fixtester
 ```
 
+Make release packages only with `tools/package-release.sh [OUT_DIR]`. It
+builds in AlmaLinux 8, runs the AlmaLinux smoke tests, and refuses a binary
+that needs glibc newer than 2.28. A binary built on the host does not run on
+AlmaLinux 8 or 9.
+
 The model checks need Java 11 or later. See [`.kaizen-checks`](.kaizen-checks)
 for check triggers and [`.claude/skills/verify-fix-session/SKILL.md`](.claude/skills/verify-fix-session/SKILL.md)
 for model mappings and replay steps.
