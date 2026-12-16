@@ -354,7 +354,7 @@ impl Order {
         if let Some(index) = report.reference {
             fields.push((19, self.fills[index].venue_exec.clone()));
         }
-        if report.action == Action::Restate && carries(version, 378) {
+        if report.action == Action::Restate {
             fields.push((378, "4".to_owned()));
         }
         if report.action == Action::Reject {
@@ -370,11 +370,4 @@ fn ids(chain: &Chain, answers: bool) -> (String, Option<String>) {
         (true, Some(pending)) => (pending.clone(), Some(chain.current.clone())),
         _ => (chain.current.clone(), None),
     }
-}
-
-fn carries(version: Version, tag: u32) -> bool {
-    version
-        .dictionary()
-        .message("8")
-        .is_some_and(|message| message.body.contains(tag))
 }

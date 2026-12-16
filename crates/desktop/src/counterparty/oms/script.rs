@@ -137,11 +137,12 @@ impl Scenario {
             Self::DoneForDay => "Venue ends a partially filled order for the day",
             Self::Expire => "Venue expires an open order",
             Self::Restate => "Venue restates the order quantity",
-            Self::TradeBust => "Venue busts a fill",
+            Self::TradeBust => "Venue busts the second of two fills",
             Self::TradeCorrect => "Venue corrects the price of a fill",
         }
     }
 
+    #[allow(clippy::too_many_lines)] // One script for each scenario.
     pub(super) fn steps(self) -> &'static [Step] {
         match self {
             Self::NewAck => &[C(New), V(Ack)],
@@ -208,7 +209,13 @@ impl Scenario {
             Self::DoneForDay => &[C(New), V(Ack), V(Fill(Tenths(4))), V(DoneForDay)],
             Self::Expire => &[C(New), V(Ack), V(Expire)],
             Self::Restate => &[C(New), V(Ack), V(Restate)],
-            Self::TradeBust => &[C(New), V(Ack), V(Fill(Tenths(5))), V(Bust)],
+            Self::TradeBust => &[
+                C(New),
+                V(Ack),
+                V(Fill(Tenths(3))),
+                V(Fill(Tenths(2))),
+                V(Bust),
+            ],
             Self::TradeCorrect => &[C(New), V(Ack), V(Fill(Tenths(5))), V(Correct)],
         }
     }

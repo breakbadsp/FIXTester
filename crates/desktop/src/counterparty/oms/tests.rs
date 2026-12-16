@@ -2,6 +2,7 @@ use super::*;
 use crate::model::Application;
 use proptest::prelude::*;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 const VERSIONS: [Version; 3] = [Version::Fix42, Version::Fix43, Version::Fix44];
 
@@ -38,6 +39,12 @@ enum Fault {
     WrongAvgPx,
     WrongLeavesAfterRestate,
     ReusedExecId,
+    /// The venue request reuses the venue ClOrdID of the live order.
+    ReusedVenueId,
+    /// An extra pending report reaches the client after the last relay.
+    TrailingPending,
+    /// The OMS sends a pending report to the venue.
+    VenuePending,
 }
 
 /// A DMA OMS: it rewrites ClOrdID, OrderID, and ExecID values and converts between the FIX
@@ -115,7 +122,12 @@ impl Oms {
         let mut sent = Vec::new();
         let mut fields = out.fields.clone();
         let client_id = get(&fields, 11).unwrap_or_default().to_owned();
-        let venue_id = self.id("V");
+        let venue_id = match get(&out.fields, 41) {
+            Some(orig) if self.fault == Fault::ReusedVenueId => {
+                self.out.get(orig).cloned().unwrap_or_default()
+            }
+            _ => self.id("V"),
+        };
         self.out.insert(client_id.clone(), venue_id.clone());
         self.back.insert(venue_id.clone(), client_id.clone());
         set(&mut fields, 11, &venue_id);
@@ -163,6 +175,16 @@ impl Oms {
                 Msg {
                     kind: out.kind.into(),
                     fields,
+                },
+            ));
+        }
+        if self.fault == Fault::VenuePending {
+            let pending = vec![(150, "6".into()), (39, "6".into())];
+            sent.push((
+                Leg::Venue,
+                Msg {
+                    kind: "8".into(),
+                    fields: pending,
                 },
             ));
         }
@@ -306,6 +328,16 @@ impl Oms {
             fields,
         };
         let mut sent = vec![(Leg::Client, msg.clone())];
+        if self.fault == Fault::TrailingPending {
+            let pending = vec![(150, "A".into()), (39, "A".into())];
+            sent.push((
+                Leg::Client,
+                Msg {
+                    kind: "8".into(),
+                    fields: pending,
+                },
+            ));
+        }
         if (self.fault == Fault::DuplicateFill && first_fill)
             || (self.fault == Fault::ExtraReport && exec_type == "0")
         {
@@ -380,7 +412,11 @@ fn faithful_dma_relay_passes_every_scenario_in_every_version_pair() {
 fn every_relay_fault_fails_a_scenario() {
     let table = [
         (Fault::DropFill, Scenario::FullFill, "No ExecutionReport"),
-        (Fault::WrongCum, Scenario::PartialFills, "CumQty (14)"),
+        (
+            Fault::WrongCum,
+            Scenario::PartialFills,
+            "ExecutionReport on the client leg: CumQty (14)",
+        ),
         (
             Fault::DuplicateFill,
             Scenario::PartialFills,
@@ -396,9 +432,24 @@ fn every_relay_fault_fails_a_scenario() {
         (
             Fault::BrokenVenueChain,
             Scenario::Replace,
-            "OrigClOrdID (41)",
+            "OrderCancelReplaceRequest on the venue leg: OrigClOrdID (41)",
         ),
         (Fault::WrongClientOrig, Scenario::Cancel, "OrigClOrdID (41)"),
+        (
+            Fault::WrongClientOrig,
+            Scenario::CancelReject,
+            "OrderCancelReject on the client leg: OrigClOrdID (41)",
+        ),
+        (
+            Fault::ReusedVenueId,
+            Scenario::Cancel,
+            "The venue OrderCancelRequest reuses or omits ClOrdID (11)",
+        ),
+        (
+            Fault::VenuePending,
+            Scenario::NewAck,
+            "Unexpected 35=8 150=6 39=6 on the venue leg after the last step",
+        ),
         (
             Fault::StaleIdAfterReplace,
             Scenario::ReplaceAfterPartial,
@@ -577,8 +628,16 @@ fn suite_messages_are_valid_fix_in_every_version() {
 fn options_reject_inexact_quantities_and_managed_tags() {
     let mut o = options(Version::Fix44, Version::Fix44);
     assert!(o.check().is_ok());
-    o.qty = 105;
+    o.qty = 10;
+    assert!(o.check().is_ok());
+    for qty in [0, 105] {
+        o.qty = qty;
+        assert!(o.check().is_err(), "{qty}");
+    }
+    o.qty = 100;
+    o.price = "0".into();
     assert!(o.check().is_err());
+    o.price = "10.25".into();
     o.qty = 100;
     o.extra.push((44, "1".into()));
     assert!(o.check().is_err());
@@ -605,4 +664,387 @@ proptest! {
         let fixed = simulate(&options, scenario, fault, || 0).0;
         prop_assert_eq!(random.pass, fixed.pass, "{:?} {:?}: {} / {}", scenario, fault, random.reason, fixed.reason);
     }
+}
+
+/// Each message the suite sends, as a short string: requests show terms, venue reports show
+/// ExecType/OrdStatus, OrderQty, CumQty/LeavesQty, AvgPx, the last fill, and references.
+fn transcript(client: Version, venue: Version, scenario: Scenario) -> Vec<String> {
+    let outs = simulate(&options(client, venue), scenario, Fault::None, || 0).1;
+    let mut execs: Vec<String> = Vec::new();
+    let mut lines = Vec::new();
+    for out in &outs {
+        let f = &out.fields;
+        let g = |tag| get(f, tag).unwrap_or("-");
+        let mut text = match (out.leg, out.kind) {
+            (Leg::Client, "F") => format!("F {}", g(38)),
+            (Leg::Client, kind) => format!("{kind} {}@{}", g(38), g(44)),
+            (Leg::Venue, "9") => format!("9 {}/{} r{}", g(434), g(39), g(102)),
+            (Leg::Venue, _) => format!(
+                "{}/{} {} {}/{} @{}",
+                g(150),
+                g(39),
+                g(38),
+                g(14),
+                g(151),
+                g(6)
+            ),
+        };
+        if out.leg == Leg::Venue && out.kind == "8" && get(f, 32).is_some() {
+            let _ = write!(text, " last {}@{}", g(32), g(31));
+        }
+        if get(f, 41).is_some() {
+            text.push_str(" orig");
+        }
+        if out.leg == Leg::Venue && get(f, 58).is_some() {
+            text.push_str(" txt");
+        }
+        if let Some(reference) = get(f, 19) {
+            text.push_str(if execs.iter().any(|e| e == reference) {
+                " ref"
+            } else {
+                " badref"
+            });
+        }
+        if let Some(transaction) = get(f, 20) {
+            let _ = write!(text, " t{transaction}");
+        }
+        if let Some(reason) = get(f, 378) {
+            let _ = write!(text, " why{reason}");
+        }
+        if let Some(exec) = get(f, 17) {
+            execs.push(exec.to_owned());
+        }
+        lines.push(text);
+    }
+    lines
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // One row for each scenario.
+fn venue_reports_match_a_hand_computed_order_book() {
+    const D: &str = "D 100@10.25";
+    const ACK: &str = "0/0 100 0/100 @0";
+    const ALL: &str = "F/2 100 100/0 @10.25 last 100@10.25";
+    const F40: &str = "F/1 100 40/60 @10.25 last 40@10.25";
+    const F50: &str = "F/1 100 50/50 @10.25 last 50@10.25";
+    let table: [(Scenario, &[&str]); 19] = [
+        (Scenario::NewAck, &[D, ACK]),
+        (Scenario::FullFill, &[D, ACK, ALL]),
+        (
+            Scenario::PartialFills,
+            &[
+                D,
+                ACK,
+                "F/1 100 30/70 @10.25 last 30@10.25",
+                "F/1 100 60/40 @10.25 last 30@10.25",
+                "F/2 100 100/0 @10.25 last 40@10.25",
+            ],
+        ),
+        (Scenario::VenueReject, &[D, "8/8 100 0/0 @0 txt"]),
+        (
+            Scenario::Cancel,
+            &[
+                D,
+                ACK,
+                "F 100 orig",
+                "6/6 100 0/100 @0 orig",
+                "4/4 100 0/0 @0 orig",
+            ],
+        ),
+        (
+            Scenario::CancelAfterPartial,
+            &[
+                D,
+                ACK,
+                F40,
+                "F 100 orig",
+                "6/6 100 40/60 @10.25 orig",
+                "4/4 100 40/0 @10.25 orig",
+            ],
+        ),
+        (
+            Scenario::CancelReject,
+            &[D, ACK, "F 100 orig", "9 1/0 r2 orig txt", ALL],
+        ),
+        (
+            Scenario::CancelTooLate,
+            &[D, ACK, ALL, "F 100 orig", "9 1/2 r0 orig txt"],
+        ),
+        (
+            Scenario::Replace,
+            &[
+                D,
+                ACK,
+                "G 150@10.25 orig",
+                "E/E 100 0/100 @0 orig",
+                "5/0 150 0/150 @0 orig",
+            ],
+        ),
+        (
+            Scenario::ReplaceAfterPartial,
+            &[
+                D,
+                ACK,
+                F40,
+                "G 100@10.26 orig",
+                "E/E 100 40/60 @10.25 orig",
+                "5/1 100 40/60 @10.25 orig",
+                "F/2 100 100/0 @10.256 last 60@10.26",
+            ],
+        ),
+        (
+            Scenario::ReplaceReject,
+            &[D, ACK, "G 150@10.25 orig", "9 2/0 r2 orig txt", ALL],
+        ),
+        (
+            Scenario::FillWhileCancelPending,
+            &[
+                D,
+                ACK,
+                "F 100 orig",
+                "6/6 100 0/100 @0 orig",
+                "F/6 100 40/60 @10.25 last 40@10.25",
+                "4/4 100 40/0 @10.25 orig",
+            ],
+        ),
+        (
+            Scenario::FillWhileReplacePending,
+            &[
+                D,
+                ACK,
+                "G 150@10.25 orig",
+                "E/E 100 0/100 @0 orig",
+                "F/E 100 40/60 @10.25 last 40@10.25",
+                "5/1 150 40/110 @10.25 orig",
+            ],
+        ),
+        (
+            Scenario::UnsolicitedCancel,
+            &[D, ACK, F40, "4/4 100 40/0 @10.25"],
+        ),
+        (Scenario::DoneForDay, &[D, ACK, F40, "3/3 100 40/0 @10.25"]),
+        (Scenario::Expire, &[D, ACK, "C/C 100 0/0 @0"]),
+        (Scenario::Restate, &[D, ACK, "D/0 80 0/80 @0 why4"]),
+        (
+            Scenario::TradeBust,
+            &[
+                D,
+                ACK,
+                "F/1 100 30/70 @10.25 last 30@10.25",
+                "F/1 100 50/50 @10.25 last 20@10.25",
+                "H/1 100 30/70 @10.25 ref",
+            ],
+        ),
+        (
+            Scenario::TradeCorrect,
+            &[D, ACK, F50, "G/1 100 50/50 @10.26 last 50@10.26 ref"],
+        ),
+    ];
+    for (scenario, expected) in table {
+        assert_eq!(
+            transcript(Version::Fix44, Version::Fix44, scenario),
+            expected,
+            "{scenario:?}"
+        );
+    }
+}
+
+#[test]
+fn fix42_venue_reports_use_fill_types_transactions_and_replace_status() {
+    const D: &str = "D 100@10.25";
+    const ACK: &str = "0/0 100 0/100 @0 last 0@0 t0";
+    const F50: &str = "1/1 100 50/50 @10.25 last 50@10.25 t0";
+    let table: [(Scenario, &[&str]); 5] = [
+        (
+            Scenario::FullFill,
+            &[D, ACK, "2/2 100 100/0 @10.25 last 100@10.25 t0"],
+        ),
+        (
+            Scenario::Replace,
+            &[
+                D,
+                ACK,
+                "G 150@10.25 orig",
+                "E/E 100 0/100 @0 last 0@0 orig t0",
+                "5/5 150 0/150 @0 last 0@0 orig t0",
+            ],
+        ),
+        (
+            Scenario::TradeBust,
+            &[
+                D,
+                ACK,
+                "1/1 100 30/70 @10.25 last 30@10.25 t0",
+                "1/1 100 50/50 @10.25 last 20@10.25 t0",
+                "1/1 100 30/70 @10.25 last 0@0 ref t1",
+            ],
+        ),
+        (
+            Scenario::TradeCorrect,
+            &[D, ACK, F50, "1/1 100 50/50 @10.26 last 50@10.26 ref t2"],
+        ),
+        (
+            Scenario::Restate,
+            &[D, ACK, "D/0 80 0/80 @0 last 0@0 t0 why4"],
+        ),
+    ];
+    for (scenario, expected) in table {
+        assert_eq!(
+            transcript(Version::Fix44, Version::Fix42, scenario),
+            expected,
+            "{scenario:?}"
+        );
+    }
+}
+
+#[test]
+fn fix42_bust_of_a_completing_fill_reports_a_full_fill_type() {
+    let mut order = order::Order::new("ACME", "1", 100, 10 * SCALE, "V".into());
+    order.apply(script::Reply::Ack);
+    order.apply(script::Reply::Fill(script::Part::Rest));
+    let bust = order.apply(script::Reply::Bust);
+    assert_eq!(bust.exec_type(Version::Fix42, &order.fills), "2");
+    assert_eq!(bust.exec_type(Version::Fix44, &order.fills), "H");
+}
+
+#[test]
+fn trailing_pending_reports_are_notes_only_on_the_client_leg() {
+    let v = verdict(
+        Version::Fix44,
+        Version::Fix44,
+        Scenario::NewAck,
+        Fault::TrailingPending,
+    );
+    assert!(v.pass, "{}", v.reason);
+    assert_eq!(v.notes.len(), 1, "{:?}", v.notes);
+}
+
+#[test]
+fn a_report_with_a_foreign_message_type_is_unexpected() {
+    let options = options(Version::Fix44, Version::Fix44);
+    let mut run = Run::new(&options, Scenario::NewAck, 0);
+    let order = run.poll(0).remove(0);
+    let mut fields = order.fields.clone();
+    set(&mut fields, 11, "OMS-1");
+    run.received(
+        Leg::Venue,
+        Msg {
+            kind: "D".into(),
+            fields,
+        },
+    );
+    let ack = run.poll(1).remove(0);
+    let mut mirror = ack.fields.clone();
+    set(&mut mirror, 11, get(&order.fields, 11).unwrap());
+    run.received(
+        Leg::Client,
+        Msg {
+            kind: "j".into(),
+            fields: mirror,
+        },
+    );
+    run.poll(2);
+    let v = run.verdict();
+    assert!(
+        v.reason.starts_with("Unexpected 35=j ") && v.reason.contains(" on the client leg while"),
+        "{}",
+        v.reason
+    );
+}
+
+#[test]
+fn requests_carry_transact_time_and_dictionary_tags_only() {
+    let mut o = options(Version::Fix42, Version::Fix44);
+    o.extra.push((5001, "DESK".into()));
+    let mut run = Run::new(&o, Scenario::Cancel, 0);
+    let new = run.poll(5).remove(0);
+    let mut buffer = [0; 21];
+    let time = fix_codec::write_utc_timestamp(fix_codec::UtcMillis(o.utc_ms + 5), &mut buffer);
+    assert_eq!(get(&new.fields, 60).map(str::as_bytes), Some(time));
+    for tag in [1, 100, 5001] {
+        assert!(get(&new.fields, tag).is_some(), "D lacks {tag}");
+    }
+    let oms_id = "OMS-1";
+    let mut fields = new.fields.clone();
+    set(&mut fields, 11, oms_id);
+    run.received(
+        Leg::Venue,
+        Msg {
+            kind: "D".into(),
+            fields,
+        },
+    );
+    let ack = run.poll(6).remove(0);
+    let mut mirror = ack.fields.clone();
+    set(&mut mirror, 11, get(&new.fields, 11).unwrap());
+    set(&mut mirror, 150, "0");
+    set(&mut mirror, 20, "0");
+    run.received(
+        Leg::Client,
+        Msg {
+            kind: "8".into(),
+            fields: mirror,
+        },
+    );
+    let cancel = run.poll(7).remove(0);
+    assert_eq!(cancel.kind, "F");
+    assert!(
+        get(&cancel.fields, 100).is_none(),
+        "FIX 4.2 F does not define 100"
+    );
+    assert_eq!(get(&cancel.fields, 5001), Some("DESK"));
+}
+
+#[test]
+fn parse_reads_the_message_type_and_body() {
+    let out = Out {
+        leg: Leg::Client,
+        kind: "D",
+        fields: vec![(11, "A".into()), (55, "ACME".into())],
+    };
+    let msg = Msg::parse(&wire(Version::Fix44, &out)).unwrap();
+    assert_eq!(msg.kind, "D");
+    assert_eq!((msg.get(11), msg.get(55)), (Some("A"), Some("ACME")));
+    assert_eq!(Msg::parse(b"8=FIX.4.4|garbage"), None);
+}
+
+#[test]
+fn only_a_pending_exec_type_with_a_pending_status_is_local() {
+    let msg = |exec: &str, status: &str| Msg {
+        kind: "8".into(),
+        fields: vec![(150, exec.into()), (39, status.into())],
+    };
+    assert!(msg("6", "6").local_pending());
+    assert!(!msg("F", "6").local_pending());
+    assert!(!msg("6", "1").local_pending());
+}
+
+#[test]
+fn a_passing_scenario_ends_one_settle_window_after_its_last_reply() {
+    let options = options(Version::Fix44, Version::Fix44);
+    let mut run = Run::new(&options, Scenario::NewAck, 0);
+    let order = run.poll(0).remove(0);
+    let mut fields = order.fields.clone();
+    set(&mut fields, 11, "OMS-1");
+    run.received(
+        Leg::Venue,
+        Msg {
+            kind: "D".into(),
+            fields,
+        },
+    );
+    let ack = run.poll(1).remove(0);
+    let mut mirror = ack.fields.clone();
+    set(&mut mirror, 11, get(&order.fields, 11).unwrap());
+    run.received(
+        Leg::Client,
+        Msg {
+            kind: "8".into(),
+            fields: mirror,
+        },
+    );
+    assert_eq!(run.poll(2), vec![]);
+    assert!(!run.done(2 + SETTLE_MS - 1));
+    assert!(run.done(2 + SETTLE_MS));
+    assert!(run.verdict().pass, "{}", run.verdict().reason);
 }
