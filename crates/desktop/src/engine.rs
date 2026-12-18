@@ -24,7 +24,9 @@ use crate::load::{
     LoadStatus, globals as load_globals, report as load_report,
 };
 use crate::model::execution::automation::Settings;
-use crate::model::execution::{Action, Context, ExecutionDefaults, Report};
+use crate::model::execution::{
+    Action, Context, ExecutionDefaults, PopulatedReport, Report, Source,
+};
 use crate::model::inspect::{
     build_blotter, decode_tree, diagnose, diff_against_chain, format_pipe,
 };
@@ -38,10 +40,11 @@ use crate::{Result, invalid};
 
 pub use dto::{
     AutomationPresetDto, AutomationRuleDto, AutomationSettingsDto, BlotterOrderDto, DiagnosisDto,
-    DiffRowDto, EngineSnapshot, EntryInspection, FieldNodeDto, MultilegDraftDto,
-    MultilegOrderRequest, OrderRequest, ProfileInput, ProfileSnapshot, QuickExecutionRequest,
-    RawFixRequest, ReplaceOrderDraftDto, ReplaceOverrides, TemplateInput, TimelineEntryDto,
-    parse_role, parse_version,
+    DiffRowDto, EngineSnapshot, EntryInspection, ExecutionActionDto, ExecutionChildDto,
+    ExecutionDraftDto, ExecutionFieldDto, ExecutionFieldValueDto, ExecutionMenuDto,
+    ExecutionRequest, FieldNodeDto, MultilegDraftDto, MultilegOrderRequest, OrderRequest,
+    ProfileInput, ProfileSnapshot, QuickExecutionRequest, RawFixRequest, ReplaceOrderDraftDto,
+    ReplaceOverrides, TemplateInput, TimelineEntryDto, parse_role, parse_version,
 };
 
 #[derive(Debug)]
@@ -554,6 +557,86 @@ impl Engine {
         Ok(())
     }
 
+    /// Builds an editable execution report for any action that applies to the entry.
+    pub fn execution_draft(
+        &self,
+        id: i64,
+        entry_id: i64,
+        action: &str,
+        child: Option<usize>,
+    ) -> Result<ExecutionDraftDto> {
+        let action = dto::parse_action_key(action)?;
+        let populated = {
+            let guard = self.lock();
+            populate_report(&guard.store, id, entry_id, action, child)?
+        };
+        let dict = populated.report.version().dictionary();
+        let fields = populated
+            .report
+            .fields()
+            .iter()
+            .map(|field| ExecutionFieldDto {
+                tag: field.tag,
+                label: field.label,
+                value: field.value.clone(),
+                required: field.required,
+                detail: field.detail,
+                values: matches!(field.tag, 39 | 54 | 102 | 103 | 378)
+                    .then(|| dict.field(field.tag))
+                    .flatten()
+                    .map_or_else(Vec::new, |def| {
+                        def.values
+                            .iter()
+                            .map(|entry| ExecutionFieldValueDto {
+                                value: entry.value,
+                                name: entry.name,
+                            })
+                            .collect()
+                    }),
+            })
+            .collect();
+        Ok(ExecutionDraftDto {
+            entry_id,
+            child,
+            action: action.key(),
+            label: action.label(),
+            msg_type: action.msg_type(),
+            summary_hint: populated.summary_hint,
+            fields,
+            carried: populated.report.carried_groups().to_vec(),
+            additional: populated.additional,
+        })
+    }
+
+    /// Sends an execution report or cancel reject with the operator's field values.
+    pub fn send_execution(&self, id: i64, req: &ExecutionRequest) -> Result<()> {
+        let action = req.parse_action()?;
+        let guard = self.lock();
+        let mut populated = populate_report(&guard.store, id, req.entry_id, action, req.child)?;
+        for (tag, value) in &req.fields {
+            let field = populated
+                .report
+                .fields_mut()
+                .iter_mut()
+                .find(|field| field.tag == *tag)
+                .ok_or_else(|| invalid(format!("Tag {tag} is not part of this report.")))?;
+            value.trim().clone_into(&mut field.value);
+        }
+        populated.report.validate()?;
+        let additional = req.additional.trim();
+        guard.sessions.send_with_additional_tags(
+            id,
+            WireSend::Execution(populated.report.clone()),
+            additional,
+        )?;
+        let mut defaults = guard.store.load_execution_defaults(id).unwrap_or_default();
+        defaults.record_sent(&populated.report, additional, &populated.symbol);
+        let _ = guard.store.save_execution_defaults(id, &defaults);
+        drop(guard);
+        self.bump();
+        Ok(())
+    }
+
     pub fn save_template(&self, input: TemplateInput) -> Result<()> {
         let tpl = OrderTemplate {
             id: None,
@@ -697,6 +780,7 @@ impl Engine {
             diff_base_id,
             diff_base_label,
             diff_rows,
+            execution: execution_menu(version, &row),
         })
     }
 
@@ -956,6 +1040,39 @@ fn find_profile(store: &Store, id: i64) -> Result<SavedProfile> {
         .into_iter()
         .find(|p| p.id == id)
         .ok_or_else(|| invalid("Profile not found."))
+}
+
+fn populate_report(
+    store: &Store,
+    id: i64,
+    entry_id: i64,
+    action: Action,
+    child: Option<usize>,
+) -> Result<PopulatedReport> {
+    let saved = find_profile(store, id)?;
+    let row = find_entry(store, id, entry_id)?;
+    let history = store.history(id, &Filter::default(), None)?;
+    let defaults = store.load_execution_defaults(id).unwrap_or_default();
+    let context = Context::read(saved.profile.version, &row)?;
+    Report::draft_populated(&context, child, action, &history, &defaults)
+}
+
+fn execution_menu(version: Version, row: &Entry) -> Option<ExecutionMenuDto> {
+    let context = Context::read(version, row).ok()?;
+    Some(ExecutionMenuDto {
+        actions: context
+            .source()
+            .actions()
+            .iter()
+            .copied()
+            .map(ExecutionActionDto::from)
+            .collect(),
+        children: context
+            .children()
+            .filter(|_| context.source() == Source::List)
+            .map(|(index, label)| ExecutionChildDto { index, label })
+            .collect(),
+    })
 }
 
 fn find_entry(store: &Store, profile_id: i64, entry_id: i64) -> Result<Entry> {

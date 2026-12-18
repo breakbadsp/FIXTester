@@ -358,6 +358,20 @@ def check_order_ticket(page):
         page.locator("#ml-send-btn").click()
     expect(page.locator("#blotter-table")).to_contain_text("MLEG-FUT")
 
+    # Acceptor: every execution action is offered from the incoming queue, not only Ack/Fill/Reject.
+    page.locator(f'#profile-list .profile-card[data-pid="{pair["acceptor_id"]}"]').click()
+    expect(page.locator("#blotter-title")).to_contain_text("Incoming Orders Queue")
+    order = page.locator("#blotter-table tr").filter(has_text="MLEG-FUT").first
+    order.locator('[data-blotter-act="more"]').click()
+    expect(page.locator("#modal-title")).to_have_text("Execution actions")
+    page.locator("[data-exec-more]").select_option("suspended")
+    expect(page.locator("#modal-title")).to_have_text("Suspended")
+    expect(page.locator("#ex-f-39")).to_have_value("9")
+    with page.expect_response(lambda r: r.url.endswith("/execution") and r.status == 200):
+        page.locator("#ex-submit").click()
+    expect(page.locator("#toast")).to_contain_text("Execution message sent")
+    expect(page.locator("#modal-bg")).to_be_hidden()
+
     for pid in [pair["initiator_id"], pair["acceptor_id"]]:
         page.request.post(f"{url}/api/sessions/{pid}/stop")
 

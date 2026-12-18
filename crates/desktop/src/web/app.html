@@ -929,6 +929,7 @@ function renderBlotter(p) {
             <button class="sm rx" ${p.active ? '' : 'disabled'} data-blotter-act="part" data-idx="${idx}">Part…</button>
             <button class="sm primary" ${p.active ? '' : 'disabled'} data-blotter-act="fill" data-idx="${idx}">Fill</button>
             <button class="sm danger" ${p.active ? '' : 'disabled'} data-blotter-act="reject" data-idx="${idx}">Rej</button>
+            <button class="sm" ${p.active ? '' : 'disabled'} data-blotter-act="more" data-idx="${idx}" title="All execution actions">More…</button>
           ` : `
             <button class="sm rx" ${p.active ? '' : 'disabled'} data-blotter-act="replace" data-idx="${idx}">Replace</button>
             <button class="sm danger" ${p.active ? '' : 'disabled'} data-blotter-act="cancel" data-idx="${idx}">Cancel</button>
@@ -954,6 +955,7 @@ function renderBlotter(p) {
       const px = o.price === 'MKT' ? '' : o.price;
       if (act === 'ack' || act === 'reject') quickExec(p.id, o.latest_order_entry_id, act, '', '', o.symbol);
       else if (act === 'fill') quickExec(p.id, o.latest_order_entry_id, 'fill', '', px, o.symbol);
+      else if (act === 'more') openExecutionPicker(p.id, o.latest_order_entry_id);
       else if (act === 'part') openPartModal(p.id, o.latest_order_entry_id, o.leaves_qty, o.price, o.symbol, o.cum_qty, o.quantity);
       else if (act === 'replace') {
         if (o.multileg) openMultilegFromEntry(p.id, o.latest_order_entry_id, 'replace');
@@ -1033,6 +1035,10 @@ function renderInspector() {
       </div>
     </div>`;
   }
+  const p = currentProfile();
+  if (p && p.active && ins.execution && ins.execution.actions.length) {
+    diag = executionPickerHtml(ins.execution) + diag;
+  }
   if (S.inspTab === 'fields') {
     el.innerHTML = diag + `<table><thead><tr><th>Tag</th><th>Field</th><th>Value</th></tr></thead><tbody>${renderFieldNodes(ins.fields)}</tbody></table>`;
   } else if (S.inspTab === 'diff') {
@@ -1051,6 +1057,131 @@ function renderInspector() {
   } else {
     el.innerHTML = diag + `<div class="codebox">${esc(ins.raw_escaped)}</div>`;
   }
+  if (p) bindExecutionPicker(el, p.id, ins.entry.id);
+}
+
+function executionPickerHtml(menu) {
+  const common = menu.actions.filter((a) => !a.less_common);
+  const rare = menu.actions.filter((a) => a.less_common);
+  const buttons = (common.length ? common : rare).map((a) =>
+    `<button class="sm" data-exec-action="${esc(a.key)}">${esc(a.label)}</button>`).join('');
+  const more = common.length && rare.length ? `
+    <select data-exec-more aria-label="More execution actions">
+      <option value="">More execution actions…</option>
+      ${rare.map((a) => `<option value="${esc(a.key)}">${esc(a.label)}</option>`).join('')}
+    </select>` : '';
+  const children = menu.children.length ? `
+    <select data-exec-child aria-label="List order">
+      ${menu.children.map((c) => `<option value="${c.index}">${esc(c.label)}</option>`).join('')}
+    </select>` : '';
+  return `<div class="exec-picker" style="margin-bottom:8px">
+    <div class="muted" style="font-size:11.5px;margin-bottom:4px">Execution actions</div>
+    <div class="row" style="flex-wrap:wrap;gap:4px">${children}${buttons}${more}</div>
+  </div>`;
+}
+
+function bindExecutionPicker(root, profileId, entryId, onPick = () => {}) {
+  const child = () => {
+    const sel = root.querySelector('[data-exec-child]');
+    return sel ? Number(sel.value) : null;
+  };
+  const pick = (key) => { onPick(); openExecutionDialog(profileId, entryId, key, child()); };
+  root.querySelectorAll('[data-exec-action]').forEach((btn) => {
+    btn.onclick = () => pick(btn.dataset.execAction);
+  });
+  const more = root.querySelector('[data-exec-more]');
+  if (more) more.onchange = () => { if (more.value) pick(more.value); };
+}
+
+async function openExecutionPicker(profileId, entryId) {
+  try {
+    const ins = await api(`/api/sessions/${profileId}/entries/${entryId}`);
+    if (!ins.execution || !ins.execution.actions.length) {
+      toast('No execution actions apply to this message.', true);
+      return;
+    }
+    openModal('Execution actions', executionPickerHtml(ins.execution));
+    bindExecutionPicker($('modal-content'), profileId, entryId);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+function executionFieldHtml(f) {
+  const id = `ex-f-${f.tag}`;
+  const label = `<label for="${id}">${esc(f.label)} (${f.tag})${f.required ? ' *' : ''}</label>`;
+  if (f.values.length) {
+    const known = f.values.some((v) => v.value === f.value);
+    return `${label}<select id="${id}" data-exec-tag="${f.tag}">
+      ${f.required ? '' : `<option value="" ${f.value ? '' : 'selected'}>None</option>`}
+      ${!known && f.value ? `<option value="${esc(f.value)}" selected>${esc(f.value)}</option>` : ''}
+      ${f.required && !f.value ? '<option value="" selected>Select a value</option>' : ''}
+      ${f.values.map((v) => `<option value="${esc(v.value)}" ${v.value === f.value ? 'selected' : ''}>${esc(v.value)} · ${esc(v.name)}</option>`).join('')}
+    </select>`;
+  }
+  return `${label}<input id="${id}" data-exec-tag="${f.tag}" value="${esc(f.value)}">`;
+}
+
+async function openExecutionDialog(profileId, entryId, action, child = null) {
+  let draft;
+  try {
+    const q = new URLSearchParams({ action });
+    if (child != null) q.set('child', String(child));
+    draft = await api(`/api/sessions/${profileId}/entries/${entryId}/execution-draft?${q}`);
+  } catch (e) {
+    toast(e.message, true);
+    return;
+  }
+  const main = draft.fields.filter((f) => !f.detail);
+  const detail = draft.fields.filter((f) => f.detail);
+  const kind = draft.msg_type === '9'
+    ? 'OrderCancelReject (35=9)'
+    : (draft.action === 'status' ? 'ExecutionReport (35=8) · ExecID: 0' : 'ExecutionReport (35=8) · ExecID assigned on Send');
+  const carried = draft.carried.length
+    ? `<div class="muted" style="margin-top:6px">Instrument groups from the selected message</div>
+       <div class="codebox">${esc(draft.carried.map(([t, v]) => `${t}=${v}`).join('\n'))}</div>`
+    : '';
+  openModal(draft.label, `
+    <div class="muted mono" style="font-size:11.5px;margin-bottom:6px">${esc(kind)}</div>
+    ${draft.summary_hint ? `<div class="muted mono" style="font-size:11.5px;margin-bottom:8px">${esc(draft.summary_hint)}</div>` : ''}
+    <div class="form-grid">${main.map(executionFieldHtml).join('')}</div>
+    <div class="form-grid" style="margin-top:8px">
+      <label for="ex-additional">Additional tags</label>
+      <input id="ex-additional" value="${esc(draft.additional)}" placeholder="Tag=Value pairs separated by semicolons">
+    </div>
+    ${detail.length || carried ? `<details class="lt-collapse">
+      <summary>Additional FIX fields</summary>
+      <div class="form-grid" style="margin-top:6px">${detail.map(executionFieldHtml).join('')}</div>
+      ${carried}
+    </details>` : ''}
+    <div class="modal-foot">
+      <button onclick="closeModal()">Cancel</button>
+      <button class="primary" id="ex-submit">Send</button>
+    </div>
+  `, true);
+  $('ex-submit').onclick = async () => {
+    const fields = {};
+    document.querySelectorAll('#modal-content [data-exec-tag]').forEach((el) => {
+      fields[el.dataset.execTag] = el.value;
+    });
+    try {
+      const res = await api(`/api/sessions/${profileId}/execution`, {
+        method: 'POST',
+        body: JSON.stringify({
+          entry_id: draft.entry_id,
+          child: draft.child,
+          action: draft.action,
+          fields,
+          additional: $('ex-additional').value,
+        }),
+      });
+      closeModal();
+      if (res && res.message) toast(res.message);
+      await refresh();
+    } catch (e) {
+      toast(e.message, true);
+    }
+  };
 }
 
 async function copyText(text) {

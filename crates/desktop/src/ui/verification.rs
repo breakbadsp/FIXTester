@@ -1784,6 +1784,57 @@ fn acceptor_one_click_queue_acknowledges_incoming_order() {
 }
 
 #[test]
+fn acceptor_queue_offers_every_execution_action() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    drop(socket);
+    let acceptor = Profile {
+        name: "Queue venue".into(),
+        version: Version::Fix44,
+        role: Role::Acceptor,
+        sender: "VENUE".into(),
+        target: "TRADER".into(),
+        address,
+        heartbeat: 30,
+    };
+    let mut ui = workspace_with_profile(&dir.path().join("queue-more.db"), &acceptor);
+    ui.key(Key::F5, Modifiers::NONE);
+    ui.wait_for(accesskit::Role::Label, "Listening");
+    let stream = std::net::TcpStream::connect(address).unwrap();
+    let mut peer = Wire::new(stream, &acceptor);
+    peer.logon(1, false);
+    peer.receive(b"A", 1);
+    ui.wait_for(accesskit::Role::Label, "Logon complete.");
+    peer.send(
+        b"D",
+        2,
+        &[
+            (11, b"IN-202"),
+            (55, b"MSFT"),
+            (54, b"1"),
+            (38, b"50"),
+            (40, b"2"),
+            (44, b"415.00"),
+            (60, b"20260101-00:00:00.000"),
+        ],
+    );
+
+    ui.wait_for(accesskit::Role::Label, "Incoming Orders Queue (1)");
+    ui.click("More…");
+    ui.click("More execution actions");
+    ui.click("Suspended");
+    ui.click("Send");
+    let raw = peer.receive(b"8", 2);
+
+    let mut decoder = Decoder::new(256);
+    let fields = decoder.decode(&raw).unwrap().fields();
+    assert_eq!(fields.get(11), Some(&b"IN-202"[..]));
+    assert_eq!(fields.get(150), Some(&b"9"[..]));
+    assert_eq!(fields.get(39), Some(&b"9"[..]));
+}
+
+#[test]
 fn acceptor_quick_actions_populate_calculate_and_persist_across_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("quick-defaults.db");

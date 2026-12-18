@@ -242,11 +242,91 @@ impl QuickExecutionRequest {
             "fill" | "full_fill" => Ok(Action::FullFill),
             "reject" => Ok(Action::Reject),
             "cancel" => Ok(Action::Cancel),
-            _ => Err(invalid(
-                "Quick execution action must be ack, partial, fill, reject, or cancel.",
-            )),
+            other => Action::from_key(other)
+                .ok_or_else(|| invalid(format!("Unknown execution action: {other}."))),
         }
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExecutionRequest {
+    pub entry_id: i64,
+    pub action: String,
+    #[serde(default)]
+    pub child: Option<usize>,
+    #[serde(default)]
+    pub fields: BTreeMap<u32, String>,
+    #[serde(default)]
+    pub additional: String,
+}
+
+impl ExecutionRequest {
+    pub fn parse_action(&self) -> Result<Action> {
+        parse_action_key(&self.action)
+    }
+}
+
+pub fn parse_action_key(key: &str) -> Result<Action> {
+    Action::from_key(key.trim())
+        .ok_or_else(|| invalid(format!("Unknown execution action: {}.", key.trim())))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExecutionActionDto {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub less_common: bool,
+}
+
+impl From<Action> for ExecutionActionDto {
+    fn from(action: Action) -> Self {
+        Self {
+            key: action.key(),
+            label: action.label(),
+            less_common: action.less_common(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExecutionChildDto {
+    pub index: usize,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExecutionMenuDto {
+    pub actions: Vec<ExecutionActionDto>,
+    pub children: Vec<ExecutionChildDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExecutionFieldValueDto {
+    pub value: &'static str,
+    pub name: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExecutionFieldDto {
+    pub tag: u32,
+    pub label: &'static str,
+    pub value: String,
+    pub required: bool,
+    pub detail: bool,
+    pub values: Vec<ExecutionFieldValueDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExecutionDraftDto {
+    pub entry_id: i64,
+    pub child: Option<usize>,
+    pub action: &'static str,
+    pub label: &'static str,
+    pub msg_type: &'static str,
+    pub summary_hint: Option<String>,
+    pub fields: Vec<ExecutionFieldDto>,
+    pub carried: Vec<(u32, String)>,
+    pub additional: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -483,6 +563,7 @@ pub struct EntryInspection {
     pub diff_base_id: Option<i64>,
     pub diff_base_label: Option<String>,
     pub diff_rows: Vec<DiffRowDto>,
+    pub execution: Option<ExecutionMenuDto>,
 }
 
 #[derive(Debug, Clone, Serialize)]

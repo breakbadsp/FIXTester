@@ -188,6 +188,10 @@ impl Report {
         }
     }
 
+    pub fn fields(&self) -> &[ReportField] {
+        &self.fields
+    }
+
     pub fn fields_mut(&mut self) -> &mut [ReportField] {
         &mut self.fields
     }

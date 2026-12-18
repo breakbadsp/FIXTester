@@ -10,7 +10,10 @@ use fixtester_desktop::model::templates::{
 };
 use fixtester_desktop::store::SavedProfile;
 
-use super::dialogs::{Dialog, execution::ExecutionSelection};
+use super::dialogs::{
+    Dialog,
+    execution::{self, ExecutionSelection},
+};
 use super::theme::{self, Palette};
 use super::{Workspace, paint_left_accent};
 
@@ -184,7 +187,7 @@ impl Workspace {
     ) {
         let p = self.palette();
         let active = self.active();
-        let mut trigger: Option<(i64, Action)> = None;
+        let mut selection: Option<ExecutionSelection> = None;
         egui::Grid::new("acc-queue")
             .num_columns(5)
             .striped(true)
@@ -216,55 +219,70 @@ impl Workspace {
                     );
                     ui.monospace(&order.leaves_qty);
                     status_pill(ui, &order.status_badge, order.severity, &p);
-                    ui.horizontal(|ui| {
-                        for (label, action, fg, fill, border) in [
-                            ("Ack", Action::Acknowledge, p.buy, p.buy_fill, p.buy),
-                            ("Part…", Action::PartialFill, p.rx, p.rx_fill, p.rx),
-                            (
-                                "Fill",
-                                Action::FullFill,
-                                p.accent_bright,
-                                p.accent_fill,
-                                p.accent,
-                            ),
-                            ("Rej", Action::Reject, p.sell_bright, p.sell_fill, p.sell),
-                        ] {
-                            let btn = if active {
-                                theme::tinted_button(
-                                    RichText::new(label).small().strong().color(fg),
-                                    fill,
-                                    border,
-                                )
-                                .small()
-                            } else {
-                                egui::Button::new(label).small()
-                            };
-                            if ui.add_enabled(active, btn).clicked() {
-                                trigger = Some((order.latest_order_entry_id, action));
-                            }
-                        }
-                    });
+                    if let Some(choice) = self.quick_respond(ui, version, order, active, &p) {
+                        selection = Some(choice);
+                    }
                     ui.end_row();
                 }
             });
-        if let Some((entry_id, action)) = trigger {
-            self.selected_row = Some(entry_id);
-            self.trigger_quick_execution(version, entry_id, action);
+        if let Some(choice) = selection {
+            self.selected_row = Some(choice.entry.id);
+            self.open_execution_for(version, Some(choice));
         }
     }
 
-    fn trigger_quick_execution(&mut self, version: Version, entry_id: i64, action: Action) {
-        let Some(row) = self.entries.iter().find(|e| e.id == entry_id).cloned() else {
-            return;
-        };
-        self.open_execution_for(
-            version,
-            Some(ExecutionSelection {
-                entry: row,
-                child: None,
-                action,
-            }),
-        );
+    fn quick_respond(
+        &self,
+        ui: &mut egui::Ui,
+        version: Version,
+        order: &BlotterOrder,
+        active: bool,
+        p: &Palette,
+    ) -> Option<ExecutionSelection> {
+        let row = self
+            .entries
+            .iter()
+            .find(|entry| entry.id == order.latest_order_entry_id)?;
+        let mut choice = None;
+        ui.horizontal(|ui| {
+            for (label, action, fg, fill, border) in [
+                ("Ack", Action::Acknowledge, p.buy, p.buy_fill, p.buy),
+                ("Part…", Action::PartialFill, p.rx, p.rx_fill, p.rx),
+                (
+                    "Fill",
+                    Action::FullFill,
+                    p.accent_bright,
+                    p.accent_fill,
+                    p.accent,
+                ),
+                ("Rej", Action::Reject, p.sell_bright, p.sell_fill, p.sell),
+            ] {
+                let btn = if active {
+                    theme::tinted_button(
+                        RichText::new(label).small().strong().color(fg),
+                        fill,
+                        border,
+                    )
+                    .small()
+                } else {
+                    egui::Button::new(label).small()
+                };
+                if ui.add_enabled(active, btn).clicked() {
+                    choice = Some(ExecutionSelection {
+                        entry: row.clone(),
+                        child: None,
+                        action,
+                    });
+                }
+            }
+            let more = ui.add_enabled_ui(active, |ui| {
+                ui.menu_button("More…", |ui| execution::menu(ui, version, row))
+                    .inner
+                    .flatten()
+            });
+            choice = choice.take().or(more.inner);
+        });
+        choice
     }
 }
 

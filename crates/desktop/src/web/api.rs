@@ -12,9 +12,9 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{
-    AutomationSettingsDto, Engine, EngineSnapshot, EntryInspection, MultilegDraftDto,
-    MultilegOrderRequest, OrderRequest, ProfileInput, QuickExecutionRequest, RawFixRequest,
-    ReplaceOrderDraftDto, ReplaceOverrides, TemplateInput,
+    AutomationSettingsDto, Engine, EngineSnapshot, EntryInspection, ExecutionDraftDto,
+    ExecutionRequest, MultilegDraftDto, MultilegOrderRequest, OrderRequest, ProfileInput,
+    QuickExecutionRequest, RawFixRequest, ReplaceOrderDraftDto, ReplaceOverrides, TemplateInput,
 };
 use crate::load::{
     BenchmarkReport, LoadConfig, LoadGlobals, LoadGlobalsBook, LoadPreset, LoadStatus,
@@ -480,6 +480,34 @@ pub async fn send_quick_execution(
 ) -> std::result::Result<Json<OkResponse>, ApiError> {
     run_blocking(&state.engine, move |e| e.send_quick_execution(id, &body)).await?;
     Ok(ok_msg("Execution report sent."))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExecutionDraftQuery {
+    pub action: String,
+    #[serde(default)]
+    pub child: Option<usize>,
+}
+
+pub async fn execution_draft(
+    State(state): State<WebState>,
+    Path((id, entry_id)): Path<(i64, i64)>,
+    Query(query): Query<ExecutionDraftQuery>,
+) -> std::result::Result<Json<ExecutionDraftDto>, ApiError> {
+    run_blocking(&state.engine, move |e| {
+        e.execution_draft(id, entry_id, &query.action, query.child)
+    })
+    .await
+    .map(Json)
+}
+
+pub async fn send_execution(
+    State(state): State<WebState>,
+    Path(id): Path<i64>,
+    Json(body): Json<ExecutionRequest>,
+) -> std::result::Result<Json<OkResponse>, ApiError> {
+    run_blocking(&state.engine, move |e| e.send_execution(id, &body)).await?;
+    Ok(ok_msg("Execution message sent."))
 }
 
 pub async fn inspect_entry(
