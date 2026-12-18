@@ -827,3 +827,20 @@ fn recalculate_respects_manually_edited_fields_and_persisted_partial_clamps_to_r
         "9001=ok"
     );
 }
+
+#[test]
+fn every_offered_action_parses_from_its_key() {
+    for source in [
+        Source::New,
+        Source::List,
+        Source::Cancel,
+        Source::Replace,
+        Source::Status,
+        Source::Trade,
+    ] {
+        for action in source.actions() {
+            assert_eq!(Action::from_key(action.key()), Some(*action));
+        }
+    }
+    assert_eq!(Action::from_key("nonsense"), None);
+}

@@ -47,6 +47,28 @@ pub(super) const ORDER: &[Action] = &[
     Correct,
     Bust,
 ];
+const ALL: &[Action] = &[
+    Acknowledge,
+    PartialFill,
+    FullFill,
+    Reject,
+    PendingNew,
+    PendingCancel,
+    Cancel,
+    PendingReplace,
+    Replace,
+    RejectCancel,
+    RejectReplace,
+    Status,
+    Expire,
+    DoneForDay,
+    Stopped,
+    Suspended,
+    Calculated,
+    Restate,
+    Correct,
+    Bust,
+];
 pub(super) const CANCEL: &[Action] = &[Cancel, RejectCancel, PendingCancel];
 pub(super) const REPLACE: &[Action] = &[Replace, RejectReplace, PendingReplace];
 pub(super) const TRADE: &[Action] = &[Correct, Bust];
@@ -100,6 +122,10 @@ impl Action {
             Correct => "correct",
             Bust => "bust",
         }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        ALL.iter().copied().find(|action| action.key() == key)
     }
 
     pub fn less_common(self) -> bool {

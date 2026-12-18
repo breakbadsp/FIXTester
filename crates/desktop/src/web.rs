@@ -313,9 +313,14 @@ pub(crate) fn build_router(state: WebState) -> Router {
             "/api/sessions/{id}/execute",
             post(api::send_quick_execution),
         )
+        .route("/api/sessions/{id}/execution", post(api::send_execution))
         .route(
             "/api/sessions/{id}/entries/{entry_id}",
             get(api::inspect_entry),
+        )
+        .route(
+            "/api/sessions/{id}/entries/{entry_id}/execution-draft",
+            get(api::execution_draft),
         )
         .route(
             "/api/sessions/{id}/entries/{entry_id}/replace-draft",
@@ -1260,6 +1265,201 @@ mod tests {
         )
         .await;
         assert_eq!(draft_after["keep_open"], true);
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn web_api_acceptor_sends_every_execution_action_including_suspend_and_bust() {
+        use axum::body::to_bytes;
+
+        async fn call_json(
+            app: &Router,
+            method: &str,
+            uri: &str,
+            body: Option<String>,
+        ) -> serde_json::Value {
+            let req = HttpRequest::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body.map_or_else(Body::empty, Body::from))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{method} {uri}: {bytes:?}");
+            serde_json::from_slice(&bytes).unwrap()
+        }
+
+        async fn pipes(app: &Router, profile: i64, kind: &str, status: &str) -> Vec<(i64, String)> {
+            let snap = call_json(
+                app,
+                "GET",
+                &format!("/api/snapshot?profile={profile}"),
+                None,
+            )
+            .await;
+            let mut out = Vec::new();
+            for row in snap["entries"].as_array().unwrap() {
+                if row["kind"] == kind && row["status"] == status {
+                    let id = row["id"].as_i64().unwrap();
+                    let insp = call_json(
+                        app,
+                        "GET",
+                        &format!("/api/sessions/{profile}/entries/{id}"),
+                        None,
+                    )
+                    .await;
+                    out.push((id, insp["pipe_text"].as_str().unwrap().to_owned()));
+                }
+            }
+            out
+        }
+
+        async fn wait_for(
+            app: &Router,
+            profile: i64,
+            kind: &str,
+            status: &str,
+            needle: &str,
+        ) -> i64 {
+            for _ in 0..80 {
+                if let Some((id, _)) = pipes(app, profile, kind, status)
+                    .await
+                    .into_iter()
+                    .find(|(_, pipe)| pipe.contains(needle))
+                {
+                    return id;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("no {kind}/{status} entry with {needle}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("web_execution.sqlite3")).unwrap();
+        let pair = engine.create_loopback_pair().unwrap();
+        engine.start_session(pair.acceptor_id, false).unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        engine.start_session(pair.initiator_id, false).unwrap();
+        for _ in 0..80 {
+            if engine.profiles().unwrap().iter().all(|p| p.active) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(engine.profiles().unwrap().iter().all(|p| p.active));
+
+        let app = build_router(WebState::new(engine.clone(), None, false, false));
+        let (init, acc) = (pair.initiator_id, pair.acceptor_id);
+        call_json(
+            &app,
+            "POST",
+            &format!("/api/sessions/{init}/order"),
+            Some(r#"{"kind":"new","symbol":"AAPL","side":"1","order_type":"2","quantity":"100","price":"190.00","time_in_force":"0"}"#.into()),
+        )
+        .await;
+        let order = wait_for(&app, acc, "D", "Received", "55=AAPL").await;
+
+        let insp = call_json(
+            &app,
+            "GET",
+            &format!("/api/sessions/{acc}/entries/{order}"),
+            None,
+        )
+        .await;
+        let keys: Vec<&str> = insp["execution"]["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["key"].as_str().unwrap())
+            .collect();
+        for key in [
+            "acknowledge",
+            "expire",
+            "done_for_day",
+            "stopped",
+            "suspended",
+            "restate",
+        ] {
+            assert!(keys.contains(&key), "missing {key} in {keys:?}");
+        }
+
+        let draft = call_json(
+            &app,
+            "GET",
+            &format!("/api/sessions/{acc}/entries/{order}/execution-draft?action=suspended"),
+            None,
+        )
+        .await;
+        assert_eq!(draft["label"], "Suspended");
+        assert!(
+            draft["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["tag"] == 39 && f["value"] == "9")
+        );
+        call_json(
+            &app,
+            "POST",
+            &format!("/api/sessions/{acc}/execution"),
+            Some(format!(r#"{{"entry_id":{order},"action":"suspended","fields":{{"58":"Halted"}},"additional":""}}"#)),
+        )
+        .await;
+        wait_for(&app, init, "8", "Received", "|39=9|").await;
+
+        call_json(
+            &app,
+            "POST",
+            &format!("/api/sessions/{acc}/execution"),
+            Some(format!(
+                r#"{{"entry_id":{order},"action":"full_fill","fields":{{"31":"190.00"}}}}"#
+            )),
+        )
+        .await;
+        let fill = wait_for(&app, acc, "8", "Sent", "|39=2|").await;
+        let insp = call_json(
+            &app,
+            "GET",
+            &format!("/api/sessions/{acc}/entries/{fill}"),
+            None,
+        )
+        .await;
+        let keys: Vec<&str> = insp["execution"]["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(keys, ["correct", "bust"]);
+
+        call_json(
+            &app,
+            "POST",
+            &format!("/api/sessions/{acc}/execution"),
+            Some(format!(r#"{{"entry_id":{fill},"action":"bust","fields":{{"39":"0","14":"0","151":"100","6":"0"}}}}"#)),
+        )
+        .await;
+        let bust = wait_for(&app, init, "8", "Received", "|150=H|").await;
+        let (_, pipe) = pipes(&app, init, "8", "Received")
+            .await
+            .into_iter()
+            .find(|(id, _)| *id == bust)
+            .unwrap();
+        assert!(pipe.contains("|19="), "bust needs ExecRefID: {pipe}");
+
+        let rejected = HttpRequest::builder()
+            .method("POST")
+            .uri(format!("/api/sessions/{acc}/execution"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(
+                r#"{{"entry_id":{order},"action":"bust"}}"#
+            )))
+            .unwrap();
+        let resp = app.clone().oneshot(rejected).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         engine.shutdown();
     }
 
