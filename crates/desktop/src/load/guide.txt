@@ -58,14 +58,17 @@ Side Mix selects buy orders, sell orders or a mix of both.
 Qty Min and Qty Max set the range for order quantity (Qty). The initiator picks a value in this range. Set both limits to the same value for a fixed quantity.
 Order Type (40) selects Limit or Market. Price Min and Price Max set the range for the limit price (Px). Set both to the same price for a fixed limit. Market orders omit the price.
 
+Global group
+A global group stores Symbols, Customers, Account (1), and Additional FIX Tags under a label. Save to group stores the values of this test. Select a group to copy its values into this test. Changes to the test do not change the group. New tests and built-in presets start from the default group (★). The first group that you save becomes the default. Use Make default to change it. Saved presets keep their own values. The headless --load-config runner uses only the values in its file.
+
 TimeInForce (59)
 Time in Force tells the peer how long the order is valid. Day expires at the end of the trading day. GTC stays active until cancelled. IOC cancels any balance that cannot fill immediately. FOK requires an immediate full fill or cancellation.
 
 Account (1)
 Enter an optional Account identifier sent in FIX tag 1 on new and replace orders. Leave blank to omit tag 1.
 
-Customer (109 / 448)
-Enter an optional Customer identifier. Leave blank to omit the identifier. FIXTester sends ClientID (109) for FIX 4.2 and PartyID (448) in the Parties group (453=1, 448, 447=D, 452=3) for FIX 4.3 and FIX 4.4.
+Customers (109 / 448)
+Enter optional Customer identifiers, separated by commas. New orders rotate through the list in order. Leave blank to omit the identifier. FIXTester sends ClientID (109) for FIX 4.2 and PartyID (448) in the Parties group (453=1, 448, 447=D, 452=3) for FIX 4.3 and FIX 4.4.
 
 Extra Tags appended to each New Order (format: Tag=Value;Tag=Value)
 Expand Additional FIX Tags (Optional) to add fields to new orders. For example, enter 1=LOADQA;100=XNAS if your peer accepts both fields. Use numeric tags and avoid fields that FIXTester already sends.

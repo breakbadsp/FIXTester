@@ -245,6 +245,52 @@ fn load_sessions_are_chosen_by_order_direction() {
 }
 
 #[test]
+fn load_global_groups_prefill_new_tests_and_save_without_touching_other_groups() {
+    use fixtester_desktop::load::{LoadGlobals, globals};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.db");
+    let store = fixtester_desktop::store::Store::open(&path).unwrap();
+    let uat = LoadGlobals {
+        label: "UAT".into(),
+        symbols: "IBM,ORCL".into(),
+        customer: "C1".into(),
+        account: "ACC-9".into(),
+        additional_tags: "100=XNYS".into(),
+    };
+    globals::save_group(&store, uat.clone(), false).unwrap();
+    drop(store);
+
+    let mut ui = Driver::new(&path);
+    ui.workspace.view = super::WorkspaceView::Load;
+    ui.wait_for(accesskit::Role::Button, "Save to group");
+    let orders = &ui.workspace.load_panel.config.orders;
+    assert_eq!(
+        LoadGlobals::from_orders("UAT", orders),
+        uat,
+        "a new test starts from the default group"
+    );
+
+    ui.workspace.load_panel.config.orders.symbols = "TSLA".into();
+    ui.enter("UAT", "Desk");
+    ui.click("Save to group");
+    let book = globals::load_book(&ui.workspace.store).unwrap();
+    assert_eq!(book.group("Desk").unwrap().symbols, "TSLA");
+    assert_eq!(book.group("UAT"), Some(&uat));
+    assert_eq!(book.default_label, "UAT");
+
+    ui.click("Make default");
+    let book = globals::load_book(&ui.workspace.store).unwrap();
+    assert_eq!(book.default_label, "Desk");
+    let built_in = fixtester_desktop::load::report::list_presets(&ui.workspace.store).unwrap();
+    assert_eq!(built_in[0].config.orders.symbols, "TSLA");
+
+    ui.click("Delete");
+    let book = globals::load_book(&ui.workspace.store).unwrap();
+    assert!(book.group("Desk").is_none());
+    assert_eq!(book.groups, vec![uat]);
+}
+
+#[test]
 fn load_guide_preserves_the_run_setup() {
     let dir = tempfile::tempdir().unwrap();
     let mut ui = Driver::new(&dir.path().join("test.db"));

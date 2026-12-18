@@ -349,6 +349,14 @@ pub(crate) fn build_router(state: WebState) -> Router {
             get(api::load_presets).post(api::load_preset_save),
         )
         .route("/api/load/presets/{name}", delete(api::load_preset_delete))
+        .route(
+            "/api/load/globals",
+            get(api::load_globals).post(api::load_globals_save),
+        )
+        .route(
+            "/api/load/globals/{label}",
+            delete(api::load_globals_delete),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -708,6 +716,66 @@ mod tests {
         assert_eq!(ok.status(), StatusCode::OK);
         assert_eq!(ok.headers().get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
         assert!(ok.headers().get(header::CONTENT_SECURITY_POLICY).is_some());
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn web_api_saves_global_groups_and_built_in_presets_carry_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("globals.sqlite3")).unwrap();
+        let app = build_router(WebState::new(engine.clone(), None, false, true));
+        let send = |method: &str, uri: &str, body: &str| {
+            app.clone().oneshot(
+                HttpRequest::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::HOST, "127.0.0.1:8080")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_owned()))
+                    .unwrap(),
+            )
+        };
+        let json = |resp: axum::response::Response| async move {
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        };
+
+        for (label, symbols, make_default) in [("UAT", "IBM", false), ("Perf", "SPY,QQQ", true)] {
+            let body = serde_json::json!({
+                "label": label, "symbols": symbols, "customer": "C1,C2",
+                "account": "ACC", "additional_tags": "100=XNYS", "make_default": make_default,
+            });
+            let resp = send("POST", "/api/load/globals", &body.to_string())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        let bad = send(
+            "POST",
+            "/api/load/globals",
+            r#"{"label":"X","symbols":"","customer":"","account":"","additional_tags":""}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        let book = json(send("GET", "/api/load/globals", "").await.unwrap()).await;
+        assert_eq!(book["default_label"], "Perf");
+        assert_eq!(book["groups"].as_array().unwrap().len(), 2);
+
+        let presets = json(send("GET", "/api/load/presets", "").await.unwrap()).await;
+        let builtin = &presets[0]["config"]["orders"];
+        assert_eq!(builtin["symbols"], "SPY,QQQ");
+        assert_eq!(builtin["customer"], "C1,C2");
+        assert_eq!(builtin["additional_tags"], "100=XNYS");
+
+        let del = send("DELETE", "/api/load/globals/Perf", "").await.unwrap();
+        assert_eq!(del.status(), StatusCode::OK);
+        let book = json(send("GET", "/api/load/globals", "").await.unwrap()).await;
+        assert_eq!(book["default_label"], "");
+        assert_eq!(book["groups"][0]["label"], "UAT");
         engine.shutdown();
     }
 

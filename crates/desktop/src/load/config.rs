@@ -227,7 +227,8 @@ pub struct OrderMixConfig {
     /// Optional Account ID sent as FIX tag 1.
     #[serde(default)]
     pub account: String,
-    /// Optional Customer ID sent as ClientID (109) in FIX 4.2 or Parties (453/448) in FIX 4.3/4.4.
+    /// Optional comma-separated Customer IDs, sent as ClientID (109) in FIX 4.2 or Parties
+    /// (453/448) in FIX 4.3/4.4. New orders rotate through them round robin.
     pub customer: String,
     /// Optional semicolon-separated extra FIX tags (`Tag=Value;Tag2=Value2`), collapsible in UI.
     pub additional_tags: String,
@@ -376,11 +377,13 @@ pub struct LoadPreset {
 
 impl LoadConfig {
     pub fn symbol_list(&self) -> Vec<String> {
-        self.orders
-            .symbols
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        comma_list(&self.orders.symbols)
+            .map(ToOwned::to_owned)
+            .collect()
+    }
+
+    pub fn customer_list(&self) -> Vec<String> {
+        comma_list(&self.orders.customer)
             .map(ToOwned::to_owned)
             .collect()
     }
@@ -541,13 +544,12 @@ fn validate_fix_value(field: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_order_mix(orders: &OrderMixConfig) -> Result<()> {
-    let syms: Vec<_> = orders
-        .symbols
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
+fn comma_list(raw: &str) -> impl Iterator<Item = &str> {
+    raw.split(',').map(str::trim).filter(|s| !s.is_empty())
+}
+
+pub(super) fn validate_order_mix(orders: &OrderMixConfig) -> Result<()> {
+    let syms: Vec<_> = comma_list(&orders.symbols).collect();
     if syms.is_empty() {
         return Err(invalid("Enter at least one symbol (e.g. AAPL,MSFT)."));
     }
@@ -562,7 +564,9 @@ fn validate_order_mix(orders: &OrderMixConfig) -> Result<()> {
     }
     validate_fix_value("TimeInForce", &orders.time_in_force)?;
     validate_fix_value("Account (1)", &orders.account)?;
-    validate_fix_value("Customer", &orders.customer)?;
+    for customer in comma_list(&orders.customer) {
+        validate_fix_value("Customer", customer)?;
+    }
     if orders.qty_min == 0 || orders.qty_max < orders.qty_min || orders.qty_max > 1_000_000_000_000
     {
         return Err(invalid(

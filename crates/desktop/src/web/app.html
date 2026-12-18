@@ -388,6 +388,14 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
 
         <div class="lt-sec">
           <h4>4. Initiator Order Mix &amp; Lifecycle</h4>
+          <div class="row" style="margin-bottom:6px;gap:6px;flex-wrap:wrap" title="Copies saved Symbols, Customers, Account, and Additional FIX Tags into this test. Edits here change only this test.">
+            <label for="lt-glb-sel" class="muted">Global group</label>
+            <select id="lt-glb-sel" style="flex:1;min-width:120px"></select>
+            <button id="lt-glb-apply" class="sm">Apply</button>
+            <button id="lt-glb-save" class="sm">Save to group</button>
+            <button id="lt-glb-default" class="sm" title="New tests and built-in presets start from the default group. The first group saved becomes the default.">Make default</button>
+            <button id="lt-glb-del" class="sm danger">Del</button>
+          </div>
           <div class="lt-grid">
             <div class="lt-field" style="grid-column:1/-1">
               <label>Symbols (comma-separated)</label>
@@ -417,7 +425,7 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
               <select id="lt-tif"><option value="0">Day (0)</option><option value="3">IOC (3)</option><option value="1">GTC (1)</option><option value="4">FOK (4)</option></select>
             </div>
             <div class="lt-field"><label>Account (1)</label><input id="lt-account" value="" placeholder="Optional · Tag 1"></div>
-            <div class="lt-field"><label>Customer (109 / 448)</label><input id="lt-customer" value="" placeholder="Optional · 109 (4.2) / 448 (4.3+)"></div>
+            <div class="lt-field"><label>Customers (109 / 448)</label><input id="lt-customer" value="" placeholder="Optional · comma-separated, rotated per order" title="New orders rotate through the list. Sent as 109 in FIX 4.2 and 448 in FIX 4.3+."></div>
             <div class="lt-field"><label class="lt-chk" style="margin-top:14px"><input type="checkbox" id="lt-rand-sym"> Randomize Symbols</label></div>
             <div class="lt-field"><label>Replace % (0-100)</label><input id="lt-rep-pct" type="number" min="0" max="100" value="0"></div>
             <div class="lt-field">
@@ -2896,6 +2904,7 @@ function setView(v) {
     else b.removeAttribute('aria-current');
   });
   if (v === 'load') {
+    refreshLoadGlobals();
     refreshLoadPresets();
     refreshLoadReports();
     refreshLoadStatus();
@@ -3240,6 +3249,68 @@ async function refreshLoadPresets() {
     ).join('');
   } catch (e) { toast(e.message, true); }
 }
+
+const GLOBAL_FIELDS = [['symbols', 'lt-symbols'], ['customer', 'lt-customer'], ['account', 'lt-account'], ['additional_tags', 'lt-extra-tags']];
+function applyLoadGlobals(g) {
+  for (const [key, id] of GLOBAL_FIELDS) $(id).value = g[key] || '';
+  if (g.additional_tags) $('lt-extra-tags-details').open = true;
+  $('lt-glb-sel').value = g.label;
+}
+const selectedLoadGlobals = () => (S.loadGlobals?.groups || []).find((g) => g.label === $('lt-glb-sel').value);
+async function refreshLoadGlobals(pick) {
+  try {
+    const book = await api('/api/load/globals');
+    S.loadGlobals = book;
+    const want = pick ?? $('lt-glb-sel').value;
+    $('lt-glb-sel').innerHTML = book.groups.length
+      ? book.groups.map((g) => `<option value="${esc(g.label)}">${esc(g.label)}${g.label === book.default_label ? ' ★' : ''}</option>`).join('')
+      : '<option value="">No groups saved</option>';
+    const has = (label) => book.groups.some((g) => g.label === label);
+    $('lt-glb-sel').value = has(want) ? want : has(book.default_label) ? book.default_label : (book.groups[0]?.label ?? '');
+    // New tests start from the default group once; later refreshes keep the user's edits.
+    if (!S.loadGlobalsPrefilled) {
+      S.loadGlobalsPrefilled = true;
+      const def = book.groups.find((g) => g.label === book.default_label);
+      if (def) applyLoadGlobals(def);
+    }
+  } catch (e) { toast(e.message, true); }
+}
+$('lt-glb-apply').onclick = () => {
+  const g = selectedLoadGlobals();
+  if (g) { applyLoadGlobals(g); toast(`Applied global group "${g.label}"`); }
+};
+$('lt-glb-save').onclick = async () => {
+  const label = prompt('Global group label:', $('lt-glb-sel').value || 'Default');
+  if (!label || !label.trim()) return;
+  const group = { label: label.trim() };
+  for (const [key, id] of GLOBAL_FIELDS) group[key] = $(id).value.trim();
+  try {
+    await api('/api/load/globals', { method: 'POST', body: JSON.stringify(group) });
+    await refreshLoadGlobals(group.label);
+    await refreshLoadPresets();
+    toast(`Saved global group "${group.label}"`);
+  } catch (e) { toast(e.message, true); }
+};
+$('lt-glb-default').onclick = async () => {
+  const g = selectedLoadGlobals();
+  if (!g) return;
+  try {
+    await api('/api/load/globals', { method: 'POST', body: JSON.stringify({ ...g, make_default: true }) });
+    await refreshLoadGlobals();
+    await refreshLoadPresets();
+    toast(`"${g.label}" is now the default global group`);
+  } catch (e) { toast(e.message, true); }
+};
+$('lt-glb-del').onclick = async () => {
+  const g = selectedLoadGlobals();
+  if (!g) return;
+  try {
+    await api(`/api/load/globals/${encodeURIComponent(g.label)}`, { method: 'DELETE' });
+    await refreshLoadGlobals();
+    await refreshLoadPresets();
+    toast(`Deleted global group "${g.label}"`);
+  } catch (e) { toast(e.message, true); }
+};
 
 const sessionLabel = (s) => `${s.name} · ${s.role} #${s.profile_id}`;
 const runLabel = (r) => {

@@ -20,7 +20,8 @@ use fix_dict::Version;
 use fix_session::SequenceNumbers;
 
 use crate::load::{
-    BenchmarkReport, LoadConfig, LoadCoordinator, LoadPreset, LoadStatus, report as load_report,
+    BenchmarkReport, LoadConfig, LoadCoordinator, LoadGlobals, LoadGlobalsBook, LoadPreset,
+    LoadStatus, globals as load_globals, report as load_report,
 };
 use crate::model::execution::automation::Settings;
 use crate::model::execution::{Action, Context, ExecutionDefaults, Report};
@@ -819,6 +820,26 @@ impl Engine {
 
     pub fn delete_load_preset(&self, name: &str) -> Result<()> {
         load_report::delete_preset(&self.lock().store, name)?;
+        self.bump();
+        Ok(())
+    }
+
+    pub fn new_load_config(&self) -> LoadConfig {
+        load_globals::new_config(&self.lock().store)
+    }
+
+    pub fn load_globals(&self) -> Result<LoadGlobalsBook> {
+        load_globals::load_book(&self.lock().store)
+    }
+
+    pub fn save_load_globals(&self, group: LoadGlobals, make_default: bool) -> Result<()> {
+        load_globals::save_group(&self.lock().store, group, make_default)?;
+        self.bump();
+        Ok(())
+    }
+
+    pub fn delete_load_globals(&self, label: &str) -> Result<()> {
+        load_globals::delete_group(&self.lock().store, label)?;
         self.bump();
         Ok(())
     }

@@ -22,7 +22,7 @@ use crate::engine::{
     Engine, EngineSnapshot, EntryInspection, OrderRequest, ProfileInput, ProfileSnapshot,
     QuickExecutionRequest, RawFixRequest,
 };
-use crate::load::{BenchmarkReport, LoadConfig, LoadStatus, ScheduleKind};
+use crate::load::{BenchmarkReport, LoadConfig, LoadGlobals, LoadStatus, ScheduleKind};
 use crate::model::OrderKind;
 use crate::model::templates::LastOrderDraft;
 use crate::store::Filter;
@@ -96,6 +96,7 @@ pub(crate) struct TuiApp {
     pub(crate) load_chart: usize,
     last_fp: u64,
     preset_idx: usize,
+    global_idx: usize,
 }
 
 impl TuiApp {
@@ -107,7 +108,7 @@ impl TuiApp {
         let snap = engine.snapshot(None, &filter)?;
         let selected_profile = snap.selected_profile;
         let last_fp = engine.state_fingerprint();
-        let mut load_config = LoadConfig::default();
+        let mut load_config = engine.new_load_config();
         if let Some(p) = snap.profiles.iter().find(|p| p.role == "initiator") {
             load_config.initiator_profile_ids.push(p.id);
         }
@@ -142,6 +143,7 @@ impl TuiApp {
             load_chart: 0,
             last_fp,
             preset_idx: 0,
+            global_idx: 0,
         };
         app.refresh_inspection();
         Ok(app)
@@ -726,6 +728,7 @@ impl TuiApp {
                 }
             }
             KeyCode::Char('c') => self.open_load_config_modal(),
+            KeyCode::Char('g') => self.cycle_global_group(),
             KeyCode::Char('s') | KeyCode::Enter => {
                 self.load_status = self.engine.load_status();
                 if self.load_status.running {
@@ -763,6 +766,20 @@ impl TuiApp {
             }
             _ => {}
         }
+    }
+
+    fn cycle_global_group(&mut self) {
+        let book = match self.engine.load_globals() {
+            Ok(book) => book,
+            Err(err) => return self.set_err(err.to_string()),
+        };
+        if book.groups.is_empty() {
+            return self.set_err("No global groups. Save one with [c] → Save as global group.");
+        }
+        let group = &book.groups[self.global_idx % book.groups.len()];
+        self.global_idx = (self.global_idx + 1) % book.groups.len();
+        group.apply_to(&mut self.load_config.orders);
+        self.set_ok(format!("Applied global group: {}", group.label));
     }
 
     fn load_count_and_duration(&self) -> (u64, f64) {
@@ -822,7 +839,7 @@ impl TuiApp {
                 ("Symbols", self.load_config.orders.symbols.clone()),
                 ("Account (1)", self.load_config.orders.account.clone()),
                 (
-                    "Customer (109/448)",
+                    "Customers (109/448, comma list)",
                     self.load_config.orders.customer.clone(),
                 ),
                 (
@@ -850,6 +867,7 @@ impl TuiApp {
                 ("Fill return p99 µs", limit(sla.dma_fill_p99_us)),
                 ("Forward + Ack p99 µs", limit(sla.dma_combined_p99_us)),
                 ("End-to-end Ack p99 µs", limit(sla.max_p99_ack_us)),
+                ("Save as global group", String::new()),
             ],
             active: 0,
         });
@@ -935,7 +953,19 @@ impl TuiApp {
         sla.dma_fill_p99_us = modal_field(modal, 17).trim().parse().ok();
         sla.dma_combined_p99_us = modal_field(modal, 18).trim().parse().ok();
         sla.max_p99_ack_us = modal_field(modal, 19).trim().parse().ok();
-        self.set_ok("Load configuration updated. Press 's' or Enter to start.");
+        let label = modal_field(modal, 20);
+        if label.trim().is_empty() {
+            self.set_ok("Load configuration updated. Press 's' or Enter to start.");
+            return;
+        }
+        let group = LoadGlobals::from_orders(&label, &self.load_config.orders);
+        match self.engine.save_load_globals(group, false) {
+            Ok(()) => self.set_ok(format!(
+                "Load configuration updated and saved to global group '{}'.",
+                label.trim()
+            )),
+            Err(err) => self.set_err(err.to_string()),
+        }
     }
 
     fn submit_profile_modal(&mut self, modal: &FormModal) {
@@ -1219,6 +1249,44 @@ mod tests {
 
         app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
         assert!(app.quit);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn tui_load_tests_start_from_the_default_group_and_can_switch_or_save_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("tui-globals.sqlite3")).unwrap();
+        let group = |label: &str, symbols: &str| LoadGlobals {
+            label: label.into(),
+            symbols: symbols.into(),
+            customer: format!("{label}-CUST"),
+            account: String::new(),
+            additional_tags: String::new(),
+        };
+        engine
+            .save_load_globals(group("Perf", "SPY"), false)
+            .unwrap();
+        engine.save_load_globals(group("UAT", "IBM"), true).unwrap();
+
+        let mut app = TuiApp::new(engine.clone()).unwrap();
+        assert_eq!(app.load_config.orders.symbols, "IBM");
+        assert_eq!(app.load_config.orders.customer, "UAT-CUST");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        assert_eq!(app.load_config.orders.symbols, "SPY");
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        assert_eq!(app.load_config.orders.symbols, "IBM");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        let mut modal = app.modal.take().unwrap();
+        modal.fields[7].1 = "TSLA".into();
+        modal.fields[20].1 = "Desk".into();
+        app.submit_load_config_modal(&modal);
+        let book = engine.load_globals().unwrap();
+        assert_eq!(book.group("Desk").unwrap().symbols, "TSLA");
+        assert_eq!(book.group("UAT").unwrap().symbols, "IBM");
+        assert_eq!(book.default_label, "UAT");
         engine.shutdown();
     }
 

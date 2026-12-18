@@ -7,9 +7,10 @@ use fixtester_desktop::load::capacity::Capacity;
 use fixtester_desktop::load::{
     BatchingConfig, BenchmarkReport, BrokerCancelPolicy, BrokerReplacePolicy, CaptureMode,
     DMA_COLORS, DmaReport, FastBrokerConfig, HistogramBucket, InjectionMode, LifecycleTrigger,
-    LoadConfig, LoadCoordinator, LoadPreset, LoadStatus, OrderMixConfig, PartialSplit, Quantiles,
-    ScheduleKind, SideMix, SmokeTestReport, StepSummary, WarningSeverity, fmt_secs, fmt_time_delta,
-    fmt_us, report as load_report,
+    LoadConfig, LoadCoordinator, LoadGlobals, LoadGlobalsBook, LoadPreset, LoadStatus,
+    OrderMixConfig, PartialSplit, Quantiles, ScheduleKind, SideMix, SmokeTestReport, StepSummary,
+    WarningSeverity, fmt_secs, fmt_time_delta, fmt_us, globals as load_globals,
+    report as load_report,
 };
 use fixtester_desktop::store::{SavedProfile, Store};
 use fixtester_desktop::transport::Sessions;
@@ -21,6 +22,8 @@ pub(super) struct LoadPanelState {
     pub(super) config: LoadConfig,
     pub(super) presets: Vec<LoadPreset>,
     pub(super) selected_preset: usize,
+    globals: LoadGlobalsBook,
+    global_label: String,
     pub(super) reports: Vec<BenchmarkReport>,
     pub(super) selected_report_id: Option<String>,
     pub(super) baseline_report_id: Option<String>,
@@ -63,6 +66,8 @@ impl Default for LoadPanelState {
             config,
             presets: Vec::new(),
             selected_preset: 0,
+            globals: LoadGlobalsBook::default(),
+            global_label: String::new(),
             reports: Vec::new(),
             selected_report_id: None,
             baseline_report_id: None,
@@ -82,6 +87,7 @@ impl Default for LoadPanelState {
 impl LoadPanelState {
     pub(super) fn refresh_lists(&mut self, store: &Store) {
         self.presets = load_report::list_presets(store).unwrap_or_default();
+        self.refresh_globals(store);
         match load_report::list_reports(store) {
             Ok(reports) => self.reports = reports,
             Err(err) => self.set_err(err.to_string()),
@@ -99,6 +105,9 @@ impl LoadPanelState {
     ) {
         if !self.initialized {
             self.refresh_lists(store);
+            if let Some(group) = self.globals.default_group().cloned() {
+                self.apply_global(&group);
+            }
         }
         let status = self.coordinator.status();
         if self.was_running && !status.running {
@@ -231,7 +240,7 @@ impl LoadPanelState {
                 });
                 self.draw_schedule_section(ui, p);
                 self.draw_batching_section(ui, p);
-                self.draw_order_mix_section(ui, p);
+                self.draw_order_mix_section(ui, store, p);
                 self.draw_broker_section(ui, p);
                 self.draw_sla_section(ui, p);
             });
@@ -845,9 +854,10 @@ impl LoadPanelState {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn draw_order_mix_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    fn draw_order_mix_section(&mut self, ui: &mut egui::Ui, store: &Store, p: &Palette) {
         let dma = self.config.dma;
         section_frame(ui, p, "4. Initiator Order Mix & Lifecycle", |ui| {
+            self.draw_global_groups(ui, store, p);
             let o: &mut OrderMixConfig = &mut self.config.orders;
             ui.horizontal(|ui| {
                 ui.label("Symbols:");
@@ -872,14 +882,14 @@ impl LoadPanelState {
                         .hint_text("Tag 1"),
                 )
                 .on_hover_text("Optional. Sent as FIX tag 1 (Account).");
-                ui.label("Customer:");
+                ui.label("Customers:");
                 ui.add(
                     egui::TextEdit::singleline(&mut o.customer)
                         .desired_width(95.0)
                         .hint_text("109 / 448"),
                 )
                 .on_hover_text(
-                    "Optional. Sent as ClientID (109) in FIX 4.2 or Parties (453/448) in FIX 4.3/4.4.",
+                    "Optional, comma-separated. New orders rotate through the list. Sent as ClientID (109) in FIX 4.2 or Parties (453/448) in FIX 4.3/4.4.",
                 );
             });
             ui.horizontal(|ui| {
@@ -1333,6 +1343,120 @@ impl LoadPanelState {
             .sla
             .max_unacked
             .map_or_else(String::new, |v| v.to_string());
+    }
+
+    fn refresh_globals(&mut self, store: &Store) {
+        match load_globals::load_book(store) {
+            Ok(book) => self.globals = book,
+            Err(err) => self.set_err(err.to_string()),
+        }
+    }
+
+    fn apply_global(&mut self, group: &LoadGlobals) {
+        group.apply_to(&mut self.config.orders);
+        self.global_label.clone_from(&group.label);
+    }
+
+    /// Symbols, customers, account, and extra tags saved once and copied into this test on demand.
+    fn draw_global_groups(&mut self, ui: &mut egui::Ui, store: &Store, p: &Palette) {
+        ui.horizontal(|ui| {
+            ui.label("Global group:")
+                .on_hover_text("Copies saved Symbols, Customers, Account, and Additional FIX Tags into this test. Edits here change only this test.");
+            if let Some(group) = self.global_picker(ui) {
+                self.apply_global(&group);
+                self.set_ok(format!("Applied global group '{}'.", group.label));
+            }
+            let stored = self.globals.group(&self.global_label).cloned();
+            let is_default = self.globals.default_label == self.global_label;
+            let make_default = ui
+                .add_enabled(
+                    stored.is_some() && !is_default,
+                    egui::Button::new("Make default"),
+                )
+                .on_hover_text("New tests and built-in presets start from the default group. The first group saved becomes the default.")
+                .clicked();
+            let delete = ui
+                .add_enabled(stored.is_some(), egui::Button::new("Delete"))
+                .clicked();
+            if let Some(group) = stored {
+                let label = group.label.clone();
+                if make_default {
+                    let saved = load_globals::save_group(store, group, true);
+                    self.finish_global_write(store, saved, format!("'{label}' is now the default global group."));
+                } else if delete {
+                    let deleted = load_globals::delete_group(store, &label);
+                    self.finish_global_write(store, deleted, format!("Deleted global group '{label}'."));
+                    self.global_label.clear();
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.global_label)
+                    .desired_width(110.0)
+                    .hint_text("Group label"),
+            );
+            if ui
+                .button("Save to group")
+                .on_hover_text("Saves this test's Symbols, Customers, Account, and Additional FIX Tags under the label.")
+                .clicked()
+            {
+                let group = LoadGlobals::from_orders(&self.global_label, &self.config.orders);
+                let label = group.label.clone();
+                let saved = load_globals::save_group(store, group, false);
+                self.finish_global_write(store, saved, format!("Saved global group '{label}'."));
+            }
+        });
+        ui.label(
+            RichText::new("★ = default for new tests")
+                .small()
+                .color(p.muted),
+        );
+        ui.separator();
+    }
+
+    fn global_picker(&self, ui: &mut egui::Ui) -> Option<LoadGlobals> {
+        let shown = if self.global_label.is_empty() {
+            "None"
+        } else {
+            self.global_label.as_str()
+        };
+        let mut picked = None;
+        egui::ComboBox::from_id_salt("lt_globals_cb")
+            .selected_text(shown)
+            .width(130.0)
+            .show_ui(ui, |ui| {
+                for group in &self.globals.groups {
+                    let star = if group.label == self.globals.default_label {
+                        " ★"
+                    } else {
+                        ""
+                    };
+                    let text = format!("{}{star}", group.label);
+                    if ui
+                        .selectable_label(group.label == self.global_label, text)
+                        .clicked()
+                    {
+                        picked = Some(group.clone());
+                    }
+                }
+            });
+        picked
+    }
+
+    fn finish_global_write(
+        &mut self,
+        store: &Store,
+        result: fixtester_desktop::Result<()>,
+        done: String,
+    ) {
+        match result {
+            Ok(()) => {
+                self.refresh_lists(store);
+                self.set_ok(done);
+            }
+            Err(err) => self.set_err(err.to_string()),
+        }
     }
 
     fn set_ok(&mut self, msg: String) {

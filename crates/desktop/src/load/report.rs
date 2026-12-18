@@ -126,8 +126,14 @@ pub fn export_report(store: &Store, id: &str, format: &str) -> Result<(String, S
     }
 }
 
+/// Built-in presets set no order-identity values, so they carry the default global group.
 pub fn list_presets(store: &Store) -> Result<Vec<LoadPreset>> {
     let mut out = builtin_load_presets();
+    if let Some(group) = super::globals::default_group(store) {
+        for preset in &mut out {
+            group.apply_to(&mut preset.config.orders);
+        }
+    }
     for (name, payload) in store.list_kv(KIND_LOAD_PRESET)? {
         if let Ok(mut preset) = serde_json::from_str::<LoadPreset>(&payload) {
             preset.name = name;

@@ -63,6 +63,9 @@ a run:
   `flush_interval_us`, `TCP_NODELAY`, `Turbo` zero-SQLite hot path, symbol
   pools, side/qty/price mixes, Replace `%` & Cancel `%` triggers, plus a
   collapsible **Additional FIX Tags** (`Tag=Value;`) section.
+- **Global groups:** Save symbols, customers, account, and additional tags
+  once under a label. New tests start from the default group, and you can
+  change the values for one test without changing the group.
 - **Deep benchmark reports & warnings:** 3-sig-fig `HdrHistogram` quantiles
   (`min, mean, stddev, p50, p90, p95, p99, p99.9, p99.99, max`) across all
   lifecycle hops, automated anomaly warnings (pacing slips / Coordinated
