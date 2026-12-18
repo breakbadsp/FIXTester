@@ -16,7 +16,9 @@ use crate::engine::{
     MultilegOrderRequest, OrderRequest, ProfileInput, QuickExecutionRequest, RawFixRequest,
     ReplaceOrderDraftDto, ReplaceOverrides, TemplateInput,
 };
-use crate::load::{BenchmarkReport, LoadConfig, LoadPreset, LoadStatus};
+use crate::load::{
+    BenchmarkReport, LoadConfig, LoadGlobals, LoadGlobalsBook, LoadPreset, LoadStatus,
+};
 use crate::model::OrderKind;
 use crate::model::multileg::MultilegAction;
 use crate::model::raw::RawFixAnalysis;
@@ -682,6 +684,41 @@ pub async fn load_preset_delete(
 ) -> std::result::Result<Json<OkResponse>, ApiError> {
     run_blocking(&state.engine, move |e| e.delete_load_preset(&name)).await?;
     Ok(ok_msg("Load preset deleted."))
+}
+
+pub async fn load_globals(
+    State(state): State<WebState>,
+) -> std::result::Result<Json<LoadGlobalsBook>, ApiError> {
+    run_blocking(&state.engine, Engine::load_globals)
+        .await
+        .map(Json)
+}
+
+#[derive(Deserialize)]
+pub struct SaveLoadGlobals {
+    #[serde(flatten)]
+    group: LoadGlobals,
+    #[serde(default)]
+    make_default: bool,
+}
+
+pub async fn load_globals_save(
+    State(state): State<WebState>,
+    Json(req): Json<SaveLoadGlobals>,
+) -> std::result::Result<Json<OkResponse>, ApiError> {
+    run_blocking(&state.engine, move |e| {
+        e.save_load_globals(req.group, req.make_default)
+    })
+    .await?;
+    Ok(ok_msg("Global group saved."))
+}
+
+pub async fn load_globals_delete(
+    State(state): State<WebState>,
+    Path(label): Path<String>,
+) -> std::result::Result<Json<OkResponse>, ApiError> {
+    run_blocking(&state.engine, move |e| e.delete_load_globals(&label)).await?;
+    Ok(ok_msg("Global group deleted."))
 }
 
 pub async fn tests_command(

@@ -548,6 +548,7 @@ fn draw_load_config_pane(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
             Style::default().fg(ACCENT_HI).add_modifier(Modifier::BOLD),
         ),
         Line::raw(" [c] Configure params & Extra Tags"),
+        Line::raw(" [g] Apply next global group"),
         Line::raw(" [s / Enter] Start / Stop (Drain)"),
         Line::raw(" [x] Abort run immediately"),
         Line::raw(" [w] Export standalone HTML report"),

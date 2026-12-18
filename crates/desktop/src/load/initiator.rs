@@ -435,6 +435,8 @@ struct InitiatorState {
     cl_id_prefix: String,
     config: LoadConfig,
     symbols: Vec<String>,
+    customers: Vec<String>,
+    next_customer: usize,
     extra_tags: Vec<(u32, String)>,
     rng: FastRng,
     live: Arc<LiveCounters>,
@@ -654,6 +656,7 @@ fn run_initiator_on_link(
     abort: &AtomicBool,
 ) -> Result<InitiatorOutcome> {
     let symbols = config.symbol_list();
+    let customers = config.customer_list();
     let extra_tags = config.parsed_additional_tags()?;
     let orders = HashMap::with_capacity(if smoke_mode { 64 } else { 16_384 });
     let orig_to_root = HashMap::with_capacity(if smoke_mode { 16 } else { 8_192 });
@@ -696,6 +699,8 @@ fn run_initiator_on_link(
         cl_id_prefix,
         config,
         symbols,
+        customers,
+        next_customer: 0,
         extra_tags,
         rng: FastRng::new(seed),
         live,
@@ -1261,6 +1266,8 @@ impl InitiatorState {
                 );
         }
 
+        let customer_idx = self.next_customer;
+        self.next_customer = (customer_idx + 1) % self.customers.len().max(1);
         link.queue_app_frame(b"D", |body, ts| {
             encode_new_order_body(
                 body,
@@ -1271,6 +1278,7 @@ impl InitiatorState {
                 qty,
                 price_cents,
                 &self.config.orders,
+                self.customers.get(customer_idx).map_or("", String::as_str),
                 &self.extra_tags,
                 ts,
             );
@@ -1832,6 +1840,7 @@ fn encode_new_order_body(
     qty: u64,
     price_cents: u64,
     orders: &super::config::OrderMixConfig,
+    customer: &str,
     extra_tags: &[(u32, String)],
     ts: &[u8],
 ) {
@@ -1859,7 +1868,6 @@ fn encode_new_order_body(
     if !account.is_empty() && !extra_tags.iter().any(|(tag, _)| *tag == 1) {
         buf.field(1, account.as_bytes());
     }
-    let customer = orders.customer.trim();
     if !customer.is_empty() && !extra_tags.iter().any(|(tag, _)| matches!(*tag, 109 | 453)) {
         if version == Version::Fix42 {
             buf.field(109, customer.as_bytes());

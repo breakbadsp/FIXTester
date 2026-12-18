@@ -6,6 +6,7 @@ pub mod capacity;
 pub mod config;
 mod dma;
 mod dma_chart;
+pub mod globals;
 pub mod initiator;
 mod ladder;
 mod measurements;
@@ -36,6 +37,7 @@ pub use config::{
 };
 pub use dma::{DmaDiagnostics, DmaReport};
 pub use dma_chart::{DMA_COLORS, DmaChart, DmaPlot, DmaPoint};
+pub use globals::{LoadGlobals, LoadGlobalsBook};
 pub use metrics::{
     BenchmarkReport, BenchmarkWarning, HistogramBucket, OrderFunnel, Quantiles, SessionStats,
     SlaCheck, StepSummary, TailPoint, TimeSeriesPoint, WarningSeverity, fmt_secs, fmt_time_delta,
@@ -3754,130 +3756,140 @@ mod tests {
         let _ = oms_thread.join();
     }
 
-    #[test]
+    /// Runs `count` new orders against a loopback acceptor and returns each captured `35=D` body.
     #[allow(clippy::too_many_lines)]
-    fn account_tag_1_and_customer_tag_109_or_448_are_encoded_independently() {
-        for version in [Version::Fix42, Version::Fix44] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
-            let captured = Arc::new(Mutex::new(Vec::<Vec<(u32, String)>>::new()));
-            let captured_c = Arc::clone(&captured);
+    fn capture_new_orders(
+        version: Version,
+        orders: OrderMixConfig,
+        count: u64,
+    ) -> Vec<Vec<(u32, String)>> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<Vec<(u32, String)>>::new()));
+        let captured_c = Arc::clone(&captured);
 
-            let peer = thread::spawn(move || {
-                let peer_profile = Profile {
-                    name: "TagInspector".into(),
+        let peer = thread::spawn(move || {
+            let peer_profile = Profile {
+                name: "TagInspector".into(),
+                version,
+                sender: "BRK".into(),
+                target: "CLI".into(),
+                role: Role::Acceptor,
+                address: addr,
+                heartbeat: 30,
+            };
+            let (std_stream, _) = listener.accept().unwrap();
+            std_stream.set_nonblocking(true).unwrap();
+            let stream = mio::net::TcpStream::from_std(std_stream);
+            let mut link = wire::FastLink::new(
+                stream,
+                &peer_profile,
+                fix_session::SequenceNumbers::default(),
+                BatchingConfig {
+                    batch_size: 1,
+                    busy_poll: false,
+                    ..BatchingConfig::default()
+                },
+            )
+            .unwrap();
+            let mut receiver = wire::Receiver::new();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !link.is_disconnected() && Instant::now() < deadline {
+                let closed = receiver
+                    .read_and_process(&mut link, |msg_type, fields, link_ref| {
+                        if msg_type == b"D" {
+                            let pairs: Vec<(u32, String)> = fields
+                                .iter()
+                                .map(|(t, v)| (t, String::from_utf8_lossy(v).into_owned()))
+                                .collect();
+                            captured_c.lock().unwrap().push(pairs);
+                            let cl_id = wire::tag_str(fields, 11).unwrap().to_owned();
+                            let sym = wire::tag_str(fields, 55).unwrap().to_owned();
+                            let side = wire::tag_str(fields, 54).unwrap().to_owned();
+                            let qty = wire::tag_str(fields, 38).unwrap().to_owned();
+                            let exec_type = if version == Version::Fix42 {
+                                b"2".as_slice()
+                            } else {
+                                b"F".as_slice()
+                            };
+                            link_ref.queue_app_frame(b"8", |body, _| {
+                                body.field(37, b"ORD1");
+                                body.field(11, cl_id.as_bytes());
+                                body.field(17, b"EX1");
+                                if version == Version::Fix42 {
+                                    body.field(20, b"0");
+                                }
+                                body.field(150, exec_type);
+                                body.field(39, b"2");
+                                body.field(55, sym.as_bytes());
+                                body.field(54, side.as_bytes());
+                                body.field(38, qty.as_bytes());
+                                body.field(151, b"0");
+                                body.field(14, qty.as_bytes());
+                                body.field(6, b"190.00");
+                                body.field(32, qty.as_bytes());
+                                body.field(31, b"190.00");
+                            })?;
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                let _ = link.flush_tx();
+                if closed {
+                    break;
+                }
+                let _ = link.poll_once(Duration::from_millis(5));
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("tags.sqlite3")).unwrap();
+        let init_id = store
+            .save_profile(
+                None,
+                &Profile {
+                    name: "TagClient".into(),
                     version,
-                    sender: "BRK".into(),
-                    target: "CLI".into(),
-                    role: Role::Acceptor,
+                    sender: "CLI".into(),
+                    target: "BRK".into(),
+                    role: Role::Initiator,
                     address: addr,
                     heartbeat: 30,
-                };
-                let (std_stream, _) = listener.accept().unwrap();
-                std_stream.set_nonblocking(true).unwrap();
-                let stream = mio::net::TcpStream::from_std(std_stream);
-                let mut link = wire::FastLink::new(
-                    stream,
-                    &peer_profile,
-                    fix_session::SequenceNumbers::default(),
-                    BatchingConfig {
-                        batch_size: 1,
-                        busy_poll: false,
-                        ..BatchingConfig::default()
-                    },
-                )
-                .unwrap();
-                let mut receiver = wire::Receiver::new();
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while !link.is_disconnected() && Instant::now() < deadline {
-                    let closed = receiver
-                        .read_and_process(&mut link, |msg_type, fields, link_ref| {
-                            if msg_type == b"D" {
-                                let pairs: Vec<(u32, String)> = fields
-                                    .iter()
-                                    .map(|(t, v)| (t, String::from_utf8_lossy(v).into_owned()))
-                                    .collect();
-                                captured_c.lock().unwrap().push(pairs);
-                                let cl_id = wire::tag_str(fields, 11).unwrap().to_owned();
-                                let sym = wire::tag_str(fields, 55).unwrap().to_owned();
-                                let side = wire::tag_str(fields, 54).unwrap().to_owned();
-                                let qty = wire::tag_str(fields, 38).unwrap().to_owned();
-                                let exec_type = if version == Version::Fix42 {
-                                    b"2".as_slice()
-                                } else {
-                                    b"F".as_slice()
-                                };
-                                link_ref.queue_app_frame(b"8", |body, _| {
-                                    body.field(37, b"ORD1");
-                                    body.field(11, cl_id.as_bytes());
-                                    body.field(17, b"EX1");
-                                    if version == Version::Fix42 {
-                                        body.field(20, b"0");
-                                    }
-                                    body.field(150, exec_type);
-                                    body.field(39, b"2");
-                                    body.field(55, sym.as_bytes());
-                                    body.field(54, side.as_bytes());
-                                    body.field(38, qty.as_bytes());
-                                    body.field(151, b"0");
-                                    body.field(14, qty.as_bytes());
-                                    body.field(6, b"190.00");
-                                    body.field(32, qty.as_bytes());
-                                    body.field(31, b"190.00");
-                                })?;
-                            }
-                            Ok(())
-                        })
-                        .unwrap();
-                    let _ = link.flush_tx();
-                    if closed {
-                        break;
-                    }
-                    let _ = link.poll_once(Duration::from_millis(5));
-                }
-            });
-
-            let dir = tempfile::tempdir().unwrap();
-            let mut store = Store::open(&dir.path().join("tags.sqlite3")).unwrap();
-            let init_id = store
-                .save_profile(
-                    None,
-                    &Profile {
-                        name: "TagClient".into(),
-                        version,
-                        sender: "CLI".into(),
-                        target: "BRK".into(),
-                        role: Role::Initiator,
-                        address: addr,
-                        heartbeat: 30,
-                    },
-                )
-                .unwrap();
-            let cfg = LoadConfig {
-                initiator_profile_ids: vec![init_id],
-                acceptor_profile_ids: Vec::new(),
-                schedule: ScheduleKind::MaxBurst { count: 1 },
-                warmup_secs: 0.0,
-                drain_timeout_secs: 3.0,
-                orders: OrderMixConfig {
-                    symbols: "AAPL".into(),
-                    account: "ACCT-1".into(),
-                    customer: "CUST-99".into(),
-                    ..OrderMixConfig::default()
                 },
-                sla: SlaTargets::default(),
-                ..LoadConfig::default()
-            };
-            let mut coord = LoadCoordinator::default();
-            coord.start(&store, cfg).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while coord.is_running() {
-                assert!(Instant::now() < deadline);
-                thread::sleep(Duration::from_millis(10));
-            }
-            peer.join().unwrap();
+            )
+            .unwrap();
+        let cfg = LoadConfig {
+            initiator_profile_ids: vec![init_id],
+            acceptor_profile_ids: Vec::new(),
+            schedule: ScheduleKind::MaxBurst { count },
+            warmup_secs: 0.0,
+            drain_timeout_secs: 3.0,
+            orders,
+            sla: SlaTargets::default(),
+            ..LoadConfig::default()
+        };
+        let mut coord = LoadCoordinator::default();
+        coord.start(&store, cfg).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while coord.is_running() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        peer.join().unwrap();
 
-            let msgs = captured.lock().unwrap();
+        captured.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn account_tag_1_and_customer_tag_109_or_448_are_encoded_independently() {
+        for version in [Version::Fix42, Version::Fix44] {
+            let orders = OrderMixConfig {
+                symbols: "AAPL".into(),
+                account: "ACCT-1".into(),
+                customer: "CUST-99".into(),
+                ..OrderMixConfig::default()
+            };
+            let msgs = capture_new_orders(version, orders, 1);
             assert_eq!(msgs.len(), 1);
             let tags = &msgs[0];
             assert!(
@@ -3900,6 +3912,27 @@ mod tests {
                 );
                 assert!(!tags.iter().any(|(t, _)| *t == 109));
             }
+        }
+    }
+
+    #[test]
+    fn new_orders_rotate_through_the_customer_list_round_robin() {
+        for version in [Version::Fix42, Version::Fix44] {
+            let orders = OrderMixConfig {
+                symbols: "AAPL".into(),
+                customer: " C1, ,C2 ".into(),
+                ..OrderMixConfig::default()
+            };
+            let tag = if version == Version::Fix42 { 109 } else { 448 };
+            let sent: Vec<String> = capture_new_orders(version, orders, 5)
+                .iter()
+                .map(|tags| {
+                    let values: Vec<_> = tags.iter().filter(|(t, _)| *t == tag).collect();
+                    assert_eq!(values.len(), 1, "{version:?} needs one customer: {tags:?}");
+                    values[0].1.clone()
+                })
+                .collect();
+            assert_eq!(sent, ["C1", "C2", "C1", "C2", "C1"], "{version:?}");
         }
     }
 
