@@ -1009,10 +1009,7 @@ fn bulk_cancel_and_replace_send_one_message_per_eligible_order() {
         "{}",
         report.notice()
     );
-    assert_eq!(
-        report.notice(),
-        format!("Sent 2 of 3; skipped 1 (not eligible: {})", roots[3])
-    );
+    assert_eq!(report.notice(), "Sent 2 of 3; skipped 1 (not eligible: 1)");
     // The plan follows the blotter order: newest order first.
     let mut replaces = [wire.receive(b"G", 6), wire.receive(b"G", 7)];
     replaces.sort_by_key(|raw| field(raw, 41));

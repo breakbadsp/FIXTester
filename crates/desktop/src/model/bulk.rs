@@ -213,25 +213,23 @@ impl Dec {
     const DIGITS: usize = 9;
     const ONE: i128 = 1_000_000_000;
 
-    /// An optional sign, digits, and an optional fraction of up to nine digits.
+    /// An optional sign and a decimal of [`super::decimal_parts`] with up to nine fraction
+    /// digits.
     fn parse(text: &str) -> Option<Self> {
         let (negative, body) = match text.as_bytes().first()? {
             b'-' => (true, &text[1..]),
             b'+' => (false, &text[1..]),
             _ => (false, text),
         };
-        let (whole, fraction) = body.split_once('.').unwrap_or((body, ""));
-        let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
-        if body.len() > 24
-            || whole.is_empty()
-            || !digits(whole)
-            || !digits(fraction)
-            || fraction.len() > Self::DIGITS
-            || (body.contains('.') && fraction.is_empty())
-        {
+        let (whole, fraction) = super::decimal_parts(body)?;
+        if body.len() > 24 || fraction.len() > Self::DIGITS {
             return None;
         }
-        let mut value: i128 = whole.parse().ok()?;
+        let mut value: i128 = if whole.is_empty() {
+            0
+        } else {
+            whole.parse().ok()?
+        };
         value = value.checked_mul(Self::ONE)?;
         let padded = format!("{fraction:0<9}");
         value += padded.parse::<i128>().ok()?;
@@ -429,34 +427,35 @@ pub struct BulkReport {
 }
 
 impl BulkReport {
-    /// "Sent k of n; skipped m" with each skip reason and the ClOrdIDs it applies to.
+    /// "Sent k of n; skipped m (reason: count); count failed: reason". Skips and failures are
+    /// grouped by reason, in first-seen order, so the notice stays short.
     pub fn notice(&self) -> String {
+        fn grouped<T: PartialEq + Clone>(items: impl Iterator<Item = T>) -> Vec<(T, usize)> {
+            let mut groups: Vec<(T, usize)> = Vec::new();
+            for item in items {
+                match groups.iter_mut().find(|(seen, _)| *seen == item) {
+                    Some((_, count)) => *count += 1,
+                    None => groups.push((item, 1)),
+                }
+            }
+            groups
+        }
         let mut text = format!(
             "Sent {} of {}; skipped {}",
             self.sent,
             self.total,
             self.skipped.len()
         );
-        let mut reasons: Vec<SkipReason> = self.skipped.iter().map(|(_, r)| *r).collect();
-        reasons.sort_unstable();
-        reasons.dedup();
-        let groups: Vec<String> = reasons
-            .into_iter()
-            .map(|reason| {
-                let ids: Vec<&str> = self
-                    .skipped
-                    .iter()
-                    .filter(|(_, r)| *r == reason)
-                    .map(|(id, _)| id.as_str())
-                    .collect();
-                format!("{}: {}", reason.label(), ids.join(", "))
-            })
-            .collect();
-        if !groups.is_empty() {
-            let _ = write!(text, " ({})", groups.join("; "));
+        let skips = grouped(self.skipped.iter().map(|(_, reason)| *reason));
+        if !skips.is_empty() {
+            let skips: Vec<String> = skips
+                .iter()
+                .map(|(reason, count)| format!("{}: {count}", reason.label()))
+                .collect();
+            let _ = write!(text, " ({})", skips.join("; "));
         }
-        for (id, error) in &self.failed {
-            let _ = write!(text, "; failed {id}: {error}");
+        for (error, count) in grouped(self.failed.iter().map(|(_, error)| error.as_str())) {
+            let _ = write!(text, "; {count} failed: {error}");
         }
         text
     }
@@ -1018,8 +1017,60 @@ mod tests {
         assert_eq!((report.total, report.sent), (3, 1));
         assert_eq!(
             report.notice(),
-            "Sent 1 of 3; skipped 1 (not eligible: F-latest); failed B-latest: link down"
+            "Sent 1 of 3; skipped 1 (not eligible: 1); 1 failed: link down"
         );
+    }
+
+    /// The notice stays short: failures and skips are grouped by reason with a count.
+    #[test]
+    fn notice_groups_failures_and_skips_by_reason_with_a_count() {
+        let mut report = BulkReport {
+            total: 150,
+            sent: 31,
+            ..BulkReport::default()
+        };
+        for n in 0..119 {
+            report
+                .failed
+                .push((format!("C{n}"), "session is not active".into()));
+        }
+        assert_eq!(
+            report.notice(),
+            "Sent 31 of 150; skipped 0; 119 failed: session is not active"
+        );
+        report.failed.truncate(2);
+        report.failed.push(("X".into(), "link down".into()));
+        report.skipped = vec![
+            ("S1".into(), SkipReason::NotEligible),
+            ("S2".into(), SkipReason::NotEligible),
+            ("S3".into(), SkipReason::InvalidNumber),
+        ];
+        let notice = report.notice();
+        assert!(
+            notice.starts_with("Sent 31 of 150; skipped 3 ("),
+            "{notice}"
+        );
+        assert!(notice.contains("not eligible: 2"), "{notice}");
+        assert!(
+            notice.ends_with("; 2 failed: session is not active; 1 failed: link down"),
+            "{notice}"
+        );
+        assert!(!notice.contains("S1") && !notice.contains("C0"), "{notice}");
+    }
+
+    /// Bulk Replace reads the same decimal form as the ticket.
+    #[test]
+    fn bulk_numbers_accept_a_missing_whole_or_fraction_and_reject_exponents_and_commas() {
+        for (text, value) in [
+            (".5", 500_000_000),
+            ("5.", 5_000_000_000),
+            ("-.25", -250_000_000),
+        ] {
+            assert_eq!(Dec::parse(text), Some(Dec(value)), "{text:?}");
+        }
+        for bad in ["", ".", "-", "1e1", "1,5", "1.2.3", "1 5"] {
+            assert_eq!(Dec::parse(bad), None, "{bad:?}");
+        }
     }
 
     fn decimal() -> impl Strategy<Value = String> {

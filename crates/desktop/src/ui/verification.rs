@@ -2731,7 +2731,7 @@ fn frames_keep_running_while_a_bulk_send_waits_on_the_session() {
         "the frame waited {waited:?} for a bulk send"
     );
     assert!(progress.is_some(), "the bulk bar shows no progress");
-    ui.wait_for(accesskit::Role::Label, "Sent 0 of 1; skipped 0; failed");
+    ui.wait_for(accesskit::Role::Label, "Sent 0 of 1; skipped 0; 1 failed");
 }
 
 #[test]
