@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::io::{Read, Write};
 
 use super::theme::Palette;
@@ -8,8 +9,8 @@ use fixreagent::{Mode, Outcome, Scenario, Version};
 use fixtester_desktop::{
     Result,
     counterparty::{
-        Command, Direction, Lab, MAX_BYTES, Preview, Problem, Results, Severity, Summary, View,
-        oms, plural, verdict,
+        Command, Detail, Direction, Lab, MAX_BYTES, Preview, Problem, Results, Row, Severity,
+        Summary, View, oms, plural, verdict,
     },
     invalid,
 };
@@ -41,6 +42,104 @@ fn verdict_box(ui: &mut Ui, s: &Summary, pal: Palette) {
                 ui.label("Start with Fix first: later results can depend on it.");
             }
         });
+}
+
+type Marks<'a> = [(u32, Option<&'a Problem>)];
+
+/// The colour of a marked field, and the problem that marks it.
+fn mark<'a>(
+    marks: &Marks<'a>,
+    tag: u32,
+    pal: Palette,
+) -> Option<(egui::Color32, Option<&'a Problem>)> {
+    marks.iter().find(|(t, _)| *t == tag).map(|(_, p)| {
+        (
+            p.map_or(pal.warn, |p| severity_color(pal, p.severity).0),
+            *p,
+        )
+    })
+}
+
+fn message_header(ui: &mut Ui, e: &Row, pal: Palette) {
+    ui.separator();
+    let kind = if e.kind.is_empty() {
+        String::new()
+    } else {
+        format!(" · 35={}", e.kind)
+    };
+    let seq = if e.seq.is_empty() {
+        String::new()
+    } else {
+        format!(" · 34={}", e.seq)
+    };
+    let head = format!(
+        "Message #{}{kind} · {}{seq} · {}",
+        e.id,
+        e.direction.label(),
+        e.time
+    );
+    ui.label(RichText::new(head).strong());
+    let place = format!(
+        "{} · {} / {} · +{} ms",
+        e.flow, e.session, e.connection, e.ms
+    );
+    ui.label(RichText::new(place).small().color(pal.muted));
+}
+
+fn fields_grid(ui: &mut Ui, d: &Detail, marks: &Marks, pal: Palette) {
+    ui.strong("Fields");
+    egui::Grid::new("fields")
+        .num_columns(3)
+        .striped(true)
+        .show(ui, |ui| {
+            let row = |ui: &mut Ui, tag: u32, name: &str, value: &str| {
+                let found = mark(marks, tag, pal);
+                let paint = |t: RichText| match found {
+                    Some((c, _)) => t.strong().color(c),
+                    None => t,
+                };
+                ui.label(paint(RichText::new(tag.to_string()).monospace()));
+                ui.label(paint(RichText::new(name)));
+                ui.vertical(|ui| {
+                    ui.label(paint(RichText::new(value).monospace()));
+                    if let Some((c, Some(p))) = found {
+                        let why = RichText::new(format!("! {}", p.title)).color(c);
+                        ui.add(egui::Label::new(why).wrap());
+                    }
+                });
+                ui.end_row();
+            };
+            for f in &d.fields {
+                row(ui, f.tag, &f.name, &f.value);
+            }
+            for (tag, p) in marks {
+                if p.is_some() && !d.fields.iter().any(|f| f.tag == *tag) {
+                    row(ui, *tag, "", "Missing");
+                }
+            }
+        });
+}
+
+fn raw_view(ui: &mut Ui, raw: &str, marks: &Marks, original: bool, pal: Palette) {
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::default();
+    for part in raw.split_inclusive('|') {
+        let tag = part.split('=').next().and_then(|t| t.parse().ok());
+        let marked = !original && tag.and_then(|t| mark(marks, t, pal)).is_some();
+        let format = egui::TextFormat {
+            font_id: font.clone(),
+            color: if marked { pal.sell_bright } else { pal.text },
+            background: if marked {
+                pal.sell_fill
+            } else {
+                egui::Color32::TRANSPARENT
+            },
+            ..Default::default()
+        };
+        job.append(part, 0.0, format);
+    }
+    job.wrap.max_width = ui.available_width();
+    ui.label(job);
 }
 
 #[derive(Default, PartialEq, Eq, Clone, Copy)]
@@ -708,7 +807,7 @@ impl Panel {
                 ) {
                     let mut text = format!("First #{} at {}", first.id, first.time);
                     if p.hits.len() > 1 {
-                        text += &format!(" · last #{} at {}", last.id, last.time);
+                        let _ = write!(text, " · last #{} at {}", last.id, last.time);
                     }
                     ui.label(RichText::new(text).color(pal.muted));
                 }
@@ -746,6 +845,18 @@ impl Panel {
         } else {
             5
         };
+        self.hit_grid(ui, r, i, limit, pal);
+        if p.hits.len() > limit
+            && ui
+                .link(format!("Show all {} messages", p.hits.len()))
+                .clicked()
+        {
+            self.show_all.insert(i);
+        }
+    }
+
+    fn hit_grid(&mut self, ui: &mut Ui, r: &Results, i: usize, limit: usize, pal: Palette) {
+        let p = &r.problems[i];
         egui::Grid::new(("hits", i))
             .striped(true)
             .num_columns(6)
@@ -784,13 +895,6 @@ impl Panel {
                     ui.end_row();
                 }
             });
-        if p.hits.len() > limit
-            && ui
-                .link(format!("Show all {} messages", p.hits.len()))
-                .clicked()
-        {
-            self.show_all.insert(i);
-        }
     }
 
     fn focus_problem(&mut self, r: &Results, i: usize, id: u64) {
@@ -819,6 +923,24 @@ impl Panel {
         self.reveal = false;
     }
 
+    fn also_in_message(&mut self, ui: &mut Ui, r: &Results, id: u64, pal: Palette) {
+        let others: Vec<(usize, &Problem)> = r
+            .problems_for(id)
+            .filter(|(i, _)| Some(*i) != self.problem)
+            .collect();
+        if others.is_empty() {
+            return;
+        }
+        ui.label(RichText::new("Also in this message:").color(pal.muted));
+        for (i, p) in others {
+            let text = RichText::new(format!("Also: {}", p.title))
+                .color(severity_color(pal, p.severity).0);
+            if ui.add(egui::Button::new(text).wrap()).clicked() {
+                self.focus_problem(r, i, id);
+            }
+        }
+    }
+
     pub(super) fn evidence(&mut self, ui: &mut Ui, lab: &Lab, pal: Palette) {
         ui.heading("Evidence");
         let Ok(r) = lab.report_at(self.generation) else {
@@ -836,50 +958,10 @@ impl Panel {
                     return;
                 };
                 if let Some(e) = r.row(id) {
-                    ui.separator();
-                    let kind = if e.kind.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" · 35={}", e.kind)
-                    };
-                    let seq = if e.seq.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" · 34={}", e.seq)
-                    };
-                    ui.label(
-                        RichText::new(format!(
-                            "Message #{}{kind} · {}{seq} · {}",
-                            e.id,
-                            e.direction.label(),
-                            e.time
-                        ))
-                        .strong(),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "{} · {} / {} · +{} ms",
-                            e.flow, e.session, e.connection, e.ms
-                        ))
-                        .small()
-                        .color(pal.muted),
-                    );
+                    message_header(ui, e, pal);
                 }
+                self.also_in_message(ui, &r, id, pal);
                 let mine: Vec<(usize, &Problem)> = r.problems_for(id).collect();
-                let mut jump = None;
-                if mine.iter().any(|(i, _)| Some(*i) != self.problem) {
-                    ui.label(RichText::new("Also in this message:").color(pal.muted));
-                    for (i, p) in mine.iter().filter(|(i, _)| Some(*i) != self.problem) {
-                        let text = RichText::new(format!("Also: {}", p.title))
-                            .color(severity_color(pal, p.severity).0);
-                        if ui.add(egui::Button::new(text).wrap()).clicked() {
-                            jump = Some(*i);
-                        }
-                    }
-                }
-                if let Some(i) = jump {
-                    self.focus_problem(&r, i, id);
-                }
                 ui.horizontal(|ui| {
                     if ui.small_button(format!("Compare from #{id}")).clicked() {
                         self.base = Some(id);
@@ -898,96 +980,22 @@ impl Panel {
                 let Ok(d) = r.inspect(id, self.base, view) else {
                     return;
                 };
-                let mut bad: Vec<(u32, Option<&Problem>)> = vec![];
-                for (_, p) in &mine {
-                    if let Some(t) = p.tag
-                        && !bad.iter().any(|(b, _)| *b == t)
-                    {
-                        bad.push((t, Some(p)));
+                let mut marks: Vec<(u32, Option<&Problem>)> = vec![];
+                let tags = mine
+                    .iter()
+                    .filter_map(|(_, p)| p.tag.map(|t| (t, Some(*p))));
+                for (t, p) in tags.chain(self.tag.map(|t| (t, None))) {
+                    if !marks.iter().any(|(b, _)| *b == t) {
+                        marks.push((t, p));
                     }
                 }
-                if let Some(t) = self.tag
-                    && !bad.iter().any(|(b, _)| *b == t)
-                {
-                    bad.push((t, None));
-                }
-                let mark = |tag: u32| {
-                    bad.iter().find(|(b, _)| *b == tag).map(|(_, p)| {
-                        (
-                            p.map_or(pal.warn, |p| severity_color(pal, p.severity).0),
-                            *p,
-                        )
-                    })
-                };
-                ui.strong("Fields");
-                egui::Grid::new("fields")
-                    .num_columns(3)
-                    .striped(true)
-                    .show(ui, |ui| {
-                        let row = |ui: &mut Ui, tag: u32, name: &str, value: &str| {
-                            let found = mark(tag);
-                            let paint = |t: RichText| match found {
-                                Some((c, _)) => t.strong().color(c),
-                                None => t,
-                            };
-                            ui.label(paint(RichText::new(tag.to_string()).monospace()));
-                            ui.label(paint(RichText::new(name)));
-                            ui.vertical(|ui| {
-                                ui.label(paint(RichText::new(value).monospace()));
-                                if let Some((c, Some(p))) = found {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format!("! {}", p.title)).color(c),
-                                        )
-                                        .wrap(),
-                                    );
-                                }
-                            });
-                            ui.end_row();
-                        };
-                        for f in &d.fields {
-                            row(ui, f.tag, &f.name, &f.value);
-                        }
-                        for (tag, p) in &bad {
-                            if p.is_some() && !d.fields.iter().any(|f| f.tag == *tag) {
-                                row(ui, *tag, "", "Missing");
-                            }
-                        }
-                    });
-                ui.strong(if self.private {
-                    "Raw · private mode"
-                } else if self.reveal {
-                    "Raw · original bytes"
-                } else {
-                    "Raw · credentials hidden"
+                fields_grid(ui, &d, &marks, pal);
+                ui.strong(match view {
+                    View::Private => "Raw · private mode",
+                    View::Original => "Raw · original bytes",
+                    View::Full => "Raw · credentials hidden",
                 });
-                let font = egui::TextStyle::Monospace.resolve(ui.style());
-                let mut job = egui::text::LayoutJob::default();
-                for part in d.raw.split_inclusive('|') {
-                    let marked = view != View::Original
-                        && part
-                            .split('=')
-                            .next()
-                            .and_then(|t| t.parse().ok())
-                            .and_then(&mark)
-                            .is_some();
-                    job.append(
-                        part,
-                        0.0,
-                        egui::TextFormat {
-                            font_id: font.clone(),
-                            color: if marked { pal.sell_bright } else { pal.text },
-                            background: if marked {
-                                pal.sell_fill
-                            } else {
-                                egui::Color32::TRANSPARENT
-                            },
-                            ..Default::default()
-                        },
-                    );
-                }
-                job.wrap.max_width = ui.available_width();
-                ui.label(job);
+                raw_view(ui, &d.raw, &marks, view == View::Original, pal);
                 if let Some(base) = self.base {
                     ui.strong(format!("Diff from #{base}"));
                     for diff in d.diff {
