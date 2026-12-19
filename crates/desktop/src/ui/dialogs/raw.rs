@@ -1,5 +1,6 @@
 use egui::{self, RichText};
 use fix_dict::Version;
+use fixtester_desktop::design::{field, panel, space};
 use fixtester_desktop::model::raw::{
     RawDelimiter, RawFieldStatus, RawFixAnalysis, RawFixOptions, RawValidationSeverity,
     analyze_raw_fix, build_raw_application, format_wire_with_delimiter, sample_raw_fix,
@@ -8,6 +9,7 @@ use fixtester_desktop::model::{MESSAGE_MAX, now};
 use fixtester_desktop::transport::Send;
 
 use super::Workspace;
+use crate::ui::kit::{self, ButtonKind, Tone};
 use crate::ui::theme::{self, Palette};
 
 pub(in crate::ui) struct RawDraft {
@@ -33,18 +35,18 @@ impl Workspace {
             &draft.options,
         );
         self.raw_header_bar(ui, draft, &analysis, &p);
-        ui.add_space(4.0);
+        ui.add_space(space::SM);
         raw_controls_bar(ui, draft, &analysis, &p);
-        ui.add_space(4.0);
+        ui.add_space(space::SM);
         raw_input_editor(ui, draft, &p);
-        ui.add_space(4.0);
+        ui.add_space(space::SM);
         if !analysis.issues.is_empty() {
             raw_validation_panel(ui, &analysis, &p);
-            ui.add_space(4.0);
+            ui.add_space(space::SM);
         }
         if !analysis.fields.is_empty() {
             raw_parsed_fields_panel(ui, &analysis, &p);
-            ui.add_space(4.0);
+            ui.add_space(space::SM);
         }
         raw_wire_preview(ui, &analysis, &p);
         self.raw_submit_row(ui, draft, &analysis, &p)
@@ -58,24 +60,18 @@ impl Workspace {
         p: &Palette,
     ) {
         ui.horizontal_wrapped(|ui| {
-            theme::pill_badge(
-                ui,
-                draft.version.begin_string(),
-                p.accent_bright,
-                p.accent_fill,
-                p.accent,
-            );
+            kit::badge(ui, p, Tone::Accent, draft.version.begin_string());
             let msg_badge = match (&analysis.msg_type, &analysis.msg_name) {
                 (Some(kind), Some(name)) => format!("35={kind} · {name}"),
                 (Some(kind), None) => format!("35={kind} · Custom"),
                 (None, _) => "35=? · Missing".into(),
             };
-            let (mfg, mfill, mborder) = if analysis.msg_type.is_some() {
-                (p.rx, p.rx_fill, p.rx)
+            let msg_tone = if analysis.msg_type.is_some() {
+                Tone::Info
             } else {
-                (p.sell_bright, p.sell_fill, p.sell)
+                Tone::Negative
             };
-            theme::pill_badge(ui, &msg_badge, mfg, mfill, mborder);
+            kit::badge(ui, p, msg_tone, &msg_badge);
             validation_status_pill(ui, analysis, p);
             ui.separator();
             for (label, kind) in [
@@ -120,15 +116,11 @@ impl Workspace {
         analysis: &RawFixAnalysis,
         p: &Palette,
     ) -> bool {
-        ui.add_space(6.0);
+        ui.add_space(space::SM);
         let mut keep_open_dialog = true;
         ui.horizontal(|ui| {
             let send_btn = if analysis.can_send {
-                theme::tinted_button(
-                    RichText::new("Send").strong().color(p.buy),
-                    p.buy_fill,
-                    p.buy,
-                )
+                kit::button(p, ButtonKind::Primary, RichText::new("Send").strong())
             } else {
                 egui::Button::new("Send")
             };
@@ -179,18 +171,13 @@ impl Workspace {
 }
 
 fn validation_status_pill(ui: &mut egui::Ui, analysis: &RawFixAnalysis, p: &Palette) {
-    let (text, fg, fill, border) = if analysis.error_count > 0 {
+    let (text, tone) = if analysis.error_count > 0 {
         let noun = if analysis.error_count == 1 {
             "error"
         } else {
             "errors"
         };
-        (
-            format!("✕ {} {noun}", analysis.error_count),
-            p.sell_bright,
-            p.sell_fill,
-            p.sell,
-        )
+        (format!("✕ {} {noun}", analysis.error_count), Tone::Negative)
     } else if analysis.warning_count > 0 {
         let noun = if analysis.warning_count == 1 {
             "warning"
@@ -199,19 +186,15 @@ fn validation_status_pill(ui: &mut egui::Ui, analysis: &RawFixAnalysis, p: &Pale
         };
         (
             format!("✓ Valid · {} {noun}", analysis.warning_count),
-            p.warn,
-            p.warn_fill,
-            p.warn,
+            Tone::Warning,
         )
     } else {
         (
             format!("✓ Valid · {} tags", analysis.fields.len()),
-            p.buy,
-            p.buy_fill,
-            p.buy,
+            Tone::Positive,
         )
     };
-    theme::pill_badge(ui, &text, fg, fill, border);
+    kit::badge(ui, p, tone, &text);
 }
 
 fn raw_controls_bar(
@@ -226,7 +209,7 @@ fn raw_controls_bar(
             ui.label(RichText::new("Delimiter").small().color(p.muted));
             egui::ComboBox::from_id_salt("raw-fix-delimiter")
                 .selected_text(draft.options.delimiter.label())
-                .width(142.0)
+                .width(field::MD)
                 .show_ui(ui, |ui| {
                     for delim in RawDelimiter::ALL {
                         ui.selectable_value(&mut draft.options.delimiter, delim, delim.label());
@@ -236,7 +219,7 @@ fn raw_controls_bar(
                 let lbl = ui.label(RichText::new("Custom:").small().color(p.muted));
                 ui.add(
                     egui::TextEdit::singleline(&mut draft.options.custom_delimiter)
-                        .desired_width(64.0)
+                        .desired_width(field::SM)
                         .char_limit(8)
                         .hint_text("e.g. ~"),
                 )
@@ -245,13 +228,8 @@ fn raw_controls_bar(
             if let Some(suggested) = analysis.suggested_delimiter
                 && ui
                     .add(
-                        theme::tinted_button(
-                            RichText::new(format!("Switch to {}", suggested.label()))
-                                .small()
-                                .color(p.warn),
-                            p.warn_fill,
-                            p.warn,
-                        )
+                        kit::button(p, ButtonKind::Secondary, RichText::new(format!("Switch to {}", suggested.label()))
+                                .small())
                         .small(),
                     )
                     .clicked()
@@ -259,7 +237,7 @@ fn raw_controls_bar(
                 draft.options.delimiter = suggested;
             }
         });
-        ui.add_space(2.0);
+        ui.add_space(space::XS);
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut draft.options.auto_cl_ord_id, "Fresh 11 (ClOrdID)")
                 .on_hover_text("Generate a unique ClOrdID (tag 11) on every send");
@@ -306,7 +284,7 @@ fn raw_validation_panel(ui: &mut egui::Ui, analysis: &RawFixAnalysis, p: &Palett
         ui.set_width(ui.available_width());
         egui::ScrollArea::vertical()
             .id_salt("raw-fix-validation")
-            .max_height(104.0)
+            .max_height(panel::XS)
             .show(ui, |ui| {
                 for issue in &analysis.issues {
                     let (prefix, color) = match issue.severity {
@@ -329,12 +307,12 @@ fn raw_parsed_fields_panel(ui: &mut egui::Ui, analysis: &RawFixAnalysis, p: &Pal
         .show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("raw-fix-parsed-fields")
-                .max_height(140.0)
+                .max_height(panel::SM)
                 .show(ui, |ui| {
                     egui::Grid::new("raw-fix-fields-grid")
                         .num_columns(4)
                         .striped(true)
-                        .spacing([12.0, 3.0])
+                        .spacing([space::LG, space::XS])
                         .show(ui, |ui| {
                             for hdr in ["Tag", "Field", "Value", "Status"] {
                                 ui.label(RichText::new(hdr).small().color(p.muted));

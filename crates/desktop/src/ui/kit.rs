@@ -1,0 +1,136 @@
+//! Component kit: one helper for each control kind. Colors and sizes come from the theme
+//! palette and the design tokens.
+//!
+//! Control-type rule. Pick the control from the input that it takes:
+//!
+//! | Input | Control |
+//! | --- | --- |
+//! | Pick one of 2-5 short choices (FIX version, Sent/Received/All, Role) | Segmented control: [`segmented`] |
+//! | Pick one of more than 5 choices, or long labels (OrdType, TIF) | Dropdown: `egui::ComboBox` |
+//! | On/off filter | Toggle chip |
+//! | On/off setting in a form | Checkbox: `ui.checkbox` |
+//! | Pick several | Chip group |
+//! | Typed value | Text or number field, checked while you type |
+//! | Command | Primary, secondary, or destructive button: [`button`] |
+//!
+//! A status or a short fact uses a tone badge: [`badge`]. Green and red mean a side (buy or
+//! sell) or a good or bad state, never a command; commands use the indigo accent.
+
+use egui::{Color32, RichText, Stroke};
+use fixtester_desktop::design::{radius, space, stroke};
+
+use super::theme::Palette;
+
+/// Meaning of a badge color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tone {
+    Neutral,
+    Accent,
+    Positive,
+    Negative,
+    Warning,
+    Info,
+}
+
+impl Tone {
+    /// Text, fill, and border colors of the tone.
+    pub(super) const fn colors(self, p: &Palette) -> (Color32, Color32, Color32) {
+        match self {
+            Self::Neutral => (p.muted, p.surface_recessed, p.border),
+            Self::Accent => (p.accent_bright, p.accent_fill, p.accent),
+            Self::Positive => (p.buy, p.buy_fill, p.buy),
+            Self::Negative => (p.sell_bright, p.sell_fill, p.sell),
+            Self::Warning => (p.warn, p.warn_fill, p.warn),
+            Self::Info => (p.rx, p.rx_fill, p.rx),
+        }
+    }
+}
+
+/// Weight of a command button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ButtonKind {
+    /// The main command of a view or a dialog.
+    Primary,
+    /// Any other command.
+    Secondary,
+    /// A command that stops, resets, or removes something.
+    Destructive,
+}
+
+/// A command button of `kind`. The kit sets the text color.
+pub(super) fn button(
+    p: &Palette,
+    kind: ButtonKind,
+    text: impl Into<RichText>,
+) -> egui::Button<'static> {
+    let colors = match kind {
+        ButtonKind::Primary => Tone::Accent.colors(p),
+        ButtonKind::Secondary => (p.text, p.surface_elevated, p.border_strong),
+        ButtonKind::Destructive => Tone::Negative.colors(p),
+    };
+    filled(colors, text)
+}
+
+/// A button colored by a side or a state: a buy or sell order, or an Ack or Reject reply.
+pub(super) fn tone_button(
+    p: &Palette,
+    tone: Tone,
+    text: impl Into<RichText>,
+) -> egui::Button<'static> {
+    filled(tone.colors(p), text)
+}
+
+fn filled(
+    (fg, fill, border): (Color32, Color32, Color32),
+    text: impl Into<RichText>,
+) -> egui::Button<'static> {
+    egui::Button::new(text.into().color(fg))
+        .fill(fill)
+        .stroke(Stroke::new(stroke::THIN, border))
+        .corner_radius(radius::MD)
+}
+
+/// A small badge with the colors of `tone`.
+pub(super) fn badge(ui: &mut egui::Ui, p: &Palette, tone: Tone, text: &str) {
+    let (fg, fill, border) = tone.colors(p);
+    egui::Frame::NONE
+        .fill(fill)
+        .stroke(Stroke::new(stroke::THIN, border))
+        .corner_radius(radius::MD)
+        .inner_margin(egui::vec2(space::SM, space::XS))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).monospace().small().strong().color(fg));
+        });
+}
+
+/// A segmented control: one value out of 2-5 short options. Returns true when the user
+/// picks a new value.
+pub(super) fn segmented<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    value: &mut T,
+    options: &[(T, &str)],
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::XS;
+        for &(option, label) in options {
+            let selected = *value == option;
+            let (fg, fill, border) = if selected {
+                Tone::Accent.colors(p)
+            } else {
+                (p.muted, p.surface_recessed, p.border)
+            };
+            let segment = egui::Button::selectable(selected, RichText::new(label).color(fg))
+                .frame_when_inactive(true)
+                .fill(fill)
+                .stroke(Stroke::new(stroke::THIN, border))
+                .corner_radius(radius::MD);
+            if ui.add(segment).clicked() && !selected {
+                *value = option;
+                changed = true;
+            }
+        }
+    });
+    changed
+}

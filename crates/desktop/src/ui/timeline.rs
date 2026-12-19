@@ -3,6 +3,7 @@ use std::time::Instant;
 use egui::{self, Color32, RichText};
 use fix_codec::write_utc_timestamp;
 use fix_dict::Version;
+use fixtester_desktop::design::{control, field, radius, stroke};
 use fixtester_desktop::model::execution::Source;
 use fixtester_desktop::model::inspect::{Severity, entry_badge, entry_severity, is_heartbeat};
 use fixtester_desktop::store::{Direction, Entry, PAGE_ROWS, SavedProfile};
@@ -35,7 +36,7 @@ impl Workspace {
                     egui::TextEdit::singleline(&mut self.filter.text)
                         .char_limit(256)
                         .hint_text("Search tags, ClOrdID, or text")
-                        .desired_width(195.0),
+                        .desired_width(field::LG),
                 )
                 .on_hover_text("Ctrl+F");
             if std::mem::take(&mut self.search_focus) {
@@ -207,8 +208,8 @@ fn timeline_row_button(
     let mut button =
         egui::Button::selectable(selected, RichText::new(label).monospace().color(color))
             .truncate()
-            .corner_radius(egui::CornerRadius::same(4))
-            .min_size(egui::vec2(ui.available_width(), 25.0));
+            .corner_radius(radius::MD)
+            .min_size(egui::vec2(ui.available_width(), control::HEIGHT));
     if !selected && let Some(fill) = row_fill(row, arrival_t, stripe, p) {
         button = button.fill(fill);
     }
@@ -217,7 +218,16 @@ fn timeline_row_button(
         .scope_builder(row_scope, |ui| ui.add(button))
         .inner
         .on_hover_text(format!("{} · {}", row.status, row.summary));
-    paint_left_accent(ui, response.rect, stripe, if selected { 3.5 } else { 2.5 });
+    paint_left_accent(
+        ui,
+        response.rect,
+        stripe,
+        if selected {
+            stroke::THICK + stroke::THIN
+        } else {
+            stroke::THICK
+        },
+    );
     response
 }
 

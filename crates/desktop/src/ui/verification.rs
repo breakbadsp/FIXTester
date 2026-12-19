@@ -2106,30 +2106,55 @@ fn session_management_match_peer_auto_match_toggle_and_test_request() {
 }
 
 #[test]
-fn theme_picker_defaults_to_matte_emerald_and_persists_selection() {
+fn theme_picker_defaults_to_dark_and_persists_light() {
     use fixtester_desktop::model::templates::ThemeId;
 
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("theme.db");
     let (mut ui, peer) = connected_workspace(&db);
-    assert_eq!(ui.workspace.layout.theme, ThemeId::MatteEmerald);
-    assert_eq!(ui.workspace.applied_theme, Some(ThemeId::MatteEmerald));
+    assert_eq!(ui.workspace.layout.theme, ThemeId::Dark);
+    assert_eq!(ui.workspace.applied_theme, Some(ThemeId::Dark));
+    assert!(ui.context.global_style().visuals.dark_mode);
     assert!(ui.workspace.motion.tx_flash.is_some());
 
-    let combo = ui.wait_for(accesskit::Role::ComboBox, "Matte Emerald");
-    ui.action(combo, accesskit::Action::Click);
-    ui.click("Matrix Neon");
+    ui.wait_for(accesskit::Role::Button, "Dark");
+    let labels: Vec<&str> = ui
+        .nodes
+        .iter()
+        .filter_map(|(_, node)| node.label())
+        .collect();
+    let themes: Vec<&str> = ["Dark", "Light"]
+        .into_iter()
+        .filter(|theme| labels.contains(theme))
+        .collect();
+    assert_eq!(themes, ["Dark", "Light"]);
+    for removed in [
+        "Matte Emerald",
+        "Matrix Neon",
+        "Bloomberg Carbon",
+        "Tokyo Midnight",
+        "Crimson Tape",
+    ] {
+        assert!(
+            !labels.iter().any(|label| label.contains(removed)),
+            "{removed} is still offered"
+        );
+    }
+
+    ui.click("Light");
     ui.frame(Vec::new(), Modifiers::NONE);
-    assert_eq!(ui.workspace.layout.theme, ThemeId::MatrixNeon);
-    assert_eq!(ui.workspace.applied_theme, Some(ThemeId::MatrixNeon));
+    assert_eq!(ui.workspace.layout.theme, ThemeId::Light);
+    assert_eq!(ui.workspace.applied_theme, Some(ThemeId::Light));
+    assert!(!ui.context.global_style().visuals.dark_mode);
 
     drop(peer);
     ui.wait_for_stopped();
     drop(ui);
 
     let reopened = Driver::new(&db);
-    assert_eq!(reopened.workspace.layout.theme, ThemeId::MatrixNeon);
-    assert_eq!(reopened.workspace.applied_theme, Some(ThemeId::MatrixNeon));
+    assert_eq!(reopened.workspace.layout.theme, ThemeId::Light);
+    assert_eq!(reopened.workspace.applied_theme, Some(ThemeId::Light));
+    assert!(!reopened.context.global_style().visuals.dark_mode);
 }
 
 #[test]

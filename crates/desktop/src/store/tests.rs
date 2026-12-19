@@ -709,7 +709,7 @@ fn layouts_and_automation_presets_persist_across_reopen() {
 
     let layout = WorkspaceLayout {
         name: "QA Split".into(),
-        theme: ThemeId::MatrixNeon,
+        theme: ThemeId::Light,
         inspector_dock: InspectorDock::Bottom,
         hide_heartbeats: true,
         visible_optional_tags: vec![1, 110, 167],
@@ -741,7 +741,7 @@ fn layouts_and_automation_presets_persist_across_reopen() {
     drop(store);
     let reopened = Store::open(&path).unwrap();
     let active = reopened.load_active_layout().unwrap();
-    assert_eq!(active.theme, ThemeId::MatrixNeon);
+    assert_eq!(active.theme, ThemeId::Light);
     assert_eq!(active.inspector_dock, InspectorDock::Bottom);
     assert!(active.hide_heartbeats);
     assert_eq!(active.visible_optional_tags, vec![1, 110, 167]);

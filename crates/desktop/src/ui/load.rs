@@ -3,19 +3,20 @@ use std::path::PathBuf;
 
 use egui::{self, Color32, Pos2, Rect, RichText, Stroke, Vec2};
 use fix_session::Role;
+use fixtester_desktop::design::{control, dialog, field, font, panel, radius, space, stroke};
 use fixtester_desktop::load::capacity::Capacity;
 use fixtester_desktop::load::{
     BatchingConfig, BenchmarkReport, BrokerCancelPolicy, BrokerReplacePolicy, CaptureMode,
-    DMA_COLORS, DmaReport, FastBrokerConfig, HistogramBucket, InjectionMode, LifecycleTrigger,
-    LoadConfig, LoadCoordinator, LoadGlobals, LoadGlobalsBook, LoadPreset, LoadStatus,
-    OrderMixConfig, PartialSplit, Quantiles, ScheduleKind, SideMix, SmokeTestReport, StepSummary,
-    WarningSeverity, fmt_secs, fmt_time_delta, fmt_us, globals as load_globals,
-    report as load_report,
+    DmaReport, FastBrokerConfig, HistogramBucket, InjectionMode, LifecycleTrigger, LoadConfig,
+    LoadCoordinator, LoadGlobals, LoadGlobalsBook, LoadPreset, LoadStatus, OrderMixConfig,
+    PartialSplit, Quantiles, ScheduleKind, SideMix, SmokeTestReport, StepSummary, WarningSeverity,
+    fmt_secs, fmt_time_delta, fmt_us, globals as load_globals, report as load_report,
 };
 use fixtester_desktop::store::{SavedProfile, Store};
 use fixtester_desktop::transport::Sessions;
 
-use super::theme::{self, Palette};
+use super::kit::{self, ButtonKind, Tone};
+use super::theme::Palette;
 
 pub(super) struct LoadPanelState {
     pub(super) coordinator: LoadCoordinator,
@@ -123,23 +124,23 @@ impl LoadPanelState {
         ui.horizontal(|ui| {
             ui.heading(
                 RichText::new("⚡ Load & Benchmark Studio")
-                    .size(18.0)
+                    .size(font::DISPLAY)
                     .strong()
                     .color(p.accent),
             );
-            ui.add_space(10.0);
-            let (fg, fill) = if status.running {
-                (p.buy, p.buy_fill)
+            ui.add_space(space::MD);
+            let tone = if status.running {
+                Tone::Positive
             } else {
-                (p.muted, p.surface_recessed)
+                Tone::Neutral
             };
-            theme::pill_badge(ui, &status.phase, fg, fill, fg);
+            kit::badge(ui, p, tone, &status.phase);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Guide").clicked() {
                     self.guide_search = Some(String::new());
                 }
                 if !self.notice.is_empty() {
-                    ui.add_space(8.0);
+                    ui.add_space(space::MD);
                     let col = if self.notice_error {
                         p.sell_bright
                     } else {
@@ -150,7 +151,7 @@ impl LoadPanelState {
             });
         });
         self.draw_guide(ui.ctx(), p);
-        ui.add_space(6.0);
+        ui.add_space(space::SM);
 
         let avail = ui.available_size();
         let left_w = (avail.x * 0.36).clamp(320.0, 440.0);
@@ -181,7 +182,7 @@ impl LoadPanelState {
         egui::Window::new("Load Testing Guide")
             .open(&mut open)
             .collapsible(false)
-            .default_size(Vec2::new(560.0, 480.0))
+            .default_size(Vec2::splat(dialog::MD))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let label = ui.label("Search guide");
@@ -198,7 +199,7 @@ impl LoadPanelState {
                             }
                             found = true;
                             let mut lines = section.lines();
-                            ui.add_space(8.0);
+                            ui.add_space(space::MD);
                             ui.label(
                                 RichText::new(lines.next().unwrap_or_default())
                                     .strong()
@@ -206,7 +207,7 @@ impl LoadPanelState {
                             );
                             for line in lines {
                                 ui.label(line);
-                                ui.add_space(4.0);
+                                ui.add_space(space::SM);
                             }
                         }
                         if !found {
@@ -230,7 +231,7 @@ impl LoadPanelState {
     ) {
         let ready = self.draw_session_summary(ui, profiles, sessions, status, p);
         self.draw_action_header(ui, store, ready, status, p);
-        ui.add_space(4.0);
+        ui.add_space(space::SM);
         let locked = status.running || !status.connected_profile_ids.is_empty();
         egui::ScrollArea::vertical()
             .id_salt("load_setup_scroll")
@@ -260,7 +261,7 @@ impl LoadPanelState {
         let mut selected = false;
         egui::ScrollArea::vertical()
             .id_salt("load_selected")
-            .max_height(78.0)
+            .max_height(panel::XS)
             .show(ui, |ui| {
                 for (role, label, ids) in [
                     (
@@ -342,22 +343,21 @@ impl LoadPanelState {
         if !status.sessions.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 for s in &status.sessions {
-                    let (fg, fill) = if s.active {
-                        (p.buy, p.buy_fill)
+                    let tone = if s.active {
+                        Tone::Positive
                     } else if s.state == "Error" || s.state == "Disconnected" {
-                        (p.sell_bright, p.sell_fill)
+                        Tone::Negative
                     } else {
-                        (p.warn, p.warn_fill)
+                        Tone::Warning
                     };
-                    theme::pill_badge(
+                    kit::badge(
                         ui,
+                        p,
+                        tone,
                         &format!(
                             "{}: {} ({}/{})",
                             s.name, s.state, s.next_sender, s.next_target
                         ),
-                        fg,
-                        fill,
-                        fg,
                     );
                 }
             });
@@ -381,7 +381,7 @@ impl LoadPanelState {
                 .map_or("Preset", |pr| pr.name.as_str());
             egui::ComboBox::from_id_salt("lt_preset_cb")
                 .selected_text(cur_name)
-                .width(170.0)
+                .width(field::LG)
                 .show_ui(ui, |ui| {
                     for (idx, preset) in self.presets.iter().enumerate() {
                         ui.selectable_value(&mut self.selected_preset, idx, &preset.name);
@@ -417,7 +417,7 @@ impl LoadPanelState {
                 }
             }
         });
-        ui.add_space(4.0);
+        ui.add_space(space::SM);
         let connected = !status.connected_profile_ids.is_empty();
         let has_init = !self.config.initiator_profile_ids.is_empty();
         ui.horizontal(|ui| {
@@ -425,11 +425,7 @@ impl LoadPanelState {
                 if ui
                     .add_enabled(
                         !status.running,
-                        theme::tinted_button(
-                            RichText::new("⏏ Disconnect").color(p.warn),
-                            p.warn_fill,
-                            p.warn,
-                        ),
+                        kit::button(p, ButtonKind::Destructive, RichText::new("⏏ Disconnect")),
                     )
                     .on_hover_text("Log out and close persistent Load Studio FIX sessions.")
                     .clicked()
@@ -472,14 +468,14 @@ impl LoadPanelState {
                 self.smoke_clicked(store);
             }
         });
-        ui.add_space(4.0);
+        ui.add_space(space::SM);
         ui.horizontal(|ui| {
             if status.running {
                 if ui
-                    .add(theme::tinted_button(
-                        RichText::new("⏸ Stop (Drain)").strong().color(p.warn),
-                        p.warn_fill,
-                        p.warn,
+                    .add(kit::button(
+                        p,
+                        ButtonKind::Secondary,
+                        RichText::new("⏸ Stop (Drain)").strong(),
                     ))
                     .clicked()
                 {
@@ -487,10 +483,10 @@ impl LoadPanelState {
                     self.set_ok("Draining in-flight orders…".into());
                 }
                 if ui
-                    .add(theme::tinted_button(
-                        RichText::new("⏹ Abort").strong().color(p.sell_bright),
-                        p.sell_fill,
-                        p.sell,
+                    .add(kit::button(
+                        p,
+                        ButtonKind::Destructive,
+                        RichText::new("⏹ Abort").strong(),
                     ))
                     .clicked()
                 {
@@ -500,11 +496,11 @@ impl LoadPanelState {
             } else if ui
                 .add_enabled_ui(ready, |ui| {
                     ui.add_sized(
-                        [ui.available_width(), 30.0],
-                        theme::tinted_button(
-                            RichText::new("▶  Start Load Test").strong().color(p.buy),
-                            p.buy_fill,
-                            p.buy,
+                        [ui.available_width(), control::HEIGHT],
+                        kit::button(
+                            p,
+                            ButtonKind::Primary,
+                            RichText::new("▶  Start Load Test").strong(),
                         ),
                     )
                 })
@@ -605,7 +601,7 @@ impl LoadPanelState {
                     &mut self.config.acceptor_profile_ids,
                 ),
             ] {
-                ui.add_space(4.0);
+                ui.add_space(space::SM);
                 ui.label(RichText::new(title).strong().color(p.accent));
                 ui.label(explanation);
                 let mut available = false;
@@ -867,7 +863,7 @@ impl LoadPanelState {
                 ui.checkbox(&mut o.random_symbols, "Random");
                 egui::ComboBox::from_id_salt("lt_side_cb")
                     .selected_text(format!("{:?}", o.side))
-                    .width(80.0)
+                    .width(field::SM)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut o.side, SideMix::Mixed, "Mixed");
                         ui.selectable_value(&mut o.side, SideMix::Buy, "Buy");
@@ -878,14 +874,14 @@ impl LoadPanelState {
                 ui.label("Account (1):");
                 ui.add(
                     egui::TextEdit::singleline(&mut o.account)
-                        .desired_width(85.0)
+                        .desired_width(field::SM)
                         .hint_text("Tag 1"),
                 )
                 .on_hover_text("Optional. Sent as FIX tag 1 (Account).");
                 ui.label("Customers:");
                 ui.add(
                     egui::TextEdit::singleline(&mut o.customer)
-                        .desired_width(95.0)
+                        .desired_width(field::SM)
                         .hint_text("109 / 448"),
                 )
                 .on_hover_text(
@@ -935,7 +931,7 @@ impl LoadPanelState {
                     };
                     egui::ComboBox::from_id_salt("lt_cxl_trig_cb")
                         .selected_text(trig_lbl)
-                        .width(120.0)
+                        .width(field::MD)
                         .show_ui(ui, |ui| {
                             ui.selectable_value(
                                 &mut o.cancel_trigger,
@@ -991,7 +987,7 @@ impl LoadPanelState {
                 };
                 egui::ComboBox::from_id_salt("lt_split_cb")
                     .selected_text(split_lbl)
-                    .width(95.0)
+                    .width(field::SM)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut b.partial_split, PartialSplit::Equal, "Equal");
                         ui.selectable_value(
@@ -1016,7 +1012,7 @@ impl LoadPanelState {
                 ui.label("Rep:");
                 egui::ComboBox::from_id_salt("lt_brk_rep")
                     .selected_text(format!("{:?}", b.replace_policy))
-                    .width(70.0)
+                    .width(field::SM)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut b.replace_policy, BrokerReplacePolicy::Ack, "Ack");
                         ui.selectable_value(
@@ -1028,7 +1024,7 @@ impl LoadPanelState {
                 ui.label("Cxl:");
                 egui::ComboBox::from_id_salt("lt_brk_cxl")
                     .selected_text(format!("{:?}", b.cancel_policy))
-                    .width(105.0)
+                    .width(field::MD)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut b.cancel_policy, BrokerCancelPolicy::Ack, "Ack");
                         ui.selectable_value(
@@ -1046,7 +1042,7 @@ impl LoadPanelState {
             ui.horizontal(|ui| {
                 ui.label("Reject %:");
                 ui.add(egui::DragValue::new(&mut b.reject_pct).range(0..=100));
-                ui.add(egui::TextEdit::singleline(&mut b.reject_text).desired_width(130.0));
+                ui.add(egui::TextEdit::singleline(&mut b.reject_text).desired_width(field::MD));
             });
         });
     }
@@ -1077,16 +1073,24 @@ impl LoadPanelState {
                 }
                 ui.horizontal(|ui| {
                     ui.label("End-to-end Ack p99 µs:");
-                    ui.add(egui::TextEdit::singleline(&mut self.sla_p99_text).desired_width(70.0));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.sla_p99_text).desired_width(field::SM),
+                    );
                     ui.label("Min Rate %:");
-                    ui.add(egui::TextEdit::singleline(&mut self.sla_rate_text).desired_width(50.0));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.sla_rate_text)
+                            .desired_width(field::XS),
+                    );
                 });
                 ui.horizontal(|ui| {
                     ui.label("Max Rej %:");
-                    ui.add(egui::TextEdit::singleline(&mut self.sla_rej_text).desired_width(55.0));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.sla_rej_text).desired_width(field::XS),
+                    );
                     ui.label("Max open:");
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.sla_unacked_text).desired_width(55.0),
+                        egui::TextEdit::singleline(&mut self.sla_unacked_text)
+                            .desired_width(field::XS),
                     );
                 });
             });
@@ -1103,15 +1107,15 @@ impl LoadPanelState {
         if let Some(smoke) = &status.latest_smoke
             && self.smoke_dismissed_at != Some(smoke.started_ms)
         {
-            ui.add_space(6.0);
+            ui.add_space(space::SM);
             if draw_smoke_card(ui, smoke, p) {
                 self.smoke_dismissed_at = Some(smoke.started_ms);
             }
         }
-        ui.add_space(6.0);
+        ui.add_space(space::SM);
         self.draw_history(ui);
         self.draw_report_toolbar(ui, store);
-        ui.add_space(6.0);
+        ui.add_space(space::SM);
         let selected = self
             .reports
             .iter()
@@ -1163,7 +1167,7 @@ impl LoadPanelState {
                 self.history_profile
                     .map_or("All sessions", |id| sessions[&id].as_str()),
             )
-            .width(165.0)
+            .width(field::LG)
             .truncate()
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.history_profile, None, "All sessions");
@@ -1191,7 +1195,7 @@ impl LoadPanelState {
             self.selected_report_id = selected.map(|r| r.id.clone());
             egui::ComboBox::from_id_salt("lt_rep_sel_cb")
                 .selected_text(selected.map_or_else(|| "No saved reports".into(), |r| run_label(r)))
-                .width(255.0)
+                .width(field::XL)
                 .truncate()
                 .show_ui(ui, |ui| {
                     for r in &runs {
@@ -1210,7 +1214,7 @@ impl LoadPanelState {
             ui.label("Baseline");
             egui::ComboBox::from_id_salt("lt_base_sel_cb")
                 .selected_text(base.map_or_else(|| "None".into(), |r| run_label(r)))
-                .width(155.0)
+                .width(field::LG)
                 .truncate()
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.baseline_report_id, None, "None");
@@ -1393,7 +1397,7 @@ impl LoadPanelState {
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.global_label)
-                    .desired_width(110.0)
+                    .desired_width(field::MD)
                     .hint_text("Group label"),
             );
             if ui
@@ -1424,7 +1428,7 @@ impl LoadPanelState {
         let mut picked = None;
         egui::ComboBox::from_id_salt("lt_globals_cb")
             .selected_text(shown)
-            .width(130.0)
+            .width(field::MD)
             .show_ui(ui, |ui| {
                 for group in &self.globals.groups {
                     let star = if group.label == self.globals.default_label {
@@ -1504,32 +1508,27 @@ fn section_frame(
 ) {
     egui::Frame::NONE
         .fill(p.surface_recessed)
-        .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(egui::CornerRadius::same(6))
-        .inner_margin(egui::Margin::same(8))
+        .stroke(Stroke::new(stroke::THIN, p.border))
+        .corner_radius(radius::MD)
+        .inner_margin(space::MD)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new(title).strong().small().color(p.accent));
-            ui.add_space(4.0);
+            ui.add_space(space::SM);
             add_contents(ui);
         });
-    ui.add_space(6.0);
+    ui.add_space(space::SM);
 }
 
 #[allow(clippy::too_many_lines)]
 fn draw_smoke_card(ui: &mut egui::Ui, smoke: &SmokeTestReport, p: &Palette) -> bool {
     let mut dismissed = false;
     let accent = if smoke.passed { p.buy } else { p.sell_bright };
-    let fill = if smoke.passed {
-        p.buy_fill
-    } else {
-        p.sell_fill
-    };
     egui::Frame::NONE
         .fill(p.surface)
-        .stroke(Stroke::new(1.0, accent))
-        .corner_radius(egui::CornerRadius::same(6))
-        .inner_margin(egui::Margin::same(8))
+        .stroke(Stroke::new(stroke::THIN, accent))
+        .corner_radius(radius::MD)
+        .inner_margin(space::MD)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -1538,13 +1537,12 @@ fn draw_smoke_card(ui: &mut egui::Ui, smoke: &SmokeTestReport, p: &Palette) -> b
                         .strong()
                         .color(p.accent),
                 );
-                theme::pill_badge(
-                    ui,
-                    if smoke.passed { "PASS" } else { "FAIL" },
-                    accent,
-                    fill,
-                    accent,
-                );
+                let tone = if smoke.passed {
+                    Tone::Positive
+                } else {
+                    Tone::Negative
+                };
+                kit::badge(ui, p, tone, if smoke.passed { "PASS" } else { "FAIL" });
                 ui.label(
                     RichText::new(fmt_secs(
                         smoke.completion_secs.unwrap_or(smoke.duration_secs),
@@ -1567,13 +1565,13 @@ fn draw_smoke_card(ui: &mut egui::Ui, smoke: &SmokeTestReport, p: &Palette) -> b
                 ui.label(RichText::new(diag.summary()).small().color(col));
             }
             if !smoke.orders.is_empty() {
-                ui.add_space(4.0);
+                ui.add_space(space::SM);
                 egui::ScrollArea::horizontal()
                     .id_salt("lt_smoke_tbl")
                     .show(ui, |ui| {
                         egui::Grid::new("lt_smoke_grid")
                             .striped(true)
-                            .spacing([10.0, 3.0])
+                            .spacing([space::MD, space::XS])
                             .show(ui, |ui| {
                                 ui.label(RichText::new("Symbol").small().color(p.muted));
                                 ui.label(RichText::new("ClOrdID").small().color(p.muted));
@@ -1643,9 +1641,9 @@ fn draw_smoke_card(ui: &mut egui::Ui, smoke: &SmokeTestReport, p: &Palette) -> b
 fn draw_live_bar(ui: &mut egui::Ui, status: &LoadStatus, p: &Palette) {
     egui::Frame::NONE
         .fill(p.surface)
-        .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(egui::CornerRadius::same(6))
-        .inner_margin(egui::Margin::same(8))
+        .stroke(Stroke::new(stroke::THIN, p.border))
+        .corner_radius(radius::MD)
+        .inner_margin(space::MD)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -1767,20 +1765,20 @@ fn draw_report_body(
             };
             egui::Frame::NONE
                 .fill(fill)
-                .stroke(Stroke::new(1.0, col))
-                .corner_radius(egui::CornerRadius::same(5))
-                .inner_margin(egui::Margin::same(6))
+                .stroke(Stroke::new(stroke::THIN, col))
+                .corner_radius(radius::MD)
+                .inner_margin(space::MD)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(RichText::new(&w.title).strong().color(col));
                     ui.label(RichText::new(&w.detail).small().color(p.text));
                 });
-            ui.add_space(4.0);
+            ui.add_space(space::SM);
         }
     }
 
     // 2. KPI summary strip
-    ui.add_space(4.0);
+    ui.add_space(space::SM);
     let total_secs = report.total_test_secs();
     let total_val = total_secs.map_or_else(|| "—".into(), fmt_secs);
     let total_sub = match report.completion_secs {
@@ -1873,7 +1871,7 @@ fn draw_report_body(
 
     // 3. SLA Checks
     if !report.sla_checks.is_empty() {
-        ui.add_space(6.0);
+        ui.add_space(space::SM);
         ui.label(RichText::new("SLA Verification").strong().color(p.accent));
         egui::Grid::new("lt_sla_grid").striped(true).show(ui, |ui| {
             for c in &report.sla_checks {
@@ -1939,7 +1937,7 @@ fn draw_report_body(
     }
 
     // 6. Per-Session Table
-    ui.add_space(8.0);
+    ui.add_space(space::MD);
     ui.label(
         RichText::new("Per-Session Telemetry")
             .strong()
@@ -1947,7 +1945,7 @@ fn draw_report_body(
     );
     egui::Grid::new("lt_sess_grid")
         .striped(true)
-        .spacing([10.0, 3.0])
+        .spacing([space::MD, space::XS])
         .show(ui, |ui| {
             for h in [
                 "Session", "Role", "TX", "RX", "Orders", "Acks", "Part", "Full", "Rej", "Backp",
@@ -2012,7 +2010,7 @@ fn draw_progress_section(
         .unwrap_or(series[0]);
     let ref_is_base = baseline.is_some_and(|b| b.id == ref_run.id);
 
-    ui.add_space(6.0);
+    ui.add_space(space::SM);
     section_frame(
         ui,
         p,
@@ -2052,9 +2050,9 @@ fn draw_progress_section(
                     }
                 }
             });
-            ui.add_space(4.0);
+            ui.add_space(space::SM);
             paint_progress_chart(ui, &series, report, ref_run, p);
-            ui.add_space(4.0);
+            ui.add_space(space::SM);
             draw_progress_table(
                 ui,
                 &series,
@@ -2087,7 +2085,7 @@ fn draw_progress_table(
         .show(ui, |ui| {
             egui::Grid::new("lt_progress_grid")
                 .striped(true)
-                .spacing([10.0, 3.0])
+                .spacing([space::MD, space::XS])
                 .show(ui, |ui| {
                     let ref_hdr = if ref_is_base { "vs Base" } else { "vs First" };
                     for h in [
@@ -2205,14 +2203,14 @@ fn paint_progress_chart(
     ref_run: &BenchmarkReport,
     p: &Palette,
 ) {
-    let desired = Vec2::new(ui.available_width().max(260.0), 120.0);
+    let desired = Vec2::new(ui.available_width().max(field::XL), panel::SM);
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, 5.0, p.surface);
+    painter.rect_filled(rect, radius::MD, p.surface);
     painter.rect_stroke(
         rect,
-        5.0,
-        Stroke::new(1.0, p.border),
+        radius::MD,
+        Stroke::new(stroke::THIN, p.border),
         egui::StrokeKind::Inside,
     );
     let max_t = series
@@ -2220,8 +2218,8 @@ fn paint_progress_chart(
         .filter_map(|r| r.total_test_secs())
         .fold(0.0001_f64, f64::max) as f32;
     let plot = Rect::from_min_max(
-        rect.left_top() + Vec2::new(50.0, 18.0),
-        rect.right_bottom() - Vec2::new(12.0, 18.0),
+        rect.left_top() + Vec2::new(field::XS, space::XL),
+        rect.right_bottom() - Vec2::new(space::LG, space::XL),
     );
     let (axis_max, unit) = if max_t < 1.0 {
         (max_t * 1000.0, "ms")
@@ -2231,7 +2229,7 @@ fn paint_progress_chart(
     paint_y_axis(painter, plot, axis_max, unit, p.muted, false);
     if let Some(ref_t) = ref_run.total_test_secs() {
         let ry = plot.bottom() - (ref_t as f32 / max_t) * plot.height();
-        painter.hline(plot.x_range(), ry, Stroke::new(1.0, p.warn));
+        painter.hline(plot.x_range(), ry, Stroke::new(stroke::THIN, p.warn));
     }
     let slot = plot.width() / series.len().max(1) as f32;
     let bar_w = (slot * 0.58).clamp(8.0, 38.0);
@@ -2255,29 +2253,32 @@ fn paint_progress_chart(
                 Pos2::new(cx - bar_w * 0.5, y0),
                 Pos2::new(cx + bar_w * 0.5, plot.bottom()),
             ),
-            2.0,
+            radius::SM,
             fill,
         );
         if series.len() <= 10 || is_cur || is_ref {
             painter.text(
-                Pos2::new(cx, (y0 - 7.0).max(rect.top() + 8.0)),
+                Pos2::new(cx, (y0 - space::MD).max(rect.top() + space::MD)),
                 egui::Align2::CENTER_CENTER,
                 fmt_secs(f64::from(t)),
-                egui::FontId::monospace(8.5),
+                egui::FontId::monospace(font::CAPTION),
                 if is_cur { p.accent } else { p.text },
             );
         }
         painter.text(
-            Pos2::new(cx, rect.bottom() - 9.0),
+            Pos2::new(cx, rect.bottom() - space::XL * 0.5),
             egui::Align2::CENTER_CENTER,
             format!("#{}", idx + 1),
-            egui::FontId::monospace(9.0),
+            egui::FontId::monospace(font::CAPTION),
             if is_cur { p.accent } else { p.muted },
         );
         trend_pts.push(Pos2::new(cx, y0));
     }
     if trend_pts.len() >= 2 {
-        painter.add(egui::Shape::line(trend_pts, Stroke::new(1.5, p.accent)));
+        painter.add(egui::Shape::line(
+            trend_pts,
+            Stroke::new(stroke::THICK, p.accent),
+        ));
     }
 }
 
@@ -2291,7 +2292,7 @@ fn draw_capacity_ladder(
     if steps.is_empty() {
         return;
     }
-    ui.add_space(6.0);
+    ui.add_space(space::SM);
     ui.label(RichText::new("Capacity Ladder").strong().color(p.accent));
     if let Some(cap) = capacity {
         ui.label(RichText::new(&cap.summary).color(if cap.limit_found { p.warn } else { p.text }));
@@ -2330,14 +2331,14 @@ fn draw_quantiles<'a>(
     rows: impl IntoIterator<Item = (&'a str, &'a Quantiles)>,
     _dma: bool,
 ) {
-    ui.add_space(6.0);
+    ui.add_space(space::SM);
     ui.label(RichText::new(title).strong().color(p.accent));
     egui::ScrollArea::horizontal()
         .id_salt(title)
         .show(ui, |ui| {
             egui::Grid::new(("lt_q_grid", title))
                 .striped(true)
-                .spacing([10.0, 3.0])
+                .spacing([space::MD, space::XS])
                 .show(ui, |ui| {
                     for hdr in [
                         "Hop", "Count", "Min", "Mean", "p50", "p90", "p95", "p99", "p99.9",
@@ -2368,7 +2369,7 @@ fn draw_quantiles<'a>(
 
 #[allow(clippy::cast_precision_loss)]
 fn paint_dma_charts(ui: &mut egui::Ui, report: &BenchmarkReport, dma: &DmaReport, p: &Palette) {
-    let colors = DMA_COLORS.map(|c| Color32::from_hex(c).unwrap_or(p.accent));
+    let colors = p.series;
     ui.horizontal_wrapped(|ui| {
         for ((name, q), color) in dma.paths().into_iter().zip(colors) {
             if q.count > 0 {
@@ -2382,23 +2383,23 @@ fn paint_dma_charts(ui: &mut egui::Ui, report: &BenchmarkReport, dma: &DmaReport
         }
         ui.strong(plot.title);
         let (rect, _) = ui.allocate_exact_size(
-            Vec2::new(ui.available_width().max(260.0), 145.0),
+            Vec2::new(ui.available_width().max(field::XL), panel::SM),
             egui::Sense::hover(),
         );
         let painter = ui.painter();
-        painter.rect_filled(rect, 5.0, p.surface_recessed);
+        painter.rect_filled(rect, radius::MD, p.surface_recessed);
         let bounds = Rect::from_min_max(
-            rect.left_top() + Vec2::new(58.0, 20.0),
-            rect.right_bottom() - Vec2::new(30.0, 20.0),
+            rect.left_top() + Vec2::new(field::XS, space::XL),
+            rect.right_bottom() - Vec2::new(space::XXL, space::XL),
         );
         paint_y_axis(painter, bounds, plot.max_y as f32, "µs", p.muted, false);
         let x = |i| bounds.left() + bounds.width() * i as f32 / plot.max_x as f32;
         for (i, label) in plot.labels {
             painter.text(
-                Pos2::new(x(i), rect.bottom() - 10.0),
+                Pos2::new(x(i), rect.bottom() - space::XL * 0.5),
                 egui::Align2::CENTER_CENTER,
                 label,
-                egui::FontId::monospace(9.0),
+                egui::FontId::monospace(font::CAPTION),
                 p.muted,
             );
         }
@@ -2409,11 +2410,11 @@ fn paint_dma_charts(ui: &mut egui::Ui, report: &BenchmarkReport, dma: &DmaReport
                     x(i),
                     bounds.bottom() - bounds.height() * us as f32 / plot.max_y as f32,
                 );
-                painter.circle_filled(pos, 2.6, color);
+                painter.circle_filled(pos, radius::SM, color);
                 if !plot.scatter
                     && let Some(start) = prev
                 {
-                    painter.line_segment([start, pos], Stroke::new(1.5, color));
+                    painter.line_segment([start, pos], Stroke::new(stroke::THICK, color));
                 }
                 prev = Some(pos);
             }
@@ -2450,22 +2451,22 @@ fn kpi_box_detail(
     primary: bool,
 ) {
     let stroke = if primary {
-        Stroke::new(1.5, p.accent)
+        Stroke::new(stroke::THICK, p.accent)
     } else {
-        Stroke::new(1.0, p.border)
+        Stroke::new(stroke::THIN, p.border)
     };
     egui::Frame::NONE
         .fill(p.surface)
         .stroke(stroke)
-        .corner_radius(egui::CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(10, 6))
+        .corner_radius(radius::MD)
+        .inner_margin(egui::vec2(space::LG, space::MD))
         .show(ui, |ui| {
             ui.label(RichText::new(label).small().color(p.muted));
             ui.label(
                 RichText::new(value)
                     .monospace()
                     .strong()
-                    .size(15.0)
+                    .size(font::TITLE)
                     .color(p.accent),
             );
             if let Some(sub) = subtitle {
@@ -2499,11 +2500,11 @@ fn paint_y_axis(
     right: bool,
 ) {
     let (x, dx, align) = if right {
-        (plot.right(), 4.0, egui::Align2::LEFT_CENTER)
+        (plot.right(), space::SM, egui::Align2::LEFT_CENTER)
     } else {
-        (plot.left(), -4.0, egui::Align2::RIGHT_CENTER)
+        (plot.left(), -space::SM, egui::Align2::RIGHT_CENTER)
     };
-    let stroke = Stroke::new(1.0, color);
+    let stroke = Stroke::new(stroke::THIN, color);
     painter.vline(x, plot.y_range(), stroke);
     for fraction in [0.0, 0.5, 1.0] {
         let value = maximum * fraction;
@@ -2521,7 +2522,7 @@ fn paint_y_axis(
             Pos2::new(x + dx * 1.5, y),
             align,
             label,
-            egui::FontId::monospace(9.0),
+            egui::FontId::monospace(font::CAPTION),
             color,
         );
     }
@@ -2530,22 +2531,22 @@ fn paint_y_axis(
 #[allow(clippy::cast_precision_loss)]
 fn paint_histogram_chart(ui: &mut egui::Ui, buckets: &[HistogramBucket], title: &str, p: &Palette) {
     ui.label(RichText::new(title).strong().small().color(p.accent));
-    let desired = Vec2::new(ui.available_width().max(260.0), 130.0);
+    let desired = Vec2::new(ui.available_width().max(field::XL), panel::SM);
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, 5.0, p.surface_recessed);
+    painter.rect_filled(rect, radius::MD, p.surface_recessed);
     painter.rect_stroke(
         rect,
-        5.0,
-        Stroke::new(1.0, p.border),
+        radius::MD,
+        Stroke::new(stroke::THIN, p.border),
         egui::StrokeKind::Inside,
     );
     let max_c = buckets.iter().map(|b| b.count).max().unwrap_or(1).max(1) as f32;
     let count = buckets.len().max(1) as f32;
-    let pad = 52.0;
+    let pad = field::XS;
     let plot = Rect::from_min_max(
-        rect.left_top() + Vec2::new(pad, 18.0),
-        rect.right_bottom() - Vec2::new(8.0, 18.0),
+        rect.left_top() + Vec2::new(pad, space::XL),
+        rect.right_bottom() - Vec2::new(space::MD, space::XL),
     );
     paint_y_axis(painter, plot, max_c, "Samples", p.muted, false);
     let bar_w = plot.width() / count;
@@ -2553,18 +2554,18 @@ fn paint_histogram_chart(ui: &mut egui::Ui, buckets: &[HistogramBucket], title: 
         let h = (bucket.count as f32 / max_c) * plot.height();
         let x0 = rect.left() + pad + idx as f32 * bar_w + 2.0;
         let x1 = (x0 + bar_w - 4.0).max(x0 + 2.0);
-        let y1 = rect.bottom() - 18.0;
+        let y1 = rect.bottom() - space::XL;
         let y0 = y1 - h;
         painter.rect_filled(
             Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1)),
-            2.0,
+            radius::SM,
             p.accent,
         );
         painter.text(
-            Pos2::new(f32::midpoint(x0, x1), rect.bottom() - 9.0),
+            Pos2::new(f32::midpoint(x0, x1), rect.bottom() - space::XL * 0.5),
             egui::Align2::CENTER_CENTER,
             &bucket.label,
-            egui::FontId::monospace(9.0),
+            egui::FontId::monospace(font::CAPTION),
             p.muted,
         );
     }
@@ -2580,14 +2581,14 @@ fn paint_tail_chart(ui: &mut egui::Ui, report: &BenchmarkReport, p: &Palette) {
         .small()
         .color(p.accent),
     );
-    let desired = Vec2::new(ui.available_width().max(260.0), 130.0);
+    let desired = Vec2::new(ui.available_width().max(field::XL), panel::SM);
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, 5.0, p.surface_recessed);
+    painter.rect_filled(rect, radius::MD, p.surface_recessed);
     painter.rect_stroke(
         rect,
-        5.0,
-        Stroke::new(1.0, p.border),
+        radius::MD,
+        Stroke::new(stroke::THIN, p.border),
         egui::StrokeKind::Inside,
     );
     if report.tail_curve.len() < 2 {
@@ -2602,8 +2603,8 @@ fn paint_tail_chart(ui: &mut egui::Ui, report: &BenchmarkReport, p: &Palette) {
         .max(1);
     let max_v = max_v_u64 as f32;
     let plot = Rect::from_min_max(
-        rect.left_top() + Vec2::new(52.0, 16.0),
-        rect.right_bottom() - Vec2::new(18.0, 20.0),
+        rect.left_top() + Vec2::new(field::XS, space::XL),
+        rect.right_bottom() - Vec2::new(space::XL, space::XL),
     );
     paint_y_axis(painter, plot, max_v, "µs", p.muted, false);
     let n = (report.tail_curve.len() - 1) as f32;
@@ -2616,20 +2617,26 @@ fn paint_tail_chart(ui: &mut egui::Ui, report: &BenchmarkReport, p: &Palette) {
         svc_pts.push(Pos2::new(x, y_s));
         cor_pts.push(Pos2::new(x, y_c));
         painter.text(
-            Pos2::new(x, rect.bottom() - 9.0),
+            Pos2::new(x, rect.bottom() - space::XL * 0.5),
             egui::Align2::CENTER_CENTER,
             &pt.label,
-            egui::FontId::monospace(9.0),
+            egui::FontId::monospace(font::CAPTION),
             p.muted,
         );
     }
-    painter.add(egui::Shape::line(cor_pts, Stroke::new(1.8, p.warn)));
-    painter.add(egui::Shape::line(svc_pts, Stroke::new(2.2, p.accent)));
+    painter.add(egui::Shape::line(
+        cor_pts,
+        Stroke::new(stroke::THICK, p.warn),
+    ));
+    painter.add(egui::Shape::line(
+        svc_pts,
+        Stroke::new(stroke::THICK, p.accent),
+    ));
     painter.text(
-        Pos2::new(rect.right() - 8.0, rect.top() + 10.0),
+        Pos2::new(rect.right() - space::MD, rect.top() + space::XL * 0.5),
         egui::Align2::RIGHT_CENTER,
         format!("max {}", fmt_us(max_v_u64)),
-        egui::FontId::monospace(9.5),
+        egui::FontId::monospace(font::CAPTION),
         p.muted,
     );
 }
@@ -2642,14 +2649,14 @@ fn paint_timeseries_chart(ui: &mut egui::Ui, report: &BenchmarkReport, p: &Palet
             .small()
             .color(p.accent),
     );
-    let desired = Vec2::new(ui.available_width().max(260.0), 120.0);
+    let desired = Vec2::new(ui.available_width().max(field::XL), panel::SM);
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, 5.0, p.surface_recessed);
+    painter.rect_filled(rect, radius::MD, p.surface_recessed);
     painter.rect_stroke(
         rect,
-        5.0,
-        Stroke::new(1.0, p.border),
+        radius::MD,
+        Stroke::new(stroke::THIN, p.border),
         egui::StrokeKind::Inside,
     );
     if report.time_series.len() < 2 {
@@ -2671,7 +2678,7 @@ fn paint_timeseries_chart(ui: &mut egui::Ui, report: &BenchmarkReport, p: &Palet
         .max(1);
     let max_tx = max_tx_u64 as f32;
     let max_p99 = max_p99_u64 as f32;
-    let plot = rect.shrink2(Vec2::new(52.0, 20.0));
+    let plot = rect.shrink2(Vec2::new(field::XS, space::XL));
     paint_y_axis(painter, plot, max_tx, "ord/s", p.rx, false);
     paint_y_axis(painter, plot, max_p99, "µs", p.sell_bright, true);
     let n = (report.time_series.len() - 1) as f32;
@@ -2684,13 +2691,16 @@ fn paint_timeseries_chart(ui: &mut egui::Ui, report: &BenchmarkReport, p: &Palet
         tx_pts.push(Pos2::new(x, yt));
         p99_pts.push(Pos2::new(x, yp));
     }
-    painter.add(egui::Shape::line(tx_pts, Stroke::new(2.0, p.rx)));
-    painter.add(egui::Shape::line(p99_pts, Stroke::new(1.8, p.sell_bright)));
+    painter.add(egui::Shape::line(tx_pts, Stroke::new(stroke::THICK, p.rx)));
+    painter.add(egui::Shape::line(
+        p99_pts,
+        Stroke::new(stroke::THICK, p.sell_bright),
+    ));
     painter.text(
-        Pos2::new(rect.left() + 8.0, rect.top() + 9.0),
+        Pos2::new(rect.left() + space::MD, rect.top() + space::XL * 0.5),
         egui::Align2::LEFT_CENTER,
         format!("Peak TX {max_tx_u64}/s · Peak p99 {}", fmt_us(max_p99_u64)),
-        egui::FontId::monospace(9.5),
-        Color32::from_gray(190),
+        egui::FontId::monospace(font::CAPTION),
+        p.muted,
     );
 }

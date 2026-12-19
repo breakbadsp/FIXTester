@@ -1,4 +1,5 @@
 use egui::{self, RichText};
+use fixtester_desktop::design::field;
 use fixtester_desktop::model::templates::{
     WorkspaceLayout, export_templates_json, import_templates_json,
 };
@@ -10,11 +11,11 @@ impl Workspace {
         ui.label("Save the current dock position, splitter sizes, and visible fields as a layout template.");
         ui.add(
             egui::TextEdit::singleline(name)
-                .desired_width(340.0)
+                .desired_width(field::XXL)
                 .char_limit(64)
                 .hint_text("e.g. My QA 3-Column"),
         );
-        match submit(ui, "Save layout") {
+        match submit(ui, &self.palette(), "Save layout") {
             Some(false) => false,
             Some(true) => {
                 let saved = WorkspaceLayout {
@@ -44,11 +45,11 @@ impl Workspace {
         ui.label("Export all saved order templates to a portable JSON file.");
         ui.add(
             egui::TextEdit::singleline(path)
-                .desired_width(340.0)
+                .desired_width(field::XXL)
                 .char_limit(4096)
                 .hint_text("Path to templates.json"),
         );
-        match submit(ui, "Export JSON") {
+        match submit(ui, &self.palette(), "Export JSON") {
             Some(false) => false,
             Some(true) => {
                 let target = path.trim();
@@ -83,11 +84,11 @@ impl Workspace {
         );
         ui.add(
             egui::TextEdit::singleline(path)
-                .desired_width(340.0)
+                .desired_width(field::XXL)
                 .char_limit(4096)
                 .hint_text("Path to templates.json"),
         );
-        match submit(ui, "Import JSON") {
+        match submit(ui, &self.palette(), "Import JSON") {
             Some(false) => false,
             Some(true) => {
                 let target = path.trim();

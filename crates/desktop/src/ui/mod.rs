@@ -1,6 +1,7 @@
 mod blotter;
 mod dialogs;
 mod inspector;
+mod kit;
 mod load;
 mod session_controls;
 mod sidebar;
@@ -21,6 +22,7 @@ use egui::{self, Color32, Key, Modifiers, RichText, Stroke};
 use fix_dict::Version;
 use fix_session::State;
 use fixtester_desktop::Result;
+use fixtester_desktop::design::{dialog, field, panel, radius, space, stroke};
 use fixtester_desktop::model::inspect::{BlotterOrder, build_blotter};
 use fixtester_desktop::model::templates::{
     AutomationPreset, InspectorDock, OrderTemplate, ThemeId, WorkspaceLayout, builtin_layouts,
@@ -35,6 +37,7 @@ use fixtester_desktop::transport::{Phase, Sessions, Status, UNCONFIRMED_RESET};
 
 use dialogs::{Dialog, ProfileDraft};
 use inspector::InspectorState;
+use kit::{ButtonKind, Tone};
 use session_controls::{PendingSessionOp, SeqDraft};
 use theme::Palette;
 
@@ -335,10 +338,10 @@ impl Workspace {
             .get(&id)
             .is_some_and(|settings| settings.enabled);
         let button = if enabled {
-            theme::tinted_button(
-                RichText::new("Automation on").strong().color(p.buy),
-                p.buy_fill,
-                p.buy,
+            kit::button(
+                &p,
+                ButtonKind::Primary,
+                RichText::new("Automation on").strong(),
             )
         } else {
             egui::Button::new("Automation off")
@@ -502,14 +505,15 @@ impl Workspace {
         self.motion
             .track_seq(saved.id, status.seq.next_sender, status.seq.next_target);
 
-        let (phase_color, phase_fill, pulsing) = phase_visuals(status.phase, &p);
+        let (phase_tone, pulsing) = phase_visuals(status.phase);
+        let phase_color = phase_tone.colors(&p).0;
         let card = theme::card_frame(&p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            self.session_header_row(ui, saved, &status, phase_color, phase_fill, pulsing);
-            ui.add_space(4.0);
+            self.session_header_row(ui, saved, &status, phase_tone, pulsing);
+            ui.add_space(space::SM);
             self.session_controls(ui, saved, &status, running);
         });
-        paint_left_accent(ui, card.response.rect, phase_color, 3.0);
+        paint_left_accent(ui, card.response.rect, phase_color, stroke::THICK);
 
         let notice = if self.notice.is_empty() {
             status.notice.clone()
@@ -518,12 +522,12 @@ impl Workspace {
         };
         self.motion.track_notice(&notice);
         if !notice.is_empty() {
-            ui.add_space(4.0);
+            ui.add_space(space::SM);
             self.notice_banner(ui, &notice);
         }
-        ui.add_space(6.0);
+        ui.add_space(space::SM);
         self.actions(ui);
-        ui.add_space(4.0);
+        ui.add_space(space::SM);
         ui.separator();
     }
 
@@ -532,25 +536,18 @@ impl Workspace {
         ui: &mut egui::Ui,
         saved: &SavedProfile,
         status: &Status,
-        phase_color: Color32,
-        phase_fill: Color32,
+        phase_tone: Tone,
         pulsing: bool,
     ) {
         let p = self.palette();
         ui.horizontal_wrapped(|ui| {
-            theme::status_beacon(ui, phase_color, pulsing, 4.5);
+            theme::status_beacon(ui, phase_tone.colors(&p).0, pulsing, radius::MD);
             ui.heading(RichText::new(&saved.profile.name).strong().color(p.text));
-            theme::pill_badge(
-                ui,
-                status.phase.label(),
-                phase_color,
-                phase_fill,
-                phase_color,
-            );
+            kit::badge(ui, &p, phase_tone, status.phase.label());
             ui.separator();
             self.sequence_counter_pill(ui, saved.id, status);
             if self.is_auto_match(saved.id) {
-                theme::pill_badge(ui, "[AUTO-MATCH]", p.accent_bright, p.accent_fill, p.accent);
+                kit::badge(ui, &p, Tone::Accent, "[AUTO-MATCH]");
             }
             ui.separator();
             self.theme_picker(ui);
@@ -573,8 +570,8 @@ impl Workspace {
         );
         let btn = egui::Button::new(RichText::new(seq_text).monospace().color(text_color))
             .fill(fill)
-            .stroke(Stroke::new(1.0, border))
-            .corner_radius(egui::CornerRadius::same(6));
+            .stroke(Stroke::new(stroke::THIN, border))
+            .corner_radius(radius::MD);
         if ui
             .add(btn)
             .on_hover_text("Click to edit or reset sequence numbers")
@@ -592,15 +589,10 @@ impl Workspace {
         let bg = theme::lerp_color(fill, fg, flash * 0.14);
         let frame = egui::Frame::NONE
             .fill(bg)
-            .stroke(Stroke::new(1.0, border))
-            .corner_radius(egui::CornerRadius::same(6))
-            .inner_margin(egui::Margin::symmetric(10, 5))
-            .shadow(egui::Shadow {
-                offset: [0, 2],
-                blur: 8,
-                spread: 0,
-                color: Color32::from_black_alpha(70),
-            })
+            .stroke(Stroke::new(stroke::THIN, border))
+            .corner_radius(radius::MD)
+            .inner_margin(egui::vec2(space::LG, space::SM))
+            .shadow(theme::shadow(&p, space::XS, space::MD))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
@@ -608,27 +600,16 @@ impl Workspace {
                     ui.label(RichText::new(notice).color(fg));
                 });
             });
-        paint_left_accent(ui, frame.response.rect, fg, 3.0);
+        paint_left_accent(ui, frame.response.rect, fg, stroke::THICK);
     }
 
     fn theme_picker(&mut self, ui: &mut egui::Ui) {
         let p = self.palette();
         ui.label(RichText::new("Theme:").small().color(p.muted));
-        let mut chosen = None;
-        egui::ComboBox::from_id_salt("workspace-theme")
-            .selected_text(self.layout.theme.label())
-            .width(136.0)
-            .show_ui(ui, |ui| {
-                for id in ThemeId::ALL {
-                    let swatch = Palette::for_theme(id).accent;
-                    let text = RichText::new(format!("● {}", id.label())).color(swatch);
-                    if ui.selectable_label(self.layout.theme == id, text).clicked() {
-                        chosen = Some(id);
-                    }
-                }
-            });
-        if let Some(id) = chosen {
-            self.set_theme(id);
+        let mut theme = self.layout.theme;
+        let options = ThemeId::ALL.map(|id| (id, id.label()));
+        if kit::segmented(ui, &p, &mut theme, &options) {
+            self.set_theme(theme);
         }
     }
 
@@ -638,7 +619,7 @@ impl Workspace {
         let mut chosen = None;
         egui::ComboBox::from_id_salt("workspace-layout")
             .selected_text(&self.layout.name)
-            .width(150.0)
+            .width(field::LG)
             .show_ui(ui, |ui| {
                 for item in builtin_layouts() {
                     if ui
@@ -672,34 +653,23 @@ impl Workspace {
         let p = self.palette();
         let active = self.active();
         ui.horizontal_wrapped(|ui| {
-            for (kind, name, key, fg, fill, border) in [
-                (
-                    OrderKind::New,
-                    "New limit",
-                    "Ctrl+N",
-                    p.buy,
-                    p.buy_fill,
-                    p.buy,
-                ),
+            for (kind, name, key, button_kind) in [
+                (OrderKind::New, "New limit", "Ctrl+N", ButtonKind::Primary),
                 (
                     OrderKind::Replace,
                     "Replace",
                     "Ctrl+R",
-                    p.warn,
-                    p.warn_fill,
-                    p.warn,
+                    ButtonKind::Secondary,
                 ),
                 (
                     OrderKind::Cancel,
                     "Cancel order",
                     "Ctrl+K",
-                    p.sell_bright,
-                    p.sell_fill,
-                    p.sell,
+                    ButtonKind::Destructive,
                 ),
             ] {
                 let button = if active {
-                    theme::tinted_button(RichText::new(name).strong().color(fg), fill, border)
+                    kit::button(&p, button_kind, RichText::new(name).strong())
                 } else {
                     egui::Button::new(name)
                 };
@@ -746,40 +716,40 @@ impl Workspace {
 
     fn empty_welcome(&mut self, ui: &mut egui::Ui) {
         let p = self.palette();
-        ui.add_space(36.0);
+        ui.add_space(space::XXL);
         theme::card_frame(&p)
-            .inner_margin(egui::Margin::same(22))
+            .inner_margin(space::XXL)
             .show(ui, |ui| {
-                ui.set_max_width(480.0);
+                ui.set_max_width(field::XXL);
                 ui.horizontal(|ui| {
-                    theme::status_beacon(ui, p.accent, true, 5.0);
+                    theme::status_beacon(ui, p.accent, true, radius::MD);
                     ui.heading(
                         RichText::new("Set up a FIX session")
                             .strong()
                             .color(p.text),
                     );
                 });
-                ui.add_space(6.0);
+                ui.add_space(space::SM);
                 ui.label(
                     RichText::new(
                         "Add a profile with the FIX version, CompIDs, and TCP address to start testing your OMS.",
                     )
                     .color(p.muted),
                 );
-                ui.add_space(12.0);
+                ui.add_space(space::LG);
                 if ui
-                    .add(theme::tinted_button(
-                        RichText::new("Add profile").strong().color(p.buy),
-                        p.buy_fill,
-                        p.buy,
+                    .add(kit::button(
+                        &p,
+                        ButtonKind::Primary,
+                        RichText::new("Add profile").strong(),
                     ))
                     .clicked()
                 {
                     self.open_dialog(Dialog::Profile(ProfileDraft::default()));
                 }
-                ui.add_space(14.0);
+                ui.add_space(space::LG);
                 ui.separator();
-                ui.add_space(6.0);
+                ui.add_space(space::SM);
                 ui.label(
                     RichText::new(
                         "Shortcuts:  F5 Connect/Stop  ·  Shift+F5 Clean Start  ·  Ctrl+N New Order  ·  Ctrl+F Search",
@@ -853,9 +823,9 @@ impl Workspace {
         match step {
             0 => ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true)),
             1 => ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false)),
-            2 => ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1600.0, 960.0))),
-            3 => ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(960.0, 600.0))),
-            4 => ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(400.0, 300.0))),
+            2 => ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize([1600.0, 960.0].into())),
+            3 => ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize([960.0, 600.0].into())),
+            4 => ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize([400.0, 300.0].into())),
             5 => ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true)),
             6 => ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false)),
             7 => {
@@ -920,8 +890,8 @@ impl Workspace {
 
         let panel_frame = egui::Frame::NONE
             .fill(p.surface)
-            .inner_margin(egui::Margin::symmetric(10, 10))
-            .stroke(Stroke::new(1.0, p.border));
+            .inner_margin(egui::vec2(space::LG, space::LG))
+            .stroke(Stroke::new(stroke::THIN, p.border));
 
         self.draw_navigation(ui, panel_frame);
 
@@ -937,7 +907,7 @@ impl Workspace {
             .frame(
                 egui::Frame::NONE
                     .fill(p.bg)
-                    .inner_margin(egui::Margin::symmetric(12, 10)),
+                    .inner_margin(egui::vec2(space::LG, space::LG)),
             )
             .show(ui, |ui| {
                 if self.view == WorkspaceView::Tests {
@@ -982,8 +952,8 @@ impl Workspace {
             egui::Panel::right("test_evidence")
                 .frame(panel_frame)
                 .resizable(true)
-                .default_size(355.)
-                .size_range(235.0..=540.)
+                .default_size(field::XXL)
+                .size_range(field::XL..=dialog::MD)
                 .show(ui, |ui| self.tests.evidence(ui, &self.store.lab, p));
         }
     }
@@ -999,7 +969,7 @@ impl Workspace {
                     .frame(panel_frame)
                     .resizable(true)
                     .default_size(self.layout.right_width)
-                    .size_range(240.0..=540.0)
+                    .size_range(field::XL..=dialog::MD)
                     .show(ui, |ui| self.docked_inspector(ui, version));
                 self.layout.right_width = right_resp.response.rect.width();
             }
@@ -1008,7 +978,7 @@ impl Workspace {
                     .frame(panel_frame)
                     .resizable(true)
                     .default_size(self.layout.bottom_height)
-                    .size_range(130.0..=440.0)
+                    .size_range(panel::SM..=panel::LG)
                     .show(ui, |ui| self.docked_inspector(ui, version));
                 self.layout.bottom_height = bot_resp.response.rect.height();
             }
@@ -1040,20 +1010,20 @@ impl Workspace {
         ));
         painter.rect(
             zone,
-            8.0,
-            Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 36),
-            Stroke::new(2.0, p.accent),
+            radius::LG,
+            theme::with_alpha(p.accent, 36),
+            Stroke::new(stroke::THICK, p.accent),
             egui::StrokeKind::Inside,
         );
     }
 }
 
-fn phase_visuals(phase: Phase, p: &Palette) -> (Color32, Color32, bool) {
+fn phase_visuals(phase: Phase) -> (Tone, bool) {
     match phase {
-        Phase::Link(State::Active) => (p.buy, p.buy_fill, true),
-        Phase::Listening => (p.rx, p.rx_fill, true),
-        Phase::Stopped | Phase::Link(State::Disconnected) => (p.sell_bright, p.sell_fill, false),
-        Phase::Starting | Phase::Link(_) => (p.warn, p.warn_fill, true),
+        Phase::Link(State::Active) => (Tone::Positive, true),
+        Phase::Listening => (Tone::Info, true),
+        Phase::Stopped | Phase::Link(State::Disconnected) => (Tone::Negative, false),
+        Phase::Starting | Phase::Link(_) => (Tone::Warning, true),
     }
 }
 
@@ -1062,8 +1032,7 @@ fn paint_left_accent(ui: &egui::Ui, rect: egui::Rect, color: Color32, width: f32
         egui::pos2(rect.left(), rect.top() + 2.0),
         egui::pos2(rect.left() + width, rect.bottom() - 2.0),
     );
-    ui.painter()
-        .rect_filled(strip, egui::CornerRadius::same(2), color);
+    ui.painter().rect_filled(strip, radius::SM, color);
 }
 
 fn notice_style(notice: &str, p: &Palette) -> (&'static str, Color32, Color32) {

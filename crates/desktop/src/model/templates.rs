@@ -677,49 +677,32 @@ pub enum LeftTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemeId {
     #[default]
-    MatteEmerald,
-    MatrixNeon,
-    BloombergCarbon,
-    TokyoMidnight,
-    CrimsonTape,
+    Dark,
+    Light,
 }
 
 impl ThemeId {
-    pub const ALL: [Self; 5] = [
-        Self::MatteEmerald,
-        Self::MatrixNeon,
-        Self::BloombergCarbon,
-        Self::TokyoMidnight,
-        Self::CrimsonTape,
-    ];
+    pub const ALL: [Self; 2] = [Self::Dark, Self::Light];
 
     pub const fn key(self) -> &'static str {
         match self {
-            Self::MatteEmerald => "matte_emerald",
-            Self::MatrixNeon => "matrix_neon",
-            Self::BloombergCarbon => "bloomberg_carbon",
-            Self::TokyoMidnight => "tokyo_midnight",
-            Self::CrimsonTape => "crimson_tape",
+            Self::Dark => "dark",
+            Self::Light => "light",
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::MatteEmerald => "Matte Emerald",
-            Self::MatrixNeon => "Matrix Neon",
-            Self::BloombergCarbon => "Bloomberg Carbon",
-            Self::TokyoMidnight => "Tokyo Midnight",
-            Self::CrimsonTape => "Crimson Tape",
+            Self::Dark => "Dark",
+            Self::Light => "Light",
         }
     }
 
+    /// Removed theme keys from older layouts open in Dark.
     pub fn from_key(key: &str) -> Self {
         match key.trim() {
-            "matrix_neon" => Self::MatrixNeon,
-            "bloomberg_carbon" => Self::BloombergCarbon,
-            "tokyo_midnight" => Self::TokyoMidnight,
-            "crimson_tape" => Self::CrimsonTape,
-            _ => Self::MatteEmerald,
+            "light" => Self::Light,
+            _ => Self::Dark,
         }
     }
 }
@@ -1148,4 +1131,34 @@ fn unescape_field(value: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ThemeId;
+
+    #[test]
+    fn theme_keys_round_trip_and_old_keys_open_in_dark() {
+        assert_eq!(ThemeId::ALL, [ThemeId::Dark, ThemeId::Light]);
+        assert_eq!(ThemeId::default(), ThemeId::Dark);
+        for theme in ThemeId::ALL {
+            assert_eq!(ThemeId::from_key(theme.key()), theme);
+        }
+        let cases = [
+            ("dark", ThemeId::Dark),
+            ("light", ThemeId::Light),
+            (" light ", ThemeId::Light),
+            ("matte_emerald", ThemeId::Dark),
+            ("matrix_neon", ThemeId::Dark),
+            ("bloomberg_carbon", ThemeId::Dark),
+            ("tokyo_midnight", ThemeId::Dark),
+            ("crimson_tape", ThemeId::Dark),
+            ("", ThemeId::Dark),
+            ("garbage", ThemeId::Dark),
+        ];
+        for (key, expected) in cases {
+            assert_eq!(ThemeId::from_key(key), expected, "key {key:?}");
+        }
+        assert_eq!(ThemeId::ALL.map(ThemeId::label), ["Dark", "Light"]);
+    }
 }

@@ -1,6 +1,7 @@
 use egui::{self, RichText, TextStyle};
 use fix_codec::Decoder;
 use fix_dict::Version;
+use fixtester_desktop::design::{radius, space, stroke};
 use fixtester_desktop::model::execution::Source;
 use fixtester_desktop::model::inspect::{
     Diagnosis, DiffKind, FieldNode, Severity, decode_tree, diagnose, diff_against_chain,
@@ -12,6 +13,7 @@ use fixtester_desktop::store::{Direction, Entry, escape};
 
 use super::blotter::severity_color;
 use super::dialogs::execution;
+use super::kit::{self, Tone};
 use super::theme::{self, Palette};
 use super::{Workspace, paint_left_accent};
 
@@ -54,7 +56,7 @@ impl Workspace {
 
         let p = self.palette();
         let Some(entry) = selected.as_ref() else {
-            ui.add_space(10.0);
+            ui.add_space(space::MD);
             ui.label(
                 RichText::new("Message details")
                     .strong()
@@ -194,7 +196,7 @@ impl Workspace {
         let highlight_tag = diagnosis.as_ref().and_then(|d| d.ref_tag.map(|(t, _)| t));
         if let Some(diag) = diagnosis.as_ref() {
             self.diagnosis_banner(ui, diag, row);
-            ui.add_space(6.0);
+            ui.add_space(space::SM);
         }
         exec_summary_chips(ui, version, row, &p);
         let Some(nodes) = decode_tree(version, &row.raw, highlight_tag) else {
@@ -215,15 +217,10 @@ impl Workspace {
         };
         let frame = egui::Frame::NONE
             .fill(fill)
-            .stroke(egui::Stroke::new(1.0, color))
-            .corner_radius(egui::CornerRadius::same(7))
-            .inner_margin(9.0)
-            .shadow(egui::Shadow {
-                offset: [0, 3],
-                blur: 10,
-                spread: 0,
-                color: egui::Color32::from_black_alpha(90),
-            })
+            .stroke(egui::Stroke::new(stroke::THIN, color))
+            .corner_radius(radius::LG)
+            .inner_margin(space::MD)
+            .shadow(theme::shadow(&p, space::XS, space::MD))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new(&diag.title).strong().color(color));
@@ -252,7 +249,7 @@ impl Workspace {
                     }
                 });
             });
-        paint_left_accent(ui, frame.response.rect, color, 3.0);
+        paint_left_accent(ui, frame.response.rect, color, stroke::THICK);
     }
 
     fn jump_to_seq(&mut self, current: &Entry, seq: &str) {
@@ -292,11 +289,11 @@ impl Workspace {
             }
             ui.checkbox(&mut self.inspector.diff_changes_only, "Changes only");
         });
-        ui.add_space(4.0);
+        ui.add_space(space::SM);
         egui::Grid::new(("diff-grid", row.id))
             .num_columns(4)
             .striped(true)
-            .spacing([10.0, 4.0])
+            .spacing([space::MD, space::SM])
             .show(ui, |ui| {
                 for head in ["Tag", "Field", "Base", "Selected"] {
                     ui.strong(head);
@@ -389,12 +386,11 @@ fn exec_summary_chips(ui: &mut egui::Ui, version: Version, row: &Entry, p: &Pale
             (31, "LastPx"),
         ] {
             if let Some(value) = fields.get(tag) {
-                theme::pill_badge(
+                kit::badge(
                     ui,
+                    p,
+                    Tone::Accent,
                     &format!("{label}: {}", enum_label(version, tag, value)),
-                    p.accent_bright,
-                    p.accent_fill,
-                    p.border_strong,
                 );
             }
         }
@@ -410,7 +406,7 @@ fn exec_summary_chips(ui: &mut egui::Ui, version: Version, row: &Entry, p: &Pale
             );
         }
     }
-    ui.add_space(4.0);
+    ui.add_space(space::SM);
 }
 
 fn render_field_nodes(
@@ -423,7 +419,7 @@ fn render_field_nodes(
     egui::Grid::new(("fields-tree", row_id, depth))
         .num_columns(3)
         .striped(true)
-        .spacing([10.0, 3.0])
+        .spacing([space::MD, space::XS])
         .show(ui, |ui| {
             if depth == 0 {
                 ui.strong("Tag");
