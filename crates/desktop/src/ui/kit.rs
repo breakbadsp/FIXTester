@@ -114,6 +114,7 @@ pub(super) fn segmented<T: Copy + PartialEq>(
     options: &[(T, &str)],
 ) -> bool {
     let mut changed = false;
+    keep_together(ui, options.iter().map(|(_, label)| *label));
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::XS;
         for &(option, label) in options {
@@ -169,6 +170,7 @@ pub(super) fn toggle_chip(
 /// of the chip that the user flipped.
 pub(super) fn chip_group(ui: &mut egui::Ui, p: &Palette, chips: &[(&str, bool)]) -> Option<usize> {
     let mut flipped = None;
+    keep_together(ui, chips.iter().map(|(label, _)| *label));
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::XS;
         for (at, &(label, on)) in chips.iter().enumerate() {
@@ -198,4 +200,29 @@ fn chip(ui: &mut egui::Ui, p: &Palette, on: bool, label: &str) -> egui::Response
         egui::WidgetInfo::selected(egui::accesskit::Role::CheckBox, enabled, on, label)
     });
     response
+}
+
+/// In a wrapping row, starts a new row when a group of buttons with `labels` does not fit in
+/// the rest of this one. A group is a nested row, and a nested row does not wrap by itself.
+fn keep_together<'a>(ui: &mut egui::Ui, labels: impl Iterator<Item = &'a str>) {
+    if !ui.layout().main_wrap {
+        return;
+    }
+    let padding = ui.spacing().button_padding.x * 2.0;
+    let widths: Vec<f32> = labels
+        .map(|label| {
+            let text = egui::WidgetText::from(label).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Button,
+            );
+            text.size().x + padding + space::XS
+        })
+        .collect();
+    let width = widths.iter().sum::<f32>() - space::XS;
+    let left = ui.available_size_before_wrap().x;
+    if width > left && left < ui.max_rect().width() {
+        ui.end_row();
+    }
 }
