@@ -34,7 +34,7 @@ def check_workstation(page):
     expect(page.locator("#nav-tests")).to_have_attribute("aria-current", "page")
     page.locator("#ct-file").set_input_files({
         "name": "messages.log", "mimeType": "text/plain",
-        "buffer": b"35=D|54=Z|38=ABC|554=private-test|",
+        "buffer": b"35=D|54=Z|38=ABC|554=private-test|\n35=0|100=XLON|",
     })
     expect(page.locator("#ct-status")).to_have_text("Imported offline")
     problems = page.locator("#ct-list")
@@ -48,6 +48,11 @@ def check_workstation(page):
     expect(page.locator("#ct-inspect")).to_contain_text("private mode")
     expect(page.locator("#ct-inspect")).not_to_contain_text("ABC")
     page.locator("#ct-private").uncheck()
+    expect(page.locator(".problem-head").filter(has_text="ExDestination (100)")).to_have_count(1)
+    page.locator("#ct-list [data-filter=kind]").filter(has_text="NewOrderSingle (35=D)").click()
+    expect(page.locator(".problem-head").first).to_contain_text("NewOrderSingle")
+    expect(page.locator(".problem-head").filter(has_text="Heartbeat")).to_have_count(0)
+    page.locator("#ct-list [data-filter=kind][data-value=all]").click()
     page.locator("#ct-tabs [data-tab=events]").click()
     page.locator("#ct-list button").first.click()
     expect(page.locator("#ct-inspect")).to_contain_text("554")
@@ -57,7 +62,7 @@ def check_workstation(page):
     with page.expect_download() as download:
         page.locator("#ct-save").click()
     saved = download.value.path().read_bytes()
-    assert len(saved.splitlines()) == 2
+    assert len(saved.splitlines()) == 3
     page.locator("#ct-replay").click()
     expect(page.locator("#ct-status")).to_have_text("Replayed offline")
     page.locator("#ct-clear").click()

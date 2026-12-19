@@ -170,6 +170,7 @@ pub(super) struct Panel {
     show_all: std::collections::HashSet<usize>,
     severity: Option<Severity>,
     direction: Option<Direction>,
+    kind: Option<String>,
     scenario: Scenario,
     deadline: u64,
     preview: Option<Preview>,
@@ -287,6 +288,7 @@ impl Default for Panel {
             show_all: std::collections::HashSet::new(),
             severity: None,
             direction: None,
+            kind: None,
             scenario: Scenario::TestRequest,
             deadline: 2000,
             preview: None,
@@ -542,6 +544,7 @@ impl Panel {
             self.open = None;
             self.problem = None;
             self.show_all.clear();
+            self.kind = None;
             if result.is_some()
                 && let Some(id) = self.focus.take()
             {
@@ -718,7 +721,7 @@ impl Panel {
         }
     }
 
-    fn problem_list(&mut self, ui: &mut Ui, r: &Results, query: &str, pal: Palette) {
+    fn filters(&mut self, ui: &mut Ui, r: &Results) {
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.severity, None, "All");
             for s in SEVERITIES {
@@ -731,9 +734,36 @@ impl Panel {
                 ui.selectable_value(&mut self.direction, Some(d), d.label());
             }
         });
+        let mut types: Vec<(&str, &str, usize)> = vec![];
+        for p in &r.problems {
+            match types.iter_mut().find(|(k, _, _)| *k == p.kind) {
+                Some(t) => t.2 += 1,
+                None => types.push((&p.kind, &p.message, 1)),
+            }
+        }
+        if types.len() > 1 {
+            types.sort_by_key(|t| t.1);
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.kind, None, "All types");
+                for (kind, label, n) in types {
+                    let chosen = self.kind.as_deref() == Some(kind);
+                    if ui
+                        .selectable_label(chosen, format!("{label} {n}"))
+                        .clicked()
+                    {
+                        self.kind = Some(kind.to_owned());
+                    }
+                }
+            });
+        }
+    }
+
+    fn problem_list(&mut self, ui: &mut Ui, r: &Results, query: &str, pal: Palette) {
+        self.filters(ui, r);
         let matches = |p: &Problem| {
             self.severity.is_none_or(|s| p.severity == s)
                 && self.direction.is_none_or(|d| p.direction == d)
+                && self.kind.as_ref().is_none_or(|k| *k == p.kind)
                 && (query.is_empty() || {
                     let ids: Vec<_> = p.hits.iter().map(|h| format!("#{}", h.id)).collect();
                     format!("{} {} {:?} {}", p.title, p.rule, p.tag, ids.join(" "))

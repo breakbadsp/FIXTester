@@ -322,6 +322,10 @@ fn repeated_problem_is_one_card_that_lists_every_message() {
         .collect();
     assert_eq!(p.hits.iter().map(|h| h.id).collect::<Vec<_>>(), heartbeats);
     assert!(p.hits.iter().all(|h| h.observed == "XLON"), "{:?}", p.hits);
+    assert_eq!(
+        (p.kind.as_str(), p.message.as_str()),
+        ("0", "Heartbeat (35=0)")
+    );
     assert!(!p.public);
     assert!(
         [&p.what, &p.why, &p.fix]
