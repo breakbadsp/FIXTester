@@ -379,7 +379,12 @@ diagnostics to inspect individual messages. Imports accept up to 20,000
 events, 16 MiB of JSONL or 6 MiB of raw input. History and live capture
 use a 6 MiB window. The frame limit is 16 KiB.
 
-Select a finding to inspect its evidence. **Coverage** scores the peer.
+**Problems** groups the same error in the same message type into one card,
+with every message that has it. Cards that say **Fix first** are framing or
+session failures; later results can depend on them. Select a message to see
+its fields with the bad field marked. **Private mode** hides order, account
+and price values on screen. Credentials stay hidden until you select
+**Show original bytes**. **Coverage** scores the peer.
 Diagnostics include both directions. A timeout requires continuous observation
 through the reply deadline. **Set comparison baseline** keeps scenario
 verdicts for comparison with the next recording. Use the same dictionary
@@ -393,8 +398,8 @@ connection at the end. It does not reset the peer or update Workstation
 sequence numbers. Coordinate a fresh peer session before repeating a test.
 
 A new analysis replaces the current in-memory recording. Web clients on the
-same host share it. **Save recording** includes original bytes, even when
-the Inspector masks values. Protect the file as you would a FIX session log.
+same host share it. **Save recording** includes original bytes, even in
+Private mode. Protect the file as you would a FIX session log.
 
 ### OMS regression (DMA)
 

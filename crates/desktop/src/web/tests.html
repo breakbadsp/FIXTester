@@ -49,10 +49,6 @@
     border-color: var(--accent);
     background: var(--accent-bg);
   }
-  #tests-view .important {
-    color: var(--accent-hi);
-    background: var(--accent-bg);
-  }
   #tests-view .danger-text {
     color: var(--warn);
   }
@@ -79,6 +75,128 @@
   }
   #ct-overview {
     line-height: 1.75;
+  }
+  #tests-view .verdict {
+    margin-bottom: 8px;
+    padding: 10px 12px;
+    border: 1px solid;
+    border-radius: 6px;
+    line-height: 1.5;
+  }
+  #tests-view .verdict strong {
+    font-size: 15px;
+  }
+  #tests-view .verdict.sell {
+    border-color: var(--sell);
+    background: var(--sell-bg);
+  }
+  #tests-view .verdict.warn {
+    border-color: var(--warn);
+    background: var(--warn-bg);
+  }
+  #tests-view .verdict.buy {
+    border-color: var(--buy);
+    background: var(--buy-bg);
+  }
+  #tests-view .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+    margin: 6px 0;
+  }
+  #tests-view .chip {
+    border-radius: 999px;
+    padding: 2px 10px;
+  }
+  #tests-view .problem {
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    margin: 6px 0;
+    background: var(--surface);
+  }
+  #tests-view .problem.open {
+    border-color: var(--accent);
+  }
+  #tests-view .problem-head {
+    display: block;
+    width: 100%;
+    text-align: left;
+    border: 0;
+    background: none;
+    padding: 10px 12px;
+  }
+  #tests-view .problem-head .row {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  #tests-view .problem-head .title {
+    font-weight: 600;
+    margin: 4px 0 2px;
+  }
+  #tests-view .count {
+    margin-left: auto;
+    font-weight: 600;
+  }
+  #tests-view .problem-body {
+    border-top: 1px solid var(--border);
+    padding: 10px 12px;
+  }
+  #tests-view dl.explain {
+    display: grid;
+    grid-template-columns: 120px 1fr;
+    gap: 4px 10px;
+    margin: 0 0 10px;
+  }
+  #tests-view dl.explain dt {
+    color: var(--muted);
+  }
+  #tests-view dl.explain dd {
+    margin: 0;
+  }
+  #tests-view table.hits tr.pick {
+    cursor: pointer;
+  }
+  #tests-view table.hits tr.pick:hover {
+    background: var(--accent-bg);
+  }
+  #tests-view tr.bad td {
+    background: var(--sell-bg);
+  }
+  #tests-view tr.bad td:first-child {
+    box-shadow: inset 3px 0 var(--sell);
+  }
+  #tests-view tr.bad.warn td {
+    background: var(--warn-bg);
+  }
+  #tests-view tr.bad.warn td:first-child {
+    box-shadow: inset 3px 0 var(--warn);
+  }
+  #tests-view td:first-child {
+    overflow-wrap: normal;
+  }
+  #tests-view td.name {
+    overflow-wrap: normal;
+  }
+  #tests-view .why {
+    color: var(--sell);
+    font-family: var(--sans);
+    font-weight: 600;
+  }
+  #tests-view tr.warn .why {
+    color: var(--warn);
+  }
+  #tests-view mark {
+    color: var(--sell);
+    background: var(--sell-bg);
+    outline: 1px solid var(--sell);
+  }
+  #tests-view button.link {
+    border: 0;
+    background: none;
+    color: var(--accent-hi);
+    text-decoration: underline;
+    padding: 4px 0;
   }
   @media (max-width: 920px) {
     #tests-view {
@@ -184,18 +302,21 @@
     <div class="row">
       <h3>Results</h3>
       <span id="ct-status" role="status" class="muted"></span>
+      <label style="margin-left: auto" title="Hide order, account and price values in results"
+        ><input type="checkbox" id="ct-private" /> Private mode</label
+      >
     </div>
     <div class="wrap" id="ct-comparison"></div>
     <div id="ct-overview"></div>
     <div class="row" style="margin: 10px 0; flex-wrap: wrap" id="ct-tabs">
-      <button data-tab="findings">Findings</button>
+      <button data-tab="findings">Problems</button>
       <button data-tab="coverage">Coverage</button>
       <button data-tab="untested">Untested</button>
       <button data-tab="events">Timeline</button>
     </div>
     <input
       id="ct-search"
-      placeholder="Filter by rule, verdict, 35=, 34=, tag, direction or time"
+      placeholder="Search problem, rule, tag or #message"
       style="width: 100%; margin-bottom: 8px"
     />
     <div id="ct-list"></div>

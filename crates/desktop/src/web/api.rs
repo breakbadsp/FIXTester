@@ -782,7 +782,7 @@ pub struct EvidenceQuery {
     id: u64,
     base: Option<u64>,
     #[serde(default)]
-    reveal: bool,
+    view: crate::counterparty::View,
     generation: u64,
 }
 
@@ -793,7 +793,7 @@ pub async fn tests_detail(
     run_blocking(&s.engine, move |e| {
         let lab = e.counterparty_lab();
         let report = lab.report_at(q.generation)?;
-        report.inspect(q.id, q.base, q.reveal).map(Json)
+        report.inspect(q.id, q.base, q.view).map(Json)
     })
     .await
 }
