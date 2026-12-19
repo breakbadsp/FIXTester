@@ -1,12 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use egui::{self, RichText};
 use fix_dict::Version;
 use fix_session::Role;
 use fixtester_desktop::design::{panel, space, stroke};
+use fixtester_desktop::invalid;
 use fixtester_desktop::model::OrderKind;
 use fixtester_desktop::model::blotter::{BlotterColumn, ClickKind, ColumnLayout};
-use fixtester_desktop::model::bulk::{self, BulkAction, ReplaceTicket};
+use fixtester_desktop::model::bulk::{self, BulkAction, BulkJob, BulkReport, ReplaceTicket};
 use fixtester_desktop::model::execution::Action;
 use fixtester_desktop::model::execution::automation::REQUESTS;
 use fixtester_desktop::model::inspect::{BlotterOrder, Severity};
@@ -20,6 +24,14 @@ use super::dialogs::{
 use super::kit::{self, ButtonKind, Tone};
 use super::theme::{self, Palette};
 use super::{Workspace, paint_left_accent};
+
+/// A bulk send running on its own thread.
+pub(super) struct BulkRun {
+    id: i64,
+    steps: usize,
+    done: Arc<AtomicUsize>,
+    result: mpsc::Receiver<BulkReport>,
+}
 
 impl Workspace {
     pub(super) fn blotter_section(&mut self, ui: &mut egui::Ui, saved: &SavedProfile) {
@@ -138,6 +150,7 @@ impl Workspace {
         let all: BTreeSet<String> = roots.iter().map(|r| (*r).to_owned()).collect();
         let selected_count = bulk::eligible_count(&self.order_book, &selected);
         let all_count = bulk::eligible_count(&self.order_book, &all);
+        let idle = self.bulk_run.is_none();
         let mut chosen = None;
         ui.horizontal_wrapped(|ui| {
             let groups = [
@@ -148,7 +161,7 @@ impl Workspace {
                 if index > 0 {
                     ui.add_space(space::XXL);
                 }
-                let enabled = active && count > 0;
+                let enabled = active && count > 0 && idle;
                 for (kind, verb) in [
                     (ButtonKind::Destructive, "Cancel"),
                     (ButtonKind::Secondary, "Replace"),
@@ -165,7 +178,12 @@ impl Workspace {
                 }
             }
         });
-        if let Some(notice) = &self.bulk_notice {
+        if let Some(run) = self.bulk_run.as_ref().filter(|run| run.id == saved.id) {
+            let done = run.done.load(Ordering::Relaxed);
+            let text = format!("Sending {done} of {}…", run.steps);
+            ui.label(RichText::new(text).small().color(p.muted));
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        } else if let Some(notice) = &self.bulk_notice {
             ui.label(RichText::new(notice).small().color(p.muted));
         }
         match chosen {
@@ -191,22 +209,68 @@ impl Workspace {
         }
     }
 
-    /// Plans `action` on the current order state and sends it; the result goes to the bar.
+    /// Plans `action` on the current order state (eligibility is checked now) and sends it on
+    /// its own thread, so a session that is slow to confirm does not stop the frames.
     pub(super) fn run_bulk(
         &mut self,
         saved: &SavedProfile,
         targets: &BTreeSet<String>,
         action: &BulkAction,
     ) {
-        let result = bulk::run(
+        if self.bulk_run.is_some() {
+            return;
+        }
+        let job = match BulkJob::prepare(
             &self.store,
-            &self.sessions,
             saved.id,
             saved.profile.version,
             targets,
             action,
-        );
-        self.bulk_notice = Some(result.map_or_else(|error| error.to_string(), |r| r.notice()));
+        ) {
+            Ok(job) => job,
+            Err(error) => {
+                self.bulk_notice = Some(error.to_string());
+                return;
+            }
+        };
+        let session = self.sessions.handle(saved.id).map_err(|e| e.to_string());
+        let send = self.bulk_send;
+        let done = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&done);
+        let (finished, result) = mpsc::channel();
+        let steps = job.steps();
+        std::thread::spawn(move || {
+            let report = job.run(|message| {
+                let outcome = session
+                    .as_ref()
+                    .map_err(invalid)
+                    .and_then(|session| send(session, message));
+                counter.fetch_add(1, Ordering::Relaxed);
+                outcome
+            });
+            let _ = finished.send(report);
+        });
+        self.bulk_notice = None;
+        self.bulk_run = Some(BulkRun {
+            id: saved.id,
+            steps,
+            done,
+            result,
+        });
+    }
+
+    /// Takes the report of a finished bulk send.
+    pub(super) fn poll_bulk(&mut self) {
+        let Some(run) = &self.bulk_run else { return };
+        let notice = match run.result.try_recv() {
+            Ok(report) => report.notice(),
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => "The bulk send stopped.".to_owned(),
+        };
+        if self.selected == Some(run.id) {
+            self.bulk_notice = Some(notice);
+        }
+        self.bulk_run = None;
         self.refresh = true;
     }
 

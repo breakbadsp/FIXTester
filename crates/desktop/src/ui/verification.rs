@@ -7,6 +7,7 @@
 
 use std::net::TcpListener;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,7 @@ use fix_session::Role;
 use fixtester_desktop::model::blotter::BlotterColumn;
 use fixtester_desktop::model::bulk;
 use fixtester_desktop::model::{Order, OrderKind, OrderValues, Profile};
-use fixtester_desktop::transport::Send;
+use fixtester_desktop::transport::{Handle, Send};
 
 use super::Workspace;
 
@@ -2538,7 +2539,11 @@ fn send_orders(ui: &mut Driver, peer: &mut Wire, count: u64, first_seq: u64) -> 
                 ..OrderValues::default()
             };
             let order = Order::new(OrderKind::New, values, String::new());
-            bulk::send_and_wait(&ui.workspace.sessions, id, Send::Order(order)).unwrap();
+            bulk::send_and_wait(
+                &ui.workspace.sessions.handle(id).unwrap(),
+                Send::Order(order),
+            )
+            .unwrap();
             String::from_utf8(field(&peer.receive(b"D", first_seq + n), 11)).unwrap()
         })
         .collect()
@@ -2580,6 +2585,47 @@ fn blotter_shows_every_order_without_a_row_cap() {
             "row {id} is not reachable"
         );
     }
+}
+
+static STALL_RELEASED: AtomicBool = AtomicBool::new(false);
+
+/// A session that does not confirm: waits until the test releases it, or 2 s.
+fn stalled_send(_: &Handle, _: Send) -> fixtester_desktop::Result<()> {
+    let since = Instant::now();
+    while !STALL_RELEASED.load(Ordering::SeqCst) && since.elapsed() < Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(1));
+    }
+    Err(fixtester_desktop::invalid(
+        "The session did not confirm the send.",
+    ))
+}
+
+#[test]
+fn frames_keep_running_while_a_bulk_send_waits_on_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ui, mut peer) = connected_workspace(&dir.path().join("stall.db"));
+    let ids = send_orders(&mut ui, &mut peer, 1, 2);
+    report(&mut peer, 2, &ids[0], None, b"0");
+    ui.wait_for(accesskit::Role::Button, "Cancel all (1)");
+    ui.click_with(
+        accesskit::Role::CheckBox,
+        &format!("Select {}", ids[0]),
+        Modifiers::NONE,
+    );
+    ui.workspace.bulk_send = stalled_send;
+    let cancel = ui.wait_for(accesskit::Role::Button, "Cancel selected (1)");
+    let begin = Instant::now();
+    ui.action(cancel, accesskit::Action::Click);
+    let waited = begin.elapsed();
+    ui.frame(Vec::new(), Modifiers::NONE);
+    let progress = ui.find(accesskit::Role::Label, "Sending 0 of 1");
+    STALL_RELEASED.store(true, Ordering::SeqCst);
+    assert!(
+        waited < Duration::from_millis(500),
+        "the frame waited {waited:?} for a bulk send"
+    );
+    assert!(progress.is_some(), "the bulk bar shows no progress");
+    ui.wait_for(accesskit::Role::Label, "Sent 0 of 1; skipped 0; failed");
 }
 
 #[test]

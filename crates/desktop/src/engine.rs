@@ -23,7 +23,7 @@ use crate::load::{
     BenchmarkReport, LoadConfig, LoadCoordinator, LoadGlobals, LoadGlobalsBook, LoadPreset,
     LoadStatus, globals as load_globals, report as load_report,
 };
-use crate::model::bulk::{self, BulkAction, BulkPlan, BulkReport};
+use crate::model::bulk::{self, BulkAction, BulkJob, BulkPlan, BulkReport};
 use crate::model::execution::automation::Settings;
 use crate::model::execution::{
     Action, Context, ExecutionDefaults, PopulatedReport, Report, Source,
@@ -36,7 +36,7 @@ use crate::model::raw::{RawFixAnalysis, analyze_raw_fix, build_raw_application};
 use crate::model::templates::{LastOrderDraft, OrderTemplate, builtin_automation_presets};
 use crate::model::{Application, FIELDS_MAX, Order, OrderKind, OrderValues, now};
 use crate::store::{Entry, Filter, Reset, SavedProfile, Store, escape};
-use crate::transport::{Phase, Send as WireSend, Sessions, StartOptions};
+use crate::transport::{Handle, Phase, Send as WireSend, Sessions, StartOptions};
 use crate::{Result, invalid};
 
 pub use dto::{
@@ -469,12 +469,33 @@ impl Engine {
 
     /// Plans a bulk action on the current order state and sends one message for each step.
     pub fn send_bulk(&self, id: i64, roots: &[String], action: &BulkAction) -> Result<BulkReport> {
-        let report = {
+        self.send_bulk_with(id, roots, action, bulk::send_and_wait)
+    }
+
+    /// `send` sends one message and waits for the session to run it. The lock covers only the
+    /// plan; other API calls do not wait for the sends.
+    fn send_bulk_with(
+        &self,
+        id: i64,
+        roots: &[String],
+        action: &BulkAction,
+        send: impl Fn(&Handle, WireSend) -> Result<()>,
+    ) -> Result<BulkReport> {
+        let (job, session) = {
             let guard = self.lock();
             let version = find_profile(&guard.store, id)?.profile.version;
             let targets = roots.iter().cloned().collect();
-            bulk::run(&guard.store, &guard.sessions, id, version, &targets, action)?
+            let job = BulkJob::prepare(&guard.store, id, version, &targets, action)?;
+            (job, guard.sessions.handle(id))
         };
+        let report = job.run(|message| {
+            send(
+                session
+                    .as_ref()
+                    .map_err(|error| invalid(error.to_string()))?,
+                message,
+            )
+        });
         self.bump();
         Ok(report)
     }
@@ -1273,6 +1294,81 @@ mod tests {
             })
             .unwrap();
         (acc, init)
+    }
+
+    /// Starts both sessions of `pair` and waits until they are active.
+    fn start_active(engine: &Engine, acc: i64, init: i64) {
+        engine.start_session(acc, false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !engine
+            .profiles()
+            .unwrap()
+            .iter()
+            .any(|p| p.id == acc && p.phase == "Listening")
+        {
+            assert!(Instant::now() < deadline, "acceptor did not listen");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        engine.start_session(init, false).unwrap();
+        while !engine.profiles().unwrap().iter().all(|p| p.active) {
+            assert!(Instant::now() < deadline, "sessions did not log on");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    #[test]
+    fn a_bulk_send_waiting_on_the_session_does_not_block_other_engine_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("engine.sqlite3")).unwrap();
+        let (acc, init) = setup_pair(&engine);
+        start_active(&engine, acc, init);
+        engine
+            .send_order(
+                init,
+                OrderRequest {
+                    kind: "new".into(),
+                    symbol: "AAPL".into(),
+                    side: "1".into(),
+                    order_type: "2".into(),
+                    quantity: "100".into(),
+                    price: "10.00".into(),
+                    ..OrderRequest::default()
+                },
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let root = loop {
+            let snap = engine.snapshot(Some(init), &Filter::default()).unwrap();
+            if let Some(order) = snap.blotter.iter().find(|o| !o.incoming) {
+                break order.root_cl_ord_id.clone();
+            }
+            assert!(Instant::now() < deadline, "order not stored");
+            std::thread::sleep(Duration::from_millis(15));
+        };
+
+        // The session never confirms: the send waits until the test releases it, or 2 s.
+        let (entered, on_entered) = std::sync::mpsc::channel();
+        let (release, on_release) = std::sync::mpsc::channel::<()>();
+        let on_release = Mutex::new(on_release);
+        let bound = Duration::from_millis(500);
+        std::thread::scope(|scope| {
+            let bulk = scope.spawn(|| {
+                engine.send_bulk_with(init, &[root], &BulkAction::Cancel, |_, _| {
+                    entered.send(()).unwrap();
+                    let wait = on_release.lock().unwrap();
+                    let _ = wait.recv_timeout(Duration::from_secs(2));
+                    Err(invalid("The session did not confirm the send."))
+                })
+            });
+            on_entered.recv().unwrap();
+            let begin = Instant::now();
+            engine.snapshot(Some(init), &Filter::default()).unwrap();
+            let waited = begin.elapsed();
+            let _ = release.send(());
+            let report = bulk.join().unwrap().unwrap();
+            assert!(waited < bound, "snapshot waited {waited:?} for a bulk send");
+            assert_eq!((report.sent, report.failed.len()), (0, 1));
+        });
     }
 
     #[test]

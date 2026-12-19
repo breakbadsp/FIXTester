@@ -14,7 +14,7 @@ use super::inspect::{BlotterOrder, build_blotter};
 use super::multileg::{MultilegAction, MultilegTicket, fresh_multileg_id};
 use super::{FIELDS_MAX, Order, OrderKind, now};
 use crate::store::{Entry, Filter, Store};
-use crate::transport::{Send, Sessions};
+use crate::transport::{Handle, Send};
 use crate::{Result, invalid};
 
 /// OrdStatus codes of an order that is done or waits for an answer.
@@ -496,42 +496,72 @@ pub fn sent_orders(
     Ok((rows, orders))
 }
 
-/// Plans `action` on the current order state of session `id` and sends each step.
-pub fn run(
-    store: &Store,
-    sessions: &Sessions,
-    id: i64,
+/// A bulk action planned at click time. It owns everything the send loop needs, so the loop
+/// runs without the store, the session list, or any lock on them.
+#[derive(Debug)]
+pub struct BulkJob {
     version: Version,
-    targets: &BTreeSet<String>,
-    action: &BulkAction,
-) -> Result<BulkReport> {
-    let (rows, orders) = sent_orders(store, id, version)?;
-    let plan = plan(&orders, targets, action);
-    Ok(execute(&plan, |row, step| {
-        let entry = rows
-            .iter()
-            .find(|entry| entry.id == row.entry_id)
-            .ok_or_else(|| invalid("The order message is no longer stored."))?;
-        send_and_wait(sessions, id, message(version, entry, step, now())?)
-    }))
+    plan: BulkPlan,
+    entries: Vec<Entry>,
+}
+
+impl BulkJob {
+    /// Plans `action` on the current order state of session `id`; eligibility is checked now.
+    pub fn prepare(
+        store: &Store,
+        id: i64,
+        version: Version,
+        targets: &BTreeSet<String>,
+        action: &BulkAction,
+    ) -> Result<Self> {
+        let (rows, orders) = sent_orders(store, id, version)?;
+        let plan = plan(&orders, targets, action);
+        let entries = rows
+            .into_iter()
+            .filter(|entry| plan.rows.iter().any(|row| row.entry_id == entry.id))
+            .collect();
+        Ok(Self {
+            version,
+            plan,
+            entries,
+        })
+    }
+
+    /// The number of messages the job sends.
+    pub fn steps(&self) -> usize {
+        self.plan.steps().count()
+    }
+
+    /// Builds and sends each step through `send`, in plan order.
+    pub fn run(&self, mut send: impl FnMut(Send) -> Result<()>) -> BulkReport {
+        execute(&self.plan, |row, step| {
+            let entry = self
+                .entries
+                .iter()
+                .find(|entry| entry.id == row.entry_id)
+                .ok_or_else(|| invalid("The order message is no longer stored."))?;
+            send(message(self.version, entry, step, now())?)
+        })
+    }
 }
 
 /// Sends one message and waits until the session has run it. A session holds one command at
 /// a time, so the next message of a bulk action can only go after this one.
-pub fn send_and_wait(sessions: &Sessions, id: i64, message: Send) -> Result<()> {
-    let before = sessions.status(id).map_or(0, |status| status.completed);
-    sessions.send_with_additional_tags(id, message, "")?;
+pub fn send_and_wait(session: &Handle, message: Send) -> Result<()> {
+    let before = session.status().completed;
+    session.queue(message)?;
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {
-        match sessions.status(id) {
-            Some(status) if status.completed > before => {
-                return status
-                    .send_error
-                    .map_or(Ok(()), |error| Err(invalid(error)));
-            }
-            Some(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(1)),
-            _ => return Err(invalid("The session did not confirm the send.")),
+        let status = session.status();
+        if status.completed > before {
+            return status
+                .send_error
+                .map_or(Ok(()), |error| Err(invalid(error)));
         }
+        if Instant::now() >= deadline {
+            return Err(invalid("The session did not confirm the send."));
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 

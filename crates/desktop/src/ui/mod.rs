@@ -35,7 +35,7 @@ use fixtester_desktop::model::{
     multileg::{MultilegAction, MultilegAssetClass},
 };
 use fixtester_desktop::store::{Entry, Filter, Reset, SavedProfile, Store};
-use fixtester_desktop::transport::{Phase, Sessions, Status, UNCONFIRMED_RESET};
+use fixtester_desktop::transport::{Handle, Phase, Send, Sessions, Status, UNCONFIRMED_RESET};
 
 use dialogs::{Dialog, ProfileDraft};
 use inspector::InspectorState;
@@ -170,6 +170,9 @@ pub struct Workspace {
     blotter_selection: Selection,
     /// Result of the last bulk action, shown in the blotter.
     bulk_notice: Option<String>,
+    /// Sends one bulk message and waits for the session; tests replace it.
+    bulk_send: fn(&Handle, Send) -> Result<()>,
+    bulk_run: Option<blotter::BulkRun>,
     error_counts: BTreeMap<i64, usize>,
     selected_row: Option<i64>,
     chain_filter: Option<Vec<i64>>,
@@ -235,6 +238,8 @@ impl Workspace {
             order_book: Vec::new(),
             blotter_selection: Selection::default(),
             bulk_notice: None,
+            bulk_send: bulk::send_and_wait,
+            bulk_run: None,
             error_counts,
             selected_row: None,
             chain_filter: None,
@@ -457,6 +462,7 @@ impl Workspace {
         }
         self.poll_export();
         self.poll_pending_ops();
+        self.poll_bulk();
 
         let Some(id) = self.selected else { return };
         if let Some(changed) = self.search_changed {

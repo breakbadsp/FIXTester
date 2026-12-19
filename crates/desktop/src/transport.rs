@@ -159,10 +159,22 @@ impl Handle {
                 == Phase::Link(State::Active)
     }
 
+    pub fn status(&self) -> Status {
+        self.status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Waits up to one second for the session to take the message.
     pub fn send(&self, message: Application) -> Result<()> {
+        self.queue(Send::Tags(message))
+    }
+
+    /// Waits up to one second for the session to take the message.
+    pub fn queue(&self, message: Send) -> Result<()> {
         let mut command = Command::App(Box::new(SendRequest {
-            message: Send::Tags(message),
+            message,
             additional: String::new(),
         }));
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
