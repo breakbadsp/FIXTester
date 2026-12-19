@@ -564,7 +564,7 @@ fn unconfirmed_reset_blocks_connect_until_the_operator_keeps_the_numbers() {
     let profile = peer.profile.clone();
     drop(peer);
     ui.wait_for_stopped();
-    ui.click("Session ▾");
+    ui.click("Session");
     ui.click("Reset sequences (141=Y)");
     ui.click("Reset to 1");
     ui.wait_for_workspace();
@@ -1673,7 +1673,7 @@ fn raw_fix_dialog_validates_delimiters_and_sends_orders() {
         Modifiers::NONE,
     );
     ui.click("Switch to SOH (^A / \\x01)");
-    ui.wait_for(accesskit::Role::Label, "✓ Valid");
+    ui.wait_for(accesskit::Role::Label, "Valid");
     ui.click("Send");
 
     let wire1 = peer.receive(b"D", 2);
@@ -1696,7 +1696,7 @@ fn raw_fix_dialog_validates_delimiters_and_sends_orders() {
     ui.action(keep, accesskit::Action::Click);
     ui.click("Send");
     let wire2 = peer.receive(b"D", 3);
-    ui.wait_for(accesskit::Role::Label, "✓ Valid");
+    ui.wait_for(accesskit::Role::Label, "Valid");
     ui.click("Send");
     let wire3 = peer.receive(b"D", 4);
     ui.click("Close");
@@ -2136,7 +2136,7 @@ fn session_management_custom_sequences_reset_to_zero_and_clean_start() {
     // Stop and set custom outbound/inbound sequence numbers via Session menu.
     drop(peer);
     ui.wait_for_stopped();
-    ui.click("Session ▾");
+    ui.click("Session");
     ui.enter("Outbound (TX)", "40");
     ui.enter("Inbound (RX)", "15");
     ui.click("Apply Seq");
@@ -2179,7 +2179,7 @@ fn session_management_custom_sequences_reset_to_zero_and_clean_start() {
     // Reset to 0 button when stopped sets TX/RX back to 1/1.
     drop(peer);
     ui.wait_for_stopped();
-    ui.click("Session ▾");
+    ui.click("Session");
     ui.click("Reset to 0");
     let cp = ui.workspace.store.checkpoint(id).unwrap();
     assert_eq!((cp.seq.next_sender, cp.seq.next_target), (1, 1));
@@ -2217,7 +2217,7 @@ fn session_management_match_peer_auto_match_toggle_and_test_request() {
     assert_eq!((cp.seq.next_sender, cp.seq.next_target), (26, 10));
 
     // Send TestRequest and Clear history from Session menu while Active.
-    ui.click("Session ▾");
+    ui.click("Session");
     ui.click("Send TestRequest");
     let tr = peer2.receive(b"1", 26);
     let mut decoder = Decoder::new(64);
@@ -2232,7 +2232,7 @@ fn session_management_match_peer_auto_match_toggle_and_test_request() {
     ui.frame(Vec::new(), Modifiers::NONE);
 
     // Toggle persistent Auto-match checkbox and verify it survives reopening the workspace.
-    ui.click("Session ▾");
+    ui.click("Session");
     let checkbox = ui.wait_for(accesskit::Role::CheckBox, "Auto-match peer seq on connect");
     ui.action(checkbox, accesskit::Action::Click);
     ui.click("Clear history");

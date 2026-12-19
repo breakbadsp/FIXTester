@@ -286,7 +286,7 @@ impl Workspace {
             kit::badge(ui, &p, tone, label);
             for ((_, name), rule) in REQUESTS.into_iter().zip(&settings.rules) {
                 ui.label(
-                    RichText::new(format!("{name}→{}", rule.response.label()))
+                    RichText::new(format!("{name}->{}", rule.response.label()))
                         .monospace()
                         .small()
                         .color(if settings.enabled {

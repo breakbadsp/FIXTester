@@ -757,7 +757,7 @@ fn optional_tag_cell(
         )
         .labelled_by(lbl.id);
         if !spec.presets.is_empty() {
-            ui.menu_button("▾", |ui| {
+            ui.menu_button("Presets", |ui| {
                 if ui.button("Clear").clicked() {
                     entry.clear();
                     ui.close();

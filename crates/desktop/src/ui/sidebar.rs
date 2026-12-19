@@ -81,9 +81,9 @@ impl Workspace {
             ui.separator();
             ui.selectable_value(&mut self.view, WorkspaceView::Workstation, "Workstation");
             let load = if self.load_panel.coordinator.is_running() {
-                "⚡ Load & Benchmark · RUN"
+                "Load & Benchmark · RUN"
             } else {
-                "⚡ Load & Benchmark"
+                "Load & Benchmark"
             };
             if ui
                 .selectable_value(&mut self.view, WorkspaceView::Load, load)

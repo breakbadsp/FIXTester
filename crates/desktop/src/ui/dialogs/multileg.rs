@@ -118,7 +118,7 @@ fn mleg_header_bar(ui: &mut egui::Ui, draft: &mut MultilegDraft, p: &Palette) {
                 MultilegAssetClass::Options => OPTIONS_PRESETS,
                 MultilegAssetClass::Futures => FUTURES_PRESETS,
             };
-            ui.menu_button("Presets ▾", |ui| {
+            ui.menu_button("Presets", |ui| {
                 for &(id, name) in presets {
                     if ui.button(name).clicked() {
                         draft.ticket.apply_preset(id);

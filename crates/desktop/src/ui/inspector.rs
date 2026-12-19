@@ -86,7 +86,7 @@ impl Workspace {
         ui.horizontal_wrapped(|ui| {
             let drag_resp = ui
                 .add(
-                    egui::Label::new(RichText::new("⋮⋮").color(p.muted).strong())
+                    egui::Label::new(RichText::new("::").color(p.muted).strong())
                         .sense(egui::Sense::drag()),
                 )
                 .on_hover_text("Drag to dock Inspector Right or Bottom");

@@ -186,9 +186,9 @@ impl Workspace {
                 .color(p.muted),
             );
             let blotter_label = if self.layout.show_blotter {
-                "▾ Blotter"
+                "Hide blotter"
             } else {
-                "▸ Blotter"
+                "Show blotter"
             };
             if ui.small_button(blotter_label).clicked() {
                 self.layout.show_blotter = !self.layout.show_blotter;

@@ -669,7 +669,7 @@ impl Workspace {
 
     fn notice_banner(&self, ui: &mut egui::Ui, notice: &str) {
         let p = self.palette();
-        let (icon, fg, fill) = notice_style(notice, &p);
+        let (fg, fill) = notice_style(notice, &p);
         let flash = theme::flash_factor(self.motion.notice_at, 300.0);
         let border = theme::lerp_color(p.border, fg, 0.45 + flash * 0.55);
         let bg = theme::lerp_color(fill, fg, flash * 0.14);
@@ -681,10 +681,7 @@ impl Workspace {
             .shadow(theme::shadow(&p, space::XS, space::MD))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(icon).strong().color(fg));
-                    ui.label(RichText::new(notice).color(fg));
-                });
+                ui.label(RichText::new(notice).color(fg));
             });
         paint_left_accent(ui, frame.response.rect, fg, stroke::THICK);
     }
@@ -1118,7 +1115,7 @@ fn paint_left_accent(ui: &egui::Ui, rect: egui::Rect, color: Color32, width: f32
     ui.painter().rect_filled(strip, radius::SM, color);
 }
 
-fn notice_style(notice: &str, p: &Palette) -> (&'static str, Color32, Color32) {
+fn notice_style(notice: &str, p: &Palette) -> (Color32, Color32) {
     let lower = notice.to_ascii_lowercase();
     if lower.contains("not confirmed")
         || lower.contains("failed")
@@ -1127,13 +1124,13 @@ fn notice_style(notice: &str, p: &Palette) -> (&'static str, Color32, Color32) {
         || lower.contains("reject")
         || lower.contains("closed")
     {
-        ("✕", p.sell_bright, p.sell_fill)
+        (p.sell_bright, p.sell_fill)
     } else if lower.contains("stopping")
         || lower.contains("armed")
         || lower.contains("skipped")
         || lower.contains("disconnect")
     {
-        ("⚠", p.warn, p.warn_fill)
+        (p.warn, p.warn_fill)
     } else if lower.contains("complete")
         || lower.contains("sent")
         || lower.contains("copied")
@@ -1142,9 +1139,9 @@ fn notice_style(notice: &str, p: &Palette) -> (&'static str, Color32, Color32) {
         || lower.contains("auto-match")
         || lower.contains("cleared")
     {
-        ("✓", p.buy, p.buy_fill)
+        (p.buy, p.buy_fill)
     } else {
-        ("●", p.rx, p.rx_fill)
+        (p.rx, p.rx_fill)
     }
 }
 

@@ -123,7 +123,7 @@ impl LoadPanelState {
 
         ui.horizontal(|ui| {
             ui.heading(
-                RichText::new("⚡ Load & Benchmark Studio")
+                RichText::new("Load & Benchmark Studio")
                     .size(font::DISPLAY)
                     .strong()
                     .color(p.accent),
@@ -425,7 +425,7 @@ impl LoadPanelState {
                 if ui
                     .add_enabled(
                         !status.running,
-                        kit::button(p, ButtonKind::Destructive, RichText::new("⏏ Disconnect")),
+                        kit::button(p, ButtonKind::Destructive, RichText::new("Disconnect")),
                     )
                     .on_hover_text("Log out and close persistent Load Studio FIX sessions.")
                     .clicked()
@@ -439,7 +439,7 @@ impl LoadPanelState {
                         || !self.config.acceptor_profile_ids.is_empty())
                     && ready;
                 if ui
-                    .add_enabled(can_connect, egui::Button::new("🔌 Connect Sessions"))
+                    .add_enabled(can_connect, egui::Button::new("Connect Sessions"))
                     .on_hover_text(
                         "Connect and hold selected FIX sessions Active across repeated runs.",
                     )
@@ -458,7 +458,7 @@ impl LoadPanelState {
             if ui
                 .add_enabled(
                     !status.running && ready && has_init,
-                    egui::Button::new("🧪 Smoke Test (1/sym)"),
+                    egui::Button::new("Smoke Test (1/sym)"),
                 )
                 .on_hover_text(
                     "Send 1 test order per symbol to verify FIX connectivity and DMA routing.",
@@ -475,7 +475,7 @@ impl LoadPanelState {
                     .add(kit::button(
                         p,
                         ButtonKind::Secondary,
-                        RichText::new("⏸ Stop (Drain)").strong(),
+                        RichText::new("Stop (Drain)").strong(),
                     ))
                     .clicked()
                 {
@@ -486,7 +486,7 @@ impl LoadPanelState {
                     .add(kit::button(
                         p,
                         ButtonKind::Destructive,
-                        RichText::new("⏹ Abort").strong(),
+                        RichText::new("Abort").strong(),
                     ))
                     .clicked()
                 {
@@ -500,7 +500,7 @@ impl LoadPanelState {
                         kit::button(
                             p,
                             ButtonKind::Primary,
-                            RichText::new("▶  Start Load Test").strong(),
+                            RichText::new("Start Load Test").strong(),
                         ),
                     )
                 })
@@ -637,7 +637,8 @@ impl LoadPanelState {
                 }
                 if !available {
                     ui.label(
-                        RichText::new("Create a profile in Sessions → Add profile.").color(p.muted),
+                        RichText::new("Create a profile in Sessions -> Add profile.")
+                            .color(p.muted),
                     );
                 }
             }
@@ -1412,7 +1413,7 @@ impl LoadPanelState {
             }
         });
         ui.label(
-            RichText::new("★ = default for new tests")
+            RichText::new("(default) marks the default for new tests")
                 .small()
                 .color(p.muted),
         );
@@ -1432,7 +1433,7 @@ impl LoadPanelState {
             .show_ui(ui, |ui| {
                 for group in &self.globals.groups {
                     let star = if group.label == self.globals.default_label {
-                        " ★"
+                        " (default)"
                     } else {
                         ""
                     };
@@ -1533,7 +1534,7 @@ fn draw_smoke_card(ui: &mut egui::Ui, smoke: &SmokeTestReport, p: &Palette) -> b
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("🧪 Smoke Test (1 order per symbol)")
+                    RichText::new("Smoke Test (1 order per symbol)")
                         .strong()
                         .color(p.accent),
                 );
@@ -1578,8 +1579,8 @@ fn draw_smoke_card(ui: &mut egui::Ui, smoke: &SmokeTestReport, p: &Palette) -> b
                                 ui.label(RichText::new("Side").small().color(p.muted));
                                 ui.label(RichText::new("Qty").small().color(p.muted));
                                 ui.label(RichText::new("Status").small().color(p.muted));
-                                ui.label(RichText::new("New→Ack").small().color(p.muted));
-                                ui.label(RichText::new("New→Fill").small().color(p.muted));
+                                ui.label(RichText::new("New->Ack").small().color(p.muted));
+                                ui.label(RichText::new("New->Fill").small().color(p.muted));
                                 if smoke.dma {
                                     ui.label(RichText::new("DMA Fwd").small().color(p.muted));
                                     ui.label(RichText::new("DMA Ack").small().color(p.muted));
@@ -1753,7 +1754,7 @@ fn draw_report_body(
     // 1. Warnings
     if report.warnings.is_empty() {
         ui.label(
-            RichText::new("✓ No anomalies detected — zero pacing slips, zero backpressure stalls, zero unacked orphans.")
+            RichText::new("No anomalies detected — zero pacing slips, zero backpressure stalls, zero unacked orphans.")
                 .color(p.buy),
         );
     } else {
@@ -1783,9 +1784,9 @@ fn draw_report_body(
     let total_val = total_secs.map_or_else(|| "—".into(), fmt_secs);
     let total_sub = match report.completion_secs {
         Some(secs) if (report.duration_secs - secs).abs() >= 0.05 => {
-            format!("1st→last · wall {}", fmt_secs(report.duration_secs))
+            format!("1st->last · wall {}", fmt_secs(report.duration_secs))
         }
-        Some(_) => "1st sent → last reply".into(),
+        Some(_) => "1st sent -> last reply".into(),
         None if total_secs.is_some() => "wall time".into(),
         None => "no responses".into(),
     };
@@ -1913,7 +1914,7 @@ fn draw_report_body(
         }
         let mut rows = report.lifecycle();
         if let Some(q) = &dma.pending_new {
-            rows.insert(0, ("New → OMS Pending New", q));
+            rows.insert(0, ("New -> OMS Pending New", q));
         }
         draw_quantiles(ui, p, "End-to-end latency", rows, true);
     } else {
@@ -2029,7 +2030,7 @@ fn draw_progress_section(
                 if let (Some(t0), Some(t1)) =
                     (head_ref.total_test_secs(), head_cur.total_test_secs())
                 {
-                    ui.monospace(format!("{} → {}", fmt_secs(t0), fmt_secs(t1)));
+                    ui.monospace(format!("{} -> {}", fmt_secs(t0), fmt_secs(t1)));
                     if let Some((delta, improved)) = fmt_time_delta(t1, t0) {
                         ui.label(
                             RichText::new(delta)

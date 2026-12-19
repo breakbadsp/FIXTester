@@ -559,7 +559,7 @@ impl Panel {
         };
         ui.strong("OMS regression (DMA)");
         ui.label(format!(
-            "{} ({}) → OMS → {} ({}) · {}",
+            "{} ({}) -> OMS -> {} ({}) · {}",
             report.client,
             report.client_version,
             report.venue,
@@ -591,7 +591,7 @@ impl Panel {
                                     "{:>5} ms {:?} {} {}",
                                     line.ms,
                                     line.leg,
-                                    if line.sent { "→" } else { "←" },
+                                    if line.sent { "->" } else { "<-" },
                                     line.raw
                                 );
                                 ui.add(egui::Label::new(RichText::new(text).monospace()).wrap());
