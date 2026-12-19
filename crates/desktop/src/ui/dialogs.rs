@@ -489,7 +489,7 @@ impl Workspace {
     }
 
     fn profile_dialog(&mut self, ui: &mut egui::Ui, draft: &mut ProfileDraft) -> bool {
-        profile_fields(ui, draft);
+        profile_fields(ui, &self.palette(), draft);
         match submit(ui, &self.palette(), "Save profile") {
             Some(false) => false,
             Some(true) => match self.save_profile(draft) {
@@ -687,37 +687,20 @@ fn default_dialog_pos(ctx: &egui::Context, width: f32) -> egui::Pos2 {
     egui::pos2((rect.center().x - width * 0.5).max(16.0), rect.top() + 56.0)
 }
 
-fn profile_fields(ui: &mut egui::Ui, draft: &mut ProfileDraft) {
+fn profile_fields(ui: &mut egui::Ui, p: &Palette, draft: &mut ProfileDraft) {
     egui::Grid::new("profile")
         .num_columns(2)
         .spacing([space::XL, space::MD])
         .show(ui, |ui| {
             field(ui, "Name", &mut draft.name, 80);
             ui.label("Role");
-            egui::ComboBox::from_id_salt("role")
-                .selected_text(if draft.role == Role::Acceptor {
-                    "Acceptor"
-                } else {
-                    "Initiator"
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut draft.role, Role::Initiator, "Initiator");
-                    ui.selectable_value(&mut draft.role, Role::Acceptor, "Acceptor");
-                });
+            let roles = [(Role::Initiator, "Initiator"), (Role::Acceptor, "Acceptor")];
+            kit::segmented(ui, p, &mut draft.role, &roles);
             ui.end_row();
             ui.label("FIX version");
             ui.add_enabled_ui(draft.id.is_none(), |ui| {
-                egui::ComboBox::from_id_salt("version")
-                    .selected_text(draft.version.begin_string())
-                    .show_ui(ui, |ui| {
-                        for version in Version::ALL {
-                            ui.selectable_value(
-                                &mut draft.version,
-                                version,
-                                version.begin_string(),
-                            );
-                        }
-                    });
+                let versions = Version::ALL.map(|version| (version, version.begin_string()));
+                kit::segmented(ui, p, &mut draft.version, &versions);
             });
             ui.end_row();
             let sender = ui.label("SenderCompID");

@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 
+use super::kit;
 use super::theme::Palette;
 use super::{Workspace, WorkspaceView};
 use egui::{ComboBox, RichText, ScrollArea, Stroke, Ui};
@@ -12,7 +13,7 @@ use fixtester_desktop::{
         Command, Detail, Direction, Lab, MAX_BYTES, Preview, Problem, Results, Row, Severity,
         Summary, View, oms, plural, verdict,
     },
-    invalid,
+    invalid, status,
 };
 
 const SEVERITIES: [Severity; 3] = [Severity::MustFix, Severity::CouldNotCheck, Severity::Note];
@@ -210,16 +211,12 @@ impl Default for OmsForm {
 }
 
 impl OmsForm {
-    fn terms(&mut self, ui: &mut Ui) {
+    fn terms(&mut self, ui: &mut Ui, pal: &Palette) {
         ui.horizontal(|ui| {
             ui.label("Symbol");
             ui.add(egui::TextEdit::singleline(&mut self.symbol).desired_width(80.0));
-            ComboBox::from_id_salt("oms_side")
-                .selected_text(if self.side == "2" { "Sell" } else { "Buy" })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.side, "1".into(), "Buy");
-                    ui.selectable_value(&mut self.side, "2".into(), "Sell");
-                });
+            let sides = ["1", "2"].map(|code| (code, status::side(code).0));
+            kit::segmented_code(ui, pal, &mut self.side, &sides);
         });
         ui.horizontal(|ui| {
             ui.label("Quantity");
@@ -382,13 +379,11 @@ impl Workspace {
                 .hint_text("Local file path")
                 .desired_width(ui.available_width()),
         );
-        ComboBox::from_label("Raw log")
-            .selected_text(self.tests.raw_version.begin_string())
-            .show_ui(ui, |ui| {
-                for v in Version::ALL {
-                    ui.selectable_value(&mut self.tests.raw_version, v, v.begin_string());
-                }
-            });
+        ui.horizontal(|ui| {
+            ui.label("Raw log");
+            let versions = Version::ALL.map(|v| (v, v.begin_string()));
+            kit::segmented(ui, &self.palette(), &mut self.tests.raw_version, &versions);
+        });
         if ui.button("Import recording").clicked() {
             self.tests.notice = self
                 .tests
@@ -421,6 +416,7 @@ impl Workspace {
             "Start both sessions in Workstation. Start the venue without execution automation. \
              Use dedicated sessions: every application message on them counts as part of the current scenario.",
         );
+        let pal = self.palette();
         let form = &mut self.tests.oms;
         for (label, role, choice) in [
             ("Client initiator", Role::Initiator, &mut form.client),
@@ -439,7 +435,7 @@ impl Workspace {
                     }
                 });
         }
-        form.terms(ui);
+        form.terms(ui, &pal);
         if ui.button("Run OMS regression").clicked() {
             match form.config() {
                 Some(config) => self.test_command(Command::Suite(config)),
@@ -721,18 +717,31 @@ impl Panel {
         }
     }
 
-    fn filters(&mut self, ui: &mut Ui, r: &Results) {
+    fn filters(&mut self, ui: &mut Ui, r: &Results, pal: Palette) {
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.severity, None, "All");
-            for s in SEVERITIES {
-                let n = r.problems.iter().filter(|p| p.severity == s).count();
-                ui.selectable_value(&mut self.severity, Some(s), format!("{} {n}", s.label()));
-            }
+            let labels: Vec<String> = SEVERITIES
+                .iter()
+                .map(|&s| {
+                    let n = r.problems.iter().filter(|p| p.severity == s).count();
+                    format!("{} {n}", s.label())
+                })
+                .collect();
+            let severities: Vec<(Option<Severity>, &str)> = std::iter::once((None, "All"))
+                .chain(
+                    SEVERITIES
+                        .iter()
+                        .zip(&labels)
+                        .map(|(&s, l)| (Some(s), l.as_str())),
+                )
+                .collect();
+            kit::segmented(ui, &pal, &mut self.severity, &severities);
             ui.separator();
-            ui.selectable_value(&mut self.direction, None, "Both directions");
-            for d in [Direction::Sent, Direction::Received] {
-                ui.selectable_value(&mut self.direction, Some(d), d.label());
-            }
+            let directions = [
+                (None, "Both directions"),
+                (Some(Direction::Sent), Direction::Sent.label()),
+                (Some(Direction::Received), Direction::Received.label()),
+            ];
+            kit::segmented(ui, &pal, &mut self.direction, &directions);
         });
         let mut types: Vec<(&str, &str, usize)> = vec![];
         for p in &r.problems {
@@ -759,7 +768,7 @@ impl Panel {
     }
 
     fn problem_list(&mut self, ui: &mut Ui, r: &Results, query: &str, pal: Palette) {
-        self.filters(ui, r);
+        self.filters(ui, r, pal);
         let matches = |p: &Problem| {
             self.severity.is_none_or(|s| p.severity == s)
                 && self.direction.is_none_or(|d| p.direction == d)

@@ -498,8 +498,6 @@ fn saved_initiator(path: &Path, version: Version) -> (Driver, TcpListener, Profi
     let mut ui = Driver::new(path);
     ui.click("Add profile");
     if version != Version::Fix44 {
-        let dropdown = ui.wait_for(accesskit::Role::ComboBox, "FIX.4.4");
-        ui.action(dropdown, accesskit::Action::Click);
         ui.click(version.begin_string());
     }
     ui.enter("Name", &profile.name);
@@ -1442,7 +1440,11 @@ fn customizable_order_dialog_templates_keep_open_and_market_ioc() {
 
     ui.key(Key::N, Modifiers::CTRL);
     ui.click("Sell");
+    let order_type = ui.wait_for(accesskit::Role::ComboBox, "Type");
+    ui.action(order_type, accesskit::Action::Click);
     ui.click("Market");
+    let tif = ui.wait_for(accesskit::Role::ComboBox, "Time in force");
+    ui.action(tif, accesskit::Action::Click);
     ui.click("IOC");
     ui.enter("Symbol", "ESZ6");
     ui.enter("Quantity", "50");

@@ -862,14 +862,18 @@ impl LoadPanelState {
             });
             ui.horizontal(|ui| {
                 ui.checkbox(&mut o.random_symbols, "Random");
-                egui::ComboBox::from_id_salt("lt_side_cb")
-                    .selected_text(format!("{:?}", o.side))
-                    .width(field::SM)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut o.side, SideMix::Mixed, "Mixed");
-                        ui.selectable_value(&mut o.side, SideMix::Buy, "Buy");
-                        ui.selectable_value(&mut o.side, SideMix::Sell, "Sell");
-                    });
+                let sides = [
+                    (SideMix::Mixed, "Mixed"),
+                    (
+                        SideMix::Buy,
+                        fixtester_desktop::status::Side::Buy.status().0,
+                    ),
+                    (
+                        SideMix::Sell,
+                        fixtester_desktop::status::Side::Sell.status().0,
+                    ),
+                ];
+                kit::segmented(ui, p, &mut o.side, &sides);
             });
             ui.horizontal(|ui| {
                 ui.label("Account (1):");
@@ -925,31 +929,15 @@ impl LoadPanelState {
                 ui.horizontal(|ui| {
                     ui.label("Cancel %:");
                     ui.add(egui::DragValue::new(&mut o.cancel_pct).range(0..=100));
-                    let trig_lbl = match o.cancel_trigger {
-                        LifecycleTrigger::OnAck => "OnAck",
-                        LifecycleTrigger::AfterFirstPartial => "After1stPartial",
-                        LifecycleTrigger::AfterDelayMs { .. } => "DelayMs",
-                    };
-                    egui::ComboBox::from_id_salt("lt_cxl_trig_cb")
-                        .selected_text(trig_lbl)
-                        .width(field::MD)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut o.cancel_trigger,
-                                LifecycleTrigger::OnAck,
-                                "OnAck",
-                            );
-                            ui.selectable_value(
-                                &mut o.cancel_trigger,
-                                LifecycleTrigger::AfterFirstPartial,
-                                "After 1st Partial",
-                            );
-                            ui.selectable_value(
-                                &mut o.cancel_trigger,
-                                LifecycleTrigger::AfterDelayMs { delay_ms: 10 },
-                                "After 10ms",
-                            );
-                        });
+                    let triggers = [
+                        (LifecycleTrigger::OnAck, "On ack"),
+                        (LifecycleTrigger::AfterFirstPartial, "After 1st partial"),
+                        (
+                            LifecycleTrigger::AfterDelayMs { delay_ms: 10 },
+                            "After 10 ms",
+                        ),
+                    ];
+                    kit::segmented(ui, p, &mut o.cancel_trigger, &triggers);
                 });
             });
             egui::CollapsingHeader::new("Additional FIX Tags (Optional)")
@@ -981,27 +969,12 @@ impl LoadPanelState {
             ui.horizontal(|ui| {
                 ui.label("Partials:");
                 ui.add(egui::DragValue::new(&mut b.partial_fills).range(0..=20));
-                let split_lbl = match b.partial_split {
-                    PartialSplit::Equal => "Equal",
-                    PartialSplit::FixedChunk { .. } => "FixedChunk",
-                    PartialSplit::Percent { .. } => "Percent",
-                };
-                egui::ComboBox::from_id_salt("lt_split_cb")
-                    .selected_text(split_lbl)
-                    .width(field::SM)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut b.partial_split, PartialSplit::Equal, "Equal");
-                        ui.selectable_value(
-                            &mut b.partial_split,
-                            PartialSplit::FixedChunk { qty: 50 },
-                            "Fixed 50",
-                        );
-                        ui.selectable_value(
-                            &mut b.partial_split,
-                            PartialSplit::Percent { pct: 25 },
-                            "25% each",
-                        );
-                    });
+                let splits = [
+                    (PartialSplit::Equal, "Equal"),
+                    (PartialSplit::FixedChunk { qty: 50 }, "Fixed 50"),
+                    (PartialSplit::Percent { pct: 25 }, "25% each"),
+                ];
+                kit::segmented(ui, p, &mut b.partial_split, &splits);
             });
             ui.horizontal(|ui| {
                 ui.label("Delay µs:");
@@ -1011,34 +984,18 @@ impl LoadPanelState {
             });
             ui.horizontal(|ui| {
                 ui.label("Rep:");
-                egui::ComboBox::from_id_salt("lt_brk_rep")
-                    .selected_text(format!("{:?}", b.replace_policy))
-                    .width(field::SM)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut b.replace_policy, BrokerReplacePolicy::Ack, "Ack");
-                        ui.selectable_value(
-                            &mut b.replace_policy,
-                            BrokerReplacePolicy::Reject,
-                            "Reject",
-                        );
-                    });
+                let replaces = [
+                    (BrokerReplacePolicy::Ack, "Ack"),
+                    (BrokerReplacePolicy::Reject, "Reject"),
+                ];
+                kit::segmented(ui, p, &mut b.replace_policy, &replaces);
                 ui.label("Cxl:");
-                egui::ComboBox::from_id_salt("lt_brk_cxl")
-                    .selected_text(format!("{:?}", b.cancel_policy))
-                    .width(field::MD)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut b.cancel_policy, BrokerCancelPolicy::Ack, "Ack");
-                        ui.selectable_value(
-                            &mut b.cancel_policy,
-                            BrokerCancelPolicy::FillBeforeCancel,
-                            "FillBeforeCancel",
-                        );
-                        ui.selectable_value(
-                            &mut b.cancel_policy,
-                            BrokerCancelPolicy::Reject,
-                            "Reject",
-                        );
-                    });
+                let cancels = [
+                    (BrokerCancelPolicy::Ack, "Ack"),
+                    (BrokerCancelPolicy::FillBeforeCancel, "Fill first"),
+                    (BrokerCancelPolicy::Reject, "Reject"),
+                ];
+                kit::segmented(ui, p, &mut b.cancel_policy, &cancels);
             });
             ui.horizontal(|ui| {
                 ui.label("Reject %:");

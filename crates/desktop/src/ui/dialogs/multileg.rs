@@ -7,6 +7,7 @@ use fixtester_desktop::model::multileg::{
     OPTIONS_PRESETS, fresh_multileg_id,
 };
 use fixtester_desktop::model::now;
+use fixtester_desktop::status;
 use fixtester_desktop::transport::Send;
 
 use super::{Workspace, additional, field};
@@ -90,11 +91,10 @@ fn mleg_header_bar(ui: &mut egui::Ui, draft: &mut MultilegDraft, p: &Palette) {
             Tone::Info,
             &format!("35={}", draft.ticket.action.msg_type()),
         );
-        for asset in [MultilegAssetClass::Options, MultilegAssetClass::Futures] {
-            if ui
-                .selectable_label(draft.ticket.asset_class == asset, asset.label())
-                .clicked()
-                && draft.ticket.asset_class != asset
+        let mut asset = draft.ticket.asset_class;
+        let assets =
+            [MultilegAssetClass::Options, MultilegAssetClass::Futures].map(|a| (a, a.label()));
+        if kit::segmented(ui, p, &mut asset, &assets) {
             {
                 let action = draft.ticket.action;
                 let original = draft.ticket.original.clone();
@@ -106,13 +106,13 @@ fn mleg_header_bar(ui: &mut egui::Ui, draft: &mut MultilegDraft, p: &Palette) {
             }
         }
         ui.separator();
-        for action in [
+        let actions = [
             MultilegAction::New,
             MultilegAction::Replace,
             MultilegAction::Cancel,
-        ] {
-            ui.selectable_value(&mut draft.ticket.action, action, action.label());
-        }
+        ]
+        .map(|action| (action, action.label()));
+        kit::segmented(ui, p, &mut draft.ticket.action, &actions);
         if draft.ticket.action != MultilegAction::Cancel {
             let presets = match draft.ticket.asset_class {
                 MultilegAssetClass::Options => OPTIONS_PRESETS,
@@ -204,20 +204,17 @@ fn options_strategy_card(ui: &mut egui::Ui, draft: &mut MultilegDraft, p: &Palet
 
                 ui.label("Side (54)");
                 ui.horizontal(|ui| {
-                    for (code, text) in [("1", "Buy"), ("2", "Sell"), ("B", "AsDef")] {
-                        if ui.selectable_label(t.side == code, text).clicked() {
-                            t.side = code.into();
-                        }
-                    }
+                    kit::segmented_code(ui, p, &mut t.side, &side_choices(&["1", "2", "B"]));
                 });
                 if t.action != MultilegAction::Cancel {
                     ui.label("OrdType (40)");
                     ui.horizontal(|ui| {
-                        for (code, text) in [("2", "Limit"), ("1", "Market")] {
-                            if ui.selectable_label(t.order_type == code, text).clicked() {
-                                t.order_type = code.into();
-                            }
-                        }
+                        kit::segmented_code(
+                            ui,
+                            p,
+                            &mut t.order_type,
+                            &[("2", "Limit"), ("1", "Market")],
+                        );
                     });
                 }
                 ui.end_row();
@@ -261,22 +258,21 @@ fn options_pricing_and_clearing_rows(ui: &mut egui::Ui, t: &mut MultilegTicket, 
 
     ui.label("Capacity (528)");
     ui.horizontal(|ui| {
-        for (code, text) in [("A", "Agency"), ("P", "Princ"), ("G", "Prop"), ("", "—")] {
-            if ui
-                .selectable_label(t.order_capacity == code, text)
-                .clicked()
-            {
-                t.order_capacity = code.into();
-            }
-        }
+        kit::segmented_code(
+            ui,
+            p,
+            &mut t.order_capacity,
+            &[("A", "Agency"), ("P", "Princ"), ("G", "Prop"), ("", "—")],
+        );
     });
     ui.label("RptType (563)");
     ui.horizontal(|ui| {
-        for (code, text) in [("1", "Both"), ("0", "Strat"), ("2", "Legs"), ("", "—")] {
-            if ui.selectable_label(t.rpt_type_req == code, text).clicked() {
-                t.rpt_type_req = code.into();
-            }
-        }
+        kit::segmented_code(
+            ui,
+            p,
+            &mut t.rpt_type_req,
+            &[("1", "Both"), ("0", "Strat"), ("2", "Legs"), ("", "—")],
+        );
     });
     ui.end_row();
 }
@@ -305,23 +301,17 @@ fn futures_strategy_card(ui: &mut egui::Ui, draft: &mut MultilegDraft, p: &Palet
 
                 ui.label("Side (54)");
                 ui.horizontal(|ui| {
-                    for (code, text) in [("B", "AsDef"), ("1", "Buy"), ("2", "Sell"), ("C", "Opp")]
-                    {
-                        if ui.selectable_label(t.side == code, text).clicked() {
-                            t.side = code.into();
-                        }
-                    }
+                    kit::segmented_code(ui, p, &mut t.side, &side_choices(&["B", "1", "2", "C"]));
                 });
                 if t.action != MultilegAction::Cancel {
                     ui.label("OrdType (40)");
                     ui.horizontal(|ui| {
-                        for (code, text) in
-                            [("2", "Lmt"), ("1", "Mkt"), ("3", "Stp"), ("4", "StpLmt")]
-                        {
-                            if ui.selectable_label(t.order_type == code, text).clicked() {
-                                t.order_type = code.into();
-                            }
-                        }
+                        kit::segmented_code(
+                            ui,
+                            p,
+                            &mut t.order_type,
+                            &[("2", "Lmt"), ("1", "Mkt"), ("3", "Stp"), ("4", "StpLmt")],
+                        );
                     });
                 }
                 ui.end_row();
@@ -433,10 +423,10 @@ fn options_legs_section(ui: &mut egui::Ui, draft: &mut MultilegDraft, p: &Palett
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(format!("Leg {num}"));
-                    for kind in [LegKind::Call, LegKind::Put, LegKind::Equity] {
-                        if ui
-                            .selectable_label(leg.kind == kind, kind.label())
-                            .clicked()
+                    let kinds =
+                        [LegKind::Call, LegKind::Put, LegKind::Equity].map(|k| (k, k.label()));
+                    let mut kind = leg.kind;
+                    if kit::segmented(ui, p, &mut kind, &kinds) {
                         {
                             leg.kind = kind;
                             if kind == LegKind::Equity {
@@ -449,11 +439,7 @@ fn options_legs_section(ui: &mut egui::Ui, draft: &mut MultilegDraft, p: &Palett
                             }
                         }
                     }
-                    for (code, text) in [("1", "Buy"), ("2", "Sell")] {
-                        if ui.selectable_label(leg.side == code, text).clicked() {
-                            leg.side = code.into();
-                        }
-                    }
+                    kit::segmented_code(ui, p, &mut leg.side, &side_choices(&["1", "2"]));
                     if ui
                         .add_enabled(can_remove, egui::Button::new("Remove").small())
                         .clicked()
@@ -461,7 +447,7 @@ fn options_legs_section(ui: &mut egui::Ui, draft: &mut MultilegDraft, p: &Palett
                         remove = Some(idx);
                     }
                 });
-                options_leg_fields_row(ui, leg, num);
+                options_leg_fields_row(ui, leg, num, p);
             });
         }
     });
@@ -470,7 +456,7 @@ fn options_legs_section(ui: &mut egui::Ui, draft: &mut MultilegDraft, p: &Palett
     }
 }
 
-fn options_leg_fields_row(ui: &mut egui::Ui, leg: &mut MultilegLeg, num: usize) {
+fn options_leg_fields_row(ui: &mut egui::Ui, leg: &mut MultilegLeg, num: usize, p: &Palette) {
     ui.horizontal_wrapped(|ui| {
         let s_lbl = ui.label(format!("Leg {num} symbol"));
         ui.add(egui::TextEdit::singleline(&mut leg.symbol).desired_width(width::SM))
@@ -494,20 +480,19 @@ fn options_leg_fields_row(ui: &mut egui::Ui, leg: &mut MultilegLeg, num: usize) 
             .labelled_by(r_lbl.id);
         if leg.kind.is_option() {
             ui.label("564:");
-            for (code, text) in [("O", "Open"), ("C", "Close"), ("", "—")] {
-                if ui
-                    .selectable_label(leg.position_effect == code, text)
-                    .clicked()
-                {
-                    leg.position_effect = code.into();
-                }
-            }
+            kit::segmented_code(
+                ui,
+                p,
+                &mut leg.position_effect,
+                &[("O", "Open"), ("C", "Close"), ("", "—")],
+            );
             ui.label("565:");
-            for (code, text) in [("", "—"), ("0", "Cov"), ("1", "Unc")] {
-                if ui.selectable_label(leg.covered == code, text).clicked() {
-                    leg.covered = code.into();
-                }
-            }
+            kit::segmented_code(
+                ui,
+                p,
+                &mut leg.covered,
+                &[("", "—"), ("0", "Cov"), ("1", "Unc")],
+            );
         } else {
             let p_lbl = ui.label("TiePx (566)");
             ui.add(egui::TextEdit::singleline(&mut leg.leg_price).desired_width(width::SM))
@@ -546,11 +531,7 @@ fn futures_legs_section(ui: &mut egui::Ui, draft: &mut MultilegDraft, p: &Palett
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(format!("Leg {num}"));
-                    for (code, text) in [("1", "Buy"), ("2", "Sell")] {
-                        if ui.selectable_label(leg.side == code, text).clicked() {
-                            leg.side = code.into();
-                        }
-                    }
+                    kit::segmented_code(ui, p, &mut leg.side, &side_choices(&["1", "2"]));
                     let s_lbl = ui.label(format!("Leg {num} symbol"));
                     ui.add(egui::TextEdit::singleline(&mut leg.symbol).desired_width(width::SM))
                         .labelled_by(s_lbl.id);
@@ -657,6 +638,14 @@ fn tif_combo(ui: &mut egui::Ui, id: &str, tif: &mut String) {
                 }
             }
         });
+}
+
+/// Side (54) choices with their labels from the status vocabulary.
+fn side_choices(codes: &[&'static str]) -> Vec<(&'static str, &'static str)> {
+    codes
+        .iter()
+        .map(|code| (*code, status::side(code).0))
+        .collect()
 }
 
 fn mleg_wire_preview(ui: &mut egui::Ui, draft: &MultilegDraft, p: &Palette) {

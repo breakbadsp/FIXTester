@@ -126,6 +126,27 @@ pub(super) fn segmented<T: Copy + PartialEq>(
     changed
 }
 
+/// A segmented control over FIX codes: `value` holds the code of the chosen `(code, label)`.
+/// Returns true when the user picks a new code.
+pub(super) fn segmented_code(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    value: &mut String,
+    options: &[(&str, &str)],
+) -> bool {
+    let mut at = options.iter().position(|(code, _)| value == code);
+    let indexed: Vec<(Option<usize>, &str)> = options
+        .iter()
+        .enumerate()
+        .map(|(index, (_, label))| (Some(index), *label))
+        .collect();
+    let changed = segmented(ui, p, &mut at, &indexed);
+    if changed && let Some(index) = at {
+        options[index].0.clone_into(value);
+    }
+    changed
+}
+
 /// A checkbox with no visible text, such as a table row selection. `name` is the accessible
 /// name that a screen reader or a test reads. Returns the response; the caller reads the
 /// click and its modifiers.

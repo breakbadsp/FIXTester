@@ -108,24 +108,12 @@ impl Workspace {
                     }
                 }
             }
-            if ui
-                .selectable_label(self.inspector.tab == InspectorTab::Fields, "Fields")
-                .clicked()
-            {
-                self.inspector.tab = InspectorTab::Fields;
-            }
-            if ui
-                .selectable_label(self.inspector.tab == InspectorTab::Diff, "Diff")
-                .clicked()
-            {
-                self.inspector.tab = InspectorTab::Diff;
-            }
-            if ui
-                .selectable_label(self.inspector.tab == InspectorTab::Raw, "Raw")
-                .clicked()
-            {
-                self.inspector.tab = InspectorTab::Raw;
-            }
+            let tabs = [
+                (InspectorTab::Fields, "Fields"),
+                (InspectorTab::Diff, "Diff"),
+                (InspectorTab::Raw, "Raw"),
+            ];
+            kit::segmented(ui, &p, &mut self.inspector.tab, &tabs);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let dock_label = match self.layout.inspector_dock {
                     InspectorDock::Right => "Dock Bottom",
@@ -287,7 +275,12 @@ impl Workspace {
             if ui.small_button("Jump to base").clicked() {
                 self.selected_row = Some(diff.base_entry_id);
             }
-            ui.checkbox(&mut self.inspector.diff_changes_only, "Changes only");
+            kit::toggle_chip(
+                ui,
+                &p,
+                &mut self.inspector.diff_changes_only,
+                "Changes only",
+            );
         });
         ui.add_space(space::SM);
         egui::Grid::new(("diff-grid", row.id))
@@ -323,10 +316,8 @@ impl Workspace {
         if row.direction == Direction::Sent && row.status != "Sent" {
             ui.label("The raw view shows the planned frame. Bytes recorded as written are shown in the byte count.");
         }
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.inspector.raw_pipe, true, "Pipe (|)");
-            ui.selectable_value(&mut self.inspector.raw_pipe, false, "SOH (\\x01)");
-        });
+        let delimiters = [(true, "Pipe (|)"), (false, "SOH (\\x01)")];
+        kit::segmented(ui, &p, &mut self.inspector.raw_pipe, &delimiters);
         ui.label(
             RichText::new("SOH is \\x01. Export keeps the original byte values.")
                 .small()

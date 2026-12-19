@@ -269,7 +269,13 @@ impl Workspace {
                 side_pills(ui, &mut draft.order.values.side, &p);
                 if kind != OrderKind::Cancel {
                     ui.separator();
-                    order_type_pills(ui, &mut draft.order.values.order_type);
+                    code_dropdown(
+                        ui,
+                        "order-type",
+                        "Type",
+                        &mut draft.order.values.order_type,
+                        ORDER_TYPE_OPTIONS,
+                    );
                 }
             });
             if kind != OrderKind::Cancel {
@@ -486,17 +492,35 @@ fn side_pills(ui: &mut egui::Ui, side: &mut String, p: &Palette) {
     }
 }
 
-fn order_type_pills(ui: &mut egui::Ui, order_type: &mut String) {
-    ui.label("Type");
-    for &(code, label, hover) in ORDER_TYPE_OPTIONS {
-        if ui
-            .selectable_label(order_type == code, label)
-            .on_hover_text(hover)
-            .clicked()
-        {
-            *order_type = code.into();
-        }
-    }
+/// A dropdown over `options` of `(code, label, hover)`, as the kit rule asks for OrdType and
+/// TIF.
+fn code_dropdown(
+    ui: &mut egui::Ui,
+    id: &str,
+    label: &str,
+    value: &mut String,
+    options: &[(&str, &str, &str)],
+) {
+    let name = ui.label(label);
+    let shown = options
+        .iter()
+        .find(|(code, ..)| value == code)
+        .map_or(value.clone(), |(_, text, _)| (*text).to_owned());
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(shown)
+        .show_ui(ui, |ui| {
+            for &(code, text, hover) in options {
+                if ui
+                    .selectable_label(value == code, text)
+                    .on_hover_text(hover)
+                    .clicked()
+                {
+                    *value = code.into();
+                }
+            }
+        })
+        .response
+        .labelled_by(name.id);
 }
 
 fn handl_inst_bar(ui: &mut egui::Ui, values: &mut OrderValues, mode: &mut PresetInput) {
@@ -655,19 +679,18 @@ fn pricing_inline(ui: &mut egui::Ui, draft: &mut OrderDraft) {
 
 fn tif_inline(ui: &mut egui::Ui, version: Version, values: &mut OrderValues) {
     ui.horizontal_wrapped(|ui| {
-        ui.label("Time in force");
-        for &(code, label, hover) in TIF_OPTIONS {
-            if version == Version::Fix42 && code == "7" {
-                continue;
-            }
-            if ui
-                .selectable_label(values.time_in_force == code, label)
-                .on_hover_text(hover)
-                .clicked()
-            {
-                values.time_in_force = code.into();
-            }
-        }
+        let tifs: Vec<_> = TIF_OPTIONS
+            .iter()
+            .copied()
+            .filter(|(code, ..)| version != Version::Fix42 || *code != "7")
+            .collect();
+        code_dropdown(
+            ui,
+            "order-tif",
+            "Time in force",
+            &mut values.time_in_force,
+            &tifs,
+        );
     });
     if values.time_in_force == "6" {
         ui.add_space(space::XS);

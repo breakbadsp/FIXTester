@@ -4,9 +4,12 @@ use fixtester_desktop::model::OrderValues;
 use fixtester_desktop::model::grouped::{
     Contract, GROUP_ROWS_MAX, GroupedOrder, Leg, MultilegOrder, Side,
 };
+use fixtester_desktop::status;
 use fixtester_desktop::transport::Send;
 
 use super::{Dialog, Workspace, additional, field, submit};
+use crate::ui::kit;
+use crate::ui::theme::Palette;
 
 pub(in crate::ui) struct GroupedDraft {
     pub(super) id: i64,
@@ -46,6 +49,7 @@ impl Workspace {
     }
 
     pub(super) fn grouped_dialog(&mut self, ui: &mut egui::Ui, draft: &mut GroupedDraft) -> bool {
+        let p = self.palette();
         match &mut draft.order {
             GroupedOrder::Multileg(MultilegOrder {
                 symbol,
@@ -68,7 +72,7 @@ impl Workspace {
                     2,
                     "leg",
                     |ui, leg, number| {
-                        leg_fields(ui, leg, number, draft.version);
+                        leg_fields(ui, &p, leg, number, draft.version);
                     },
                     || new_leg(Side::Buy),
                 );
@@ -76,7 +80,14 @@ impl Workspace {
             GroupedOrder::List(orders) => {
                 ui.heading("New list of limit orders");
                 ui.label("35=E · No bidding process");
-                entries(ui, orders, 1, "order", list_fields, OrderValues::default);
+                entries(
+                    ui,
+                    orders,
+                    1,
+                    "order",
+                    |ui, order, number| list_fields(ui, &p, order, number),
+                    OrderValues::default,
+                );
             }
         }
         additional::show(ui, &mut draft.additional, &mut self.notice);
@@ -156,13 +167,14 @@ fn new_leg(side: Side) -> Leg {
     }
 }
 
-fn leg_fields(ui: &mut egui::Ui, leg: &mut Leg, number: usize, version: Version) {
+fn leg_fields(ui: &mut egui::Ui, p: &Palette, leg: &mut Leg, number: usize, version: Version) {
     ui.label("Contract");
-    ui.horizontal(|ui| {
-        ui.selectable_value(&mut leg.contract, Contract::Future, "Future");
-        ui.selectable_value(&mut leg.contract, Contract::Call, "Call");
-        ui.selectable_value(&mut leg.contract, Contract::Put, "Put");
-    });
+    let contracts = [
+        (Contract::Future, "Future"),
+        (Contract::Call, "Call"),
+        (Contract::Put, "Put"),
+    ];
+    kit::segmented(ui, p, &mut leg.contract, &contracts);
     ui.end_row();
     field(ui, &format!("Leg {number} symbol"), &mut leg.symbol, 64);
     field(ui, &format!("Leg {number} maturity"), &mut leg.maturity, 8).on_hover_text(
@@ -177,23 +189,17 @@ fn leg_fields(ui: &mut egui::Ui, leg: &mut Leg, number: usize, version: Version)
     }
     field(ui, "Ratio", &mut leg.ratio, 24);
     ui.label("Side");
-    ui.horizontal(|ui| {
-        ui.selectable_value(&mut leg.side, Side::Buy, "Buy");
-        ui.selectable_value(&mut leg.side, Side::Sell, "Sell");
-    });
+    let sides =
+        [(Side::Buy, "1"), (Side::Sell, "2")].map(|(side, code)| (side, status::side(code).0));
+    kit::segmented(ui, p, &mut leg.side, &sides);
     ui.end_row();
 }
 
-fn list_fields(ui: &mut egui::Ui, order: &mut OrderValues, _number: usize) {
+fn list_fields(ui: &mut egui::Ui, p: &Palette, order: &mut OrderValues, _number: usize) {
     field(ui, "Symbol", &mut order.symbol, 64);
     ui.label("Side");
-    ui.horizontal(|ui| {
-        for (side, label) in [("1", "Buy"), ("2", "Sell")] {
-            if ui.selectable_label(order.side == side, label).clicked() {
-                order.side = side.into();
-            }
-        }
-    });
+    let sides = ["1", "2"].map(|code| (code, status::side(code).0));
+    kit::segmented_code(ui, p, &mut order.side, &sides);
     ui.end_row();
     field(ui, "Quantity", &mut order.quantity, 24);
     field(ui, "Limit price", &mut order.price, 24);

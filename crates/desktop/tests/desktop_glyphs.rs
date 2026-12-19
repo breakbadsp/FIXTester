@@ -1,7 +1,7 @@
 //! Every character of every string that the desktop UI can show has a glyph in the bundled
 //! egui fonts. A missing glyph draws as an empty box.
 #![cfg(feature = "gui")]
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::too_many_lines)]
 
 use std::path::{Path, PathBuf};
 
