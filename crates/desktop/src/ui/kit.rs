@@ -7,10 +7,10 @@
 //! | --- | --- |
 //! | Pick one of 2-5 short choices (FIX version, Sent/Received/All, Role) | Segmented control: [`segmented`] |
 //! | Pick one of more than 5 choices, or long labels (OrdType, TIF) | Dropdown: `egui::ComboBox` |
-//! | On/off filter | Toggle chip |
+//! | On/off filter | Toggle chip: [`toggle_chip`] |
 //! | On/off setting in a form | Checkbox: `ui.checkbox` |
 //! | On/off for a table row, with no visible text | Row checkbox: [`row_checkbox`] |
-//! | Pick several | Chip group |
+//! | Pick several | Chip group: [`chip_group`] |
 //! | Typed value | Text or number field, checked while you type |
 //! | Command | Primary, secondary, or destructive button: [`button`] |
 //!
@@ -92,7 +92,7 @@ fn filled(
 }
 
 /// A small badge with the colors of `tone`.
-pub(super) fn badge(ui: &mut egui::Ui, p: &Palette, tone: Tone, text: &str) {
+pub(super) fn badge(ui: &mut egui::Ui, p: &Palette, tone: Tone, text: &str) -> egui::Response {
     let (fg, fill, border) = tone.colors(p);
     egui::Frame::NONE
         .fill(fill)
@@ -101,7 +101,8 @@ pub(super) fn badge(ui: &mut egui::Ui, p: &Palette, tone: Tone, text: &str) {
         .inner_margin(egui::vec2(space::SM, space::XS))
         .show(ui, |ui| {
             ui.label(RichText::new(text).monospace().small().strong().color(fg));
-        });
+        })
+        .response
 }
 
 /// A segmented control: one value out of 2-5 short options. Returns true when the user
@@ -145,6 +146,56 @@ pub(super) fn row_checkbox(ui: &mut egui::Ui, checked: bool, name: &str) -> egui
     let enabled = ui.is_enabled();
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::accesskit::Role::CheckBox, enabled, checked, name)
+    });
+    response
+}
+
+/// A toggle chip: an on/off filter. A click flips `on` and marks the response changed.
+pub(super) fn toggle_chip(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    on: &mut bool,
+    label: &str,
+) -> egui::Response {
+    let mut response = chip(ui, p, *on, label);
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    response
+}
+
+/// A chip group: several on/off choices of one set, given as `(label, on)`. Returns the index
+/// of the chip that the user flipped.
+pub(super) fn chip_group(ui: &mut egui::Ui, p: &Palette, chips: &[(&str, bool)]) -> Option<usize> {
+    let mut flipped = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::XS;
+        for (at, &(label, on)) in chips.iter().enumerate() {
+            if chip(ui, p, on, label).clicked() {
+                flipped = Some(at);
+            }
+        }
+    });
+    flipped
+}
+
+/// One rounded on/off chip. A screen reader reads it as a checkbox.
+fn chip(ui: &mut egui::Ui, p: &Palette, on: bool, label: &str) -> egui::Response {
+    let (fg, fill, border) = if on {
+        Tone::Accent.colors(p)
+    } else {
+        (p.muted, p.surface_recessed, p.border)
+    };
+    let response = ui.add(
+        egui::Button::new(RichText::new(label).color(fg))
+            .fill(fill)
+            .stroke(Stroke::new(stroke::THIN, border))
+            .corner_radius(radius::PILL),
+    );
+    let enabled = ui.is_enabled();
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::accesskit::Role::CheckBox, enabled, on, label)
     });
     response
 }

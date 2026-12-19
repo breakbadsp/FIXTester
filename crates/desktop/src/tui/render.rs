@@ -10,6 +10,7 @@ use ratatui::widgets::{
 
 use crate::engine::FieldNodeDto;
 use crate::load::{WarningSeverity, fmt_us};
+use crate::store::Category;
 
 use super::{Focus, FormModal, ModalKind, TuiApp};
 
@@ -242,10 +243,10 @@ fn draw_blotter(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
 }
 
 fn draw_timeline(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
-    let hb = if app.filter.hide_heartbeats {
-        "HB:off"
-    } else {
+    let hb = if app.filter.categories.contains(Category::Heartbeat) {
         "HB:on"
+    } else {
+        "HB:off"
     };
     let err = if app.filter.errors_only { " ERR" } else { "" };
     let search = if app.filter.text.is_empty() {

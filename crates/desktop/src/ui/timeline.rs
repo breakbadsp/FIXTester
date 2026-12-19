@@ -6,10 +6,11 @@ use fix_dict::Version;
 use fixtester_desktop::design::{control, field, radius, stroke};
 use fixtester_desktop::model::execution::Source;
 use fixtester_desktop::model::inspect::{Severity, entry_badge, entry_severity, is_heartbeat};
-use fixtester_desktop::store::{Direction, Entry, PAGE_ROWS, SavedProfile};
+use fixtester_desktop::store::{Category, Direction, Entry, PAGE_ROWS, SavedProfile};
 
 use super::dialogs::{Dialog, execution};
 use super::inspector::message_name;
+use super::kit::{self, Tone};
 use super::theme::{self, Palette};
 use super::{Workspace, paint_left_accent};
 
@@ -21,16 +22,12 @@ impl Workspace {
         self.rows(ui, saved.profile.version);
     }
 
+    /// Search, Direction, Categories, Errors only, and More. An order chip shows the order
+    /// whose messages the timeline is limited to.
     fn timeline_toolbar(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette();
         ui.horizontal_wrapped(|ui| {
             ui.strong("Timeline");
-            if ui
-                .small_button("Analyze history")
-                .on_hover_text("Analyze in FIX Conformance")
-                .clicked()
-            {
-                self.analyze_history(self.selected_row);
-            }
             let search = ui
                 .add(
                     egui::TextEdit::singleline(&mut self.filter.text)
@@ -46,51 +43,70 @@ impl Workspace {
                 self.search_changed = Some(Instant::now());
                 self.reset_page();
             }
-            let previous = self.filter.direction;
-            egui::ComboBox::from_id_salt("direction")
-                .selected_text(direction_name(previous))
-                .show_ui(ui, |ui| {
-                    for value in [None, Some(Direction::Sent), Some(Direction::Received)] {
-                        ui.selectable_value(
-                            &mut self.filter.direction,
-                            value,
-                            direction_name(value),
-                        );
-                    }
-                });
-            let hide_hb_changed = ui
-                .toggle_value(&mut self.filter.hide_heartbeats, "Hide HB")
-                .on_hover_text(
-                    "Hide Heartbeat (0) while keeping Logon/Logout/Reject/Resend visible.",
-                )
-                .changed();
-            let err_changed = ui
-                .toggle_value(&mut self.filter.errors_only, "Errors")
+            self.order_chip(ui, &p);
+            let directions = [
+                (None, "All"),
+                (Some(Direction::Sent), "Sent"),
+                (Some(Direction::Received), "Received"),
+            ];
+            let mut changed = kit::segmented(ui, &p, &mut self.filter.direction, &directions);
+            let categories = self.filter.categories;
+            let chips =
+                Category::ALL.map(|category| (category.label(), categories.contains(category)));
+            if let Some(at) = kit::chip_group(ui, &p, &chips) {
+                let category = Category::ALL[at];
+                self.filter.categories = categories.with(category, !categories.contains(category));
+                self.layout.categories = self.filter.categories;
+                self.persist_active_layout();
+                changed = true;
+            }
+            changed |= kit::toggle_chip(ui, &p, &mut self.filter.errors_only, "Errors only")
                 .on_hover_text(
                     "Show rejects, failed writes, bad frames, and automation skips only.",
                 )
                 .changed();
-            let app_changed = ui
-                .checkbox(&mut self.filter.application_only, "Application only")
-                .changed();
-            if hide_hb_changed {
-                self.layout.hide_heartbeats = self.filter.hide_heartbeats;
-                self.persist_active_layout();
-            }
-            if hide_hb_changed || err_changed || app_changed || previous != self.filter.direction {
+            ui.menu_button("More", |ui| self.more_menu(ui));
+            if changed {
                 self.reset_page();
             }
-            if self.chain_filter.is_some() && ui.small_button("× Clear chain").clicked() {
-                self.chain_filter = None;
-            }
-            if ui
-                .add_enabled(self.exporting.is_none(), egui::Button::new("Export…"))
-                .clicked()
-            {
-                self.notice.clear();
-                self.open_dialog(Dialog::Export(String::new()));
-            }
         });
+    }
+
+    /// The order that the timeline is limited to; a click shows every order again.
+    fn order_chip(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let Some(root) = &self.order_chain else {
+            return;
+        };
+        let shown = self
+            .blotter
+            .iter()
+            .find(|order| &order.root_cl_ord_id == root)
+            .map_or(root, |order| &order.latest_cl_ord_id);
+        let text = RichText::new(format!("Order {shown} ×")).small();
+        if ui
+            .add(kit::tone_button(p, Tone::Accent, text))
+            .on_hover_text("Show the messages of every order (Esc)")
+            .clicked()
+        {
+            self.show_order_chain(None);
+        }
+    }
+
+    fn more_menu(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .button("Analyze history")
+            .on_hover_text("Analyze in FIX Conformance")
+            .clicked()
+        {
+            self.analyze_history(self.selected_row);
+        }
+        if ui
+            .add_enabled(self.exporting.is_none(), egui::Button::new("Export…"))
+            .clicked()
+        {
+            self.notice.clear();
+            self.open_dialog(Dialog::Export(String::new()));
+        }
     }
 
     fn rows(&mut self, ui: &mut egui::Ui, version: Version) {
@@ -105,18 +121,7 @@ impl Workspace {
             .small()
             .color(p.muted),
         );
-        let visible_indices: Vec<usize> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| {
-                self.chain_filter
-                    .as_ref()
-                    .is_none_or(|ids| ids.contains(&row.id))
-            })
-            .map(|(idx, _)| idx)
-            .collect();
-        if visible_indices.is_empty() {
+        if self.entries.is_empty() {
             ui.label(RichText::new("No matching messages.").color(p.muted));
             return;
         }
@@ -125,9 +130,8 @@ impl Workspace {
         egui::ScrollArea::vertical()
             .id_salt(("messages", self.selected, self.pages.len()))
             .max_height(ui.available_height())
-            .show_rows(ui, 26.0, visible_indices.len(), |ui, range| {
-                for slot in range {
-                    let row = &self.entries[visible_indices[slot]];
+            .show_rows(ui, 26.0, self.entries.len(), |ui, range| {
+                for row in &self.entries[range] {
                     let selected = self.selected_row == Some(row.id);
                     let arrival_t = theme::flash_factor(
                         self.motion.entry_arrivals.get(&row.id).copied(),
@@ -229,14 +233,6 @@ fn timeline_row_button(
         },
     );
     response
-}
-
-fn direction_name(direction: Option<Direction>) -> &'static str {
-    match direction {
-        None => "Both",
-        Some(Direction::Sent) => "Sent",
-        Some(Direction::Received) => "Received",
-    }
 }
 
 fn row_text_color(row: &Entry, p: &Palette) -> Color32 {

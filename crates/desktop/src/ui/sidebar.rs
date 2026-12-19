@@ -185,8 +185,9 @@ impl Workspace {
         self.error_counts.remove(&id);
         self.selected = self.profiles.first().map(|saved| saved.id);
         self.entries.clear();
+        self.order_rows.clear();
         self.blotter.clear();
-        self.chain_filter = None;
+        self.show_order_chain(None);
         self.reset_page();
         self.notice = "Session deleted.".into();
     }

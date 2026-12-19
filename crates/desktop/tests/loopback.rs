@@ -10,7 +10,7 @@ use fix_codec::{Decoder, write_utc_timestamp};
 use fix_dict::Version;
 use fix_session::{Role, State};
 use fixtester_desktop::model::{Application, Order, OrderKind, OrderValues, Profile, now};
-use fixtester_desktop::store::{Direction, Filter, Reset, SavedProfile, Store};
+use fixtester_desktop::store::{Categories, Direction, Filter, Reset, SavedProfile, Store};
 use fixtester_desktop::transport::{Phase, Send, Sessions};
 
 #[path = "support/wire.rs"]
@@ -204,7 +204,7 @@ fn order_flow_over_tcp_in_every_version_and_role() {
             let filtered = Filter {
                 text: "demo".into(),
                 direction: Some(Direction::Received),
-                application_only: true,
+                categories: Categories::parse("application"),
                 ..Filter::default()
             };
             let history = reopened.history(id, &filtered, None).unwrap();
@@ -518,7 +518,7 @@ fn checksum_error_preserves_the_following_frame_and_requests_recovery() {
             &Filter {
                 direction: Some(Direction::Received),
                 text: String::new(),
-                application_only: true,
+                categories: Categories::parse("application"),
                 ..Filter::default()
             },
             None,
@@ -934,7 +934,7 @@ fn bulk_cancel_and_replace_send_one_message_per_eligible_order() {
             .map(|(tag, value)| (tag, value.to_vec()))
             .collect::<Vec<_>>()
     };
-    let snapshot = || engine.snapshot(Some(id), &Filter::default()).unwrap();
+    let snapshot = || engine.snapshot(Some(id), &Filter::default(), None).unwrap();
 
     let mut ids = Vec::new();
     for seq in 2..=5 {

@@ -25,7 +25,7 @@ use crate::engine::{
 use crate::load::{BenchmarkReport, LoadConfig, LoadGlobals, LoadStatus, ScheduleKind};
 use crate::model::OrderKind;
 use crate::model::templates::LastOrderDraft;
-use crate::store::Filter;
+use crate::store::{Categories, Category, Filter};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Focus {
@@ -102,10 +102,10 @@ pub(crate) struct TuiApp {
 impl TuiApp {
     pub(crate) fn new(engine: Engine) -> Result<Self> {
         let filter = Filter {
-            hide_heartbeats: true,
+            categories: Categories::VIEW,
             ..Filter::default()
         };
-        let snap = engine.snapshot(None, &filter)?;
+        let snap = engine.snapshot(None, &filter, None)?;
         let selected_profile = snap.selected_profile;
         let last_fp = engine.state_fingerprint();
         let mut load_config = engine.new_load_config();
@@ -179,7 +179,9 @@ impl TuiApp {
     }
 
     fn reload(&mut self) -> Result<()> {
-        self.snap = self.engine.snapshot(self.selected_profile, &self.filter)?;
+        self.snap = self
+            .engine
+            .snapshot(self.selected_profile, &self.filter, None)?;
         self.selected_profile = self.snap.selected_profile;
         let blotter_len = self.visible_blotter().len();
         if blotter_len == 0 {
@@ -272,7 +274,8 @@ impl TuiApp {
             KeyCode::Char('H') => self.send_admin(false),
             KeyCode::Char('A') => self.cycle_automation_preset(),
             KeyCode::Char('h') => {
-                self.filter.hide_heartbeats = !self.filter.hide_heartbeats;
+                let shown = self.filter.categories.contains(Category::Heartbeat);
+                self.filter.categories = self.filter.categories.with(Category::Heartbeat, !shown);
                 let _ = self.reload();
             }
             KeyCode::Char('e') => {
@@ -1343,7 +1346,7 @@ mod tests {
         let filter = Filter::default();
         wait_until(&mut app, |_| {
             engine
-                .snapshot(Some(pair.acceptor_id), &filter)
+                .snapshot(Some(pair.acceptor_id), &filter, None)
                 .unwrap()
                 .entries
                 .iter()

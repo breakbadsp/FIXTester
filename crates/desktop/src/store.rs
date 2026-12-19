@@ -163,13 +163,119 @@ pub enum Direction {
     Sent,
 }
 
-#[derive(Debug, Default, Clone)]
+/// The kind of a stored message. Each message type is in exactly one category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Category {
+    /// Every type that is not a session-level message, also an unknown or missing type.
+    Application,
+    /// Logon, Logout, TestRequest, ResendRequest, Reject, and SequenceReset.
+    Admin,
+    /// Heartbeat (35=0).
+    Heartbeat,
+}
+
+impl Category {
+    pub const ALL: [Self; 3] = [Self::Application, Self::Admin, Self::Heartbeat];
+
+    pub fn of(kind: &str) -> Self {
+        match kind.as_bytes() {
+            tag::msg_type::HEARTBEAT => Self::Heartbeat,
+            other if tag::msg_type::is_admin(other) => Self::Admin,
+            _ => Self::Application,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Application => "Application",
+            Self::Admin => "Admin",
+            Self::Heartbeat => "Heartbeat",
+        }
+    }
+
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Application => "application",
+            Self::Admin => "admin",
+            Self::Heartbeat => "heartbeat",
+        }
+    }
+
+    /// The bit of this category in [`Categories`]; `WHERE_HISTORY` uses the same bits.
+    const fn bit(self) -> u8 {
+        match self {
+            Self::Application => 1,
+            Self::Admin => 2,
+            Self::Heartbeat => 4,
+        }
+    }
+}
+
+/// A set of message categories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Categories(u8);
+
+impl Categories {
+    pub const ALL: Self = Self(7);
+    /// The timeline default: Heartbeats hidden.
+    pub const VIEW: Self = Self(3);
+
+    pub const fn contains(self, category: Category) -> bool {
+        self.0 & category.bit() != 0
+    }
+
+    #[must_use]
+    pub const fn with(self, category: Category, on: bool) -> Self {
+        if on {
+            Self(self.0 | category.bit())
+        } else {
+            Self(self.0 & !category.bit())
+        }
+    }
+
+    /// Comma-separated keys, such as `application,admin`.
+    pub fn encode(self) -> String {
+        Category::ALL
+            .into_iter()
+            .filter(|category| self.contains(*category))
+            .map(Category::key)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// Reads [`Categories::encode`]; unknown keys are ignored.
+    pub fn parse(text: &str) -> Self {
+        text.split(',').fold(Self(0), |set, key| {
+            Category::ALL
+                .into_iter()
+                .find(|category| category.key() == key.trim())
+                .map_or(set, |category| set.with(category, true))
+        })
+    }
+}
+
+/// The rows that a history query returns. The default returns every row.
+#[derive(Debug, Clone)]
 pub struct Filter {
     pub direction: Option<Direction>,
     pub text: String,
-    pub application_only: bool,
-    pub hide_heartbeats: bool,
+    pub categories: Categories,
+    /// Rejects, failed writes, bad frames, and automation skips, in any category.
     pub errors_only: bool,
+    /// When set, only these history rows: the messages of one order chain.
+    pub chain: Option<Vec<i64>>,
+}
+
+impl Default for Filter {
+    fn default() -> Self {
+        Self {
+            direction: None,
+            text: String::new(),
+            categories: Categories::ALL,
+            errors_only: false,
+            chain: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -771,9 +877,9 @@ impl Store {
                 id,
                 direction_param(filter),
                 filter.text,
-                filter.application_only,
+                filter.categories.0,
                 retention_cutoff(),
-                filter.hide_heartbeats,
+                chain_param(filter),
                 filter.errors_only,
                 before
             ],
@@ -859,9 +965,9 @@ impl Store {
             id,
             direction_param(filter),
             filter.text,
-            filter.application_only,
+            filter.categories.0,
             retention_cutoff(),
-            filter.hide_heartbeats,
+            chain_param(filter),
             filter.errors_only,
         ])?;
         let mut count = 0;
@@ -970,14 +1076,23 @@ fn history_bytes(connection: &Connection) -> Result<usize> {
 const WHERE_HISTORY: &str = "FROM history WHERE profile=?1 AND (?2 IS NULL OR direction=?2)
  AND (?3='' OR instr(lower(CAST(raw AS TEXT)),lower(?3))>0 OR instr(lower(summary),lower(?3))>0
      OR instr(lower(status),lower(?3))>0)
- AND (?4=0 OR application=1) AND time_ms>=?5
- AND (?6=0 OR kind<>'0')
+ AND (?4 & CASE WHEN kind='0' THEN 4 WHEN kind IN ('1','2','3','4','5','A') THEN 2 ELSE 1 END)<>0
+ AND time_ms>=?5
+ AND (?6 IS NULL OR id IN (SELECT value FROM json_each(?6)))
  AND (?7=0 OR kind IN ('3','j','9') OR status NOT IN ('Sent','Received')
      OR (kind='8' AND (instr(CAST(raw AS TEXT), char(1)||'39=8'||char(1))>0
          OR instr(CAST(raw AS TEXT), char(1)||'150=8'||char(1))>0)))";
 
 fn retention_cutoff() -> u64 {
     now().0.saturating_sub(RETENTION_MS)
+}
+
+/// The chain rows as a JSON array for `json_each`.
+fn chain_param(filter: &Filter) -> Option<String> {
+    filter.chain.as_ref().map(|ids| {
+        let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
+        format!("[{}]", ids.join(","))
+    })
 }
 
 fn direction_param(filter: &Filter) -> Option<bool> {

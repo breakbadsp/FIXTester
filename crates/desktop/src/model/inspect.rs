@@ -103,6 +103,14 @@ pub struct BlotterOrder {
     pub pending_request: Option<String>,
 }
 
+/// The history rows of the order whose root ClOrdID is `root`; `None` when no order has it.
+pub fn chain_rows(orders: &[BlotterOrder], root: &str) -> Option<Vec<i64>> {
+    orders
+        .iter()
+        .find(|order| order.root_cl_ord_id == root)
+        .map(|order| order.chain_entry_ids.clone())
+}
+
 pub fn is_heartbeat(row: &Entry) -> bool {
     row.kind == "0"
 }

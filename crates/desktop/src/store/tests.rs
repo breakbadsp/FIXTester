@@ -711,7 +711,7 @@ fn layouts_and_automation_presets_persist_across_reopen() {
         name: "QA Split".into(),
         theme: ThemeId::Light,
         inspector_dock: InspectorDock::Bottom,
-        hide_heartbeats: true,
+        categories: Categories::ALL,
         visible_optional_tags: vec![1, 110, 167],
         ..WorkspaceLayout::default()
     };
@@ -743,7 +743,7 @@ fn layouts_and_automation_presets_persist_across_reopen() {
     let active = reopened.load_active_layout().unwrap();
     assert_eq!(active.theme, ThemeId::Light);
     assert_eq!(active.inspector_dock, InspectorDock::Bottom);
-    assert!(active.hide_heartbeats);
+    assert_eq!(active.categories, Categories::ALL);
     assert_eq!(active.visible_optional_tags, vec![1, 110, 167]);
     assert_eq!(reopened.workspace_layouts().unwrap().len(), 1);
     assert_eq!(
@@ -878,4 +878,246 @@ fn order_draft_persists_handl_inst_additional_and_keep_open_across_reopen() {
     let reopened = Store::open(&path).unwrap();
     assert_eq!(reopened.load_order_draft(first).unwrap(), Some(draft));
     assert_eq!(reopened.load_order_draft(second).unwrap(), None);
+}
+
+/// Stores one message of `kind` with `fields` and returns its history row id.
+fn message(
+    store: &Store,
+    id: i64,
+    kind: &str,
+    direction: Direction,
+    status: &str,
+    fields: &[(u32, &str)],
+) -> i64 {
+    let mut encoder = fix_codec::Encoder::new(1024);
+    let mut body = encoder.start(kind.as_bytes());
+    body.field_u64(34, 1);
+    for (tag, value) in fields {
+        body.field(*tag, value.as_bytes());
+    }
+    let raw = body.finish(b"FIX.4.4").unwrap().to_vec();
+    let tx = store.write_transaction().unwrap();
+    let packet = Packet {
+        raw: &raw,
+        direction,
+        status,
+    };
+    let row = insert(&tx, id, now(), &packet).unwrap();
+    tx.commit().unwrap();
+    row
+}
+
+fn row_ids(rows: &[Entry]) -> Vec<i64> {
+    rows.iter().map(|row| row.id).collect()
+}
+
+fn categories_of(mask: u8) -> Categories {
+    Category::ALL
+        .into_iter()
+        .enumerate()
+        .fold(Categories::parse(""), |set, (at, category)| {
+            set.with(category, mask & (1 << at) != 0)
+        })
+}
+
+#[test]
+fn each_message_type_is_in_one_category_and_the_query_matches_each_category_set() {
+    use Category::{Admin, Application, Heartbeat};
+    let cases = [
+        ("A", Admin),
+        ("5", Admin),
+        ("1", Admin),
+        ("2", Admin),
+        ("3", Admin),
+        ("4", Admin),
+        ("0", Heartbeat),
+        ("D", Application),
+        ("8", Application),
+    ];
+    for (kind, category) in cases {
+        assert_eq!(Category::of(kind), category, "35={kind}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("categories.db")).unwrap();
+    let id = store.save_profile(None, &profile(1)).unwrap();
+    let mut rows = Vec::new();
+    for (kind, category) in cases {
+        let row = message(&store, id, kind, Direction::Received, "Received", &[]);
+        rows.push((row, category, kind == "3"));
+    }
+    let fields = [(39, "8"), (150, "8")];
+    let rejected = message(&store, id, "8", Direction::Received, "Received", &fields);
+    rows.push((rejected, Application, true));
+    for mask in 0..8 {
+        let categories = categories_of(mask);
+        for errors_only in [false, true] {
+            let filter = Filter {
+                categories,
+                errors_only,
+                ..Filter::default()
+            };
+            let expected: Vec<i64> = rows
+                .iter()
+                .rev()
+                .filter(|(_, category, error)| {
+                    categories.contains(*category) && (!errors_only || *error)
+                })
+                .map(|(row, _, _)| *row)
+                .collect();
+            let got = row_ids(&store.history(id, &filter, None).unwrap());
+            assert_eq!(
+                got,
+                expected,
+                "{} errors={errors_only}",
+                categories.encode()
+            );
+        }
+    }
+}
+
+/// The rows that `filter` keeps, written without SQL.
+fn keeps(filter: &Filter, row: &Entry) -> bool {
+    let raw = String::from_utf8_lossy(&row.raw).to_lowercase();
+    let text = filter.text.to_lowercase();
+    let error = matches!(row.kind.as_str(), "3" | "j" | "9")
+        || !matches!(row.status.as_str(), "Sent" | "Received")
+        || (row.kind == "8" && (raw.contains("\x0139=8\x01") || raw.contains("\x01150=8\x01")));
+    filter.direction.is_none_or(|dir| dir == row.direction)
+        && (text.is_empty()
+            || raw.contains(&text)
+            || row.summary.to_lowercase().contains(&text)
+            || row.status.to_lowercase().contains(&text))
+        && filter.categories.contains(Category::of(&row.kind))
+        && (!filter.errors_only || error)
+        && filter
+            .chain
+            .as_ref()
+            .is_none_or(|ids| ids.contains(&row.id))
+}
+
+/// `count` stored messages of mixed types, directions, statuses, orders, and symbols.
+fn mixed_history(store: &Store, id: i64, count: usize) -> Vec<Entry> {
+    const KINDS: [&str; 11] = ["0", "A", "5", "1", "2", "3", "4", "D", "8", "j", "F"];
+    (0..count)
+        .map(|i| {
+            let direction = if i % 3 == 0 {
+                Direction::Sent
+            } else {
+                Direction::Received
+            };
+            let status = match (i % 13, direction) {
+                (0, _) => "Write failed",
+                (5, _) => "Automation skipped",
+                (_, Direction::Sent) => "Sent",
+                (_, Direction::Received) => "Received",
+            };
+            let order = format!("ORD-{}", i % 17);
+            let fields = [
+                (11, order.as_str()),
+                (55, ["AAPL", "MSFT", "IBM"][i % 3]),
+                (39, if i % 19 == 0 { "8" } else { "0" }),
+            ];
+            let kind = KINDS[i * 7 % KINDS.len()];
+            let row = message(store, id, kind, direction, status, &fields);
+            store.entry_by_id(id, row).unwrap().unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn paged_history_equals_the_filtered_full_history() {
+    use proptest::prelude::*;
+    const COUNT: usize = PAGE_ROWS as usize * 2 + 50;
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("paged.db")).unwrap();
+    let id = store.save_profile(None, &profile(1)).unwrap();
+    let rows = mixed_history(&store, id, COUNT);
+    let directions = [None, Some(Direction::Sent), Some(Direction::Received)];
+    let texts = vec!["", "aapl", "ORD-3", "zzz", "failed"];
+    let strategy = (
+        0..3usize,
+        0..8u8,
+        any::<bool>(),
+        prop::sample::select(texts),
+        prop::option::of(prop::collection::vec(0..COUNT, 0..30)),
+    );
+    let config = proptest::test_runner::Config {
+        cases: 48,
+        failure_persistence: None,
+        ..proptest::test_runner::Config::default()
+    };
+    let mut runner = proptest::test_runner::TestRunner::new(config);
+    runner
+        .run(&strategy, |(dir, mask, errors_only, text, chain)| {
+            let filter = Filter {
+                direction: directions[dir],
+                text: text.into(),
+                categories: categories_of(mask),
+                errors_only,
+                chain: chain.map(|at| at.into_iter().map(|i| rows[i].id).collect()),
+            };
+            let mut paged = Vec::new();
+            let mut before = None;
+            loop {
+                let page = store.history(id, &filter, before).unwrap();
+                paged.extend(row_ids(&page));
+                before = page.last().map(|row| row.id);
+                if page.len() < PAGE_ROWS as usize {
+                    break;
+                }
+            }
+            let expected: Vec<i64> = rows
+                .iter()
+                .rev()
+                .filter(|row| keeps(&filter, row))
+                .map(|row| row.id)
+                .collect();
+            prop_assert_eq!(paged, expected, "{:?}", filter);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn chain_filter_runs_in_the_query_so_page_one_count_and_export_hold_the_whole_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("chain.db")).unwrap();
+    let id = store.save_profile(None, &profile(1)).unwrap();
+    let total = PAGE_ROWS as usize * 2 + 60;
+    let mut chain = Vec::new();
+    for i in 0..total {
+        let member = i == 0 || i == total / 2 || i == total - 1;
+        let (kind, order) = if member {
+            ("8", "CHAIN-1")
+        } else {
+            ("D", "OTHER")
+        };
+        let row = message(
+            &store,
+            id,
+            kind,
+            Direction::Received,
+            "Received",
+            &[(11, order)],
+        );
+        if member {
+            chain.push(row);
+        }
+    }
+    let unfiltered = store.history(id, &Filter::default(), None).unwrap();
+    assert!(!unfiltered.iter().any(|row| row.id == chain[0]));
+    let filter = Filter {
+        chain: Some(chain.clone()),
+        ..Filter::default()
+    };
+    let page = store.history(id, &filter, None).unwrap();
+    chain.reverse();
+    assert_eq!(row_ids(&page), chain);
+    assert_eq!(store.export_bytes(id, &filter).unwrap().0, 3);
+    let empty = Filter {
+        chain: Some(Vec::new()),
+        ..Filter::default()
+    };
+    assert!(store.history(id, &empty, None).unwrap().is_empty());
+    assert_eq!(store.export_bytes(id, &empty).unwrap().0, 0);
 }

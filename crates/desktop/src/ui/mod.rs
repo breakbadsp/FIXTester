@@ -25,7 +25,7 @@ use fixtester_desktop::Result;
 use fixtester_desktop::design::{dialog, field, panel, radius, space, stroke};
 use fixtester_desktop::model::blotter::Selection;
 use fixtester_desktop::model::bulk;
-use fixtester_desktop::model::inspect::{BlotterOrder, build_blotter};
+use fixtester_desktop::model::inspect::{BlotterOrder, build_blotter, chain_rows};
 use fixtester_desktop::model::templates::{
     AutomationPreset, InspectorDock, OrderTemplate, ThemeId, WorkspaceLayout, builtin_layouts,
 };
@@ -164,6 +164,8 @@ pub struct Workspace {
     profiles: Vec<SavedProfile>,
     selected: Option<i64>,
     entries: Vec<Entry>,
+    /// The newest history page with no filter: the source of the blotter and the order book.
+    order_rows: Vec<Entry>,
     blotter: Vec<BlotterOrder>,
     /// Current state of the orders this session sent, from the unfiltered history.
     order_book: Vec<BlotterOrder>,
@@ -176,7 +178,8 @@ pub struct Workspace {
     bulk_gate: bulk::BulkGate,
     error_counts: BTreeMap<i64, usize>,
     selected_row: Option<i64>,
-    chain_filter: Option<Vec<i64>>,
+    /// Root ClOrdID of the order whose messages the timeline shows; the filter holds its rows.
+    order_chain: Option<String>,
     pages: Vec<Option<i64>>,
     filter: Filter,
     layout: WorkspaceLayout,
@@ -221,7 +224,7 @@ impl Workspace {
         let automation_presets = store.automation_presets().unwrap_or_default();
         let error_counts = store.session_error_counts().unwrap_or_default();
         let filter = Filter {
-            hide_heartbeats: layout.hide_heartbeats,
+            categories: layout.categories,
             ..Filter::default()
         };
         Ok(Self {
@@ -235,6 +238,7 @@ impl Workspace {
             profiles,
             selected,
             entries: Vec::new(),
+            order_rows: Vec::new(),
             blotter: Vec::new(),
             order_book: Vec::new(),
             blotter_selection: Selection::default(),
@@ -244,7 +248,7 @@ impl Workspace {
             bulk_gate: bulk::BulkGate::default(),
             error_counts,
             selected_row: None,
-            chain_filter: None,
+            order_chain: None,
             pages: Vec::new(),
             filter,
             layout,
@@ -283,7 +287,7 @@ impl Workspace {
         if self.selected != Some(id) {
             self.selected = Some(id);
             self.notice.clear();
-            self.chain_filter = None;
+            self.show_order_chain(None);
             self.blotter_selection = Selection::default();
             self.bulk_notice = None;
             self.reset_page();
@@ -295,6 +299,24 @@ impl Workspace {
         self.selected_row = None;
         self.last_revision = None;
         self.refresh = true;
+    }
+
+    /// Limits the timeline to the messages of `order` and selects its first message; `None`
+    /// shows every order again and keeps the selected message.
+    fn show_order_chain(&mut self, order: Option<&BlotterOrder>) {
+        let kept = self.selected_row;
+        self.reset_page();
+        self.order_chain = order.map(|order| order.root_cl_ord_id.clone());
+        self.filter.chain = order.map(|order| order.chain_entry_ids.clone());
+        self.selected_row = order.map_or(kept, |order| order.chain_entry_ids.first().copied());
+    }
+
+    /// A message of the timeline page or of the newest unfiltered page.
+    fn history_row(&self, id: i64) -> Option<&Entry> {
+        self.entries
+            .iter()
+            .chain(&self.order_rows)
+            .find(|row| row.id == id)
     }
 
     fn selected(&self) -> Option<&SavedProfile> {
@@ -340,6 +362,7 @@ impl Workspace {
             self.notice = "This profile is currently used by an active load test.".into();
             return;
         }
+        self.show_order_chain(None);
         if self.sessions.is_running(saved.id) {
             self.pending_ops.remove(&saved.id);
             self.sessions.stop(saved.id);
@@ -398,7 +421,7 @@ impl Workspace {
         if layout.id.is_none() {
             layout.theme = self.layout.theme;
         }
-        self.filter.hide_heartbeats = layout.hide_heartbeats;
+        self.filter.categories = layout.categories;
         self.layout = layout;
         self.persist_active_layout();
         self.reset_page();
@@ -477,28 +500,45 @@ impl Workspace {
         if self.refresh || (self.pages.is_empty() && revision != self.last_revision) {
             self.last_revision = revision;
             self.refresh = false;
-            match self
-                .store
-                .history(id, &self.filter, self.pages.last().copied().flatten())
-            {
-                Ok(rows) => {
-                    let version = self
-                        .selected()
-                        .map_or(Version::Fix44, |s| s.profile.version);
-                    if self.pages.is_empty() {
-                        self.motion.track_entries(id, &rows);
-                    }
-                    self.blotter = build_blotter(version, &rows);
-                    self.entries = rows;
-                    self.order_book = bulk::sent_orders(&self.store, id, version)
-                        .map_or_else(|_| Vec::new(), |(_, orders)| orders);
-                }
-                Err(error) => self.notice = error.to_string(),
+            if let Err(error) = self.load_history(id) {
+                self.notice = error.to_string();
             }
             if let Ok(counts) = self.store.session_error_counts() {
                 self.error_counts = counts;
             }
         }
+    }
+
+    /// Reads the orders from the newest unfiltered page, then the timeline page. The order
+    /// chain resolves again each time, so new messages of the order show.
+    fn load_history(&mut self, id: i64) -> Result<()> {
+        let version = self
+            .selected()
+            .map_or(Version::Fix44, |saved| saved.profile.version);
+        let newest = self.store.history(id, &Filter::default(), None)?;
+        self.blotter = build_blotter(version, &newest);
+        self.order_book = self
+            .blotter
+            .iter()
+            .filter(|order| !order.incoming)
+            .cloned()
+            .collect();
+        self.order_rows = newest;
+        self.filter.chain = self
+            .order_chain
+            .as_deref()
+            .and_then(|root| chain_rows(&self.blotter, root));
+        if self.filter.chain.is_none() {
+            self.order_chain = None;
+        }
+        let rows = self
+            .store
+            .history(id, &self.filter, self.pages.last().copied().flatten())?;
+        if self.pages.is_empty() {
+            self.motion.track_entries(id, &rows);
+        }
+        self.entries = rows;
+        Ok(())
     }
 
     fn poll_export(&mut self) {
@@ -799,6 +839,12 @@ impl Workspace {
         }
         if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F5)) {
             self.start_stop();
+        }
+        if self.order_chain.is_some()
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.show_order_chain(None);
         }
         if self.active() {
             for (key, kind) in [
