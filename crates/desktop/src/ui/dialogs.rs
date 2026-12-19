@@ -275,10 +275,7 @@ impl Workspace {
         let Some(saved) = self.selected() else {
             return Ok(None);
         };
-        let Some(entry) = self
-            .selected_row
-            .and_then(|id| self.entries.iter().find(|row| row.id == id))
-        else {
+        let Some(entry) = self.selected_row.and_then(|id| self.history_row(id)) else {
             return Ok(None);
         };
         if entry.direction != Direction::Sent
@@ -325,10 +322,7 @@ impl Workspace {
         if saved.profile.version == Version::Fix42 {
             return false;
         }
-        let Some(entry) = self
-            .selected_row
-            .and_then(|id| self.entries.iter().find(|row| row.id == id))
-        else {
+        let Some(entry) = self.selected_row.and_then(|id| self.history_row(id)) else {
             return false;
         };
         if entry.direction != Direction::Sent

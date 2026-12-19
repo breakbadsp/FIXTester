@@ -577,6 +577,116 @@ def check_blotter_bulk(page):
 
 
 @journey
+def check_timeline_filters(page):
+    """Five toolbar controls; a blotter row click shows only the messages of its order."""
+    pair = page.request.post(url + "/api/load/loopback").json()
+    init, acc = pair["initiator_id"], pair["acceptor_id"]
+    page.evaluate("localStorage.removeItem('ft_timeline_categories')")
+    page.reload()
+    page.locator("#nav-workstation").click()
+    for pid, action in [(acc, "Listen"), (init, "Connect")]:
+        page.locator(f'#profile-list .profile-card[data-pid="{pid}"]').click()
+        page.get_by_role("button", name=action, exact=True).click()
+    expect(page.locator("#session-bar")).to_contain_text("Active")
+    for symbol in ["TLA", "TLB"]:
+        post_retry(page, f"/api/sessions/{init}/order", {
+            "kind": "new", "symbol": symbol, "side": "1", "order_type": "2",
+            "quantity": "100", "price": "10.00",
+        })
+    wait_until(lambda: len(snapshot(page, acc)["blotter"]) == 2)
+    for order in snapshot(page, acc)["blotter"]:
+        post_retry(page, f"/api/sessions/{acc}/execute", {
+            "entry_id": order["latest_order_entry_id"], "action": "ack",
+        })
+    wait_until(lambda: sum(o["ord_status"] == "0" for o in snapshot(page, init)["blotter"]) == 2)
+    tla = next(o for o in snapshot(page, init)["blotter"] if o["symbol"] == "TLA")
+
+    # Five always-visible controls: search, direction, categories, errors only, and More.
+    bar = page.locator("#timeline-bar")
+    shown = bar.locator(":scope > :visible")
+    expect(shown).to_have_count(5)
+    expect(page.locator("#f-q")).to_be_visible()
+    expect(page.locator("#f-dir button")).to_have_text(["All", "Sent", "Received"])
+    expect(page.locator("#f-cat button")).to_have_text(["Application", "Admin", "Heartbeat"])
+    expect(page.locator("#f-err")).to_have_text("Errors only")
+    expect(page.locator("#f-more")).to_have_text("More")
+    for gone in ["#f-app", "#f-hb", "select#f-dir"]:
+        expect(page.locator(gone)).to_have_count(0)
+    for name in ["Show all orders", "× Clear chain", "Chain", "Export .fix", "Hide HB"]:
+        expect(page.get_by_role("button", name=name, exact=True)).to_have_count(0)
+    page.locator("#f-more").click()
+    more = page.locator("#f-more-body")
+    expect(more.get_by_role("button", name="Analyze history")).to_be_visible()
+    expect(more.get_by_role("button", name="Export…")).to_be_visible()
+    page.locator("#f-more").click()
+    expect(more).to_be_hidden()
+
+    # A row click shows only the messages of that order and selects the first one.
+    table = page.locator("#blotter-table")
+    chip = page.locator("#f-chain")
+    timeline = page.locator("#timeline-body tr")
+    click_tla = lambda: table.locator("tbody tr").filter(has_text="TLA").locator(
+        "td", has_text="TLA").click()
+    click_tla()
+    expect(chip).to_contain_text(f"Order {tla['latest_cl_ord_id']}")
+    expect(shown).to_have_count(6)
+    expect(timeline).to_have_count(2)
+    for row in timeline.all():
+        expect(row).to_contain_text(tla["latest_cl_ord_id"])
+    expect(page.locator("#timeline-body tr.selected td:nth-child(3)")).to_have_text("D")
+    expect(page.locator("#insp-body")).to_contain_text(tla["latest_cl_ord_id"])
+    root = tla["root_cl_ord_id"]
+    chained = page.request.get(f"{url}/api/snapshot?profile={init}&chain={root}").json()
+    assert len(chained["entries"]) == 2, chained["entries"]
+    exported = page.request.get(f"{url}/api/sessions/{init}/export?chain={root}").body()
+    assert exported.count(b"8=FIX") == 2, exported
+
+    # The chip's × and Esc show every order again.
+    chip.get_by_role("button").click()
+    expect(chip).to_be_hidden()
+    expect(page.locator("#timeline-body")).to_contain_text("TLB")
+    click_tla()
+    expect(chip).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(chip).to_be_hidden()
+    expect(page.locator("#timeline-body")).to_contain_text("TLB")
+
+    # The row checkbox and the row actions do not limit the timeline.
+    tlb = table.locator("tbody tr").filter(has_text="TLB")
+    tlb.locator("input[type=checkbox]").click()
+    expect(page.locator("#blotter-bulk").get_by_role("button", name="Cancel selected (1)")).to_be_visible()
+    expect(chip).to_be_hidden()
+    tlb.locator('[data-blotter-act="replace"]').click()
+    expect(page.locator("#modal-title")).to_have_text("Replace Order (35=G)")
+    page.keyboard.press("Escape")
+    expect(page.locator("#modal-bg")).to_be_hidden()
+    expect(chip).to_be_hidden()
+
+    # A session switch and a stop clear the order chain.
+    click_tla()
+    expect(chip).to_be_visible()
+    page.locator(f'#profile-list .profile-card[data-pid="{acc}"]').click()
+    expect(chip).to_be_hidden()
+    page.locator(f'#profile-list .profile-card[data-pid="{init}"]').click()
+    click_tla()
+    expect(chip).to_be_visible()
+    page.locator("#session-bar").get_by_role("button", name="Stop", exact=True).click()
+    expect(chip).to_be_hidden()
+
+    # The category choice is kept per browser.
+    heartbeat = page.locator('#f-cat [data-cat="heartbeat"]')
+    expect(heartbeat).to_have_attribute("aria-pressed", "false")
+    heartbeat.click()
+    expect(heartbeat).to_have_attribute("aria-pressed", "true")
+    page.reload()
+    expect(page.locator("#conn-label")).to_have_text("Live SSE")
+    expect(heartbeat).to_have_attribute("aria-pressed", "true")
+    heartbeat.click()
+    expect(heartbeat).to_have_attribute("aria-pressed", "false")
+    page.request.post(f"{url}/api/sessions/{acc}/stop")
+
+
+@journey
 def check_theme(page):
     page.goto(url)
     select, root = page.locator("#theme-sel"), page.locator("html")
@@ -622,6 +732,7 @@ def check_web(directory):
             check_counterparty(page)
             check_basic_trading_journey(page)
             check_blotter_bulk(page)
+            check_timeline_filters(page)
             check_theme(page)
             assert not errors, errors
             with urllib.request.urlopen(url + "/api/events", timeout=3):

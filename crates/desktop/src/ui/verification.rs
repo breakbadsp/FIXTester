@@ -65,7 +65,8 @@ impl Driver {
         let lookup = |exact: bool| {
             self.nodes.iter().find_map(|(id, node)| {
                 let matches = |node: &accesskit::Node| {
-                    node.label().or_else(|| node.value()).is_some_and(|value| {
+                    let names = [node.label().or_else(|| node.value()), node.placeholder()];
+                    names.into_iter().flatten().any(|value| {
                         if exact {
                             value == text
                         } else {
@@ -187,6 +188,26 @@ impl Driver {
             self.find(accesskit::Role::TextInput, "OrigClOrdID")
                 .is_none()
         );
+    }
+
+    fn toggled(&self, id: accesskit::NodeId) -> Option<accesskit::Toggled> {
+        self.nodes
+            .iter()
+            .find(|(node_id, _)| *node_id == id)
+            .and_then(|(_, node)| node.toggled())
+    }
+
+    /// Runs frames until `done` holds, for at most 4 s.
+    fn wait_until(&mut self, what: &str, done: impl Fn(&Workspace) -> bool) {
+        let since = Instant::now();
+        loop {
+            self.frame(Vec::new(), Modifiers::NONE);
+            if done(&self.workspace) {
+                return;
+            }
+            assert!(since.elapsed() < Duration::from_secs(4), "{what}");
+            thread::sleep(Duration::from_millis(16));
+        }
     }
 
     fn click_with(&mut self, role: accesskit::Role, text: &str, modifiers: Modifiers) {
@@ -2803,4 +2824,105 @@ fn blotter_columns_selection_and_bulk_cancel_and_replace() {
             .blotter_columns
             .is_visible(BlotterColumn::Time)
     );
+}
+
+/// True when the timeline shows exactly the messages that carry ClOrdID `id`.
+fn shows_only_order(workspace: &Workspace, id: &str, count: usize) -> bool {
+    let tag = format!("\x0111={id}\x01");
+    let has = |raw: &[u8]| raw.windows(tag.len()).any(|w| w == tag.as_bytes());
+    workspace.entries.len() == count && workspace.entries.iter().all(|row| has(&row.raw))
+}
+
+#[test]
+fn timeline_toolbar_order_row_click_shows_its_chain_and_categories_persist() {
+    use accesskit::Role::{Button, CheckBox, ComboBox, TextInput};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("timeline.db");
+    let (mut ui, mut peer) = connected_workspace(&path);
+    let ids = send_orders(&mut ui, &mut peer, 2, 2);
+    for (seq, id) in (2..).zip(&ids) {
+        report(&mut peer, seq, id, None, b"0");
+    }
+    ui.wait_for(Button, "Cancel all (2)");
+
+    // Five controls: search, direction, categories, errors only, and More.
+    ui.wait_for(TextInput, "Search tags, ClOrdID, or text");
+    for name in ["All", "Sent", "Received", "More"] {
+        ui.wait_for(Button, name);
+    }
+    for name in ["Application", "Admin", "Heartbeat", "Errors only"] {
+        ui.wait_for(CheckBox, name);
+    }
+    let removed = [
+        (Button, "Chain"),
+        (Button, "Show all orders"),
+        (Button, "Clear chain"),
+        (Button, "Hide HB"),
+        (CheckBox, "Application only"),
+        (ComboBox, "Both"),
+        (Button, "Analyze history"),
+        (Button, "Export…"),
+    ];
+    for (role, name) in removed {
+        assert!(ui.find(role, name).is_none(), "{role:?} {name:?} is shown");
+    }
+    ui.click("More");
+    ui.wait_for(Button, "Analyze history");
+    ui.wait_for(Button, "Export…");
+    ui.key(Key::Escape, Modifiers::NONE);
+
+    // A click on a row shows only the messages of its order and selects the first one.
+    let chip = format!("Order {} ×", ids[0]);
+    ui.click(&ids[0]);
+    ui.wait_for(Button, &chip);
+    ui.wait_until("the timeline shows the order's two messages", |w| {
+        shows_only_order(w, &ids[0], 2)
+    });
+    let first = ui.workspace.entries.last().unwrap();
+    assert_eq!(first.kind, "D");
+    assert_eq!(ui.workspace.selected_row, Some(first.id));
+
+    // Esc and the chip's × show every order again.
+    ui.key(Key::Escape, Modifiers::NONE);
+    assert!(ui.find(Button, &chip).is_none(), "Esc keeps the order chip");
+    ui.wait_until("Esc shows every order", |w| w.entries.len() > 2);
+    ui.click(&ids[0]);
+    ui.click(&chip);
+    ui.frame(Vec::new(), Modifiers::NONE);
+    assert!(ui.find(Button, &chip).is_none(), "× keeps the order chip");
+    ui.wait_until("× shows every order", |w| w.entries.len() > 2);
+
+    // The row checkbox and the row actions do not limit the timeline.
+    ui.click_with(CheckBox, &format!("Select {}", ids[1]), Modifiers::NONE);
+    ui.frame(Vec::new(), Modifiers::NONE);
+    assert!(
+        ui.find(Button, &chip).is_none(),
+        "the checkbox set the chain"
+    );
+    ui.click("Rpl");
+    ui.key(Key::Escape, Modifiers::NONE);
+    ui.wait_for_workspace();
+    assert!(ui.find(Button, &chip).is_none(), "Rpl set the chain");
+
+    // Stopping the session clears the order chain.
+    ui.click(&ids[0]);
+    ui.wait_for(Button, &chip);
+    ui.key(Key::F5, Modifiers::NONE);
+    ui.wait_for_stopped();
+    ui.frame(Vec::new(), Modifiers::NONE);
+    assert!(
+        ui.find(Button, &chip).is_none(),
+        "Stop keeps the order chip"
+    );
+
+    // The category choice is kept in the workspace layout.
+    let heartbeat = ui.wait_for(CheckBox, "Heartbeat");
+    assert_eq!(ui.toggled(heartbeat), Some(accesskit::Toggled::False));
+    ui.action(heartbeat, accesskit::Action::Click);
+    let heartbeat = ui.wait_for(CheckBox, "Heartbeat");
+    assert_eq!(ui.toggled(heartbeat), Some(accesskit::Toggled::True));
+    drop(ui);
+    let mut reopened = Driver::new(&path);
+    let heartbeat = reopened.wait_for(CheckBox, "Heartbeat");
+    assert_eq!(reopened.toggled(heartbeat), Some(accesskit::Toggled::True));
 }

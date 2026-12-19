@@ -29,7 +29,7 @@ use crate::model::execution::{
     Action, Context, ExecutionDefaults, PopulatedReport, Report, Source,
 };
 use crate::model::inspect::{
-    build_blotter, decode_tree, diagnose, diff_against_chain, format_pipe,
+    build_blotter, chain_rows, decode_tree, diagnose, diff_against_chain, format_pipe,
 };
 use crate::model::multileg::{MultilegAction, MultilegTicket, fresh_multileg_id};
 use crate::model::raw::{RawFixAnalysis, analyze_raw_fix, build_raw_application};
@@ -737,10 +737,12 @@ impl Engine {
         Ok(())
     }
 
+    /// The state for one page view. `chain`, a root ClOrdID, limits the entries to that order.
     pub fn snapshot(
         &self,
         selected_profile: Option<i64>,
         filter: &Filter,
+        chain: Option<&str>,
     ) -> Result<EngineSnapshot> {
         let mut guard = self.lock();
         disarm_finished_sessions(&mut guard);
@@ -751,12 +753,14 @@ impl Engine {
 
         let (entries, blotter, last_order_draft) = if let Some(pid) = selected_id {
             let saved = find_profile(&guard.store, pid)?;
-            let rows = guard.store.history(pid, filter, None)?;
             let blotter_rows = guard.store.history(pid, &Filter::default(), None)?;
-            let blotter = build_blotter(saved.profile.version, &blotter_rows)
-                .into_iter()
-                .map(BlotterOrderDto::from)
-                .collect();
+            let orders = build_blotter(saved.profile.version, &blotter_rows);
+            let filter = Filter {
+                chain: chain.and_then(|root| chain_rows(&orders, root)),
+                ..filter.clone()
+            };
+            let rows = guard.store.history(pid, &filter, None)?;
+            let blotter = orders.into_iter().map(BlotterOrderDto::from).collect();
             let entries = rows.iter().map(TimelineEntryDto::from_entry).collect();
             let last_order_draft = guard.store.load_order_draft(pid).unwrap_or(None);
             (entries, blotter, last_order_draft)
@@ -841,8 +845,21 @@ impl Engine {
         })
     }
 
-    pub fn export_history_bytes(&self, id: i64, filter: &Filter) -> Result<(usize, Vec<u8>)> {
-        self.lock().store.export_bytes(id, filter)
+    /// Exports the rows of `filter`; `chain`, a root ClOrdID, limits them to that order.
+    pub fn export_history_bytes(
+        &self,
+        id: i64,
+        filter: &Filter,
+        chain: Option<&str>,
+    ) -> Result<(usize, Vec<u8>)> {
+        let guard = self.lock();
+        let mut filter = filter.clone();
+        if let Some(root) = chain {
+            let version = find_profile(&guard.store, id)?.profile.version;
+            let rows = guard.store.history(id, &Filter::default(), None)?;
+            filter.chain = chain_rows(&build_blotter(version, &rows), root);
+        }
+        guard.store.export_bytes(id, &filter)
     }
 
     pub fn purge_tick(&self) -> Result<bool> {
@@ -1272,6 +1289,10 @@ mod tests {
     use crate::model::execution::automation::{Response, Rule};
     use std::net::TcpListener;
 
+    fn unfiltered(engine: &Engine, id: i64) -> EngineSnapshot {
+        engine.snapshot(Some(id), &Filter::default(), None).unwrap()
+    }
+
     fn free_addr() -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap().to_string()
@@ -1348,7 +1369,7 @@ mod tests {
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         let root = loop {
-            let snap = engine.snapshot(Some(init), &Filter::default()).unwrap();
+            let snap = unfiltered(&engine, init);
             if let Some(order) = snap.blotter.iter().find(|o| !o.incoming) {
                 break order.root_cl_ord_id.clone();
             }
@@ -1372,7 +1393,7 @@ mod tests {
             });
             on_entered.recv().unwrap();
             let begin = Instant::now();
-            engine.snapshot(Some(init), &Filter::default()).unwrap();
+            unfiltered(&engine, init);
             let waited = begin.elapsed();
             let _ = release.send(());
             let report = bulk.join().unwrap().unwrap();
@@ -1401,7 +1422,7 @@ mod tests {
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let snap = engine.snapshot(Some(init), &Filter::default()).unwrap();
+            let snap = unfiltered(engine, init);
             let roots: Vec<String> = snap
                 .blotter
                 .iter()
@@ -1445,7 +1466,7 @@ mod tests {
             assert!(second.is_err(), "the second bulk send ran: {second:?}");
             assert_eq!(first.sent, 2, "{}", first.notice());
         });
-        let snap = engine.snapshot(Some(init), &Filter::default()).unwrap();
+        let snap = unfiltered(&engine, init);
         let cancels = snap.entries.iter().filter(|e| e.kind == "F").count();
         assert_eq!(cancels, 2, "one Cancel for each eligible order");
     }
@@ -1575,7 +1596,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut exec_entry_id = None;
         while Instant::now() < deadline {
-            let snap = engine.snapshot(Some(init), &Filter::default()).unwrap();
+            let snap = unfiltered(&engine, init);
             if let Some(row) = snap.entries.iter().find(|e| e.kind == "8")
                 && snap
                     .blotter

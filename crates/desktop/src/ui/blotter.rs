@@ -63,9 +63,6 @@ impl Workspace {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new(title).strong().color(p.accent_bright));
-                if self.chain_filter.is_some() && ui.small_button("Show all orders").clicked() {
-                    self.chain_filter = None;
-                }
                 ui.menu_button("Columns", |ui| self.column_picker(ui));
             });
             if !acceptor {
@@ -353,12 +350,16 @@ impl Workspace {
                         self.blotter_selection
                             .click(roots, &order.root_cl_ord_id, kind);
                     }
+                    let mut clicked = false;
                     for &column in &columns {
                         if column == BlotterColumn::Actions {
                             self.initiator_actions(ui, order, active, &p);
                         } else {
-                            self.cell(ui, column, order, &widths, &p);
+                            clicked |= self.cell(ui, column, order, &widths, &p);
                         }
+                    }
+                    if clicked {
+                        self.show_order_chain(Some(order));
                     }
                     ui.end_row();
                 }
@@ -391,54 +392,46 @@ impl Workspace {
                 self.selected_row = Some(order.latest_order_entry_id);
                 self.open_order(OrderKind::Cancel, true);
             }
-            if ui.small_button("Chain").clicked() {
-                self.chain_filter = Some(order.chain_entry_ids.clone());
-                self.selected_row = Some(order.latest_entry_id);
-            }
         });
     }
 
-    /// One cell of a catalog column other than Actions.
+    /// One cell of a catalog column other than Actions. Returns true when the user clicks it:
+    /// a click on a row shows the messages of its order.
     fn cell(
-        &mut self,
+        &self,
         ui: &mut egui::Ui,
         column: BlotterColumn,
         order: &BlotterOrder,
         widths: &BTreeMap<BlotterColumn, f32>,
         p: &Palette,
-    ) {
-        match column {
+    ) -> bool {
+        let response = match column {
             BlotterColumn::ClOrdId => {
-                let selected = self.selected_row == Some(order.latest_entry_id);
+                let shown = self.order_chain.as_ref() == Some(&order.root_cl_ord_id);
                 let text = RichText::new(&order.latest_cl_ord_id).monospace();
-                if ui.selectable_label(selected, text).clicked() {
-                    self.selected_row = Some(order.latest_entry_id);
-                }
+                ui.selectable_label(shown, text)
             }
-            BlotterColumn::Symbol => {
-                ui.label(
-                    RichText::new(blotter_symbol_label(order))
-                        .monospace()
-                        .strong(),
-                );
-            }
+            BlotterColumn::Symbol => ui.label(
+                RichText::new(blotter_symbol_label(order))
+                    .monospace()
+                    .strong(),
+            ),
             BlotterColumn::Side => side_badge(ui, &order.side, p),
             BlotterColumn::Status => status_pill(ui, &order.status_badge, order.severity, p),
-            BlotterColumn::Time => {
-                ui.label(
-                    RichText::new(column.text(order))
-                        .monospace()
-                        .small()
-                        .color(p.muted),
-                );
-            }
-            _ if column.numeric() => {
-                numeric_cell(ui, value_text(column, order), widths[&column]);
-            }
-            _ => {
-                ui.label(RichText::new(column.text(order)).monospace());
-            }
-        }
+            BlotterColumn::Time => ui.label(
+                RichText::new(column.text(order))
+                    .monospace()
+                    .small()
+                    .color(p.muted),
+            ),
+            _ if column.numeric() => numeric_cell(ui, value_text(column, order), widths[&column]),
+            _ => ui.label(RichText::new(column.text(order)).monospace()),
+        };
+        response
+            .interact(egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Show the messages of this order")
+            .clicked()
     }
 
     fn acceptor_queue_table(
@@ -459,14 +452,18 @@ impl Workspace {
             .show(ui, |ui| {
                 header_row(ui, &columns, &widths, &p);
                 for order in orders {
+                    let mut clicked = false;
                     for &column in &columns {
                         if column != BlotterColumn::Actions {
-                            self.cell(ui, column, order, &widths, &p);
+                            clicked |= self.cell(ui, column, order, &widths, &p);
                         } else if let Some(choice) =
                             self.quick_respond(ui, version, order, active, &p)
                         {
                             selection = Some(choice);
                         }
+                    }
+                    if clicked {
+                        self.show_order_chain(Some(order));
                     }
                     ui.end_row();
                 }
@@ -485,10 +482,7 @@ impl Workspace {
         active: bool,
         p: &Palette,
     ) -> Option<ExecutionSelection> {
-        let row = self
-            .entries
-            .iter()
-            .find(|entry| entry.id == order.latest_order_entry_id)?;
+        let row = self.history_row(order.latest_order_entry_id)?;
         let mut choice = None;
         ui.horizontal(|ui| {
             for (label, action, tone) in [
@@ -531,7 +525,9 @@ fn header_row(
     for column in columns {
         let text = header_text(*column).color(p.muted);
         match widths.get(column) {
-            Some(width) => numeric_cell(ui, text, *width),
+            Some(width) => {
+                numeric_cell(ui, text, *width);
+            }
             None => {
                 ui.label(text);
             }
@@ -579,16 +575,17 @@ fn numeric_widths(
 }
 
 /// A right-aligned cell of `width`, so the numbers of a column line up.
-fn numeric_cell(ui: &mut egui::Ui, text: RichText, width: f32) {
+fn numeric_cell(ui: &mut egui::Ui, text: RichText, width: f32) -> egui::Response {
     let size = egui::vec2(width, ui.spacing().interact_size.y);
     ui.allocate_ui_with_layout(
         size,
         egui::Layout::right_to_left(egui::Align::Center),
         |ui| {
             ui.set_min_width(width);
-            ui.label(text);
+            ui.label(text)
         },
-    );
+    )
+    .inner
 }
 
 fn blotter_symbol_label(order: &BlotterOrder) -> String {
@@ -604,7 +601,7 @@ fn blotter_symbol_label(order: &BlotterOrder) -> String {
     }
 }
 
-pub(super) fn side_badge(ui: &mut egui::Ui, side: &str, p: &Palette) {
+pub(super) fn side_badge(ui: &mut egui::Ui, side: &str, p: &Palette) -> egui::Response {
     let (label, tone) = match side {
         "1" => ("BUY", Tone::Positive),
         "2" => ("SELL", Tone::Negative),
@@ -614,17 +611,22 @@ pub(super) fn side_badge(ui: &mut egui::Ui, side: &str, p: &Palette) {
         "C" => ("OPP", Tone::Info),
         _ => (side, Tone::Neutral),
     };
-    kit::badge(ui, p, tone, label);
+    kit::badge(ui, p, tone, label)
 }
 
-pub(super) fn status_pill(ui: &mut egui::Ui, text: &str, severity: Severity, p: &Palette) {
+pub(super) fn status_pill(
+    ui: &mut egui::Ui,
+    text: &str,
+    severity: Severity,
+    p: &Palette,
+) -> egui::Response {
     let tone = match severity {
         Severity::Error => Tone::Negative,
         Severity::Warning => Tone::Warning,
         Severity::Success => Tone::Positive,
         Severity::Normal => Tone::Neutral,
     };
-    kit::badge(ui, p, tone, &format!("[{text}]"));
+    kit::badge(ui, p, tone, &format!("[{text}]"))
 }
 
 pub(super) fn severity_color(severity: Severity, p: &Palette) -> egui::Color32 {

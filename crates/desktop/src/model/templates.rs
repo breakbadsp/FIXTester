@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::OrderValues;
 use super::blotter::ColumnLayout;
 use super::execution::automation::{Response, Rule, Settings};
+use crate::store::Categories;
 use crate::{Result, invalid};
 
 /// Standard FIX tag 54 (Side) choices supported by New Order and Replace dialogs.
@@ -719,7 +720,8 @@ pub struct WorkspaceLayout {
     pub bottom_height: f32,
     pub show_blotter: bool,
     pub left_tab: LeftTab,
-    pub hide_heartbeats: bool,
+    /// Message categories that the timeline shows.
+    pub categories: Categories,
     pub visible_optional_tags: Vec<u32>,
     pub blotter_columns: ColumnLayout,
 }
@@ -736,7 +738,7 @@ impl Default for WorkspaceLayout {
             bottom_height: 235.0,
             show_blotter: true,
             left_tab: LeftTab::Sessions,
-            hide_heartbeats: false,
+            categories: Categories::VIEW,
             visible_optional_tags: default_visible_optional_tags(),
             blotter_columns: ColumnLayout::default(),
         }
@@ -758,7 +760,6 @@ pub fn builtin_layouts() -> Vec<WorkspaceLayout> {
             left_width: 185.0,
             right_width: 320.0,
             show_blotter: false,
-            hide_heartbeats: true,
             ..WorkspaceLayout::default()
         },
     ]
@@ -832,12 +833,12 @@ pub fn encode_layout(layout: &WorkspaceLayout) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "dock={dock}\nleft={:.1}\nright={:.1}\nbottom={:.1}\nblotter={}\ntab={tab}\nhide_hb={}\ntags={tags}\ntheme={}\nblotter_cols={}",
+        "dock={dock}\nleft={:.1}\nright={:.1}\nbottom={:.1}\nblotter={}\ntab={tab}\ncategories={}\ntags={tags}\ntheme={}\nblotter_cols={}",
         layout.left_width,
         layout.right_width,
         layout.bottom_height,
         u8::from(layout.show_blotter),
-        u8::from(layout.hide_heartbeats),
+        layout.categories.encode(),
         layout.theme.key(),
         layout.blotter_columns.encode(),
     )
@@ -849,6 +850,9 @@ pub fn decode_layout(id: Option<i64>, name: String, raw: &str) -> WorkspaceLayou
         name,
         ..WorkspaceLayout::default()
     };
+    // Layouts saved before the category set have `hide_hb`; it maps to the Heartbeat category.
+    let mut categories = None;
+    let mut hide_heartbeats = None;
     for line in raw.lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
@@ -884,7 +888,6 @@ pub fn decode_layout(id: Option<i64>, name: String, raw: &str) -> WorkspaceLayou
                     LeftTab::Sessions
                 };
             }
-            "hide_hb" => layout.hide_heartbeats = value == "1",
             "tags" => {
                 layout.visible_optional_tags = value
                     .split(',')
@@ -893,9 +896,16 @@ pub fn decode_layout(id: Option<i64>, name: String, raw: &str) -> WorkspaceLayou
             }
             "theme" => layout.theme = ThemeId::from_key(value),
             "blotter_cols" => layout.blotter_columns = ColumnLayout::parse(value),
+            "categories" => categories = Some(Categories::parse(value)),
+            "hide_hb" => hide_heartbeats = Some(value == "1"),
             _ => {}
         }
     }
+    layout.categories = categories.unwrap_or_else(|| {
+        hide_heartbeats.map_or(Categories::VIEW, |hide| {
+            Categories::VIEW.with(crate::store::Category::Heartbeat, !hide)
+        })
+    });
     layout
 }
 
@@ -1142,6 +1152,36 @@ fn unescape_field(value: &str) -> String {
 mod tests {
     use super::{ThemeId, WorkspaceLayout, decode_layout, encode_layout};
     use crate::model::blotter::{BlotterColumn, ColumnLayout};
+    use crate::store::{Categories, Category};
+
+    #[test]
+    fn layout_keeps_the_category_set_and_maps_the_old_hide_hb_key() {
+        let base = "dock=right\nblotter=1";
+        let with_heartbeats = Categories::VIEW.with(Category::Heartbeat, true);
+        for (extra, expected) in [
+            ("", Categories::VIEW),
+            ("\nhide_hb=1", Categories::VIEW),
+            ("\nhide_hb=0", with_heartbeats),
+            ("\ncategories=heartbeat", Categories::parse("heartbeat")),
+            ("\ncategories=", Categories::parse("")),
+            (
+                "\nhide_hb=0\ncategories=application",
+                Categories::parse("application"),
+            ),
+            ("\ncategories=admin\nhide_hb=1", Categories::parse("admin")),
+        ] {
+            let layout = decode_layout(None, "Old".into(), &format!("{base}{extra}"));
+            assert_eq!(layout.categories, expected, "{extra:?}");
+        }
+        let saved = WorkspaceLayout {
+            categories: Categories::parse("admin,heartbeat"),
+            ..WorkspaceLayout::default()
+        };
+        let text = encode_layout(&saved);
+        assert!(!text.contains("hide_hb"), "{text}");
+        let reopened = decode_layout(None, "Saved".into(), &text);
+        assert_eq!(reopened.categories, saved.categories);
+    }
 
     #[test]
     fn layout_keeps_blotter_columns_and_old_layouts_load_the_default() {

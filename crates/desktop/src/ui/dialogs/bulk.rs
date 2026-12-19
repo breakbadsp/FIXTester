@@ -166,7 +166,7 @@ fn preview(ui: &mut egui::Ui, p: &Palette, plan: &BulkPlan) {
                         match result {
                             Ok(text) => kit::badge(ui, p, kit::Tone::Accent, text),
                             Err(text) => kit::badge(ui, p, kit::Tone::Warning, text),
-                        }
+                        };
                         ui.end_row();
                     }
                 });

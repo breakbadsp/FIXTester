@@ -96,6 +96,13 @@ th.num,td.num{text-align:right}
 .ot-field label{font-size:var(--font-caption);color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ot-field input,.ot-field select{width:100%;font-size:var(--font-body);padding:var(--space-sm) var(--space-md)}
 .seg-group{display:flex;flex-wrap:wrap;gap:var(--space-sm)}
+/* Chips match ui/kit.rs: a toggle chip is a .chip with aria-pressed; a chip group is a .chip-group. */
+.chip-group{display:flex;flex-wrap:wrap;gap:var(--space-xs)}
+.chip{padding:var(--space-xs) var(--space-md);font-size:var(--font-mono);border-radius:var(--radius-pill);background:var(--surface-recessed);color:var(--muted)}
+.chip[aria-pressed="true"]{border-color:var(--accent);background:var(--accent-fill);color:var(--accent-bright);font-weight:600}
+.chip-order{color:var(--accent-bright);background:var(--accent-fill);border-color:var(--accent);font-size:var(--font-mono)}
+.chip-order[hidden]{display:none}
+.chip-order button{padding:0 var(--space-xs);border:0;background:transparent;color:inherit;font-weight:700}
 .seg-btn{padding:var(--space-sm) var(--space-md);font-size:var(--font-mono);border-radius:var(--radius-md);border:var(--stroke-thin) solid var(--border);background:var(--surface);color:var(--muted);cursor:pointer;line-height:1.25}
 .seg-btn:hover{border-color:var(--accent);color:var(--text)}
 .seg-btn.active{border-color:var(--accent);background:var(--accent-fill);color:var(--accent-bright);font-weight:600}
@@ -212,13 +219,27 @@ details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weigh
         <div class="blotter-box"><table id="blotter-table"></table></div>
       </div>
       <div class="card" style="flex:1;display:flex;flex-direction:column;min-height:0">
-        <div class="row" style="margin-bottom:var(--space-sm)">
-          <button class="sm" id="tests-history" title="Analyze in FIX Conformance">Analyze history</button>
-          <input id="f-q" placeholder="Search tags, values, ClOrdID, summary… (/)" style="flex:1;min-width:var(--field-lg)">
-          <select id="f-dir"><option value="">All Dir</option><option value="tx">TX Only</option><option value="rx">RX Only</option></select>
-          <label><input type="checkbox" id="f-app"> App</label>
-          <label><input type="checkbox" id="f-hb" checked> Hide HB</label>
-          <label><input type="checkbox" id="f-err"> Errors</label>
+        <div class="row" id="timeline-bar" style="margin-bottom:var(--space-sm)">
+          <input id="f-q" placeholder="Search tags, values, ClOrdID, summary… (/)" aria-label="Search messages" style="flex:1;min-width:var(--field-lg)">
+          <span class="pill chip-order" id="f-chain" hidden></span>
+          <div class="seg-group" id="f-dir" role="group" aria-label="Direction">
+            <button type="button" class="seg-btn active" data-val="">All</button>
+            <button type="button" class="seg-btn" data-val="tx">Sent</button>
+            <button type="button" class="seg-btn" data-val="rx">Received</button>
+          </div>
+          <div class="chip-group" id="f-cat" role="group" aria-label="Categories">
+            <button type="button" class="chip" data-cat="application">Application</button>
+            <button type="button" class="chip" data-cat="admin">Admin</button>
+            <button type="button" class="chip" data-cat="heartbeat">Heartbeat</button>
+          </div>
+          <button type="button" class="chip" id="f-err" aria-pressed="false" title="Show rejects, failed writes, bad frames, and automation skips only.">Errors only</button>
+          <div class="col-menu">
+            <button class="sm" id="f-more" aria-expanded="false">More</button>
+            <div class="col-menu-body" id="f-more-body" hidden>
+              <button class="sm" id="tests-history" title="Analyze in FIX Conformance">Analyze history</button>
+              <button class="sm" id="f-export">Export…</button>
+            </div>
+          </div>
         </div>
         <div class="scroll">
           <table>
@@ -577,6 +598,9 @@ details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weigh
 
 <script>
 const S = {
+  // Root ClOrdID of the order whose messages the timeline shows.
+  chain: null,
+  chainSelectFirst: false,
   blotterSel: new Set(),
   blotterAnchor: null,
   blotterProfile: null,
@@ -682,16 +706,48 @@ function openModal(title, html, wide = false) {
   $('modal-bg').classList.add('open');
 }
 
+/** The timeline categories, kept per browser like the blotter columns. */
+const CATEGORIES_KEY = 'ft_timeline_categories';
+const CATEGORIES = ['application', 'admin', 'heartbeat'];
+
+function loadCategories() {
+  const raw = localStorage.getItem(CATEGORIES_KEY);
+  if (raw === null) return ['application', 'admin'];
+  return raw.split(',').filter((key) => CATEGORIES.includes(key));
+}
+
+function renderCategories() {
+  const on = loadCategories();
+  $('f-cat').querySelectorAll('[data-cat]').forEach((b) => b.setAttribute('aria-pressed', String(on.includes(b.dataset.cat))));
+}
+
 function filterParams() {
   const p = new URLSearchParams();
   if (S.selectedProfile) p.set('profile', S.selectedProfile);
   const q = $('f-q').value.trim();
   if (q) p.set('q', q);
-  if ($('f-dir').value) p.set('dir', $('f-dir').value);
-  if ($('f-app').checked) p.set('app_only', 'true');
-  if ($('f-hb').checked) p.set('hide_hb', 'true');
-  if ($('f-err').checked) p.set('errors_only', 'true');
+  const dir = $('f-dir').querySelector('.active').dataset.val;
+  if (dir) p.set('dir', dir);
+  p.set('categories', loadCategories().join(','));
+  if ($('f-err').getAttribute('aria-pressed') === 'true') p.set('errors_only', 'true');
+  if (S.chain) p.set('chain', S.chain);
   return p.toString();
+}
+
+/** Limits the timeline to the messages of `order` and selects its first message; null shows every order. */
+function setChain(order) {
+  S.chain = order ? order.root_cl_ord_id : null;
+  S.chainSelectFirst = !!order;
+  refresh();
+}
+
+function renderChain() {
+  const chip = $('f-chain');
+  const order = S.chain && (S.snap.blotter || []).find((o) => o.root_cl_ord_id === S.chain);
+  if (!order) S.chain = null;
+  chip.hidden = !order;
+  chip.innerHTML = order ? `Order ${esc(order.latest_cl_ord_id)} <button type="button" aria-label="Show every order" title="Show every order (Esc)">×</button>` : '';
+  if (order) chip.querySelector('button').onclick = () => setChain(null);
 }
 
 async function refresh() {
@@ -701,6 +757,11 @@ async function refresh() {
     if (snap.selected_profile && (!S.selectedProfile || !snap.profiles.some((p) => p.id === S.selectedProfile))) {
       S.selectedProfile = snap.selected_profile;
       localStorage.setItem('ft_profile', S.selectedProfile);
+    }
+    if (S.chainSelectFirst && S.chain) {
+      S.chainSelectFirst = false;
+      const rows = snap.entries || [];
+      if (rows.length) S.selectedEntry = rows[rows.length - 1].id;
     }
     render();
     if (S.selectedEntry && S.selectedProfile) {
@@ -758,6 +819,7 @@ function render() {
   const prof = currentProfile();
   renderSessionBar(prof);
   renderAutomation(prof);
+  renderChain();
   renderBlotter(prof);
   renderTimeline();
   renderLoadSessionPickers();
@@ -787,6 +849,7 @@ function renderProfiles() {
       S.selectedProfile = Number(card.dataset.pid);
       localStorage.setItem('ft_profile', S.selectedProfile);
       S.selectedEntry = null;
+      S.chain = null;
       S.inspection = null;
       $('insp-body').innerHTML = '<div class="muted">Select a timeline message to inspect.</div>';
       refresh();
@@ -877,7 +940,6 @@ function renderSessionBar(p) {
       <button class="sm" ${p.active ? '' : 'disabled'} onclick="sessionPost(${p.id}, 'heartbeat')">HB</button>
       <button class="sm" ${p.running ? '' : 'disabled'} onclick="sessionPost(${p.id}, 'force-stop')">Force Drop</button>
       <button class="sm" onclick="sessionPost(${p.id}, 'clear-history')">Clear History</button>
-      <button class="sm" onclick="exportFix(${p.id})">Export .fix</button>
       <button class="sm" ${p.running ? 'disabled' : ''} onclick="openProfileModal(true)">Edit</button>
       <button class="sm danger" ${p.running || S.loadStatus?.active_profile_ids.includes(p.id) || S.loadStatus?.connected_profile_ids?.includes(p.id) ? 'disabled' : ''} onclick="deleteSession(${p.id})">Delete session</button>
     </div>
@@ -1056,7 +1118,7 @@ function renderBlotter(p) {
       ${cols.map((c) => `<th class="${cellClass(c, 'num')}">${esc(c.label)}</th>`).join('')}
     </tr></thead>
     <tbody>${rows.map((o, idx) => `
-      <tr class="clickable ${S.selectedEntry === o.latest_entry_id ? 'selected' : ''}" data-blotter-row="${idx}">
+      <tr class="clickable ${S.chain === o.root_cl_ord_id ? 'selected' : ''}" data-blotter-row="${idx}" title="Show the messages of this order">
         ${isAcc ? '' : `<td><input type="checkbox" data-sel="${idx}" aria-label="Select ${esc(o.latest_cl_ord_id)}" ${S.blotterSel.has(o.root_cl_ord_id) ? 'checked' : ''}></td>`}
         ${cols.map((c) => `<td class="${cellClass(c, 'num mono')}">${blotterCell(c.key, o, p, isAcc, idx)}</td>`).join('')}
       </tr>`).join('')}</tbody>
@@ -1078,7 +1140,7 @@ function renderBlotter(p) {
   tbl.querySelectorAll('[data-blotter-row]').forEach((tr) => {
     tr.onclick = () => {
       const o = rows[Number(tr.dataset.blotterRow)];
-      if (o) selectEntry(o.latest_entry_id);
+      if (o) setChain(o);
     };
   });
   tbl.querySelectorAll('[data-blotter-act]').forEach((btn) => {
@@ -1450,7 +1512,11 @@ async function copyText(text) {
   }
 }
 
+/** Session commands that start, stop, or reset a session; each clears the order chain. */
+const SESSION_RESETS = ['start', 'stop', 'force-stop', 'clean-start', 'clear-history'];
+
 async function sessionPost(id, action, body = undefined) {
+  if (SESSION_RESETS.includes(action)) S.chain = null;
   try {
     const res = await api(`/api/sessions/${id}/${action}`, {
       method: 'POST',
@@ -3133,7 +3199,32 @@ async function submitAuto(id) {
 $('btn-add-profile').onclick = () => openProfileModal(false);
 $('modal-close').onclick = closeModal;
 $('modal-bg').onclick = (e) => { if (e.target === $('modal-bg')) closeModal(); };
-['f-q','f-dir','f-app','f-hb','f-err'].forEach((id) => $(id).addEventListener('input', scheduleRefresh));
+$('f-q').addEventListener('input', scheduleRefresh);
+$('f-dir').querySelectorAll('[data-val]').forEach((btn) => btn.onclick = () => {
+  $('f-dir').querySelectorAll('[data-val]').forEach((b) => b.classList.toggle('active', b === btn));
+  scheduleRefresh();
+});
+$('f-cat').querySelectorAll('[data-cat]').forEach((btn) => btn.onclick = () => {
+  btn.setAttribute('aria-pressed', String(btn.getAttribute('aria-pressed') !== 'true'));
+  const on = [...$('f-cat').querySelectorAll('[aria-pressed="true"]')].map((b) => b.dataset.cat);
+  localStorage.setItem(CATEGORIES_KEY, on.join(','));
+  scheduleRefresh();
+});
+renderCategories();
+$('f-err').onclick = () => {
+  $('f-err').setAttribute('aria-pressed', String($('f-err').getAttribute('aria-pressed') !== 'true'));
+  scheduleRefresh();
+};
+$('f-more').onclick = () => {
+  const box = $('f-more-body');
+  box.hidden = !box.hidden;
+  $('f-more').setAttribute('aria-expanded', String(!box.hidden));
+};
+$('f-more-body').addEventListener('click', () => {
+  $('f-more-body').hidden = true;
+  $('f-more').setAttribute('aria-expanded', 'false');
+});
+$('f-export').onclick = () => { if (S.selectedProfile) exportFix(S.selectedProfile); };
 document.querySelectorAll('[data-rail]').forEach((b) => b.onclick = () => {
   S.railTab = b.dataset.rail;
   document.querySelectorAll('[data-rail]').forEach((x) => x.classList.toggle('active', x === b));
@@ -3175,7 +3266,11 @@ $('btn-logout').onclick = async () => {
 };
 document.addEventListener('keydown', (e) => {
   if ($('lt-guide').open) return;
-  if (e.key === 'Escape') closeModal();
+  if (e.key === 'Escape') {
+    const modal = $('modal-bg').classList.contains('open');
+    closeModal();
+    if (!modal && S.chain && S.view === 'workstation') setChain(null);
+  }
   if (e.key === 'Enter' && S.modalEnter && $('modal-bg').classList.contains('open')) {
     e.preventDefault();
     S.modalEnter();

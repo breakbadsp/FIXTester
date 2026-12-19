@@ -445,7 +445,7 @@ impl Workspace {
         match self.sessions.clear_history(&self.store, id) {
             Ok(count) => {
                 if self.selected == Some(id) {
-                    self.chain_filter = None;
+                    self.show_order_chain(None);
                     self.reset_page();
                 }
                 self.notice = format!("Cleared {count} history messages.");
@@ -495,7 +495,7 @@ impl Workspace {
                     return;
                 }
                 if self.selected == Some(id) {
-                    self.chain_filter = None;
+                    self.show_order_chain(None);
                     self.reset_page();
                 }
                 self.start_session_with_options(id, false);

@@ -88,7 +88,7 @@ impl Workspace {
             }
             let selected_raw = self
                 .selected_row
-                .and_then(|id| self.entries.iter().find(|row| row.id == id))
+                .and_then(|id| self.history_row(id))
                 .map(|row| row.raw.clone());
             if ui
                 .add_enabled(

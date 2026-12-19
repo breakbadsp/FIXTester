@@ -24,7 +24,7 @@ use crate::model::OrderKind;
 use crate::model::multileg::MultilegAction;
 use crate::model::raw::RawFixAnalysis;
 use crate::model::templates::LastOrderDraft;
-use crate::store::{Direction, Filter};
+use crate::store::{Categories, Direction, Filter};
 use crate::{Error, invalid};
 
 use super::WebState;
@@ -96,28 +96,33 @@ pub struct SnapshotQuery {
     pub q: String,
     #[serde(default)]
     pub dir: String,
-    #[serde(default)]
-    pub app_only: bool,
-    #[serde(default)]
-    pub hide_hb: bool,
+    /// [`Categories::encode`]; all categories when absent.
+    pub categories: Option<String>,
     #[serde(default)]
     pub errors_only: bool,
+    /// Root ClOrdID of the order whose messages to show.
+    pub chain: Option<String>,
 }
 
 impl SnapshotQuery {
-    fn into_filter(self) -> Filter {
+    /// The store filter and the order chain root.
+    fn into_filter(self) -> (Filter, Option<String>) {
         let direction = match self.dir.trim().to_ascii_lowercase().as_str() {
             "tx" | "sent" => Some(Direction::Sent),
             "rx" | "received" => Some(Direction::Received),
             _ => None,
         };
-        Filter {
+        let filter = Filter {
             direction,
             text: self.q,
-            application_only: self.app_only,
-            hide_heartbeats: self.hide_hb,
+            categories: self
+                .categories
+                .as_deref()
+                .map_or(Categories::ALL, Categories::parse),
             errors_only: self.errors_only,
-        }
+            chain: None,
+        };
+        (filter, self.chain.filter(|root| !root.is_empty()))
     }
 }
 
@@ -126,10 +131,12 @@ pub async fn get_snapshot(
     Query(query): Query<SnapshotQuery>,
 ) -> std::result::Result<Json<EngineSnapshot>, ApiError> {
     let selected = query.profile;
-    let filter = query.into_filter();
-    run_blocking(&state.engine, move |e| e.snapshot(selected, &filter))
-        .await
-        .map(Json)
+    let (filter, chain) = query.into_filter();
+    run_blocking(&state.engine, move |e| {
+        e.snapshot(selected, &filter, chain.as_deref())
+    })
+    .await
+    .map(Json)
 }
 
 #[derive(Debug, Serialize)]
@@ -551,9 +558,11 @@ pub async fn export_history(
     Path(id): Path<i64>,
     Query(query): Query<SnapshotQuery>,
 ) -> std::result::Result<Response, ApiError> {
-    let filter = query.into_filter();
-    let (_, bytes) =
-        run_blocking(&state.engine, move |e| e.export_history_bytes(id, &filter)).await?;
+    let (filter, chain) = query.into_filter();
+    let (_, bytes) = run_blocking(&state.engine, move |e| {
+        e.export_history_bytes(id, &filter, chain.as_deref())
+    })
+    .await?;
     let mut resp = Response::new(axum::body::Body::from(bytes));
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
