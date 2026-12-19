@@ -479,20 +479,24 @@ fn options_leg_fields_row(ui: &mut egui::Ui, leg: &mut MultilegLeg, num: usize, 
         ui.add(egui::TextEdit::singleline(&mut leg.ratio).desired_width(width::XS))
             .labelled_by(r_lbl.id);
         if leg.kind.is_option() {
-            ui.label("564:");
-            kit::segmented_code(
-                ui,
-                p,
-                &mut leg.position_effect,
-                &[("O", "Open"), ("C", "Close"), ("", "—")],
-            );
-            ui.label("565:");
-            kit::segmented_code(
-                ui,
-                p,
-                &mut leg.covered,
-                &[("", "—"), ("0", "Cov"), ("1", "Unc")],
-            );
+            ui.horizontal(|ui| {
+                ui.label("564:");
+                kit::segmented_code(
+                    ui,
+                    p,
+                    &mut leg.position_effect,
+                    &[("O", "Open"), ("C", "Close"), ("", "—")],
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label("565:");
+                kit::segmented_code(
+                    ui,
+                    p,
+                    &mut leg.covered,
+                    &[("", "—"), ("0", "Cov"), ("1", "Unc")],
+                );
+            });
         } else {
             let p_lbl = ui.label("TiePx (566)");
             ui.add(egui::TextEdit::singleline(&mut leg.leg_price).desired_width(width::SM))
