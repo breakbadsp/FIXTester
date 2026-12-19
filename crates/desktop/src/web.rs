@@ -486,6 +486,7 @@ async fn index_handler(State(state): State<WebState>, Query(query): Query<IndexQ
     let guide = crate::load::report::html_esc(include_str!("load/guide.txt"));
     Html(
         APP_HTML
+            .replace("/*TOKENS*/", &crate::design::css())
             .replace("<!--VERSION-->", crate::VERSION)
             .replace("<!--LOAD_GUIDE-->", &guide)
             .replace("<!--TESTS-->", include_str!("web/tests.html"))
@@ -721,6 +722,12 @@ mod tests {
         assert_eq!(ok.status(), StatusCode::OK);
         assert_eq!(ok.headers().get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
         assert!(ok.headers().get(header::CONTENT_SECURITY_POLICY).is_some());
+        let page = axum::body::to_bytes(ok.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let page = String::from_utf8(page.to_vec()).unwrap();
+        assert!(page.contains(&crate::design::css()));
+        assert!(!page.contains("/*TOKENS*/"));
         engine.shutdown();
     }
 

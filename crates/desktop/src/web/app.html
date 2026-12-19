@@ -5,156 +5,144 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>FIXTester Web Workstation</title>
 <style>
-:root{
-  --bg:#0b0d0e;--surface:#111517;--recessed:#080a0b;--border:#202a2e;
-  --text:#e4ece8;--muted:#7f948e;--accent:#10b981;--accent-hi:#34d399;--accent-bg:#0a261d;
-  --buy:#10b981;--buy-bg:#09261c;--sell:#f87171;--sell-bg:#2d1215;
-  --rx:#38bdf8;--rx-bg:#0b2330;--warn:#fbbf24;--warn-bg:#2c220a;
-  --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono",monospace;
-  --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
-}
-[data-theme="matrix"]{--bg:#050806;--surface:#0a110c;--recessed:#030504;--border:#16301e;--accent:#22c55e;--accent-hi:#4ade80;--accent-bg:#072310;--buy:#22c55e;}
-[data-theme="bloomberg"]{--bg:#0d0e11;--surface:#15171c;--recessed:#090a0c;--border:#282c36;--accent:#f59e0b;--accent-hi:#fbbf24;--accent-bg:#2c1f08;--buy:#22c55e;}
-[data-theme="tokyo"]{--bg:#0f111a;--surface:#171a26;--recessed:#0b0d14;--border:#262b3f;--accent:#60a5fa;--accent-hi:#93c5fd;--accent-bg:#10203b;--buy:#34d399;}
-[data-theme="crimson"]{--bg:#100b0c;--surface:#191113;--recessed:#0b0708;--border:#342024;--accent:#fb7185;--accent-hi:#fda4af;--accent-bg:#331218;--buy:#34d399;}
+/*TOKENS*/
 *{box-sizing:border-box}
-html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:13px/1.45 var(--sans);overflow:hidden}
-button,input,select,textarea{font:inherit;color:var(--text);background:var(--recessed);border:1px solid var(--border);border-radius:5px;padding:4px 8px}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:var(--font-body)/1.45 var(--family-sans);overflow:hidden}
+button,input,select,textarea{font:inherit;color:var(--text);background:var(--surface-recessed);border:var(--stroke-thin) solid var(--border);border-radius:var(--radius-md);padding:var(--space-sm) var(--space-md)}
+/* Button kinds match ui/kit.rs: a plain button is secondary; .primary and .danger. */
 button{cursor:pointer;background:var(--surface);transition:border-color .12s,background .12s}
-button:hover:not(:disabled){border-color:var(--accent);background:var(--accent-bg)}
+button:hover:not(:disabled){border-color:var(--accent);background:var(--accent-fill)}
 button:disabled{opacity:.45;cursor:not-allowed}
-button.primary{background:var(--accent-bg);border-color:var(--accent);color:var(--accent-hi);font-weight:600}
-button.danger{background:var(--sell-bg);border-color:var(--sell);color:var(--sell);font-weight:600}
-button.warn{background:var(--warn-bg);border-color:var(--warn);color:var(--warn);font-weight:600}
-button.rx{background:var(--rx-bg);border-color:var(--rx);color:var(--rx);font-weight:600}
-button.sm{padding:2px 7px;font-size:12px}
-input:focus,select:focus,textarea:focus{outline:1px solid var(--accent);border-color:var(--accent)}
-.mono{font-family:var(--mono)}
+button.primary{background:var(--accent-fill);border-color:var(--accent);color:var(--accent-bright);font-weight:600}
+button.danger{background:var(--sell-fill);border-color:var(--sell);color:var(--sell-bright);font-weight:600}
+button.sm{padding:var(--space-xs) var(--space-md);font-size:var(--font-mono)}
+input:focus,select:focus,textarea:focus{outline:var(--stroke-thin) solid var(--accent);border-color:var(--accent)}
+.mono{font-family:var(--family-mono)}
 .muted{color:var(--muted)}
-.app{display:grid;grid-template-rows:42px 1fr;height:100vh}
-.topbar{display:flex;align-items:center;gap:10px;padding:0 12px;background:var(--surface);border-bottom:1px solid var(--border)}
-.brand{font-weight:700;letter-spacing:.4px;color:var(--accent-hi);display:flex;align-items:center;gap:7px}
-.dot{width:8px;height:8px;border-radius:50%;display:inline-block;background:var(--muted)}
-.dot.ok{background:var(--buy);box-shadow:0 0 8px var(--buy)}
+.app{display:grid;grid-template-rows:auto 1fr;height:100vh}
+.topbar{display:flex;align-items:center;gap:var(--space-md);padding:var(--space-md) var(--space-lg);background:var(--surface);border-bottom:var(--stroke-thin) solid var(--border)}
+.brand{font-weight:700;letter-spacing:0.0308em;color:var(--accent-bright);display:flex;align-items:center;gap:var(--space-md)}
+.dot{width:var(--space-md);height:var(--space-md);border-radius:50%;display:inline-block;background:var(--muted)}
+.dot.ok{background:var(--buy);box-shadow:0 0 var(--space-md) var(--buy)}
 .dot.warn{background:var(--warn)}
 .dot.err{background:var(--sell)}
 .dot.rx{background:var(--rx)}
 .spacer{flex:1}
-.pill{display:inline-flex;align-items:center;gap:5px;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid var(--border);background:var(--recessed);font-family:var(--mono)}
-.pill.buy,.pill.success{color:var(--buy);background:var(--buy-bg);border-color:var(--buy)}
-.pill.sell,.pill.error{color:var(--sell);background:var(--sell-bg);border-color:var(--sell)}
-.pill.rx{color:var(--rx);background:var(--rx-bg);border-color:var(--rx)}
-.pill.warn,.pill.warning{color:var(--warn);background:var(--warn-bg);border-color:var(--warn)}
-.main{display:grid;grid-template-columns:250px 1fr 370px;min-height:0;overflow:hidden}
-@media(max-width:1100px){.main{grid-template-columns:210px 1fr 310px}}
+.pill{display:inline-flex;align-items:center;gap:var(--space-sm);padding:var(--space-xs) var(--space-md);border-radius:var(--radius-pill);font-size:var(--font-caption);font-weight:600;border:var(--stroke-thin) solid var(--border);background:var(--surface-recessed);font-family:var(--family-mono)}
+.pill.buy,.pill.success{color:var(--buy);background:var(--buy-fill);border-color:var(--buy)}
+.pill.sell,.pill.error{color:var(--sell-bright);background:var(--sell-fill);border-color:var(--sell)}
+.pill.rx{color:var(--rx);background:var(--rx-fill);border-color:var(--rx)}
+.pill.warn,.pill.warning{color:var(--warn);background:var(--warn-fill);border-color:var(--warn)}
+.main{display:grid;grid-template-columns:var(--field-xl) 1fr var(--field-xxl);min-height:0;overflow:hidden}
+@media(max-width:1100px){.main{grid-template-columns:var(--field-lg) 1fr var(--field-xl)}}
 @media(max-width:860px){.main{grid-template-columns:1fr;grid-template-rows:auto 1fr auto;overflow:auto}}
-.rail{background:var(--surface);border-right:1px solid var(--border);display:flex;flex-direction:column;min-height:0;overflow:hidden}
-.inspector{background:var(--surface);border-left:1px solid var(--border);display:flex;flex-direction:column;min-height:0;overflow:hidden}
-.center{display:flex;flex-direction:column;min-height:0;overflow:hidden;padding:10px;gap:8px}
-.tabs{display:flex;border-bottom:1px solid var(--border);background:var(--recessed)}
-.tab{flex:1;border:0;border-radius:0;border-bottom:2px solid transparent;padding:7px 8px;background:transparent;font-size:12px;color:var(--muted)}
-.tab.active{color:var(--accent-hi);border-bottom-color:var(--accent);font-weight:600}
+.rail{background:var(--surface);border-right:var(--stroke-thin) solid var(--border);display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.inspector{background:var(--surface);border-left:var(--stroke-thin) solid var(--border);display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.center{display:flex;flex-direction:column;min-height:0;overflow:hidden;padding:var(--space-lg);gap:var(--space-md)}
+.tabs{display:flex;border-bottom:var(--stroke-thin) solid var(--border);background:var(--surface-recessed)}
+.tab{flex:1;border:0;border-radius:0;border-bottom:var(--stroke-thick) solid transparent;padding:var(--space-md) var(--space-md);background:transparent;font-size:var(--font-mono);color:var(--muted)}
+.tab.active{color:var(--accent-bright);border-bottom-color:var(--accent);font-weight:600}
 .scroll{overflow:auto;min-height:0;flex:1}
-.pad{padding:8px}
-.profile-card{padding:8px;border:1px solid var(--border);border-radius:6px;margin-bottom:6px;background:var(--recessed);cursor:pointer}
-.profile-card.selected{border-color:var(--accent);background:var(--accent-bg)}
-.profile-row{display:flex;align-items:center;justify-content:space-between;gap:6px}
-.card{background:var(--surface);border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:6px;padding:8px 10px}
-.row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.notice{padding:5px 9px;border-radius:5px;font-size:12px;border:1px solid var(--border);background:var(--recessed)}
-.notice.err{border-color:var(--sell);background:var(--sell-bg);color:var(--sell)}
-.notice.ok{border-color:var(--buy);background:var(--buy-bg);color:var(--buy)}
-table{width:100%;border-collapse:collapse;font-size:12px}
-th,td{text-align:left;padding:4px 6px;border-bottom:1px solid var(--border);vertical-align:middle}
+.pad{padding:var(--space-md)}
+.profile-card{padding:var(--space-md);border:var(--stroke-thin) solid var(--border);border-radius:var(--radius-md);margin-bottom:var(--space-sm);background:var(--surface-recessed);cursor:pointer}
+.profile-card.selected{border-color:var(--accent);background:var(--accent-fill)}
+.profile-row{display:flex;align-items:center;justify-content:space-between;gap:var(--space-sm)}
+.card{background:var(--surface);border:var(--stroke-thin) solid var(--border);border-left:var(--stroke-thick) solid var(--accent);border-radius:var(--radius-md);padding:var(--space-md) var(--space-lg)}
+.row{display:flex;align-items:center;gap:var(--space-sm);flex-wrap:wrap}
+.notice{padding:var(--space-sm) var(--space-md);border-radius:var(--radius-md);font-size:var(--font-mono);border:var(--stroke-thin) solid var(--border);background:var(--surface-recessed)}
+.notice.err{border-color:var(--sell);background:var(--sell-fill);color:var(--sell-bright)}
+.notice.ok{border-color:var(--buy);background:var(--buy-fill);color:var(--buy)}
+table{width:100%;border-collapse:collapse;font-size:var(--font-mono)}
+th,td{text-align:left;padding:var(--space-sm) var(--space-md);border-bottom:var(--stroke-thin) solid var(--border);vertical-align:middle}
 th{color:var(--muted);font-weight:600;position:sticky;top:0;background:var(--surface);z-index:1}
 tr.clickable{cursor:pointer}
-tr.clickable:hover{background:rgba(255,255,255,.04)}
-tr.selected{background:var(--accent-bg)!important}
-tr.sev-error td{color:var(--sell)}
+tr.clickable:hover{background:color-mix(in srgb,var(--text) 4%,transparent)}
+tr.selected{background:var(--accent-fill)!important}
+tr.sev-error td{color:var(--sell-bright)}
 tr.sev-warning td{color:var(--warn)}
-tr.sev-success td:first-child{border-left:2px solid var(--buy)}
-.blotter-box{max-height:170px;overflow:auto}
-.codebox{font-family:var(--mono);font-size:11.5px;background:var(--recessed);border:1px solid var(--border);border-radius:5px;padding:8px;white-space:pre-wrap;word-break:break-all;user-select:all}
-.diag{padding:8px;border-radius:6px;margin-bottom:8px;border:1px solid var(--sell);background:var(--sell-bg)}
-.diag.warning{border-color:var(--warn);background:var(--warn-bg)}
-.hl{background:var(--warn-bg);color:var(--warn);font-weight:600}
-.diff-changed{background:var(--warn-bg);color:var(--warn)}
-.diff-added{background:var(--buy-bg);color:var(--buy)}
-.diff-removed{background:var(--sell-bg);color:var(--sell)}
-.modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.72);display:none;align-items:center;justify-content:center;z-index:50;padding:14px}
+tr.sev-success td:first-child{border-left:var(--stroke-thick) solid var(--buy)}
+.blotter-box{max-height:var(--panel-sm);overflow:auto}
+.codebox{font-family:var(--family-mono);font-size:var(--font-mono);background:var(--surface-recessed);border:var(--stroke-thin) solid var(--border);border-radius:var(--radius-md);padding:var(--space-md);white-space:pre-wrap;word-break:break-all;user-select:all}
+.diag{padding:var(--space-md);border-radius:var(--radius-md);margin-bottom:var(--space-md);border:var(--stroke-thin) solid var(--sell);background:var(--sell-fill)}
+.diag.warning{border-color:var(--warn);background:var(--warn-fill)}
+.hl{background:var(--warn-fill);color:var(--warn);font-weight:600}
+.diff-changed{background:var(--warn-fill);color:var(--warn)}
+.diff-added{background:var(--buy-fill);color:var(--buy)}
+.diff-removed{background:var(--sell-fill);color:var(--sell-bright)}
+.modal-bg{position:fixed;inset:0;background:color-mix(in srgb,var(--shadow) 72%,transparent);display:none;align-items:center;justify-content:center;z-index:50;padding:var(--space-xl)}
 .modal-bg.open{display:flex}
-.modal{background:var(--surface);border:1px solid var(--accent);border-radius:8px;width:min(540px,100%);max-height:90vh;overflow:auto;padding:14px;display:flex;flex-direction:column;gap:10px}
-.modal.wide{width:min(780px,100%)}
-.form-grid{display:grid;grid-template-columns:130px 1fr;gap:7px 10px;align-items:center}
-.form-grid label{color:var(--muted);font-size:12px}
-.ot-sec{background:var(--recessed);border:1px solid var(--border);border-radius:6px;padding:9px 10px;display:flex;flex-direction:column;gap:8px}
-.ot-sec-hdr{font-size:11px;text-transform:uppercase;letter-spacing:.45px;color:var(--muted);font-weight:600;display:flex;align-items:center;justify-content:space-between;gap:8px}
-.ot-row-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 10px;align-items:end}
-.ot-row-3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 10px;align-items:end}
-.ot-row-4{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px 10px;align-items:end}
+.modal{background:var(--surface);border:var(--stroke-thin) solid var(--accent);border-radius:var(--radius-lg);width:min(var(--dialog-md),100%);max-height:90vh;overflow:auto;padding:var(--space-xl);display:flex;flex-direction:column;gap:var(--space-md)}
+.modal.wide{width:min(var(--dialog-lg),100%)}
+.form-grid{display:grid;grid-template-columns:var(--field-md) 1fr;gap:var(--space-md) var(--space-md);align-items:center}
+.form-grid label{color:var(--muted);font-size:var(--font-mono)}
+.ot-sec{background:var(--surface-recessed);border:var(--stroke-thin) solid var(--border);border-radius:var(--radius-md);padding:var(--space-md) var(--space-lg);display:flex;flex-direction:column;gap:var(--space-md)}
+.ot-sec-hdr{font-size:var(--font-caption);text-transform:uppercase;letter-spacing:0.0346em;color:var(--muted);font-weight:600;display:flex;align-items:center;justify-content:space-between;gap:var(--space-md)}
+.ot-row-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--space-md) var(--space-md);align-items:end}
+.ot-row-3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--space-md) var(--space-md);align-items:end}
+.ot-row-4{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--space-md) var(--space-md);align-items:end}
 @media(max-width:680px){.ot-row-3,.ot-row-4{grid-template-columns:repeat(2,minmax(0,1fr))}}
-.ot-field{display:flex;flex-direction:column;gap:3px;min-width:0}
-.ot-field label{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.ot-field input,.ot-field select{width:100%;font-size:12.5px;padding:5px 7px}
-.seg-group{display:flex;flex-wrap:wrap;gap:4px}
-.seg-btn{padding:4px 9px;font-size:12px;border-radius:5px;border:1px solid var(--border);background:var(--surface);color:var(--muted);cursor:pointer;line-height:1.25}
+.ot-field{display:flex;flex-direction:column;gap:var(--space-xs);min-width:0}
+.ot-field label{font-size:var(--font-caption);color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ot-field input,.ot-field select{width:100%;font-size:var(--font-body);padding:var(--space-sm) var(--space-md)}
+.seg-group{display:flex;flex-wrap:wrap;gap:var(--space-sm)}
+.seg-btn{padding:var(--space-sm) var(--space-md);font-size:var(--font-mono);border-radius:var(--radius-md);border:var(--stroke-thin) solid var(--border);background:var(--surface);color:var(--muted);cursor:pointer;line-height:1.25}
 .seg-btn:hover{border-color:var(--accent);color:var(--text)}
-.seg-btn.active{border-color:var(--accent);background:var(--accent-bg);color:var(--accent-hi);font-weight:600}
-.seg-btn.buy.active{border-color:var(--buy);background:var(--buy-bg);color:var(--buy)}
-.seg-btn.sell.active{border-color:var(--sell);background:var(--sell-bg);color:var(--sell)}
-.seg-btn.warn.active{border-color:var(--warn);background:var(--warn-bg);color:var(--warn)}
-.ot-inline{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.ot-split{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
-.modal-foot{display:flex;justify-content:flex-end;gap:8px;padding-top:6px;border-top:1px solid var(--border)}
-.toast{position:fixed;right:14px;bottom:14px;z-index:80;max-width:420px;padding:8px 12px;border-radius:6px;border:1px solid var(--accent);background:var(--surface);box-shadow:0 8px 24px rgba(0,0,0,.5);display:none}
+.seg-btn.active{border-color:var(--accent);background:var(--accent-fill);color:var(--accent-bright);font-weight:600}
+.seg-btn.buy.active{border-color:var(--buy);background:var(--buy-fill);color:var(--buy)}
+.seg-btn.sell.active{border-color:var(--sell);background:var(--sell-fill);color:var(--sell-bright)}
+.seg-btn.warn.active{border-color:var(--warn);background:var(--warn-fill);color:var(--warn)}
+.ot-inline{display:flex;align-items:center;gap:var(--space-sm);flex-wrap:wrap}
+.ot-split{display:flex;align-items:center;justify-content:space-between;gap:var(--space-md);flex-wrap:wrap}
+.modal-foot{display:flex;justify-content:flex-end;gap:var(--space-md);padding-top:var(--space-md);border-top:var(--stroke-thin) solid var(--border)}
+.toast{position:fixed;right:var(--space-lg);bottom:var(--space-lg);z-index:80;max-width:var(--field-xxl);padding:var(--space-md) var(--space-lg);border-radius:var(--radius-md);border:var(--stroke-thin) solid var(--accent);background:var(--surface);box-shadow:0 var(--space-md) var(--space-xxl) color-mix(in srgb,var(--shadow) 50%,transparent);display:none}
 .toast.show{display:block}
-.toast.err{border-color:var(--sell);background:var(--sell-bg);color:var(--sell)}
-.view-nav{display:flex;gap:4px;margin-left:10px}
-.view-btn{padding:4px 10px;font-size:12px;border-radius:5px;border:1px solid var(--border);background:var(--recessed);color:var(--muted)}
-.view-btn.active{border-color:var(--accent);background:var(--accent-bg);color:var(--accent-hi);font-weight:600}
-.load-main{display:grid;grid-template-columns:430px 1fr;min-height:0;overflow:hidden}
+.toast.err{border-color:var(--sell);background:var(--sell-fill);color:var(--sell-bright)}
+.view-nav{display:flex;gap:var(--space-sm);margin-left:var(--space-md)}
+.view-btn{padding:var(--space-sm) var(--space-lg);font-size:var(--font-mono);border-radius:var(--radius-md);border:var(--stroke-thin) solid var(--border);background:var(--surface-recessed);color:var(--muted)}
+.view-btn.active{border-color:var(--accent);background:var(--accent-fill);color:var(--accent-bright);font-weight:600}
+.load-main{display:grid;grid-template-columns:minmax(var(--field-xxl),30%) 1fr;min-height:0;overflow:hidden}
 @media(max-width:1050px){.load-main{grid-template-columns:1fr;overflow:auto}}
-.load-side{background:var(--surface);border-right:1px solid var(--border);display:flex;flex-direction:column;min-height:0;overflow:hidden}
-.load-report{display:flex;flex-direction:column;min-height:0;overflow:auto;padding:12px;gap:10px}
-.lt-sec{border:1px solid var(--border);border-radius:6px;padding:9px 10px;margin-bottom:8px;background:var(--recessed)}
-.lt-sec h4{margin:0 0 7px;font-size:12px;text-transform:uppercase;letter-spacing:.5px;color:var(--accent-hi)}
-.lt-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px 10px;align-items:center}
-.lt-field{display:flex;flex-direction:column;gap:2px}
+.load-side{background:var(--surface);border-right:var(--stroke-thin) solid var(--border);display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.load-report{display:flex;flex-direction:column;min-height:0;overflow:auto;padding:var(--space-lg);gap:var(--space-md)}
+.lt-sec{border:var(--stroke-thin) solid var(--border);border-radius:var(--radius-md);padding:var(--space-md) var(--space-lg);margin-bottom:var(--space-md);background:var(--surface-recessed)}
+.lt-sec h4{margin:0 0 var(--space-md);font-size:var(--font-mono);text-transform:uppercase;letter-spacing:0.0385em;color:var(--accent-bright)}
+.lt-grid{display:grid;grid-template-columns:1fr 1fr;gap:var(--space-sm) var(--space-md);align-items:center}
+.lt-field{display:flex;flex-direction:column;gap:var(--space-xs)}
 .lt-field.lt-disabled{opacity:.45}
 .lt-field.lt-disabled input,.lt-field.lt-disabled select{cursor:not-allowed}
-.lt-field label{font-size:11px;color:var(--muted)}
-.lt-conn-pills{display:flex;flex-wrap:wrap;gap:4px;margin:4px 0 6px}
-.lt-smoke-pass{border-left:3px solid var(--buy)}
-.lt-smoke-fail{border-left:3px solid var(--sell)}
-.lt-field input,.lt-field select,.lt-field textarea{width:100%;font-size:12px;padding:4px 6px}
-.lt-chk{display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;padding:2px 0}
+.lt-field label{font-size:var(--font-caption);color:var(--muted)}
+.lt-conn-pills{display:flex;flex-wrap:wrap;gap:var(--space-sm);margin:var(--space-sm) 0 var(--space-sm)}
+.lt-smoke-pass{border-left:var(--stroke-thick) solid var(--buy)}
+.lt-smoke-fail{border-left:var(--stroke-thick) solid var(--sell)}
+.lt-field input,.lt-field select,.lt-field textarea{width:100%;font-size:var(--font-mono);padding:var(--space-sm) var(--space-md)}
+.lt-chk{display:flex;align-items:center;gap:var(--space-sm);font-size:var(--font-mono);cursor:pointer;padding:var(--space-xs) 0}
 .lt-chk input{width:auto}
-details.lt-collapse{border:1px solid var(--border);border-radius:5px;padding:6px 8px;margin-top:6px;background:var(--surface)}
-details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:var(--accent-hi);user-select:none}
-.kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px}
-.kpi-card{background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:8px 10px}
-.kpi-card.kpi-primary{border-left:3px solid var(--accent)}
-.kpi-card .kl{font-size:10.5px;text-transform:uppercase;color:var(--muted)}
-.kpi-card .kv{font-size:17px;font-weight:700;font-family:var(--mono);color:var(--accent-hi);margin-top:2px}
-.kpi-card .kd{font-size:11px;font-family:var(--mono);margin-top:2px}
-.prog-row-active{background:var(--accent-bg)}
-.prog-row-base{background:var(--warn-bg)}
+details.lt-collapse{border:var(--stroke-thin) solid var(--border);border-radius:var(--radius-md);padding:var(--space-md) var(--space-md);margin-top:var(--space-sm);background:var(--surface)}
+details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weight:600;color:var(--accent-bright);user-select:none}
+.kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(var(--field-md),1fr));gap:var(--space-md)}
+.kpi-card{background:var(--surface);border:var(--stroke-thin) solid var(--border);border-radius:var(--radius-md);padding:var(--space-md) var(--space-lg)}
+.kpi-card.kpi-primary{border-left:var(--stroke-thick) solid var(--accent)}
+.kpi-card .kl{font-size:var(--font-caption);text-transform:uppercase;color:var(--muted)}
+.kpi-card .kv{font-size:var(--font-title);font-weight:700;font-family:var(--family-mono);color:var(--accent-bright);margin-top:var(--space-xs)}
+.kpi-card .kd{font-size:var(--font-caption);font-family:var(--family-mono);margin-top:var(--space-xs)}
+.prog-row-active{background:var(--accent-fill)}
+.prog-row-base{background:var(--warn-fill)}
 .prog-bar-click{cursor:pointer}
-.prog-bar{height:8px;border-radius:999px;background:var(--recessed);border:1px solid var(--border);overflow:hidden;margin:6px 0}
+.prog-bar{height:var(--space-md);border-radius:var(--radius-pill);background:var(--surface-recessed);border:var(--stroke-thin) solid var(--border);overflow:hidden;margin:var(--space-sm) 0}
 .prog-fill{height:100%;background:var(--accent);transition:width .18s}
-.chart-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(390px,1fr));gap:10px}
-.chart-box{background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:10px}
-.chart-box h4{margin:0 0 6px;font-size:12px;color:var(--accent-hi)}
-.warn-box{padding:8px 10px;border-radius:6px;margin-bottom:6px;border-left:3px solid var(--warn);background:var(--warn-bg);font-size:12px}
-.warn-box.critical{border-color:var(--sell);background:var(--sell-bg);color:var(--sell)}
-.warn-box.info{border-color:var(--rx);background:var(--rx-bg);color:var(--rx)}
-#lt-guide{width:min(600px,94vw);color:var(--text);background:var(--surface);border:1px solid var(--accent);border-radius:8px;padding:16px}
-#lt-guide::backdrop{background:rgba(0,0,0,.72)}
-#lt-guide h2,#lt-guide h3{color:var(--accent-hi);margin:0;font-size:15px}
-#lt-guide h3{font-size:14px;margin-top:14px}
-#lt-guide p{margin:6px 0 10px}
-#lt-guide-search{width:100%;margin:12px 0 4px}
-#lt-guide-body{height:60vh;overflow:auto;padding-right:10px}
+.chart-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(var(--field-xxl),1fr));gap:var(--space-md)}
+.chart-box{background:var(--surface);border:var(--stroke-thin) solid var(--border);border-radius:var(--radius-md);padding:var(--space-lg)}
+.chart-box h4{margin:0 0 var(--space-sm);font-size:var(--font-mono);color:var(--accent-bright)}
+.warn-box{padding:var(--space-md) var(--space-lg);border-radius:var(--radius-md);margin-bottom:var(--space-sm);border-left:var(--stroke-thick) solid var(--warn);background:var(--warn-fill);font-size:var(--font-mono)}
+.warn-box.critical{border-color:var(--sell);background:var(--sell-fill);color:var(--sell-bright)}
+.warn-box.info{border-color:var(--rx);background:var(--rx-fill);color:var(--rx)}
+#lt-guide{width:min(var(--dialog-md),94vw);color:var(--text);background:var(--surface);border:var(--stroke-thin) solid var(--accent);border-radius:var(--radius-lg);padding:var(--space-xl)}
+#lt-guide::backdrop{background:color-mix(in srgb,var(--shadow) 72%,transparent)}
+#lt-guide h2,#lt-guide h3{color:var(--accent-bright);margin:0;font-size:var(--font-title)}
+#lt-guide h3{font-size:var(--font-title);margin-top:var(--space-lg)}
+#lt-guide p{margin:var(--space-sm) 0 var(--space-md)}
+#lt-guide-search{width:100%;margin:var(--space-lg) 0 var(--space-sm)}
+#lt-guide-body{height:60vh;overflow:auto;padding-right:var(--space-lg)}
 </style>
 </head>
 <body>
@@ -163,19 +151,16 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
     <div class="brand"><span id="sse-dot" class="dot"></span> <!--VERSION--> <span class="pill">WEB</span></div>
     <nav class="view-nav" aria-label="Workspaces">
       <button id="nav-workstation" aria-current="page" class="view-btn active" data-view="workstation">Workstation</button>
-      <button id="nav-load" class="view-btn" data-view="load">⚡ Load &amp; Benchmark <span id="nav-load-badge" class="pill buy" style="display:none;margin-left:4px">RUN</span></button>
+      <button id="nav-load" class="view-btn" data-view="load">⚡ Load &amp; Benchmark <span id="nav-load-badge" class="pill buy" style="display:none;margin-left:var(--space-sm)">RUN</span></button>
       <button id="nav-tests" class="view-btn" data-view="tests" title="Analyze FIX messages and test counterparty behaviour">FIX Conformance</button>
     </nav>
-    <span id="conn-label" class="muted mono" style="font-size:11px">Connecting…</span>
+    <span id="conn-label" class="muted mono" style="font-size:var(--font-caption)">Connecting…</span>
     <div class="spacer"></div>
     <button id="lt-guide-open" hidden>Guide</button>
-    <label class="muted" style="font-size:12px">Theme
+    <label class="muted" style="font-size:var(--font-mono)">Theme
       <select id="theme-sel">
-        <option value="emerald">Matte Emerald</option>
-        <option value="matrix">Matrix Neon</option>
-        <option value="bloomberg">Bloomberg Carbon</option>
-        <option value="tokyo">Tokyo Midnight</option>
-        <option value="crimson">Crimson Tape</option>
+        <option value="dark">Dark</option>
+        <option value="light">Light</option>
       </select>
     </label>
     <button id="btn-logout" class="sm" style="display:none">Lock</button>
@@ -188,7 +173,7 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
         <button class="tab" data-rail="templates">Templates</button>
       </div>
       <div id="rail-sessions" class="scroll pad">
-        <div class="row" style="margin-bottom:8px">
+        <div class="row" style="margin-bottom:var(--space-md)">
           <button id="btn-add-profile" class="primary sm" style="flex:1">+ Add Profile</button>
         </div>
         <div id="profile-list"></div>
@@ -204,15 +189,15 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
       </div>
       <div id="auto-strip" class="card" style="display:none"></div>
       <div id="blotter-card" class="card" style="display:none">
-        <div class="row" style="margin-bottom:4px">
-          <strong id="blotter-title" style="color:var(--accent-hi)">Live Order Blotter</strong>
+        <div class="row" style="margin-bottom:var(--space-sm)">
+          <strong id="blotter-title" style="color:var(--accent-bright)">Live Order Blotter</strong>
         </div>
         <div class="blotter-box"><table id="blotter-table"></table></div>
       </div>
       <div class="card" style="flex:1;display:flex;flex-direction:column;min-height:0">
-        <div class="row" style="margin-bottom:6px">
+        <div class="row" style="margin-bottom:var(--space-sm)">
           <button class="sm" id="tests-history" title="Analyze in FIX Conformance">Analyze history</button>
-          <input id="f-q" placeholder="Search tags, values, ClOrdID, summary… (/)" style="flex:1;min-width:160px">
+          <input id="f-q" placeholder="Search tags, values, ClOrdID, summary… (/)" style="flex:1;min-width:var(--field-lg)">
           <select id="f-dir"><option value="">All Dir</option><option value="tx">TX Only</option><option value="rx">RX Only</option></select>
           <label><input type="checkbox" id="f-app"> App</label>
           <label><input type="checkbox" id="f-hb" checked> Hide HB</label>
@@ -244,44 +229,44 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
   <!--TESTS-->
   <div id="load-view" class="load-main" style="display:none">
     <aside class="load-side">
-      <div class="pad" style="border-bottom:1px solid var(--border);background:var(--recessed)">
-        <div class="row" style="margin-bottom:6px">
+      <div class="pad" style="border-bottom:var(--stroke-thin) solid var(--border);background:var(--surface-recessed)">
+        <div class="row" style="margin-bottom:var(--space-sm)">
           <select id="lt-preset-sel" style="flex:1"></select>
           <button id="lt-preset-load" class="sm">Load</button>
           <button id="lt-preset-save" class="sm">Save</button>
           <button id="lt-preset-del" class="sm danger">Del</button>
         </div>
-        <div id="lt-session-summary" style="max-height:76px;overflow:auto;overflow-wrap:anywhere;margin-bottom:6px" aria-live="polite"></div>
-        <div class="row" style="margin-bottom:6px;gap:6px">
+        <div id="lt-session-summary" style="max-height:var(--panel-xs);overflow:auto;overflow-wrap:anywhere;margin-bottom:var(--space-sm)" aria-live="polite"></div>
+        <div class="row" style="margin-bottom:var(--space-sm);gap:var(--space-sm)">
           <div id="lt-session-hint" class="muted" style="flex:1"></div>
-          <button id="lt-stop-ws" class="sm warn" style="display:none">Stop Workstation Sessions</button>
+          <button id="lt-stop-ws" class="sm danger" style="display:none">Stop Workstation Sessions</button>
         </div>
         <div id="lt-conn-pills" class="lt-conn-pills" style="display:none"></div>
-        <div class="row" style="margin-bottom:6px;gap:6px">
+        <div class="row" style="margin-bottom:var(--space-sm);gap:var(--space-sm)">
           <button disabled id="lt-connect" class="sm" style="flex:1" title="Connect and hold selected FIX sessions Active across repeated runs">🔌 Connect Sessions</button>
-          <button id="lt-disconnect" class="sm warn" style="display:none;flex:1" title="Log out and close persistent Load Studio FIX sessions">⏏ Disconnect</button>
+          <button id="lt-disconnect" class="sm danger" style="display:none;flex:1" title="Log out and close persistent Load Studio FIX sessions">⏏ Disconnect</button>
           <button disabled id="lt-smoke" class="sm" style="flex:1" title="Send 1 test order per symbol to verify FIX connectivity and DMA routing">🧪 Smoke Test (1/sym)</button>
         </div>
         <div class="row">
           <button disabled id="lt-start" class="primary" style="flex:1">▶ Start Load Test</button>
-          <button id="lt-stop" class="warn" style="display:none">⏸ Stop (Drain)</button>
+          <button id="lt-stop" style="display:none">⏸ Stop (Drain)</button>
           <button id="lt-abort" class="danger" style="display:none">⏹ Abort</button>
         </div>
-        <label class="lt-chk" style="margin-top:4px"><input type="checkbox" id="lt-keep-connected"> Keep sessions connected between runs</label>
+        <label class="lt-chk" style="margin-top:var(--space-sm)"><input type="checkbox" id="lt-keep-connected"> Keep sessions connected between runs</label>
       </div>
       <div class="scroll pad">
         <div class="lt-sec">
           <h4>1. FIX sessions for this run</h4>
-          <div class="lt-field" style="margin-bottom:6px">
+          <div class="lt-field" style="margin-bottom:var(--space-sm)">
             <label>Benchmark Run Name</label>
             <input id="lt-name" value="OMS Load Benchmark">
           </div>
           <button id="lt-loopback">Create Loopback Pair</button>
-          <div class="muted" style="margin:4px 0 8px">Save a local FIX 4.4 client and broker and select only this pair.</div>
-          <div style="margin-bottom:8px">Choose either role or both. Each initiator runs the full schedule.</div>
+          <div class="muted" style="margin:var(--space-sm) 0 var(--space-md)">Save a local FIX 4.4 client and broker and select only this pair.</div>
+          <div style="margin-bottom:var(--space-md)">Choose either role or both. Each initiator runs the full schedule.</div>
           <strong>Send orders · Initiators</strong>
           <div class="muted">Connect to the peer and receive execution reports.</div>
-          <div id="lt-init-list" style="margin-bottom:8px"></div>
+          <div id="lt-init-list" style="margin-bottom:var(--space-md)"></div>
           <strong>Receive orders · Acceptors</strong>
           <div class="muted">Listen for orders and send execution reports using the broker rules.</div>
           <div id="lt-acc-list"></div>
@@ -356,7 +341,7 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
           </div>
           <label class="lt-chk"><input type="checkbox" id="lt-dma"> DMA timing (one sender and one acceptor; preserve ClOrdID and ExecID)</label>
           <label class="lt-chk"><input type="checkbox" id="lt-pending-new"> DMA · Measure optional OMS Pending New (150=A)</label>
-          <div id="lt-dma-note" class="muted" style="font-size:11px">DMA mode automatically clears and disables Replace and Cancel.</div>
+          <div id="lt-dma-note" class="muted" style="font-size:var(--font-caption)">DMA mode automatically clears and disables Replace and Cancel.</div>
         </div>
 
         <div class="lt-sec">
@@ -383,14 +368,14 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
             </div>
           </div>
           <label class="lt-chk"><input type="checkbox" id="lt-busy-poll" checked> Busy poll (up to one CPU core per active session)</label>
-          <label class="lt-chk" style="margin-top:4px"><input type="checkbox" id="lt-nodelay" checked> TCP_NODELAY (disable Nagle)</label>
+          <label class="lt-chk" style="margin-top:var(--space-sm)"><input type="checkbox" id="lt-nodelay" checked> TCP_NODELAY (disable Nagle)</label>
         </div>
 
         <div class="lt-sec">
           <h4>4. Initiator Order Mix &amp; Lifecycle</h4>
-          <div class="row" style="margin-bottom:6px;gap:6px;flex-wrap:wrap" title="Copies saved Symbols, Customers, Account, and Additional FIX Tags into this test. Edits here change only this test.">
+          <div class="row" style="margin-bottom:var(--space-sm);gap:var(--space-sm);flex-wrap:wrap" title="Copies saved Symbols, Customers, Account, and Additional FIX Tags into this test. Edits here change only this test.">
             <label for="lt-glb-sel" class="muted">Global group</label>
-            <select id="lt-glb-sel" style="flex:1;min-width:120px"></select>
+            <select id="lt-glb-sel" style="flex:1;min-width:var(--field-md)"></select>
             <button id="lt-glb-apply" class="sm">Apply</button>
             <button id="lt-glb-save" class="sm">Save to group</button>
             <button id="lt-glb-default" class="sm" title="New tests and built-in presets start from the default group. The first group saved becomes the default.">Make default</button>
@@ -426,7 +411,7 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
             </div>
             <div class="lt-field"><label>Account (1)</label><input id="lt-account" value="" placeholder="Optional · Tag 1"></div>
             <div class="lt-field"><label>Customers (109 / 448)</label><input id="lt-customer" value="" placeholder="Optional · comma-separated, rotated per order" title="New orders rotate through the list. Sent as 109 in FIX 4.2 and 448 in FIX 4.3+."></div>
-            <div class="lt-field"><label class="lt-chk" style="margin-top:14px"><input type="checkbox" id="lt-rand-sym"> Randomize Symbols</label></div>
+            <div class="lt-field"><label class="lt-chk" style="margin-top:var(--space-lg)"><input type="checkbox" id="lt-rand-sym"> Randomize Symbols</label></div>
             <div class="lt-field"><label>Replace % (0-100)</label><input id="lt-rep-pct" type="number" min="0" max="100" value="0"></div>
             <div class="lt-field">
               <label>Replace Trigger</label>
@@ -444,7 +429,7 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
           </div>
           <details id="lt-extra-tags-details" class="lt-collapse">
             <summary>Additional FIX Tags (Optional)</summary>
-            <div class="lt-field" style="margin-top:6px">
+            <div class="lt-field" style="margin-top:var(--space-sm)">
               <label>Extra Tags appended to each New Order (format: Tag=Value;Tag=Value)</label>
               <textarea id="lt-extra-tags" rows="2" class="mono" placeholder="58=LOAD;100=XNAS"></textarea>
             </div>
@@ -477,9 +462,9 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
           </div>
         </div>
 
-        <details class="lt-collapse" style="margin-bottom:8px">
+        <details class="lt-collapse" style="margin-bottom:var(--space-md)">
           <summary>6. Optional SLA Pass/Fail Thresholds</summary>
-          <div class="lt-grid" style="margin-top:6px">
+          <div class="lt-grid" style="margin-top:var(--space-sm)">
             <div class="lt-field"><label>End-to-end Ack p99 (µs)</label><input id="lt-sla-p99" type="number" placeholder="e.g. 25000"></div>
             <div class="lt-field"><label>DMA order forward p99 (µs)</label><input id="lt-dma-forward" type="number" min="0" placeholder="Off"></div>
             <div class="lt-field"><label>DMA Ack return p99 (µs)</label><input id="lt-dma-ack" type="number" min="0" placeholder="Off"></div>
@@ -497,14 +482,14 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
       <div id="lt-live-card" class="card">
         <div class="row" style="justify-content:space-between">
           <div>
-            <strong style="color:var(--accent-hi)">Live Benchmark Engine</strong>
-            <span id="lt-phase-pill" class="pill" style="margin-left:6px">Idle</span>
+            <strong style="color:var(--accent-bright)">Live Benchmark Engine</strong>
+            <span id="lt-phase-pill" class="pill" style="margin-left:var(--space-sm)">Idle</span>
           </div>
-          <div id="lt-live-rate" class="mono" style="font-size:13px;color:var(--accent-hi)">0 ord/s</div>
+          <div id="lt-live-rate" class="mono" style="font-size:var(--font-body);color:var(--accent-bright)">0 ord/s</div>
         </div>
         <div class="prog-bar"><div id="lt-prog-fill" class="prog-fill" style="width:0%"></div></div>
-        <div id="lt-live-wait" style="display:none;font-size:12px;margin:4px 0;font-weight:600"></div>
-        <div id="lt-live-stats" class="row mono muted" style="font-size:11.5px;gap:12px">
+        <div id="lt-live-wait" style="display:none;font-size:var(--font-mono);margin:var(--space-sm) 0;font-weight:600"></div>
+        <div id="lt-live-stats" class="row mono muted" style="font-size:var(--font-mono);gap:var(--space-lg)">
           Configure parameters on the left and click ▶ Start Load Test or 🧪 Smoke Test (1/sym).
         </div>
         <div id="lt-live-ladder"></div>
@@ -515,11 +500,11 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
       <div class="card">
         <div class="row" style="justify-content:space-between">
           <div class="row">
-            <strong style="color:var(--accent-hi)">Run history</strong>
-            <select id="lt-history-session" aria-label="Filter runs by session" style="max-width:210px"><option value="">All sessions</option></select>
-            <select id="lt-rep-sel" aria-label="Saved run" style="max-width:330px"></select>
+            <strong style="color:var(--accent-bright)">Run history</strong>
+            <select id="lt-history-session" aria-label="Filter runs by session" style="max-width:var(--field-lg)"><option value="">All sessions</option></select>
+            <select id="lt-rep-sel" aria-label="Saved run" style="max-width:var(--field-xxl)"></select>
             <label for="lt-base-sel" class="muted">Baseline</label>
-            <select id="lt-base-sel" style="max-width:220px"><option value="">None</option></select>
+            <select id="lt-base-sel" style="max-width:var(--field-xl)"><option value="">None</option></select>
           </div>
           <div class="row">
             <button id="lt-dl-advanced" class="sm primary" title="Generate an offline HTML report from saved measurements" disabled>Advanced report</button>
@@ -552,7 +537,7 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
 <!-- Auth Modal -->
 <div id="auth-modal" class="modal-bg">
   <div class="modal">
-    <h3 style="margin:0;color:var(--accent-hi)">FIXTester Authentication</h3>
+    <h3 style="margin:0;color:var(--accent-bright)">FIXTester Authentication</h3>
     <p class="muted" style="margin:0">Enter the access token printed by the FIXTester server.</p>
     <input id="auth-token-input" type="password" placeholder="Access token" autocomplete="off">
     <div id="auth-err" class="notice err" style="display:none"></div>
@@ -564,7 +549,7 @@ details.lt-collapse summary{cursor:pointer;font-size:12px;font-weight:600;color:
 <div id="modal-bg" class="modal-bg">
   <div class="modal">
     <div class="row" style="justify-content:space-between">
-      <strong id="modal-title" style="color:var(--accent-hi);font-size:15px"></strong>
+      <strong id="modal-title" style="color:var(--accent-bright);font-size:var(--font-title)"></strong>
       <button id="modal-close" class="sm">✕</button>
     </div>
     <div id="modal-content"></div>
@@ -766,8 +751,8 @@ function renderProfiles() {
         <strong><span class="dot ${phaseDot(p)}"></span> ${esc(p.name)}</strong>
         <span class="pill ${p.role === 'acceptor' ? 'rx' : 'buy'}">${p.role === 'acceptor' ? 'ACC' : 'INIT'}</span>
       </div>
-      <div class="muted mono" style="font-size:11px;margin-top:3px">${esc(p.version)} · ${esc(p.sender)}→${esc(p.target)}</div>
-      <div class="profile-row mono" style="font-size:11px;margin-top:3px">
+      <div class="muted mono" style="font-size:var(--font-caption);margin-top:var(--space-xs)">${esc(p.version)} · ${esc(p.sender)}→${esc(p.target)}</div>
+      <div class="profile-row mono" style="font-size:var(--font-caption);margin-top:var(--space-xs)">
         <span class="muted">${esc(p.phase)}</span>
         <span>TX ${p.next_sender} / RX ${p.next_target}</span>
       </div>
@@ -817,7 +802,7 @@ function renderTemplates() {
           <button class="sm danger" data-tpl-del="${i}">✕</button>
         </div>
       </div>
-      <div class="muted mono" style="font-size:11px">${sb.text} ${esc(t.quantity)} ${esc(t.symbol)} @ ${esc(t.price || 'MKT')}${esc(hiLabel)}</div>
+      <div class="muted mono" style="font-size:var(--font-caption)">${sb.text} ${esc(t.quantity)} ${esc(t.symbol)} @ ${esc(t.price || 'MKT')}${esc(hiLabel)}</div>
     </div>
   `;
   }).join('');
@@ -841,12 +826,12 @@ function renderSessionBar(p) {
   const startLabel = p.running ? 'Stop' : (p.role === 'acceptor' ? 'Listen' : 'Connect');
   const startCls = p.running ? 'danger' : 'primary';
   el.innerHTML = `
-    <div class="row" style="justify-content:space-between;margin-bottom:6px">
+    <div class="row" style="justify-content:space-between;margin-bottom:var(--space-sm)">
       <div class="row">
         <span class="dot ${phaseDot(p)}"></span>
-        <strong style="font-size:14px">${esc(p.name)}</strong>
+        <strong style="font-size:var(--font-title)">${esc(p.name)}</strong>
         <span class="pill ${p.active ? 'buy' : (p.running ? 'warn' : '')}">${esc(p.phase)}</span>
-        <span class="mono muted" style="font-size:12px">${esc(p.version)} · ${esc(p.sender)} → ${esc(p.target)} · ${esc(p.address)}</span>
+        <span class="mono muted" style="font-size:var(--font-mono)">${esc(p.version)} · ${esc(p.sender)} → ${esc(p.target)} · ${esc(p.address)}</span>
       </div>
       <div class="row">
         <span class="pill">TX ${p.next_sender} / RX ${p.next_target}</span>
@@ -856,13 +841,13 @@ function renderSessionBar(p) {
     <div class="row">
       <button class="${startCls} sm" onclick="toggleSession(${p.id}, ${p.running})">${startLabel}</button>
       <button class="sm primary" ${p.active ? '' : 'disabled'} onclick="openOrderModal()">+ New Order</button>
-      <button class="sm rx" ${p.active ? '' : 'disabled'} onclick="openManualReplaceModal()">Replace (35=G)</button>
+      <button class="sm" ${p.active ? '' : 'disabled'} onclick="openManualReplaceModal()">Replace (35=G)</button>
       <button class="sm" ${p.active && p.version !== 'FIX.4.2' ? '' : 'disabled'} onclick="openMultilegModal('options', 'new')" title="${p.version === 'FIX.4.2' ? 'Multileg orders require FIX 4.3 or 4.4' : 'Send Options Multileg order (35=AB / 35=AC / 35=F)'}">MLEG Options</button>
       <button class="sm" ${p.active && p.version !== 'FIX.4.2' ? '' : 'disabled'} onclick="openMultilegModal('futures', 'new')" title="${p.version === 'FIX.4.2' ? 'Multileg orders require FIX 4.3 or 4.4' : 'Send Futures Multileg spread (35=AB / 35=AC / 35=F)'}">MLEG Futures</button>
       <button class="sm" ${p.active ? '' : 'disabled'} onclick="openTagsModal()" title="Send raw delimited FIX message (Ctrl+T)">Raw FIX</button>
-      <button class="sm warn" onclick="sessionPost(${p.id}, 'clean-start')">Clean Start</button>
-      <button class="sm rx" ${p.running ? 'disabled' : ''} onclick="sessionPost(${p.id}, 'start', {auto_match_once:true})">Match Peer</button>
-      <label style="font-size:12px"><input type="checkbox" ${p.auto_match ? 'checked' : ''} onchange="sessionPost(${p.id}, 'auto-match', {enabled:this.checked})"> Auto-Match</label>
+      <button class="sm primary" onclick="sessionPost(${p.id}, 'clean-start')">Clean Start</button>
+      <button class="sm" ${p.running ? 'disabled' : ''} onclick="sessionPost(${p.id}, 'start', {auto_match_once:true})">Match Peer</button>
+      <label style="font-size:var(--font-mono)"><input type="checkbox" ${p.auto_match ? 'checked' : ''} onchange="sessionPost(${p.id}, 'auto-match', {enabled:this.checked})"> Auto-Match</label>
       <button class="sm" onclick="openSeqModal()">Sequences…</button>
       <button class="sm" ${p.active ? '' : 'disabled'} onclick="sessionPost(${p.id}, 'test-request')">TestReq</button>
       <button class="sm" ${p.active ? '' : 'disabled'} onclick="sessionPost(${p.id}, 'heartbeat')">HB</button>
@@ -872,7 +857,7 @@ function renderSessionBar(p) {
       <button class="sm" ${p.running ? 'disabled' : ''} onclick="openProfileModal(true)">Edit</button>
       <button class="sm danger" ${p.running || S.loadStatus?.active_profile_ids.includes(p.id) || S.loadStatus?.connected_profile_ids?.includes(p.id) ? 'disabled' : ''} onclick="deleteSession(${p.id})">Delete session</button>
     </div>
-    ${p.notice ? `<div class="notice ${p.send_error ? 'err' : ''}" style="margin-top:6px">${esc(p.notice)}</div>` : ''}
+    ${p.notice ? `<div class="notice ${p.send_error ? 'err' : ''}" style="margin-top:var(--space-sm)">${esc(p.notice)}</div>` : ''}
   `;
 }
 
@@ -886,7 +871,7 @@ function renderAutomation(p) {
   el.innerHTML = `
     <div class="row">
       <span class="pill ${a.enabled ? 'buy' : ''}">${a.enabled ? 'AUTO ON' : 'AUTO OFF'}</span>
-      <span class="mono muted" style="font-size:12px">New→${esc(a.new_rule.response)} · Replace→${esc(a.replace_rule.response)} · Cancel→${esc(a.cancel_rule.response)}</span>
+      <span class="mono muted" style="font-size:var(--font-mono)">New→${esc(a.new_rule.response)} · Replace→${esc(a.replace_rule.response)} · Cancel→${esc(a.cancel_rule.response)}</span>
       <div class="spacer"></div>
       <select id="auto-preset-sel" ${p.running ? 'disabled' : ''}>
         <option value="">Apply preset…</option>${presets}
@@ -915,7 +900,7 @@ function renderBlotter(p) {
     <thead><tr><th>Symbol / ClOrdID</th><th>Side</th><th>Qty / Fill</th><th>Px</th><th>Status</th><th>Actions</th></tr></thead>
     <tbody>${visible.map((o, idx) => {
       const sb = sideBadge(o.side);
-      const mlegPill = o.multileg ? `<span class="pill rx" style="margin-right:4px">${o.mleg_asset === 'futures' ? 'MLEG-FUT' : 'MLEG-OPT'}</span>` : '';
+      const mlegPill = o.multileg ? `<span class="pill rx" style="margin-right:var(--space-sm)">${o.mleg_asset === 'futures' ? 'MLEG-FUT' : 'MLEG-OPT'}</span>` : '';
       return `
       <tr class="clickable ${S.selectedEntry === o.latest_entry_id ? 'selected' : ''}" data-blotter-row="${idx}">
         <td class="mono">${mlegPill}<strong>${esc(o.symbol)}</strong> <span class="muted">${esc(o.latest_cl_ord_id)}</span></td>
@@ -926,12 +911,12 @@ function renderBlotter(p) {
         <td class="row">
           ${isAcc ? `
             <button class="sm primary" ${p.active ? '' : 'disabled'} data-blotter-act="ack" data-idx="${idx}">Ack</button>
-            <button class="sm rx" ${p.active ? '' : 'disabled'} data-blotter-act="part" data-idx="${idx}">Part…</button>
+            <button class="sm" ${p.active ? '' : 'disabled'} data-blotter-act="part" data-idx="${idx}">Part…</button>
             <button class="sm primary" ${p.active ? '' : 'disabled'} data-blotter-act="fill" data-idx="${idx}">Fill</button>
             <button class="sm danger" ${p.active ? '' : 'disabled'} data-blotter-act="reject" data-idx="${idx}">Rej</button>
             <button class="sm" ${p.active ? '' : 'disabled'} data-blotter-act="more" data-idx="${idx}" title="All execution actions">More…</button>
           ` : `
-            <button class="sm rx" ${p.active ? '' : 'disabled'} data-blotter-act="replace" data-idx="${idx}">Replace</button>
+            <button class="sm" ${p.active ? '' : 'disabled'} data-blotter-act="replace" data-idx="${idx}">Replace</button>
             <button class="sm danger" ${p.active ? '' : 'disabled'} data-blotter-act="cancel" data-idx="${idx}">Cancel</button>
           `}
         </td>
@@ -1027,7 +1012,7 @@ function renderInspector() {
     const d = ins.diagnosis;
     diag = `<div class="diag ${d.severity === 'warning' ? 'warning' : ''}">
       <strong>${esc(d.title)}</strong>
-      <div class="mono" style="font-size:11.5px;margin-top:4px">
+      <div class="mono" style="font-size:var(--font-mono);margin-top:var(--space-sm)">
         ${d.ref_seq ? `RefSeq: ${esc(d.ref_seq)}<br>` : ''}
         ${d.ref_tag ? `RefTag: ${esc(d.ref_tag)}<br>` : ''}
         ${d.reason ? `Reason: ${esc(d.reason)}<br>` : ''}
@@ -1045,13 +1030,13 @@ function renderInspector() {
     if (!ins.diff_rows.length) {
       el.innerHTML = diag + '<div class="muted">No earlier message in this order chain to diff against.</div>';
     } else {
-      el.innerHTML = diag + `<div class="muted" style="margin-bottom:6px">Compared against ${esc(ins.diff_base_label)}</div>
+      el.innerHTML = diag + `<div class="muted" style="margin-bottom:var(--space-sm)">Compared against ${esc(ins.diff_base_label)}</div>
         <table><thead><tr><th>Tag</th><th>Field</th><th>Prev</th><th>Now</th></tr></thead><tbody>
         ${ins.diff_rows.map((r) => `<tr class="diff-${esc(r.kind)}"><td class="mono">${r.tag}</td><td>${esc(r.name)}</td><td class="mono">${esc(r.left)}</td><td class="mono">${esc(r.right)}</td></tr>`).join('')}
         </tbody></table>`;
     }
   } else if (S.inspTab === 'pipe') {
-    el.innerHTML = diag + `<div class="row" style="margin-bottom:6px"><button id="btn-copy-pipe" class="sm primary">Copy Pipe FIX</button></div><div class="codebox">${esc(ins.pipe_text)}</div>`;
+    el.innerHTML = diag + `<div class="row" style="margin-bottom:var(--space-sm)"><button id="btn-copy-pipe" class="sm primary">Copy Pipe FIX</button></div><div class="codebox">${esc(ins.pipe_text)}</div>`;
     const copyBtn = $('btn-copy-pipe');
     if (copyBtn) copyBtn.onclick = () => copyText(ins.pipe_text);
   } else {
@@ -1074,9 +1059,9 @@ function executionPickerHtml(menu) {
     <select data-exec-child aria-label="List order">
       ${menu.children.map((c) => `<option value="${c.index}">${esc(c.label)}</option>`).join('')}
     </select>` : '';
-  return `<div class="exec-picker" style="margin-bottom:8px">
-    <div class="muted" style="font-size:11.5px;margin-bottom:4px">Execution actions</div>
-    <div class="row" style="flex-wrap:wrap;gap:4px">${children}${buttons}${more}</div>
+  return `<div class="exec-picker" style="margin-bottom:var(--space-md)">
+    <div class="muted" style="font-size:var(--font-mono);margin-bottom:var(--space-sm)">Execution actions</div>
+    <div class="row" style="flex-wrap:wrap;gap:var(--space-sm)">${children}${buttons}${more}</div>
   </div>`;
 }
 
@@ -1138,20 +1123,20 @@ async function openExecutionDialog(profileId, entryId, action, child = null) {
     ? 'OrderCancelReject (35=9)'
     : (draft.action === 'status' ? 'ExecutionReport (35=8) · ExecID: 0' : 'ExecutionReport (35=8) · ExecID assigned on Send');
   const carried = draft.carried.length
-    ? `<div class="muted" style="margin-top:6px">Instrument groups from the selected message</div>
+    ? `<div class="muted" style="margin-top:var(--space-sm)">Instrument groups from the selected message</div>
        <div class="codebox">${esc(draft.carried.map(([t, v]) => `${t}=${v}`).join('\n'))}</div>`
     : '';
   openModal(draft.label, `
-    <div class="muted mono" style="font-size:11.5px;margin-bottom:6px">${esc(kind)}</div>
-    ${draft.summary_hint ? `<div class="muted mono" style="font-size:11.5px;margin-bottom:8px">${esc(draft.summary_hint)}</div>` : ''}
+    <div class="muted mono" style="font-size:var(--font-mono);margin-bottom:var(--space-sm)">${esc(kind)}</div>
+    ${draft.summary_hint ? `<div class="muted mono" style="font-size:var(--font-mono);margin-bottom:var(--space-md)">${esc(draft.summary_hint)}</div>` : ''}
     <div class="form-grid">${main.map(executionFieldHtml).join('')}</div>
-    <div class="form-grid" style="margin-top:8px">
+    <div class="form-grid" style="margin-top:var(--space-md)">
       <label for="ex-additional">Additional tags</label>
       <input id="ex-additional" value="${esc(draft.additional)}" placeholder="Tag=Value pairs separated by semicolons">
     </div>
     ${detail.length || carried ? `<details class="lt-collapse">
       <summary>Additional FIX fields</summary>
-      <div class="form-grid" style="margin-top:6px">${detail.map(executionFieldHtml).join('')}</div>
+      <div class="form-grid" style="margin-top:var(--space-sm)">${detail.map(executionFieldHtml).join('')}</div>
       ${carried}
     </details>` : ''}
     <div class="modal-foot">
@@ -1299,7 +1284,7 @@ function openPartModal(id, entryId, leaves, px, symbol = '', cum = '0', total = 
   const defQty = defaultPartQty(id, leaves);
   const defPx = defaultFillPrice(id, px, symbol);
   openModal('Partial Fill', `
-    <div class="muted mono" style="margin-bottom:8px;font-size:11.5px" id="pf-calc"></div>
+    <div class="muted mono" style="margin-bottom:var(--space-md);font-size:var(--font-mono)" id="pf-calc"></div>
     <div class="form-grid">
       <label>Fill Qty</label><input id="pf-qty" value="${esc(defQty)}" placeholder="Less than ${esc(leaves)}">
       <label>Fill Price</label><input id="pf-px" value="${esc(defPx)}" placeholder="Fill price">
@@ -1680,9 +1665,9 @@ function openOrderModal(tpl = null, replaceCtx = null) {
         <span class="pill rx">${isReplace ? '35=G' : '35=D'}</span>
         ${isReplace
           ? (isRefReplace
-            ? `<span class="muted" style="font-size:12px">OrigClOrdID (41):</span> <strong class="mono">${esc(src.original)}</strong> <button type="button" class="sm" id="o-manual-ref">Manual</button><input type="hidden" id="o-orig" value="${esc(src.original)}">`
-            : `<label for="o-orig" class="muted" style="font-size:12px">OrigClOrdID (41)</label><input id="o-orig" value="${esc(src.original || '')}" placeholder="Original ClOrdID" style="width:190px">`)
-          : `<select id="o-tpl-sel" aria-label="Saved Template" style="min-width:190px"></select>`}
+            ? `<span class="muted" style="font-size:var(--font-mono)">OrigClOrdID (41):</span> <strong class="mono">${esc(src.original)}</strong> <button type="button" class="sm" id="o-manual-ref">Manual</button><input type="hidden" id="o-orig" value="${esc(src.original)}">`
+            : `<label for="o-orig" class="muted" style="font-size:var(--font-mono)">OrigClOrdID (41)</label><input id="o-orig" value="${esc(src.original || '')}" placeholder="Original ClOrdID" style="width:var(--field-lg)">`)
+          : `<select id="o-tpl-sel" aria-label="Saved Template" style="min-width:var(--field-lg)"></select>`}
       </div>
       <div class="ot-inline">
         <button type="button" class="sm" onclick="fillCommonOrderDefaults()" title="Populate standard QA defaults for blank FIX fields">Fill Defaults</button>
@@ -1714,7 +1699,7 @@ function openOrderModal(tpl = null, replaceCtx = null) {
         </div>
       </div>
       <div class="ot-inline">
-        <span class="muted" style="font-size:11.5px;min-width:108px">Handling Inst (21)</span>
+        <span class="muted" style="font-size:var(--font-mono);min-width:var(--field-md)">Handling Inst (21)</span>
         ${segButtons('o-handl-grp', 'o-handl', hi.mode, [
           ['', 'Auto', '', 'FIX default (21=1 on 4.2/4.3, omitted on 4.4)'],
           ['1', 'DMA (1)', '', '21=1 Automated, no broker intervention'],
@@ -1722,7 +1707,7 @@ function openOrderModal(tpl = null, replaceCtx = null) {
           ['3', 'CARE (3)', '', '21=3 Manual order, best execution'],
           ['__custom__', 'Custom', '', 'Enter a custom tag 21 code'],
         ])}
-        <input id="o-handl-custom" value="${esc(hi.custom)}" placeholder="Tag 21" maxlength="16" style="width:92px;${hi.mode === '__custom__' ? '' : 'display:none'}">
+        <input id="o-handl-custom" value="${esc(hi.custom)}" placeholder="Tag 21" maxlength="16" style="width:var(--field-sm);${hi.mode === '__custom__' ? '' : 'display:none'}">
       </div>
       <div class="ot-row-3">
         <div class="ot-field">
@@ -1735,7 +1720,7 @@ function openOrderModal(tpl = null, replaceCtx = null) {
         </div>
         <div class="ot-field">
           <label for="o-idsrc">${isFix42 ? 'IDSource (22)' : 'SecurityIDSource (22)'}</label>
-          <div class="row" style="gap:4px;flex-wrap:nowrap">
+          <div class="row" style="gap:var(--space-sm);flex-wrap:nowrap">
             <select id="o-idsrc" style="flex:1;min-width:0">
               <option value="" ${idSrc.mode === '' ? 'selected' : ''}>None</option>
               <option value="4" ${idSrc.mode === '4' ? 'selected' : ''}>4 · ISIN</option>
@@ -1746,7 +1731,7 @@ function openOrderModal(tpl = null, replaceCtx = null) {
               ${isFix42 ? '' : `<option value="A" ${idSrc.mode === 'A' ? 'selected' : ''}>A · Bloomberg</option>`}
               <option value="__custom__" ${idSrc.mode === '__custom__' ? 'selected' : ''}>Custom…</option>
             </select>
-            <input id="o-idsrc-custom" value="${esc(idSrc.custom)}" placeholder="22" maxlength="16" style="width:62px;${idSrc.mode === '__custom__' ? '' : 'display:none'}">
+            <input id="o-idsrc-custom" value="${esc(idSrc.custom)}" placeholder="22" maxlength="16" style="width:var(--field-sm);${idSrc.mode === '__custom__' ? '' : 'display:none'}">
           </div>
         </div>
       </div>
@@ -1773,7 +1758,7 @@ function openOrderModal(tpl = null, replaceCtx = null) {
         </div>
       </div>
       <div class="ot-inline">
-        <span class="muted" style="font-size:11.5px;min-width:108px">Time In Force (59)</span>
+        <span class="muted" style="font-size:var(--font-mono);min-width:var(--field-md)">Time In Force (59)</span>
         ${segButtons('o-tif-grp', 'o-tif', src.time_in_force || '', [
           ['', 'Auto', '', 'Omit tag 59'],
           ['0', 'DAY (0)', '', '59=0 Day'],
@@ -1817,9 +1802,9 @@ function openOrderModal(tpl = null, replaceCtx = null) {
           <input id="o-tag-100" list="dl-mic" value="${esc(opt['100'] || '')}" placeholder="XNAS">
         </div>
       </div>
-      <details id="o-common-details" class="lt-collapse" style="margin-top:2px" ${drawerOpen ? 'open' : ''}>
+      <details id="o-common-details" class="lt-collapse" style="margin-top:var(--space-xs)" ${drawerOpen ? 'open' : ''}>
         <summary>Execution, Capacity &amp; Compliance Tags (18, 110, 111, 167, 207, ${isFix42 ? '47' : '528'}, 77, 63, 114${isFix44 ? ', 847' : ''}, 58)</summary>
-        <div class="ot-row-3" style="margin-top:8px">
+        <div class="ot-row-3" style="margin-top:var(--space-md)">
           <div class="ot-field">
             <label for="o-tag-18">ExecInst (18)</label>
             <input id="o-tag-18" list="dl-execinst" value="${esc(opt['18'] || '')}" placeholder="1=NotHeld, 6=PostOnly, G=AON">
@@ -1893,10 +1878,10 @@ function openOrderModal(tpl = null, replaceCtx = null) {
     ${carried.length ? `
     <details class="lt-collapse" style="margin-top:0">
       <summary>Carried FIX Fields (${carried.length})</summary>
-      <div class="mono muted" style="font-size:11px;margin-top:4px;max-height:72px;overflow:auto">${carried.map(([t, v]) => `${esc(t)}=${esc(v)}`).join(' · ')}</div>
+      <div class="mono muted" style="font-size:var(--font-caption);margin-top:var(--space-sm);max-height:var(--panel-xs);overflow:auto">${carried.map(([t, v]) => `${esc(t)}=${esc(v)}`).join(' · ')}</div>
     </details>` : ''}
 
-    <div id="o-preview" class="codebox" style="font-size:11px;padding:6px 8px"></div>
+    <div id="o-preview" class="codebox" style="font-size:var(--font-caption);padding:var(--space-md) var(--space-md)"></div>
 
     <div class="modal-foot" style="align-items:center">
       <label class="lt-chk" style="margin-right:auto" title="Keep this dialog open after sending for rapid order entry">
@@ -2118,7 +2103,7 @@ function openTagsModal() {
     <div class="ot-sec">
       <div class="ot-split">
         <div class="ot-inline">
-          <label for="raw-delim" class="muted" style="font-size:12px">Delimiter</label>
+          <label for="raw-delim" class="muted" style="font-size:var(--font-mono)">Delimiter</label>
           <select id="raw-delim" onchange="onRawDelimChange()">
             <option value="pipe" selected>Pipe (|)</option>
             <option value="soh">SOH (^A / \\x01)</option>
@@ -2127,10 +2112,10 @@ function openTagsModal() {
             <option value="tab">Tab (\\t)</option>
             <option value="custom">Custom…</option>
           </select>
-          <input id="raw-custom-delim" placeholder="e.g. ~" maxlength="8" style="width:76px;display:none" oninput="scheduleRawValidate()">
+          <input id="raw-custom-delim" placeholder="e.g. ~" maxlength="8" style="width:var(--field-sm);display:none" oninput="scheduleRawValidate()">
           <span id="raw-suggest-wrap"></span>
         </div>
-        <div class="ot-inline" style="font-size:12px">
+        <div class="ot-inline" style="font-size:var(--font-mono)">
           <label title="Generate a fresh unique ClOrdID (tag 11) on every send"><input type="checkbox" id="raw-auto-11" onchange="validateRawNow()"> Fresh 11 (ClOrdID)</label>
           <label title="Stamp tag 60 (TransactTime) with current UTC time when required or present"><input type="checkbox" id="raw-auto-60" checked onchange="validateRawNow()"> Auto 60 (UTC)</label>
           <label title="Downgrade dictionary &amp; order validation errors to warnings for negative OMS testing"><input type="checkbox" id="raw-skip-dict" onchange="validateRawNow()"> Skip FIX validation</label>
@@ -2147,7 +2132,7 @@ function openTagsModal() {
 
     <details id="raw-fields-details" class="lt-collapse" open style="display:none">
       <summary id="raw-fields-summary">Parsed body fields (0)</summary>
-      <div style="max-height:160px;overflow:auto;margin-top:6px">
+      <div style="max-height:var(--panel-sm);overflow:auto;margin-top:var(--space-sm)">
         <table>
           <thead><tr><th>Tag</th><th>Field</th><th>Value</th><th>Status</th></tr></thead>
           <tbody id="raw-fields-body"></tbody>
@@ -2155,13 +2140,13 @@ function openTagsModal() {
       </div>
     </details>
 
-    <div class="ot-sec" style="padding:7px 9px">
+    <div class="ot-sec" style="padding:var(--space-md) var(--space-md)">
       <div class="ot-sec-hdr"><span>Outbound Wire Preview</span></div>
-      <div id="raw-wire-preview" class="mono muted" style="font-size:11.5px;word-break:break-all">8=${esc(p.version)} | 9=&lt;len&gt; | 35=? | 49=${esc(p.sender)} | 56=${esc(p.target)} | 34=&lt;seq&gt; | 52=&lt;now&gt; | 10=&lt;chk&gt;</div>
+      <div id="raw-wire-preview" class="mono muted" style="font-size:var(--font-mono);word-break:break-all">8=${esc(p.version)} | 9=&lt;len&gt; | 35=? | 49=${esc(p.sender)} | 56=${esc(p.target)} | 34=&lt;seq&gt; | 52=&lt;now&gt; | 10=&lt;chk&gt;</div>
     </div>
 
     <div class="modal-foot" style="align-items:center">
-      <label style="margin-right:auto;font-size:12px"><input type="checkbox" id="raw-keep-open"> Keep open</label>
+      <label style="margin-right:auto;font-size:var(--font-mono)"><input type="checkbox" id="raw-keep-open"> Keep open</label>
       <button type="button" onclick="clearRawInput()">Clear</button>
       <button type="button" onclick="closeModal()">Cancel</button>
       <button type="button" id="raw-send-btn" class="primary" disabled onclick="submitRawFix(${p.id})">Send Raw FIX</button>
@@ -2292,7 +2277,7 @@ function renderRawAnalysis(a) {
   const sugWrap = $('raw-suggest-wrap');
   if (sugWrap) {
     sugWrap.innerHTML = a.suggested_delimiter
-      ? `<button type="button" class="sm warn" onclick="switchRawDelimiter('${esc(a.suggested_delimiter)}')">Switch to ${esc(rawDelimiterLabel(a.suggested_delimiter))}</button>`
+      ? `<button type="button" class="sm" onclick="switchRawDelimiter('${esc(a.suggested_delimiter)}')">Switch to ${esc(rawDelimiterLabel(a.suggested_delimiter))}</button>`
       : '';
   }
   const issuesEl = $('raw-issues');
@@ -2303,7 +2288,7 @@ function renderRawAnalysis(a) {
       issuesEl.innerHTML = a.issues.map((i) => {
         const cls = i.severity === 'error' ? 'warn-box critical' : i.severity === 'warning' ? 'warn-box' : 'warn-box info';
         const icon = i.severity === 'error' ? '✕' : i.severity === 'warning' ? '⚠' : 'ℹ';
-        return `<div class="${cls}" style="padding:5px 8px;margin-bottom:4px"><strong>${icon}</strong> ${esc(i.message)}</div>`;
+        return `<div class="${cls}" style="padding:var(--space-sm) var(--space-md);margin-bottom:var(--space-sm)"><strong>${icon}</strong> ${esc(i.message)}</div>`;
       }).join('');
     }
   }
@@ -2634,7 +2619,7 @@ function renderMultilegModal() {
   const legsHtml = isCxl ? `
     <div class="warn-box info" style="margin:0">
       <strong>35=F (OrderCancelRequest)</strong> cancels the multileg strategy by <code>OrigClOrdID (41)</code>, <code>Symbol (55)</code>, <code>167=MLEG</code>, and <code>CFI (461)</code>.
-      <div class="mono" style="margin-top:4px;font-size:11.5px">${st.legs.map((l, i) => `Leg ${i + 1}: ${l.side === '2' ? 'SELL' : 'BUY'} ${esc(l.ratio)}× ${esc(l.symbol)} ${esc(l.kind.toUpperCase())} ${esc(l.maturity)} ${esc(l.strike)}`).join('<br>')}</div>
+      <div class="mono" style="margin-top:var(--space-sm);font-size:var(--font-mono)">${st.legs.map((l, i) => `Leg ${i + 1}: ${l.side === '2' ? 'SELL' : 'BUY'} ${esc(l.ratio)}× ${esc(l.symbol)} ${esc(l.kind.toUpperCase())} ${esc(l.maturity)} ${esc(l.strike)}`).join('<br>')}</div>
     </div>
   ` : (isOpt ? `
     <div class="ot-sec">
@@ -2651,13 +2636,13 @@ function renderMultilegModal() {
               <td class="mono muted">${i + 1}</td>
               <td><select id="ml-l-kind-${i}" onchange="changeMlegLegKind(${i}, this.value)"><option value="call" ${l.kind === 'call' ? 'selected' : ''}>Call</option><option value="put" ${l.kind === 'put' ? 'selected' : ''}>Put</option><option value="equity" ${isEq ? 'selected' : ''}>Stock</option></select></td>
               <td><select id="ml-l-side-${i}" onchange="updateMlegPreview()"><option value="1" ${l.side === '1' ? 'selected' : ''}>Buy</option><option value="2" ${l.side === '2' ? 'selected' : ''}>Sell</option></select></td>
-              <td><input id="ml-l-sym-${i}" value="${esc(l.symbol)}" style="width:74px" oninput="updateMlegPreview()"></td>
-              <td><input id="ml-l-mat-${i}" value="${esc(l.maturity)}" placeholder="${isEq ? '—' : 'YYYYMMDD'}" ${isEq ? 'disabled' : ''} style="width:88px" oninput="updateMlegPreview()"></td>
-              <td><input id="ml-l-k-${i}" value="${esc(l.strike)}" placeholder="${isEq ? '—' : '195'}" ${isEq ? 'disabled' : ''} style="width:66px" oninput="updateMlegPreview()"></td>
-              <td><input id="ml-l-rat-${i}" value="${esc(l.ratio)}" style="width:46px" oninput="updateMlegPreview()"></td>
+              <td><input id="ml-l-sym-${i}" value="${esc(l.symbol)}" style="width:var(--field-sm)" oninput="updateMlegPreview()"></td>
+              <td><input id="ml-l-mat-${i}" value="${esc(l.maturity)}" placeholder="${isEq ? '—' : 'YYYYMMDD'}" ${isEq ? 'disabled' : ''} style="width:var(--field-sm)" oninput="updateMlegPreview()"></td>
+              <td><input id="ml-l-k-${i}" value="${esc(l.strike)}" placeholder="${isEq ? '—' : '195'}" ${isEq ? 'disabled' : ''} style="width:var(--field-sm)" oninput="updateMlegPreview()"></td>
+              <td><input id="ml-l-rat-${i}" value="${esc(l.ratio)}" style="width:var(--field-xs)" oninput="updateMlegPreview()"></td>
               <td><select id="ml-l-pos-${i}" ${isEq ? 'disabled' : ''} onchange="updateMlegPreview()"><option value="O" ${l.position_effect === 'O' ? 'selected' : ''}>O · Open</option><option value="C" ${l.position_effect === 'C' ? 'selected' : ''}>C · Close</option><option value="" ${!l.position_effect ? 'selected' : ''}>—</option></select></td>
               <td><select id="ml-l-cov-${i}" ${isEq ? 'disabled' : ''} onchange="updateMlegPreview()"><option value="" ${!l.covered ? 'selected' : ''}>—</option><option value="0" ${l.covered === '0' ? 'selected' : ''}>0 · Cov</option><option value="1" ${l.covered === '1' ? 'selected' : ''}>1 · Uncov</option></select></td>
-              <td><input id="ml-l-px-${i}" value="${esc(l.leg_price)}" placeholder="opt" style="width:62px" oninput="updateMlegPreview()"></td>
+              <td><input id="ml-l-px-${i}" value="${esc(l.leg_price)}" placeholder="opt" style="width:var(--field-sm)" oninput="updateMlegPreview()"></td>
               <td><button type="button" class="sm danger" ${st.legs.length <= 2 ? 'disabled' : ''} onclick="removeMlegLeg(${i})">×</button></td>
             </tr>`;
           }).join('')}</tbody>
@@ -2676,12 +2661,12 @@ function renderMultilegModal() {
           <tbody>${st.legs.map((l, i) => `<tr>
             <td class="mono muted">${i + 1}</td>
             <td><select id="ml-l-side-${i}" onchange="updateMlegPreview()"><option value="1" ${l.side === '1' ? 'selected' : ''}>Buy (1)</option><option value="2" ${l.side === '2' ? 'selected' : ''}>Sell (2)</option></select></td>
-            <td><input id="ml-l-sym-${i}" value="${esc(l.symbol)}" style="width:86px" oninput="updateMlegPreview()"></td>
-            <td><input id="ml-l-mat-${i}" value="${esc(l.maturity)}" placeholder="YYYYMM" style="width:94px" oninput="updateMlegPreview()"></td>
-            <td><input id="ml-l-rat-${i}" value="${esc(l.ratio)}" style="width:52px" oninput="updateMlegPreview()"></td>
-            <td><input id="ml-l-ex-${i}" value="${esc(l.leg_exchange)}" placeholder="XCME" style="width:74px" oninput="updateMlegPreview()"></td>
-            <td><input id="ml-l-sid-${i}" value="${esc(l.leg_security_id)}" placeholder="opt" style="width:84px" oninput="updateMlegPreview()"></td>
-            <td><input id="ml-l-px-${i}" value="${esc(l.leg_price)}" placeholder="opt" style="width:68px" oninput="updateMlegPreview()"></td>
+            <td><input id="ml-l-sym-${i}" value="${esc(l.symbol)}" style="width:var(--field-sm)" oninput="updateMlegPreview()"></td>
+            <td><input id="ml-l-mat-${i}" value="${esc(l.maturity)}" placeholder="YYYYMM" style="width:var(--field-sm)" oninput="updateMlegPreview()"></td>
+            <td><input id="ml-l-rat-${i}" value="${esc(l.ratio)}" style="width:var(--field-xs)" oninput="updateMlegPreview()"></td>
+            <td><input id="ml-l-ex-${i}" value="${esc(l.leg_exchange)}" placeholder="XCME" style="width:var(--field-sm)" oninput="updateMlegPreview()"></td>
+            <td><input id="ml-l-sid-${i}" value="${esc(l.leg_security_id)}" placeholder="opt" style="width:var(--field-sm)" oninput="updateMlegPreview()"></td>
+            <td><input id="ml-l-px-${i}" value="${esc(l.leg_price)}" placeholder="opt" style="width:var(--field-sm)" oninput="updateMlegPreview()"></td>
             <td><button type="button" class="sm danger" ${st.legs.length <= 2 ? 'disabled' : ''} onclick="removeMlegLeg(${i})">×</button></td>
           </tr>`).join('')}</tbody>
         </table>
@@ -2700,7 +2685,7 @@ function renderMultilegModal() {
       </div>
       ${isCxl ? '' : `
       <div class="ot-row-4">
-        <div class="ot-field"><label>Net Debit/Credit (44) <span id="ml-px-badge" class="pill" style="margin-left:4px"></span></label><input id="ml-px" value="${esc(st.price)}" placeholder="-1.25 / 2.50" oninput="updateMlegPreview()"></div>
+        <div class="ot-field"><label>Net Debit/Credit (44) <span id="ml-px-badge" class="pill" style="margin-left:var(--space-sm)"></span></label><input id="ml-px" value="${esc(st.price)}" placeholder="-1.25 / 2.50" oninput="updateMlegPreview()"></div>
         <div class="ot-field"><label>TIF (59)</label><select id="ml-tif" onchange="updateMlegPreview()"><option value="0" ${st.time_in_force === '0' ? 'selected' : ''}>0 · Day</option><option value="1" ${st.time_in_force === '1' ? 'selected' : ''}>1 · GTC</option><option value="3" ${st.time_in_force === '3' ? 'selected' : ''}>3 · IOC</option><option value="4" ${st.time_in_force === '4' ? 'selected' : ''}>4 · FOK</option><option value="2" ${st.time_in_force === '2' ? 'selected' : ''}>2 · OPG</option><option value="7" ${st.time_in_force === '7' ? 'selected' : ''}>7 · CLS</option><option value="6" ${st.time_in_force === '6' ? 'selected' : ''}>6 · GTD</option></select></div>
         <div class="ot-field"><label>Capacity (528)</label><select id="ml-cap" onchange="updateMlegPreview()"><option value="A" ${st.order_capacity === 'A' ? 'selected' : ''}>A · Agency</option><option value="P" ${st.order_capacity === 'P' ? 'selected' : ''}>P · Principal</option><option value="G" ${st.order_capacity === 'G' ? 'selected' : ''}>G · Proprietary</option><option value="I" ${st.order_capacity === 'I' ? 'selected' : ''}>I · Individual</option><option value="" ${!st.order_capacity ? 'selected' : ''}>—</option></select></div>
         <div class="ot-field"><label>RptTypeReq (563)</label><select id="ml-rpt" onchange="updateMlegPreview()"><option value="1" ${st.rpt_type_req === '1' ? 'selected' : ''}>1 · Strategy+Legs</option><option value="0" ${st.rpt_type_req === '0' ? 'selected' : ''}>0 · Strategy Only</option><option value="2" ${st.rpt_type_req === '2' ? 'selected' : ''}>2 · Legs Only</option><option value="" ${!st.rpt_type_req ? 'selected' : ''}>—</option></select></div>
@@ -2777,25 +2762,25 @@ function renderMultilegModal() {
 
     <details class="lt-collapse">
       <summary>More Tags (HandlInst 21, SecExch 207, Currency 15, Text 58, ExpireDate 432, Additional FIX Tags)</summary>
-      <div class="ot-row-4" style="margin-top:6px">
+      <div class="ot-row-4" style="margin-top:var(--space-sm)">
         <div class="ot-field"><label>HandlInst (21)</label><input id="ml-handl" value="${esc(st.handl_inst)}" placeholder="1" oninput="updateMlegPreview()"></div>
         <div class="ot-field"><label>SecExch (207)</label><input id="ml-secexch" value="${esc(st.security_exchange)}" oninput="updateMlegPreview()"></div>
         <div class="ot-field"><label>Currency (15)</label><input id="ml-ccy" value="${esc(st.currency)}" placeholder="USD" oninput="updateMlegPreview()"></div>
         <div class="ot-field"><label>ExpireDate (432, GTD)</label><input id="ml-exp" value="${esc(st.expire_date)}" placeholder="YYYYMMDD" oninput="updateMlegPreview()"></div>
       </div>
-      <div class="ot-row-2" style="margin-top:6px">
+      <div class="ot-row-2" style="margin-top:var(--space-sm)">
         <div class="ot-field"><label>Text (58)</label><input id="ml-text" value="${esc(st.text)}" oninput="updateMlegPreview()"></div>
         <div class="ot-field"><label>Additional FIX Tags (Tag=Val;)</label><input id="ml-add" class="mono" value="${esc(st.additional)}" placeholder="9001=DeskA" oninput="updateMlegPreview()"></div>
       </div>
     </details>
 
-    <div class="ot-sec" style="padding:7px 9px">
+    <div class="ot-sec" style="padding:var(--space-md) var(--space-md)">
       <div class="ot-sec-hdr"><span>Outbound Wire Preview</span></div>
-      <div id="ml-wire-preview" class="mono muted" style="font-size:11.5px;word-break:break-all"></div>
+      <div id="ml-wire-preview" class="mono muted" style="font-size:var(--font-mono);word-break:break-all"></div>
     </div>
 
     <div class="modal-foot" style="align-items:center">
-      <label style="margin-right:auto;font-size:12px"><input type="checkbox" id="ml-keep-open" ${st.keep_open ? 'checked' : ''}> Keep open</label>
+      <label style="margin-right:auto;font-size:var(--font-mono)"><input type="checkbox" id="ml-keep-open" ${st.keep_open ? 'checked' : ''}> Keep open</label>
       <button type="button" onclick="closeModal()">Cancel</button>
       <button type="button" id="ml-send-btn" class="${sendCls}" onclick="submitMultileg(${p.id})">${sendLbl}</button>
     </div>
@@ -2829,10 +2814,10 @@ function openSeqModal() {
       <label>Next Outbound (TX)</label><input id="s-out" type="number" value="${p.next_sender}">
       <label>Next Inbound (RX)</label><input id="s-in" type="number" value="${p.next_target}">
     </div>
-    <div class="row" style="margin-top:6px">
+    <div class="row" style="margin-top:var(--space-sm)">
       <button class="sm" ${p.running ? 'disabled' : ''} onclick="sessionPost(${p.id},'reset-local').then(closeModal)">Reset to 0 (next=1)</button>
       <button class="sm warn" ${p.running ? 'disabled' : ''} onclick="sessionPost(${p.id},'arm-reset').then(closeModal)">Arm 141=Y Reset</button>
-      ${p.reset_state === 'unconfirmed' ? `<button class="sm rx" ${p.running ? 'disabled' : ''} onclick="sessionPost(${p.id},'keep-reset').then(closeModal)">Keep Reserved</button>` : ''}
+      ${p.reset_state === 'unconfirmed' ? `<button class="sm" ${p.running ? 'disabled' : ''} onclick="sessionPost(${p.id},'keep-reset').then(closeModal)">Keep Reserved</button>` : ''}
     </div>
     <div class="modal-foot">
       <button onclick="closeModal()">Cancel</button>
@@ -2857,7 +2842,7 @@ function openAutomationModal() {
     <label><input type="checkbox" id="a-en" ${a.enabled ? 'checked' : ''}> <strong>Enable automation when listening</strong></label>
     <div class="form-grid">
       <label>New (35=D)</label>${ruleSelect('a-new', a.new_rule.response)}
-      <label>New Part Qty / Px</label><div class="row"><input id="a-new-q" value="${esc(a.new_rule.quantity)}" placeholder="Qty" style="width:90px"><input id="a-new-p" value="${esc(a.new_rule.price)}" placeholder="Px override" style="flex:1"></div>
+      <label>New Part Qty / Px</label><div class="row"><input id="a-new-q" value="${esc(a.new_rule.quantity)}" placeholder="Qty" style="width:var(--field-sm)"><input id="a-new-p" value="${esc(a.new_rule.price)}" placeholder="Px override" style="flex:1"></div>
       <label>Replace (35=G)</label>${ruleSelect('a-rep', a.replace_rule.response)}
       <label>Cancel (35=F)</label>${ruleSelect('a-cxl', a.cancel_rule.response)}
     </div>
@@ -2899,7 +2884,8 @@ document.querySelectorAll('[data-insp]').forEach((b) => b.onclick = () => {
   document.querySelectorAll('[data-insp]').forEach((x) => x.classList.toggle('active', x === b));
   renderInspector();
 });
-const savedTheme = localStorage.getItem('ft_theme') || 'emerald';
+// Removed theme names from older versions open in Dark.
+const savedTheme = localStorage.getItem('ft_theme') === 'light' ? 'light' : 'dark';
 document.documentElement.dataset.theme = savedTheme;
 $('theme-sel').value = savedTheme;
 $('theme-sel').onchange = (e) => {
@@ -3523,10 +3509,10 @@ function renderSmokeReport(smoke) {
          <td class="mono">${o.dma_fill_return_us != null ? fmtUs(o.dma_fill_return_us) : '—'}</td>`
       : '';
     const noteHtml = o.reject_reason
-      ? `<span style="color:var(--sell)">${esc(o.reject_reason)}</span>`
+      ? `<span style="color:var(--sell-bright)">${esc(o.reject_reason)}</span>`
       : (o.broker_cl_ord_id
-        ? `<span class="muted mono" style="font-size:11px">Street 11=${esc(o.broker_cl_ord_id)}</span>`
-        : (o.dma_translated ? '<span class="muted" style="font-size:11px">OMS ExecID mapped</span>' : ''));
+        ? `<span class="muted mono" style="font-size:var(--font-caption)">Street 11=${esc(o.broker_cl_ord_id)}</span>`
+        : (o.dma_translated ? '<span class="muted" style="font-size:var(--font-caption)">OMS ExecID mapped</span>' : ''));
     return `<tr>
       <td class="mono"><b>${esc(o.symbol)}</b></td>
       <td class="mono">${esc(o.cl_ord_id)}</td>
@@ -3542,18 +3528,18 @@ function renderSmokeReport(smoke) {
   }).join('');
   const diag = smoke.dma_diagnostics;
   const diagHtml = diag && (dmaDiagHasErrors(diag) || (diag.translated_order_matches || 0) > 0 || (diag.translated_response_matches || 0) > 0 || (diag.oms_rejected_orders || 0) > 0)
-    ? `<details style="margin:6px 0;font-size:11.5px"><summary class="muted">DMA correlation diagnostics</summary><div class="mono muted" style="margin-top:4px">${
+    ? `<details style="margin:var(--space-sm) 0;font-size:var(--font-mono)"><summary class="muted">DMA correlation diagnostics</summary><div class="mono muted" style="margin-top:var(--space-sm)">${
         Object.entries(diag).map(([k, v]) => `${esc(k.replaceAll('_', ' '))}: ${esc(v)}`).join(' · ')
       }</div></details>`
     : '';
   card.innerHTML = `
-    <div class="row" style="justify-content:space-between;margin-bottom:6px">
-      <div><strong style="color:var(--accent-hi)">🧪 Smoke Test (1 order per symbol)</strong> ${pill}
-        <span class="muted mono" style="margin-left:6px;font-size:11px">${esc(fmtSecs(smoke.completion_secs ?? smoke.duration_secs))}</span>
+    <div class="row" style="justify-content:space-between;margin-bottom:var(--space-sm)">
+      <div><strong style="color:var(--accent-bright)">🧪 Smoke Test (1 order per symbol)</strong> ${pill}
+        <span class="muted mono" style="margin-left:var(--space-sm);font-size:var(--font-caption)">${esc(fmtSecs(smoke.completion_secs ?? smoke.duration_secs))}</span>
       </div>
       <button class="sm" onclick="S.smokeDismissedAt=${smoke.started_ms};renderSmokeReport(null)">Dismiss</button>
     </div>
-    <div style="margin-bottom:6px;font-size:12px">${esc(smoke.summary)}</div>
+    <div style="margin-bottom:var(--space-sm);font-size:var(--font-mono)">${esc(smoke.summary)}</div>
     ${diagHtml}
     ${rows ? `<div style="overflow:auto"><table>
       <thead><tr><th>Symbol</th><th>ClOrdID</th><th>Side</th><th>Qty</th><th>Price</th><th>Status</th><th>New→Ack</th><th>New→Fill</th>${dmaCols}<th>Note</th></tr></thead>
@@ -3594,14 +3580,14 @@ async function refreshLoadStatus() {
     const waitEl = $('lt-live-wait');
     if (st.waiting_for && !st.last_error) {
       waitEl.style.display = '';
-      waitEl.style.color = isWaitPhase ? 'var(--warn)' : 'var(--accent-hi)';
+      waitEl.style.color = isWaitPhase ? 'var(--warn)' : 'var(--accent-bright)';
       waitEl.textContent = st.waiting_for;
     } else {
       waitEl.style.display = 'none';
       waitEl.textContent = '';
     }
     if (st.last_error) {
-      $('lt-live-stats').innerHTML = `<span style="color:var(--sell)">Error: ${esc(st.last_error)}</span>`;
+      $('lt-live-stats').innerHTML = `<span style="color:var(--sell-bright)">Error: ${esc(st.last_error)}</span>`;
     } else if (st.running || st.orders_sent > 0 || st.broker_received > 0) {
       const dmaExtra = st.dma
         ? `<span>Broker Rx/Tx: <b>${(st.broker_received || 0).toLocaleString()}/${(st.broker_sent || 0).toLocaleString()}</b></span>
@@ -3669,7 +3655,7 @@ function svgHistChart(buckets) {
     bars += `<text x="${(x + bw / 2).toFixed(1)}" y="170" fill="var(--muted)" font-size="9" text-anchor="middle">${esc(b.label)}</text>`;
     if (b.pct >= 0.5) bars += `<text x="${(x + bw / 2).toFixed(1)}" y="${Math.max(10, y - 3)}" fill="var(--text)" font-size="9" text-anchor="middle">${b.pct.toFixed(1)}%</text>`;
   });
-  return `<svg viewBox="-55 0 ${w + 100} ${h}" width="100%" style="max-height:200px">${yAxis(maxC, 'Samples', 22, 152)}${bars}</svg>`;
+  return `<svg viewBox="-55 0 ${w + 100} ${h}" width="100%" style="max-height:var(--panel-md)">${yAxis(maxC, 'Samples', 22, 152)}${bars}</svg>`;
 }
 
 function svgTailChart(pts) {
@@ -3686,12 +3672,12 @@ function svgTailChart(pts) {
     cor += `${x.toFixed(1)},${yc.toFixed(1)} `;
     lbl += `<text x="${x.toFixed(1)}" y="172" fill="var(--muted)" font-size="9" text-anchor="middle">${esc(p.label)}</text>`;
   });
-  return `<svg viewBox="-55 0 ${w + 100} ${h}" width="100%" style="max-height:200px">
+  return `<svg viewBox="-55 0 ${w + 100} ${h}" width="100%" style="max-height:var(--panel-md)">
     ${yAxis(maxV, 'µs', 27, 152)}
     <polyline fill="none" stroke="var(--warn)" stroke-width="2" stroke-dasharray="5,3" points="${cor}"/>
     <polyline fill="none" stroke="var(--accent)" stroke-width="2.5" points="${svc}"/>
     ${lbl}
-    <text x="35" y="14" fill="var(--accent-hi)" font-size="10">— Service Latency</text>
+    <text x="35" y="14" fill="var(--accent-bright)" font-size="10">— Service Latency</text>
     <text x="155" y="14" fill="var(--warn)" font-size="10">-- Open-Loop Corrected (max ${esc(fmtUs(maxV))})</text>
   </svg>`;
 }
@@ -3710,7 +3696,7 @@ function svgTimeSeriesChart(series) {
     txPts += `${x.toFixed(1)},${yt.toFixed(1)} `;
     p99Pts += `${x.toFixed(1)},${yp.toFixed(1)} `;
   });
-  return `<svg viewBox="-55 0 ${w + 100} ${h}" width="100%" style="max-height:200px">
+  return `<svg viewBox="-55 0 ${w + 100} ${h}" width="100%" style="max-height:var(--panel-md)">
     ${yAxis(maxTx, 'ord/s', 30, 155, false, 'var(--rx)')}
     ${yAxis(maxP99, 'µs', 30, 155, true, 'var(--sell)')}
     <polyline fill="none" stroke="var(--rx)" stroke-width="2" points="${txPts}"/>
@@ -3733,8 +3719,8 @@ function capacityLadderCard(r, summaryId = 'capacity-summary') {
     : '—';
   const cap = r.capacity;
   return `<div class="card">
-    <strong style="color:var(--accent-hi)">Capacity Ladder</strong>
-    ${cap ? `<div id="${summaryId}" class="warn-box${cap.limit_found ? '' : ' info'}" style="margin:6px 0">${esc(cap.summary)}</div>` : ''}
+    <strong style="color:var(--accent-bright)">Capacity Ladder</strong>
+    ${cap ? `<div id="${summaryId}" class="warn-box${cap.limit_found ? '' : ' info'}" style="margin:var(--space-sm) 0">${esc(cap.summary)}</div>` : ''}
     <div style="overflow:auto"><table><thead><tr><th>Step</th><th>Target/s</th><th>Achieved/s</th><th>Sent</th><th>Ack p50</th><th>Ack p99</th>
       ${dma ? '<th>Fwd p99</th><th>Ack ret p99</th><th>Fwd+Ack p99</th><th>Fill ret p99</th>' : ''}
       <th>Rejects</th><th>Slips</th><th>Max drift</th><th>TCP backpressure</th>${drains ? '<th>Drain</th>' : ''}<th>Verdict</th><th>Reason</th></tr></thead>
@@ -3762,19 +3748,19 @@ function svgLadderChart(steps) {
     lbl += `<text x="${x.toFixed(1)}" y="172" fill="var(--muted)" font-size="9" text-anchor="middle">${s.target_rate}/s</text>`;
   });
   return `<div class="chart-box"><h4>Capacity Ladder — Hockey-Stick Curve (Rate vs p50 / p99)</h4>
-    <svg viewBox="-55 0 ${w + 100} ${h}" width="100%" style="max-height:200px">
+    <svg viewBox="-55 0 ${w + 100} ${h}" width="100%" style="max-height:var(--panel-md)">
       ${yAxis(maxLat, 'µs', 27, 152)}
       <polyline fill="none" stroke="var(--accent)" stroke-width="2" points="${p50}"/>
       <polyline fill="none" stroke="var(--sell)" stroke-width="2.5" points="${p99}"/>
       ${lbl}
-      <text x="40" y="14" fill="var(--accent-hi)" font-size="10">— p50</text>
+      <text x="40" y="14" fill="var(--accent-bright)" font-size="10">— p50</text>
       <text x="95" y="14" fill="var(--sell)" font-size="10">— p99 (max ${esc(fmtUs(maxLat))})</text>
     </svg></div>`;
 }
 
 function dmaCharts(r, paths) {
   const d = r.dma, charts = d.charts || [];
-  const colors = ['#34d399','#60a5fa','#fbbf24','#c084fc','#fb7185','#22d3ee'];
+  const colors = [1,2,3,4,5,6].map(n => `var(--series-${n})`);
   const legend = paths.map(([name,key],i) => d[key].count ? `<span style="color:${colors[i]}">● ${name}</span>` : '').join(' ');
   const plot = (title,series,labels,scatter=false) => {
     let maxX = labels ? labels.length - 1 : 1, maxY = 0;
@@ -3831,8 +3817,8 @@ function svgProgressChart(series, currentRun, refRun) {
     bars += `<g class="prog-bar-click" data-prog-select="${esc(x.id)}">
       <title>${esc(tip)}</title>
       <rect x="${(cx - barW / 2).toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" fill="${fill}" fill-opacity="${opacity}" rx="3"/>
-      ${n <= 12 || isCur || isRef ? `<text x="${cx.toFixed(1)}" y="${Math.max(12, y - 4).toFixed(1)}" fill="${isCur ? 'var(--accent-hi)' : 'var(--text)'}" font-size="9.5" text-anchor="middle">${esc(fmtSecs(t))}</text>` : ''}
-      <text x="${cx.toFixed(1)}" y="${bottom + 14}" fill="${isCur ? 'var(--accent-hi)' : 'var(--muted)'}" font-weight="${isCur ? '700' : '400'}" font-size="9.5" text-anchor="middle">${label}</text>
+      ${n <= 12 || isCur || isRef ? `<text x="${cx.toFixed(1)}" y="${Math.max(12, y - 4).toFixed(1)}" fill="${isCur ? 'var(--accent-bright)' : 'var(--text)'}" font-size="9.5" text-anchor="middle">${esc(fmtSecs(t))}</text>` : ''}
+      <text x="${cx.toFixed(1)}" y="${bottom + 14}" fill="${isCur ? 'var(--accent-bright)' : 'var(--muted)'}" font-weight="${isCur ? '700' : '400'}" font-size="9.5" text-anchor="middle">${label}</text>
     </g>`;
     linePts += `${cx.toFixed(1)},${y.toFixed(1)} `;
   });
@@ -3841,11 +3827,11 @@ function svgProgressChart(series, currentRun, refRun) {
     : '';
   const unit = maxT < 1 ? 'ms' : 's';
   const yMax = maxT < 1 ? maxT * 1000 : maxT;
-  return `<svg viewBox="-46 0 ${w + 60} ${h}" width="100%" style="max-height:175px">
+  return `<svg viewBox="-46 0 ${w + 60} ${h}" width="100%" style="max-height:var(--panel-sm)">
     ${yAxis(yMax, unit, top, bottom)}
     ${refLine}
     ${bars}
-    <polyline fill="none" stroke="var(--accent-hi)" stroke-width="1.5" stroke-opacity="0.7" points="${linePts}" pointer-events="none"/>
+    <polyline fill="none" stroke="var(--accent-bright)" stroke-width="1.5" stroke-opacity="0.7" points="${linePts}" pointer-events="none"/>
   </svg>`;
 }
 
@@ -3900,7 +3886,7 @@ function renderProgressCard(r, base) {
       <td class="mono muted">${esc(stamp)}</td>
       <td><a href="#" data-prog-select="${esc(x.id)}" style="color:var(--text);text-decoration:none;font-weight:${isCur ? '700' : '500'}">${esc(x.name)}</a>${badges}</td>
       <td class="mono">${(x.funnel?.orders_sent || 0).toLocaleString()}</td>
-      <td class="mono" style="font-weight:700;color:var(--accent-hi)">${esc(fmtSecs(t))}</td>
+      <td class="mono" style="font-weight:700;color:var(--accent-bright)">${esc(fmtSecs(t))}</td>
       <td class="mono">${vsRef}</td>
       <td class="mono">${vsPrev}</td>
       <td class="mono">${Math.round(x.sustained_orders_per_sec).toLocaleString()}/s</td>
@@ -3911,19 +3897,19 @@ function renderProgressCard(r, base) {
     </tr>`;
   }).join('');
   return `<div class="card">
-    <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:6px">
-      <div class="row" style="gap:8px;flex-wrap:wrap">
-        <strong style="color:var(--accent-hi)">Benchmark Progress · Same Test System</strong>
+    <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:var(--space-md);margin-bottom:var(--space-sm)">
+      <div class="row" style="gap:var(--space-md);flex-wrap:wrap">
+        <strong style="color:var(--accent-bright)">Benchmark Progress · Same Test System</strong>
         <span class="pill">${series.length} runs</span>
-        <span class="muted" style="font-size:11.5px">${esc(sysName)}</span>
+        <span class="muted" style="font-size:var(--font-mono)">${esc(sysName)}</span>
       </div>
-      <div class="row" style="gap:10px;flex-wrap:wrap">
-        ${headlineDelta ? `<span class="mono" style="font-size:12px"><b>${esc(fmtSecs(reportTotalSecs(headlineRef)))}</b> → <b>${esc(fmtSecs(reportTotalSecs(headlineCur)))}</b> <span style="color:${headlineDelta.improved ? 'var(--buy)' : 'var(--sell)'};font-weight:700">${esc(headlineDelta.text)}</span></span>` : ''}
-        ${hasMixed && sameWorkload.length >= 2 ? `<label class="lt-chk" style="font-size:11.5px"><input id="lt-prog-same-workload" type="checkbox" ${useSameWorkload ? 'checked' : ''}> Same workload only (${sameWorkload.length}/${sameSystem.length})</label>` : ''}
+      <div class="row" style="gap:var(--space-md);flex-wrap:wrap">
+        ${headlineDelta ? `<span class="mono" style="font-size:var(--font-mono)"><b>${esc(fmtSecs(reportTotalSecs(headlineRef)))}</b> → <b>${esc(fmtSecs(reportTotalSecs(headlineCur)))}</b> <span style="color:${headlineDelta.improved ? 'var(--buy)' : 'var(--sell)'};font-weight:700">${esc(headlineDelta.text)}</span></span>` : ''}
+        ${hasMixed && sameWorkload.length >= 2 ? `<label class="lt-chk" style="font-size:var(--font-mono)"><input id="lt-prog-same-workload" type="checkbox" ${useSameWorkload ? 'checked' : ''}> Same workload only (${sameWorkload.length}/${sameSystem.length})</label>` : ''}
       </div>
     </div>
     ${svgProgressChart(series, r, refRun)}
-    <div style="overflow:auto;margin-top:6px">
+    <div style="overflow:auto;margin-top:var(--space-sm)">
       <table>
         <thead><tr><th>#</th><th>UTC</th><th>Run</th><th>Orders</th><th>Total Time</th><th>${refColLabel}</th><th>vs Prev</th><th>Sustained</th><th>p99</th><th>Compare</th></tr></thead>
         <tbody>${rowsHtml}</tbody>
@@ -3949,12 +3935,12 @@ function renderLoadReport() {
     : (totalSecs != null ? 'wall time (legacy run)' : 'no responses received');
   const statusCls = r.status === 'Passed' ? 'buy' : (r.status.includes('Fail') ? 'sell' : 'warn');
   const warnsHtml = r.warnings.length
-    ? r.warnings.map((w) => `<div class="warn-box ${esc(w.severity)}"><strong>[${esc(w.severity.toUpperCase())}] ${esc(w.title)}</strong><div style="margin-top:2px">${esc(w.detail)}</div></div>`).join('')
+    ? r.warnings.map((w) => `<div class="warn-box ${esc(w.severity)}"><strong>[${esc(w.severity.toUpperCase())}] ${esc(w.title)}</strong><div style="margin-top:var(--space-xs)">${esc(w.detail)}</div></div>`).join('')
     : '<div class="notice ok">✓ No anomalies detected — zero pacing slips, zero TCP backpressure stalls, zero unacked orphans, and healthy tail latency.</div>';
   const slaHtml = r.sla_checks.length ? `
     <div class="card">
-      <strong style="color:var(--accent-hi)">SLA Verification</strong>
-      <table style="margin-top:6px"><thead><tr><th>Check</th><th>Target</th><th>Actual</th><th>Result</th></tr></thead><tbody>
+      <strong style="color:var(--accent-bright)">SLA Verification</strong>
+      <table style="margin-top:var(--space-sm)"><thead><tr><th>Check</th><th>Target</th><th>Actual</th><th>Result</th></tr></thead><tbody>
       ${r.sla_checks.map((c) => `<tr><td>${esc(c.name)}</td><td class="mono">${esc(c.target)}</td><td class="mono">${esc(c.actual)}</td><td><span class="pill ${c.passed ? 'buy' : 'sell'}">${c.passed ? 'PASS' : 'FAIL'}</span></td></tr>`).join('')}
       </tbody></table>
     </div>` : '';
@@ -3971,7 +3957,7 @@ function renderLoadReport() {
     ...(d ? [] : [['Replace → Ack', r.replace_ack], ['Cancel → Ack', r.cancel_ack]]),
   ];
   const timingTable = (title, rows) => `<div class="card">
-    <strong style="color:var(--accent-hi)">${title}</strong><div style="overflow:auto;margin-top:6px"><table>
+    <strong style="color:var(--accent-bright)">${title}</strong><div style="overflow:auto;margin-top:var(--space-sm)"><table>
     <thead><tr><th>Lifecycle Hop</th><th>Count</th><th>Min</th><th>Mean</th><th>StdDev</th><th>p50</th><th>p90</th><th>p95</th><th>p99</th><th>p99.9</th><th>p99.99</th><th>Max</th></tr></thead>
     <tbody>${rows.map(([name,q]) => `<tr><td>${esc(name)}</td><td>${q.count.toLocaleString()}</td>${
       ['min_us','mean_us','stddev_us','p50_us','p90_us','p95_us','p99_us','p99_9_us','p99_99_us','max_us'].map((key) =>
@@ -3983,16 +3969,16 @@ function renderLoadReport() {
       ${q.count >= 1 && prev?.count >= 1 ? deltaBadge(q.p99_us, prev.p99_us, true) : ''}</div>`;
   }).join('');
   const rejEntries = Object.entries(r.reject_reasons || {});
-  const rejHtml = rejEntries.length ? `<div class="card"><strong style="color:var(--sell)">Reject Reasons Breakdown</strong>
-    <table style="margin-top:6px"><thead><tr><th>Reason (Tag 58)</th><th>Count</th></tr></thead><tbody>
+  const rejHtml = rejEntries.length ? `<div class="card"><strong style="color:var(--sell-bright)">Reject Reasons Breakdown</strong>
+    <table style="margin-top:var(--space-sm)"><thead><tr><th>Reason (Tag 58)</th><th>Count</th></tr></thead><tbody>
     ${rejEntries.map(([k, v]) => `<tr><td>${esc(k)}</td><td class="mono">${v.toLocaleString()}</td></tr>`).join('')}
     </tbody></table></div>` : '';
 
   el.innerHTML = `
     <div class="card">
-      <div class="row" style="justify-content:space-between;margin-bottom:8px;flex-wrap:wrap;gap:6px">
-        <div><strong style="font-size:15px">${esc(r.name)}</strong> <span class="pill ${statusCls}">${esc(r.status)}</span></div>
-        <span class="muted mono" style="font-size:11px">Run ${esc(r.id)}${totalSecs != null ? ` · Total Time ${esc(fmtSecs(totalSecs))}` : ''} · Wall ${r.duration_secs.toFixed(2)}s · Steady ${r.steady_secs.toFixed(2)}s</span>
+      <div class="row" style="justify-content:space-between;margin-bottom:var(--space-md);flex-wrap:wrap;gap:var(--space-sm)">
+        <div><strong style="font-size:var(--font-title)">${esc(r.name)}</strong> <span class="pill ${statusCls}">${esc(r.status)}</span></div>
+        <span class="muted mono" style="font-size:var(--font-caption)">Run ${esc(r.id)}${totalSecs != null ? ` · Total Time ${esc(fmtSecs(totalSecs))}` : ''} · Wall ${r.duration_secs.toFixed(2)}s · Steady ${r.steady_secs.toFixed(2)}s</span>
       </div>
       ${warnsHtml}
     </div>
@@ -4030,8 +4016,8 @@ function renderLoadReport() {
     </div>
     `}
     <div class="card">
-      <strong style="color:var(--accent-hi)">Order Lifecycle Funnel &amp; Per-Session Telemetry</strong>
-      <div class="row mono" style="font-size:11.5px;margin:6px 0;gap:12px">
+      <strong style="color:var(--accent-bright)">Order Lifecycle Funnel &amp; Per-Session Telemetry</strong>
+      <div class="row mono" style="font-size:var(--font-mono);margin:var(--space-sm) 0;gap:var(--space-lg)">
         <span>Sent: <b>${r.funnel.orders_sent}</b> (warmup ${r.funnel.warmup_orders})</span>
         <span>Acked: <b>${r.funnel.acked}</b></span>
         <span>Partials: <b>${r.funnel.partial_fills}</b></span>
@@ -4051,7 +4037,7 @@ function renderLoadReport() {
             <td class="mono">${s.partial_fills}</td><td class="mono">${s.full_fills}</td>
             <td class="mono">${s.rejects}</td><td class="mono">${s.backpressure_events}</td>
             <td class="mono">${s.pacing_slips}</td><td class="mono">${s.seq_gaps}</td>
-            <td style="color:var(--sell)">${esc(s.error || '')}</td>
+            <td style="color:var(--sell-bright)">${esc(s.error || '')}</td>
           </tr>`).join('')}</tbody>
         </table>
       </div>
