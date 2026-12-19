@@ -793,6 +793,45 @@ mod tests {
         }
     }
 
+    /// The kit rule (src/ui/kit.rs) on the web: a select of 2-5 short static choices is a
+    /// segmented control (`data-seg`), and only such a select may be one.
+    #[test]
+    fn web_selects_follow_the_control_type_rule() {
+        const SHORT: usize = 24;
+        // TimeInForce is a dropdown by the rule even with few choices.
+        const DROPDOWN: [&str; 2] = ["lt-tif", "ml-tif"];
+        for page in [APP_HTML, include_str!("web/tests.html")] {
+            for block in page.split("<select").skip(1) {
+                let block = &block[..block.find("</select>").unwrap()];
+                let tag = &block[..block.find('>').unwrap()];
+                let id = tag
+                    .split("id=\"")
+                    .nth(1)
+                    .and_then(|rest| rest.split('"').next())
+                    .unwrap_or(tag);
+                let labels: Vec<&str> = block
+                    .split("<option")
+                    .skip(1)
+                    .filter_map(|option| option.split_once('>'))
+                    .map(|(_, rest)| rest.split("</option>").next().unwrap())
+                    .collect();
+                let fits = (2..=5).contains(&labels.len())
+                    && labels
+                        .iter()
+                        .all(|label| !label.contains("${") && label.chars().count() <= SHORT);
+                let segmented = tag.contains("data-seg");
+                if segmented {
+                    assert!(fits, "{id} is segmented but has {labels:?}");
+                } else {
+                    assert!(
+                        !fits || DROPDOWN.contains(&id),
+                        "{id} has 2-5 short choices {labels:?} and must be segmented"
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn web_api_saves_global_groups_and_built_in_presets_carry_the_default() {
         let dir = tempfile::tempdir().unwrap();
