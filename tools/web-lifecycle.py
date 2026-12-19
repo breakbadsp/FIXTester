@@ -591,6 +591,37 @@ def check_blotter_bulk(page):
                                   "CumQty", "Leaves", "AvgPx", "Status", "Actions"])
     page.get_by_role("button", name="Columns").click()
 
+    # At 1024 px with every column: no page-level horizontal scroll, the blotter scrolls in its
+    # own box, its Actions column stays visible, and Reset needs no scroll in the menu.
+    every = ",".join(c["key"] for c in page.evaluate("BLOTTER_COLUMNS"))
+    page.evaluate(f"localStorage.setItem('ft_blotter_columns', '{every}')")
+    page.set_viewport_size({"width": 1024, "height": 768})
+    page.reload()
+    page.locator(f'#profile-list .profile-card[data-pid="{init}"]').click()
+    expect(headers).to_have_count(len(page.evaluate("BLOTTER_COLUMNS")) + 1)
+    layout = page.evaluate("""() => {
+        const d = document.documentElement, box = document.querySelector('.blotter-box');
+        const b = box.getBoundingClientRect();
+        const a = [...document.querySelectorAll('#blotter-table thead th')]
+            .find((th) => th.textContent === 'Actions').getBoundingClientRect();
+        return {page: d.scrollWidth - d.clientWidth, inner: box.scrollWidth - box.clientWidth,
+                actions: a.left >= b.left - 1 && a.right <= b.right + 1};
+    }""")
+    assert layout["page"] <= 0, layout
+    assert layout["inner"] > 0 and layout["actions"], layout
+    page.get_by_role("button", name="Columns").click()
+    reset_shown = page.evaluate("""() => {
+        const m = document.getElementById('blotter-cols').getBoundingClientRect();
+        const r = document.getElementById('blotter-cols-reset').getBoundingClientRect();
+        return r.top >= m.top && r.bottom <= m.bottom && r.bottom <= innerHeight;
+    }""")
+    assert reset_shown, "Reset to default needs a scroll"
+    page.locator("#blotter-cols").get_by_role("button", name="Reset to default").click()
+    expect(headers).to_have_text(["", "Time", "ClOrdID", "Symbol", "Side", "Qty", "Price",
+                                  "CumQty", "Leaves", "AvgPx", "Status", "Actions"])
+    page.get_by_role("button", name="Columns").click()
+    page.set_viewport_size({"width": 1280, "height": 720})
+
     # Selection: click row 1, Shift+click row 3, Ctrl+click row 2. Rows show newest first.
     rows = table.locator("tbody tr")
     box = lambda at: rows.nth(at).locator("input[type=checkbox]")

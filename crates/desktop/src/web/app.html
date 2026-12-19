@@ -856,7 +856,7 @@ function renderProfiles() {
         <strong><span class="dot ${sessionStatus(p).cls}"></span> ${esc(p.name)}</strong>
         <span class="pill ${p.role === 'acceptor' ? 'rx' : 'buy'}">${p.role === 'acceptor' ? 'ACC' : 'INIT'}</span>
       </div>
-      <div class="muted mono" style="font-size:var(--font-caption);margin-top:var(--space-xs)">${esc(p.version)} · ${esc(p.sender)}→${esc(p.target)}</div>
+      <div class="muted mono" style="font-size:var(--font-caption);margin-top:var(--space-xs);overflow-wrap:anywhere">${esc(p.version)} · ${esc(p.sender)}→${esc(p.target)}</div>
       <div class="profile-row mono" style="font-size:var(--font-caption);margin-top:var(--space-xs)">
         <span class="muted">${esc(p.phase)}</span>
         <span>TX ${p.next_sender} / RX ${p.next_target}</span>
@@ -1030,7 +1030,8 @@ function renderColumnPicker() {
   const hidden = BLOTTER_COLUMNS.filter((c) => !keys.includes(c.key)).map((c) => `
     <div class="row"><label><input type="checkbox" data-col-toggle="${esc(c.key)}"> ${esc(c.label)}</label></div>`).join('');
   const box = $('blotter-cols');
-  box.innerHTML = `${shown}${hidden}<button class="sm" id="blotter-cols-reset">Reset to default</button>`;
+  // Reset comes first, so it shows without a scroll however many columns there are.
+  box.innerHTML = `<button class="sm" id="blotter-cols-reset">Reset to default</button>${shown}${hidden}`;
   box.querySelectorAll('[data-col-toggle]').forEach((input) => {
     input.onchange = () => {
       const key = input.dataset.colToggle;
