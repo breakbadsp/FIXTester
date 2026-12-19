@@ -30,7 +30,7 @@ pub enum Area {
     Scenario,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Direction {
     Sent,
     Received,
@@ -146,39 +146,15 @@ pub(super) fn problems(
         let direction = cx.direction(id);
         let key = (
             severity,
-            f.rule.clone(),
+            &f.rule,
             f.tag,
             kind.clone(),
-            format!("{direction:?}"),
-            f.expected.clone(),
+            direction,
+            &f.expected,
         );
-        let problem = groups.entry(key).or_insert_with(|| {
-            let area = area(&f.rule);
-            let text = text(&f.rule);
-            let fill = |t: &str| {
-                t.replace("{field}", &cx.field(f.tag))
-                    .replace("{message}", &cx.message(&kind))
-                    .replace("{version}", p.version().begin_string())
-                    .replace("{expected}", &f.expected)
-                    .replace("{tag}", &f.tag.map(|t| t.to_string()).unwrap_or_default())
-            };
-            Problem {
-                severity,
-                fix_first: severity == Severity::MustFix
-                    && matches!(area, Area::Framing | Area::Session),
-                area,
-                direction,
-                rule: f.rule.clone(),
-                tag: f.tag,
-                public: f.tag.is_none_or(visible),
-                title: fill(text.title),
-                what: fill(text.what),
-                why: fill(text.why),
-                fix: fill(text.fix),
-                expected: f.expected.clone(),
-                hits: vec![],
-            }
-        });
+        let problem = groups
+            .entry(key)
+            .or_insert_with(|| from_check(&cx, f, severity, &kind, direction));
         problem.hits.push(Hit {
             id,
             observed: f.observed.clone(),
@@ -201,6 +177,39 @@ pub(super) fn problems(
     out
 }
 
+fn from_check(
+    cx: &Context,
+    f: &fixreagent::Finding,
+    severity: Severity,
+    kind: &str,
+    direction: Direction,
+) -> Problem {
+    let area = area(&f.rule);
+    let text = text(&f.rule);
+    let fill = |t: &str| {
+        t.replace("{field}", &cx.field(f.tag))
+            .replace("{message}", &cx.message(kind))
+            .replace("{version}", cx.p.version().begin_string())
+            .replace("{expected}", &f.expected)
+            .replace("{tag}", &f.tag.map_or_default(|t| t.to_string()))
+    };
+    Problem {
+        severity,
+        fix_first: severity == Severity::MustFix && matches!(area, Area::Framing | Area::Session),
+        area,
+        direction,
+        rule: f.rule.clone(),
+        tag: f.tag,
+        public: f.tag.is_none_or(visible),
+        title: fill(text.title),
+        what: fill(text.what),
+        why: fill(text.why),
+        fix: fill(text.fix),
+        expected: f.expected.clone(),
+        hits: vec![],
+    }
+}
+
 fn scenario(c: &Case, cx: &Context) -> Option<Problem> {
     let severity = severity(c.outcome)?;
     let s = &c.spec;
@@ -211,8 +220,7 @@ fn scenario(c: &Case, cx: &Context) -> Option<Problem> {
     let mut label = label.chars();
     let label: String = label
         .next()
-        .map(|c| c.to_uppercase().chain(label).collect())
-        .unwrap_or_default();
+        .map_or_default(|c| c.to_uppercase().chain(label).collect());
     let evidence: Vec<_> = c
         .evidence
         .iter()
