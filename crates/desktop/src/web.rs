@@ -734,7 +734,36 @@ mod tests {
         let page = String::from_utf8(page.to_vec()).unwrap();
         assert!(page.contains(&crate::design::css()));
         assert!(!page.contains("/*TOKENS*/"));
+        let catalog = crate::model::blotter::catalog_json();
+        assert!(page.contains(&format!("const BLOTTER_COLUMNS = {catalog};")));
+        assert!(!page.contains("/*BLOTTER_COLUMNS*/"));
         engine.shutdown();
+    }
+
+    /// The page renders blotter columns only from the injected catalog: no blotter-only
+    /// column label is written in the page code.
+    #[test]
+    fn web_page_has_no_second_blotter_column_list() {
+        use crate::model::blotter::BlotterColumn;
+        // Labels that other tables of the page (timeline, tickets) also use.
+        let shared = [
+            "Time", "ClOrdID", "Symbol", "Side", "Qty", "Price", "Status",
+        ];
+        for column in BlotterColumn::ALL {
+            let label = column.label();
+            if shared.contains(&label) {
+                continue;
+            }
+            for form in [
+                format!(">{label}<"),
+                format!("'{label}'"),
+                format!("\"{label}\""),
+            ] {
+                assert!(!APP_HTML.contains(&form), "app.html names column {label}");
+            }
+        }
+        assert!(APP_HTML.contains("const BLOTTER_COLUMNS = /*BLOTTER_COLUMNS*/[];"));
+        assert!(!APP_HTML.contains("rows.slice(0, 30)"));
     }
 
     #[tokio::test]
@@ -1687,6 +1716,39 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         let new_id = new_entry_id.expect("expected Options MLEG in blotter");
+
+        // The blotter row carries the bulk fields; a bulk plan cancels a multileg order on
+        // the multileg path and skips it for a bulk Replace.
+        let (_, snap) = call_api(&app, "GET", &format!("/api/snapshot?profile={init}"), None).await;
+        let row = snap["blotter"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|o| o["multileg"] == true))
+            .unwrap();
+        assert_eq!(row["eligible"], true);
+        for key in [
+            "order_id",
+            "orig_cl_ord_id",
+            "account",
+            "tif",
+            "ord_status",
+            "exec_type",
+        ] {
+            assert!(row[key].is_string(), "{key}");
+        }
+        assert!(row["first_time_ms"].as_u64().unwrap() > 0);
+        let roots = serde_json::json!([row["root_cl_ord_id"]]);
+        let preview_uri = format!("/api/sessions/{init}/bulk/preview");
+        let body = serde_json::json!({"action": "cancel", "roots": roots});
+        let (st, plan) = call_api(&app, "POST", &preview_uri, Some(body.to_string())).await;
+        assert_eq!(st, StatusCode::OK, "{plan}");
+        assert_eq!(plan["rows"][0]["action"], "cancel");
+        let ticket = serde_json::json!({"price_mode": "amount", "price": "0.05"});
+        let body = serde_json::json!({"action": "replace", "roots": roots, "ticket": ticket});
+        let (_, plan) = call_api(&app, "POST", &preview_uri, Some(body.to_string())).await;
+        assert_eq!(plan["rows"][0]["skip"], "multileg");
+        let body = serde_json::json!({"action": "replace", "roots": roots});
+        let (st, _) = call_api(&app, "POST", &preview_uri, Some(body.to_string())).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
 
         // 2. Fetch Replace draft (35=AC) and send Replace
         let (st, mut draft) = call_api(
