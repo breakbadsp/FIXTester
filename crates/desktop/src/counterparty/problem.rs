@@ -296,7 +296,7 @@ const fn t(
     }
 }
 
-const FALLBACK: Text = t(
+static FALLBACK: Text = t(
     "",
     "{field} fails a check in {message}",
     "Expected: {expected}.",
