@@ -2296,7 +2296,7 @@ fn counterparty_import_inspect_save_and_replay_offline() {
     ui.click("Workstation");
     ui.wait_for(accesskit::Role::Button, "Add profile");
     ui.click("FIX Conformance");
-    ui.click("Fail · field.enum");
+    ui.click("Must fix · Side (54) has an undefined value in NewOrderSingle (35=D) · 1 message");
     ui.wait_for(accesskit::Role::Label, "54 Side = Z");
     let saved = dir.path().join("saved.jsonl");
     ui.workspace.tests.set_file_for_test(&saved);
