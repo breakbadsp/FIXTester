@@ -16,6 +16,7 @@ use fix_codec::Decoder;
 use fix_dict::Version;
 use fix_session::Role;
 use fixtester_desktop::design::{field, radius, space};
+use fixtester_desktop::model::inspect::export_chain_rows;
 use fixtester_desktop::model::multileg::{MultilegAction, MultilegAssetClass, MultilegTicket};
 use fixtester_desktop::model::raw::RawFixOptions;
 use fixtester_desktop::model::templates::{LastOrderDraft, OrderTemplate};
@@ -592,7 +593,16 @@ impl Workspace {
         }
         let file = PathBuf::from(filename);
         let open = self.store.connector();
-        let filter = self.filter.clone();
+        let mut filter = self.filter.clone();
+        if let Some(root) = self.order_chain.clone() {
+            match export_chain_rows(&self.blotter, &root) {
+                Ok(rows) => filter.chain = Some(rows),
+                Err(error) => {
+                    self.show_order_chain(None);
+                    return Err(error);
+                }
+            }
+        }
         let (tx, rx) = sync_channel(1);
         std::thread::Builder::new()
             .name("fix-export".into())

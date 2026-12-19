@@ -715,6 +715,14 @@ def check_timeline_filters(page):
     assert len(chained["entries"]) == 2, chained["entries"]
     exported = page.request.get(f"{url}/api/sessions/{init}/export?chain={root}").body()
     assert exported.count(b"8=FIX") == 2, exported
+    # A chain whose order is no longer known exports nothing, and the timeline drops it.
+    stale = page.request.get(f"{url}/api/sessions/{init}/export?chain=GONE")
+    assert not stale.ok and "no longer known" in stale.text(), stale.text()
+    page.evaluate("S.chain = 'GONE'; refresh()")
+    expect(chip).to_be_hidden()
+    expect(page.locator("#timeline-body")).to_contain_text("TLB")
+    click_tla()
+    expect(chip).to_be_visible()
 
     # The chip's × and Esc show every order again.
     chip.get_by_role("button").click()

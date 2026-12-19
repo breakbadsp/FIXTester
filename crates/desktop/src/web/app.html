@@ -1580,7 +1580,11 @@ async function exportFix(id) {
     a.click();
     document.body.removeChild(a);
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-  } catch (e) { toast(e.message, true); }
+  } catch (e) {
+    toast(e.message, true);
+    // A chain whose order is gone drops on this refresh.
+    if (S.chain) refresh();
+  }
 }
 
 function loadQuickPref(profileId, key) {

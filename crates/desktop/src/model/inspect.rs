@@ -96,7 +96,9 @@ pub struct BlotterOrder {
     pub ord_status: String,
     pub exec_type: String,
     pub avg_px: String,
+    /// LastPx (31) of the latest message of the chain; empty when it has none.
     pub last_px: String,
+    /// Text (58) of the latest message of the chain; empty when it has none.
     pub text: String,
     pub first_time: UtcMillis,
     pub last_time: UtcMillis,
@@ -117,6 +119,14 @@ pub fn chain_rows(orders: &[BlotterOrder], root: &str) -> Option<Vec<i64>> {
         .iter()
         .find(|order| order.root_cl_ord_id == root)
         .map(|order| order.chain_entry_ids.clone())
+}
+
+/// The rows of the order chain to export, or an error when no order has `root` any more: an
+/// export never widens to every row.
+pub fn export_chain_rows(orders: &[BlotterOrder], root: &str) -> crate::Result<Vec<i64>> {
+    chain_rows(orders, root).ok_or_else(|| {
+        crate::invalid("The order of the chain filter is no longer known. Nothing was exported.")
+    })
 }
 
 pub fn is_heartbeat(row: &Entry) -> bool {
@@ -629,18 +639,16 @@ fn apply_chain_update(
         (41, &mut order.orig_cl_ord_id),
         (1, &mut order.account),
         (59, &mut order.tif),
-        (58, &mut order.text),
     ];
     if matches!(row.kind.as_str(), "8" | "9") {
         latest.push((39, &mut order.ord_status));
     }
     if row.kind == "8" {
-        latest.extend([
-            (150, &mut order.exec_type),
-            (6, &mut order.avg_px),
-            (31, &mut order.last_px),
-        ]);
+        latest.extend([(150, &mut order.exec_type), (6, &mut order.avg_px)]);
     }
+    // Text and LastPx belong to one message: the latest one, even when it has none.
+    order.text = str_val(58);
+    order.last_px = str_val(31);
     for (tag, target) in latest {
         let val = str_val(tag);
         if !val.is_empty() {
@@ -822,7 +830,7 @@ pub(crate) mod tests {
         assert_eq!(o.exec_type, "F");
         assert_eq!(o.avg_px, "10.05");
         assert_eq!(o.last_px, "10.05");
-        assert_eq!(o.text, "replaced");
+        assert_eq!(o.text, "");
         assert_eq!(o.first_time, UtcMillis(1_000));
         assert_eq!(o.last_time, UtcMillis(5_000));
         assert_eq!(o.price, "10.05");
@@ -868,6 +876,58 @@ pub(crate) mod tests {
         };
         assert_eq!(chain("C1"), [2, 4]);
         assert_eq!(chain("C2"), [3, 5]);
+    }
+
+    /// Text (58) and LastPx (31) show the latest message of the chain, and stay empty when
+    /// that message has none: an old reject reason or fill price does not linger.
+    #[test]
+    fn text_and_last_px_come_from_the_latest_message_of_the_chain() {
+        let (tx, rx) = (Direction::Sent, Direction::Received);
+        let new = entry(
+            1,
+            1,
+            tx,
+            "D",
+            &[
+                (11, "C1"),
+                (55, "X"),
+                (54, "1"),
+                (38, "9"),
+                (40, "2"),
+                (44, "1"),
+            ],
+        );
+        let fill = entry(
+            2,
+            2,
+            rx,
+            "8",
+            &[(11, "C1"), (39, "1"), (150, "F"), (31, "1.5"), (58, "part")],
+        );
+        let ack = entry(3, 3, rx, "8", &[(11, "C1"), (39, "1"), (150, "0")]);
+        let cancel = entry(
+            4,
+            4,
+            tx,
+            "F",
+            &[(11, "C2"), (41, "C1"), (55, "X"), (58, "operator")],
+        );
+        let latest = |rows: Vec<Entry>| {
+            let order = blotter(rows).remove(0);
+            (order.text, order.last_px)
+        };
+        assert_eq!(
+            latest(vec![new.clone(), fill.clone()]),
+            ("part".into(), "1.5".into())
+        );
+        assert_eq!(
+            latest(vec![new.clone(), fill.clone(), ack.clone()]),
+            (String::new(), String::new())
+        );
+        assert_eq!(
+            latest(vec![new, fill, ack, cancel]),
+            ("operator".into(), String::new())
+        );
     }
 
     #[test]
