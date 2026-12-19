@@ -30,6 +30,9 @@ function verdictHtml(r) {
   return `<div class="verdict ${cls}"><strong>${esc(s.headline)}</strong><div>${esc(s.detail)}</div>
     ${s.fix_first ? '<div>Start with <b>Fix first</b>: later results can depend on it.</div>' : ''}</div>`;
 }
+const testLabel = (s) => (s === 'Skipped' ? 'Untested' : s.replaceAll('_', ' '));
+const testPill = (s) =>
+  `<span class="pill ${s === 'Fail' ? 'sell' : s === 'Pass' ? 'buy' : s === 'Skipped' ? '' : 'warn'}">${esc(testLabel(s))}</span>`;
 const testAction = (fn) => async () => {
   try {
     await fn();
