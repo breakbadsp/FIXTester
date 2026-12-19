@@ -877,3 +877,213 @@ fn manual_test_request_heartbeat_and_force_disconnect() {
     assert_eq!(std::io::Read::read(&mut wire.stream, &mut buf).unwrap(), 0);
     wait(|| !sessions.is_running(id));
 }
+
+/// Bulk Cancel and Replace on the wire: one message for each eligible order, built by the
+/// single-row builders (I1, I2, I3).
+#[test]
+fn bulk_cancel_and_replace_send_one_message_per_eligible_order() {
+    use fixtester_desktop::engine::{Engine, OrderRequest, ProfileInput, ReplaceOverrides};
+    use fixtester_desktop::model::bulk::{BulkAction, PriceMode, ReplaceTicket};
+
+    let dir = tempfile::tempdir().unwrap();
+    let listener = reserve();
+    let address = listener.local_addr().unwrap();
+    let peer = profile(Role::Initiator, Version::Fix44, address, 1);
+    let engine = Engine::open(&dir.path().join("bulk.db")).unwrap();
+    let id = engine
+        .save_profile(&ProfileInput {
+            id: None,
+            name: peer.name.clone(),
+            version: "FIX.4.4".into(),
+            sender: peer.sender.clone(),
+            target: peer.target.clone(),
+            role: "initiator".into(),
+            address: address.to_string(),
+            heartbeat: 30,
+        })
+        .unwrap();
+    engine.start_session(id, false).unwrap();
+    let mut wire = Wire::new(listener.accept().unwrap().0, &peer);
+    wire.receive(b"A", 1);
+    wire.logon(1, false);
+    wait(|| {
+        engine
+            .profiles()
+            .unwrap()
+            .iter()
+            .any(|p| p.id == id && p.active)
+    });
+
+    let field = |raw: &[u8], tag: u32| {
+        let mut decoder = Decoder::new(256);
+        decoder
+            .decode(raw)
+            .unwrap()
+            .fields()
+            .get(tag)
+            .map_or_else(Vec::new, <[u8]>::to_vec)
+    };
+    let body = |raw: &[u8]| {
+        let mut decoder = Decoder::new(256);
+        decoder
+            .decode(raw)
+            .unwrap()
+            .fields()
+            .iter()
+            .filter(|(tag, _)| !matches!(tag, 9 | 10 | 11 | 34 | 41 | 52 | 60))
+            .map(|(tag, value)| (tag, value.to_vec()))
+            .collect::<Vec<_>>()
+    };
+    let snapshot = || engine.snapshot(Some(id), &Filter::default()).unwrap();
+
+    let mut ids = Vec::new();
+    for seq in 2..=5 {
+        engine
+            .send_order(
+                id,
+                OrderRequest {
+                    kind: "new".into(),
+                    symbol: "BULK".into(),
+                    side: "1".into(),
+                    order_type: "2".into(),
+                    quantity: "100".into(),
+                    price: "10.00".into(),
+                    ..OrderRequest::default()
+                },
+            )
+            .unwrap();
+        ids.push(field(&wire.receive(b"D", seq), 11));
+    }
+    for (seq, cl_ord_id) in (2..).zip(&ids) {
+        let filled = seq == 5;
+        let (status, cum, leaves) = if filled {
+            (b"2", b"100".as_slice(), b"0".as_slice())
+        } else {
+            (b"0", b"0".as_slice(), b"100".as_slice())
+        };
+        wire.send(
+            b"8",
+            seq,
+            &[
+                (37, format!("O{seq}").as_bytes()),
+                (17, format!("E{seq}").as_bytes()),
+                (11, cl_ord_id),
+                (55, b"BULK"),
+                (54, b"1"),
+                (38, b"100"),
+                (39, status),
+                (150, status),
+                (14, cum),
+                (151, leaves),
+                (6, b"0"),
+            ],
+        );
+    }
+    wait(|| {
+        let mut statuses: Vec<_> = snapshot()
+            .blotter
+            .into_iter()
+            .map(|o| o.ord_status)
+            .collect();
+        statuses.sort();
+        statuses == ["0", "0", "0", "2"]
+    });
+    let roots: Vec<String> = ids
+        .iter()
+        .map(|id| String::from_utf8(id.clone()).unwrap())
+        .collect();
+
+    // Replace selected (orders 1, 2, and the filled 4) by +2 ticks: G for 1 and 2 only.
+    let selected = [roots[0].clone(), roots[1].clone(), roots[3].clone()];
+    let ticket = ReplaceTicket {
+        price_mode: PriceMode::Ticks,
+        price: "+2".into(),
+        ..ReplaceTicket::default()
+    };
+    let report = engine
+        .send_bulk(id, &selected, &BulkAction::Replace(ticket))
+        .unwrap();
+    assert_eq!(
+        (report.sent, report.total, report.skipped.len()),
+        (2, 3, 1),
+        "{}",
+        report.notice()
+    );
+    assert_eq!(
+        report.notice(),
+        format!("Sent 2 of 3; skipped 1 (not eligible: {})", roots[3])
+    );
+    // The plan follows the blotter order: newest order first.
+    let mut replaces = [wire.receive(b"G", 6), wire.receive(b"G", 7)];
+    replaces.sort_by_key(|raw| field(raw, 41));
+    for (raw, original) in replaces.iter().zip(&ids) {
+        assert_eq!(&field(raw, 41), original);
+        assert_eq!(field(raw, 44), b"10.02");
+        assert_eq!(field(raw, 38), b"100");
+        assert!(!ids.contains(&field(raw, 11)));
+    }
+    assert_ne!(field(&replaces[0], 11), field(&replaces[1], 11));
+
+    // The single-row Replace of order 3 with the same price builds the same message.
+    let third = snapshot()
+        .blotter
+        .into_iter()
+        .find(|o| o.root_cl_ord_id == roots[2])
+        .unwrap();
+    engine
+        .send_replace_from_entry(
+            id,
+            third.latest_order_entry_id,
+            &ReplaceOverrides {
+                price: Some("10.02".into()),
+                ..ReplaceOverrides::default()
+            },
+        )
+        .unwrap();
+    let single = wire.receive(b"G", 8);
+    assert_eq!(field(&single, 41), ids[2]);
+    assert_eq!(body(&replaces[0]), body(&single));
+
+    // While the replaces wait for a report, the orders are not eligible.
+    let report = engine.send_bulk(id, &roots, &BulkAction::Cancel).unwrap();
+    assert_eq!((report.sent, report.total), (0, 4));
+    assert!(wire.poll().is_none());
+
+    let mut latest = Vec::new();
+    for (seq, (raw, original)) in (6..).zip(replaces.iter().chain([&single]).zip(&ids)) {
+        let cl_ord_id = field(raw, 11);
+        wire.send(
+            b"8",
+            seq,
+            &[
+                (37, b"O"),
+                (17, format!("R{seq}").as_bytes()),
+                (11, &cl_ord_id),
+                (41, original),
+                (55, b"BULK"),
+                (54, b"1"),
+                (38, b"100"),
+                (39, b"5"),
+                (150, b"5"),
+                (14, b"0"),
+                (151, b"100"),
+                (6, b"0"),
+            ],
+        );
+        latest.push(cl_ord_id);
+    }
+    wait(|| snapshot().blotter.iter().filter(|o| o.eligible).count() == 3);
+
+    // Cancel all: exactly one F for each open order, at its latest ClOrdID.
+    let report = engine.send_bulk(id, &roots, &BulkAction::Cancel).unwrap();
+    assert_eq!((report.sent, report.total, report.skipped.len()), (3, 4, 1));
+    let mut cancelled: Vec<_> = (9..=11)
+        .map(|seq| field(&wire.receive(b"F", seq), 41))
+        .collect();
+    cancelled.sort();
+    latest.sort();
+    assert_eq!(cancelled, latest);
+    thread::sleep(Duration::from_millis(100));
+    assert!(wire.poll().is_none(), "no message for the filled order");
+    engine.shutdown();
+}

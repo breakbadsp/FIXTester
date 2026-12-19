@@ -302,6 +302,8 @@ pub(crate) fn build_router(state: WebState) -> Router {
             "/api/sessions/{id}/order-action",
             post(api::send_order_action),
         )
+        .route("/api/sessions/{id}/bulk", post(api::send_bulk))
+        .route("/api/sessions/{id}/bulk/preview", post(api::bulk_preview))
         .route("/api/sessions/{id}/tags", post(api::send_tags))
         .route(
             "/api/sessions/{id}/raw/validate",
@@ -487,6 +489,10 @@ async fn index_handler(State(state): State<WebState>, Query(query): Query<IndexQ
     Html(
         APP_HTML
             .replace("/*TOKENS*/", &crate::design::css())
+            .replace(
+                "/*BLOTTER_COLUMNS*/[]",
+                &crate::model::blotter::catalog_json(),
+            )
             .replace("<!--VERSION-->", crate::VERSION)
             .replace("<!--LOAD_GUIDE-->", &guide)
             .replace("<!--TESTS-->", include_str!("web/tests.html"))
