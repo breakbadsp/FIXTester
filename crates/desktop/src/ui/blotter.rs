@@ -1,6 +1,7 @@
 use egui::{self, RichText};
 use fix_dict::Version;
 use fix_session::Role;
+use fixtester_desktop::design::{panel, space, stroke};
 use fixtester_desktop::model::OrderKind;
 use fixtester_desktop::model::execution::Action;
 use fixtester_desktop::model::execution::automation::REQUESTS;
@@ -14,6 +15,7 @@ use super::dialogs::{
     Dialog,
     execution::{self, ExecutionSelection},
 };
+use super::kit::{self, ButtonKind, Tone};
 use super::theme::{self, Palette};
 use super::{Workspace, paint_left_accent};
 
@@ -57,7 +59,7 @@ impl Workspace {
             });
             egui::ScrollArea::vertical()
                 .id_salt(("blotter-rows", saved.id))
-                .max_height(136.0)
+                .max_height(panel::SM)
                 .show(ui, |ui| {
                     if saved.profile.role == Role::Acceptor {
                         self.acceptor_queue_table(ui, saved.profile.version, &orders);
@@ -66,8 +68,8 @@ impl Workspace {
                     }
                 });
         });
-        paint_left_accent(ui, card.response.rect, p.accent, 2.5);
-        ui.add_space(6.0);
+        paint_left_accent(ui, card.response.rect, p.accent, stroke::THICK);
+        ui.add_space(space::SM);
     }
 
     fn acceptor_auto_strip(&mut self, ui: &mut egui::Ui, id: i64) {
@@ -75,12 +77,12 @@ impl Workspace {
         let running = self.sessions.is_running(id);
         let settings = self.automation.get(&id).cloned().unwrap_or_default();
         ui.horizontal_wrapped(|ui| {
-            let (label, fg, fill, border) = if settings.enabled {
-                ("AUTO ON", p.buy, p.buy_fill, p.buy)
+            let (label, tone) = if settings.enabled {
+                ("AUTO ON", Tone::Positive)
             } else {
-                ("AUTO OFF", p.muted, p.surface_recessed, p.border)
+                ("AUTO OFF", Tone::Neutral)
             };
-            theme::pill_badge(ui, label, fg, fill, border);
+            kit::badge(ui, &p, tone, label);
             for ((_, name), rule) in REQUESTS.into_iter().zip(&settings.rules) {
                 ui.label(
                     RichText::new(format!("{name}→{}", rule.response.label()))
@@ -119,7 +121,7 @@ impl Workspace {
         egui::Grid::new("init-blotter")
             .num_columns(6)
             .striped(true)
-            .spacing([12.0, 4.0])
+            .spacing([space::LG, space::SM])
             .show(ui, |ui| {
                 for heading in ["Symbol / Cust", "Side", "Fill", "Px", "Status", "Actions"] {
                     ui.label(RichText::new(heading).small().color(p.muted));
@@ -142,12 +144,8 @@ impl Workspace {
                     status_pill(ui, &order.status_badge, order.severity, &p);
                     ui.horizontal(|ui| {
                         let rpl_btn = if active {
-                            theme::tinted_button(
-                                RichText::new("Rpl").small().color(p.warn),
-                                p.warn_fill,
-                                p.warn,
-                            )
-                            .small()
+                            kit::button(&p, ButtonKind::Secondary, RichText::new("Rpl").small())
+                                .small()
                         } else {
                             egui::Button::new("Rpl").small()
                         };
@@ -156,12 +154,8 @@ impl Workspace {
                             self.open_order(OrderKind::Replace, true);
                         }
                         let cxl_btn = if active {
-                            theme::tinted_button(
-                                RichText::new("Cxl").small().color(p.sell_bright),
-                                p.sell_fill,
-                                p.sell,
-                            )
-                            .small()
+                            kit::button(&p, ButtonKind::Destructive, RichText::new("Cxl").small())
+                                .small()
                         } else {
                             egui::Button::new("Cxl").small()
                         };
@@ -191,7 +185,7 @@ impl Workspace {
         egui::Grid::new("acc-queue")
             .num_columns(5)
             .striped(true)
-            .spacing([12.0, 4.0])
+            .spacing([space::LG, space::SM])
             .show(ui, |ui| {
                 for heading in ["Symbol / ID", "Terms", "Leaves", "Status", "Quick Respond"] {
                     ui.label(RichText::new(heading).small().color(p.muted));
@@ -245,25 +239,14 @@ impl Workspace {
             .find(|entry| entry.id == order.latest_order_entry_id)?;
         let mut choice = None;
         ui.horizontal(|ui| {
-            for (label, action, fg, fill, border) in [
-                ("Ack", Action::Acknowledge, p.buy, p.buy_fill, p.buy),
-                ("Part…", Action::PartialFill, p.rx, p.rx_fill, p.rx),
-                (
-                    "Fill",
-                    Action::FullFill,
-                    p.accent_bright,
-                    p.accent_fill,
-                    p.accent,
-                ),
-                ("Rej", Action::Reject, p.sell_bright, p.sell_fill, p.sell),
+            for (label, action, tone) in [
+                ("Ack", Action::Acknowledge, Tone::Positive),
+                ("Part…", Action::PartialFill, Tone::Info),
+                ("Fill", Action::FullFill, Tone::Accent),
+                ("Rej", Action::Reject, Tone::Negative),
             ] {
                 let btn = if active {
-                    theme::tinted_button(
-                        RichText::new(label).small().strong().color(fg),
-                        fill,
-                        border,
-                    )
-                    .small()
+                    kit::tone_button(p, tone, RichText::new(label).small().strong()).small()
                 } else {
                     egui::Button::new(label).small()
                 };
@@ -304,26 +287,26 @@ fn blotter_symbol_label(order: &BlotterOrder) -> String {
 }
 
 pub(super) fn side_badge(ui: &mut egui::Ui, side: &str, p: &Palette) {
-    let (label, fg, fill, border) = match side {
-        "1" => ("BUY", p.buy, p.buy_fill, p.buy),
-        "2" => ("SELL", p.sell_bright, p.sell_fill, p.sell),
-        "5" => ("SHORT", p.warn, p.warn_fill, p.warn),
-        "6" => ("SHRT-EX", p.warn, p.warn_fill, p.warn),
-        "B" => ("AS-DEF", p.rx, p.rx_fill, p.rx),
-        "C" => ("OPP", p.rx, p.rx_fill, p.rx),
-        _ => (side, p.muted, p.surface_recessed, p.border),
+    let (label, tone) = match side {
+        "1" => ("BUY", Tone::Positive),
+        "2" => ("SELL", Tone::Negative),
+        "5" => ("SHORT", Tone::Warning),
+        "6" => ("SHRT-EX", Tone::Warning),
+        "B" => ("AS-DEF", Tone::Info),
+        "C" => ("OPP", Tone::Info),
+        _ => (side, Tone::Neutral),
     };
-    theme::pill_badge(ui, label, fg, fill, border);
+    kit::badge(ui, p, tone, label);
 }
 
 pub(super) fn status_pill(ui: &mut egui::Ui, text: &str, severity: Severity, p: &Palette) {
-    let (fg, fill, border) = match severity {
-        Severity::Error => (p.sell_bright, p.sell_fill, p.sell),
-        Severity::Warning => (p.warn, p.warn_fill, p.warn),
-        Severity::Success => (p.buy, p.buy_fill, p.buy),
-        Severity::Normal => (p.muted, p.surface_recessed, p.border),
+    let tone = match severity {
+        Severity::Error => Tone::Negative,
+        Severity::Warning => Tone::Warning,
+        Severity::Success => Tone::Positive,
+        Severity::Normal => Tone::Neutral,
     };
-    theme::pill_badge(ui, &format!("[{text}]"), fg, fill, border);
+    kit::badge(ui, p, tone, &format!("[{text}]"));
 }
 
 pub(super) fn severity_color(severity: Severity, p: &Palette) -> egui::Color32 {

@@ -1,3 +1,4 @@
+use fixtester_desktop::design::field as width;
 use fixtester_desktop::model::{
     OrderKind,
     execution::automation::{REQUESTS, Response, Rule},
@@ -35,7 +36,7 @@ impl Workspace {
             let mut name_buf = preset_name;
             ui.add(
                 egui::TextEdit::singleline(&mut name_buf)
-                    .desired_width(140.0)
+                    .desired_width(width::MD)
                     .char_limit(64)
                     .hint_text("Preset name"),
             );

@@ -1,3 +1,4 @@
+use fixtester_desktop::design::field;
 use fixtester_desktop::model::{ADDITIONAL_TAGS_ERROR_PREFIX, MESSAGE_MAX};
 
 pub(super) fn error(notice: &str) -> Option<&str> {
@@ -13,7 +14,7 @@ pub(super) fn show(ui: &mut egui::Ui, value: &mut String, notice: &mut String) {
             if ui
                 .add(
                     egui::TextEdit::singleline(value)
-                        .desired_width(290.0)
+                        .desired_width(field::XL)
                         .char_limit(MESSAGE_MAX)
                         .hint_text("9001=test;58=Example"),
                 )

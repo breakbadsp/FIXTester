@@ -14,6 +14,7 @@ use egui::{self, Key, Modifiers, RichText};
 use fix_codec::Decoder;
 use fix_dict::Version;
 use fix_session::Role;
+use fixtester_desktop::design::{field, radius, space};
 use fixtester_desktop::model::multileg::{MultilegAction, MultilegAssetClass, MultilegTicket};
 use fixtester_desktop::model::raw::RawFixOptions;
 use fixtester_desktop::model::templates::{LastOrderDraft, OrderTemplate};
@@ -23,6 +24,7 @@ use fixtester_desktop::transport::Send;
 use fixtester_desktop::{Result, invalid};
 
 use super::Workspace;
+use super::kit::{self, ButtonKind};
 use super::theme::{self, Palette};
 
 pub(super) enum Dialog {
@@ -391,7 +393,7 @@ impl Workspace {
         let frame = egui::Frame::window(&ctx.global_style())
             .fill(p.surface)
             .stroke(egui::Stroke::new(1.0 + glow_t * 0.6, border))
-            .corner_radius(egui::CornerRadius::same(10));
+            .corner_radius(radius::LG);
         let mut window_open = true;
         let mut body_open = true;
         egui::Window::new(title)
@@ -486,7 +488,7 @@ impl Workspace {
 
     fn profile_dialog(&mut self, ui: &mut egui::Ui, draft: &mut ProfileDraft) -> bool {
         profile_fields(ui, draft);
-        match submit(ui, "Save profile") {
+        match submit(ui, &self.palette(), "Save profile") {
             Some(false) => false,
             Some(true) => match self.save_profile(draft) {
                 Ok(()) => false,
@@ -537,7 +539,7 @@ impl Workspace {
             }
         }
         ui.label("This sets the next send and receive numbers to 1. Set up the peer to use ResetSeqNumFlag=Y on the next Logon.");
-        match submit(ui, "Reset to 1") {
+        match submit(ui, &self.palette(), "Reset to 1") {
             Some(false) => false,
             Some(true) => {
                 let reset = self.sessions.reset(&self.store, id);
@@ -565,11 +567,11 @@ impl Workspace {
         ui.label("Exports captured bytes in timeline order to a new file.");
         ui.add(
             egui::TextEdit::singleline(filename)
-                .desired_width(360.0)
+                .desired_width(field::XXL)
                 .char_limit(4096)
                 .hint_text("Path to a new .fix file"),
         );
-        match submit(ui, "Export") {
+        match submit(ui, &self.palette(), "Export") {
             Some(false) => false,
             Some(true) => match self.begin_export(filename) {
                 Ok(()) => false,
@@ -673,7 +675,7 @@ fn default_dialog_pos(ctx: &egui::Context, width: f32) -> egui::Pos2 {
 fn profile_fields(ui: &mut egui::Ui, draft: &mut ProfileDraft) {
     egui::Grid::new("profile")
         .num_columns(2)
-        .spacing([18.0, 8.0])
+        .spacing([space::XL, space::MD])
         .show(ui, |ui| {
             field(ui, "Name", &mut draft.name, 80);
             ui.label("Role");
@@ -708,7 +710,7 @@ fn profile_fields(ui: &mut egui::Ui, draft: &mut ProfileDraft) {
                 draft.id.is_none(),
                 egui::TextEdit::singleline(&mut draft.sender)
                     .char_limit(64)
-                    .desired_width(210.0),
+                    .desired_width(field::LG),
             )
             .labelled_by(sender.id);
             ui.end_row();
@@ -717,7 +719,7 @@ fn profile_fields(ui: &mut egui::Ui, draft: &mut ProfileDraft) {
                 draft.id.is_none(),
                 egui::TextEdit::singleline(&mut draft.target)
                     .char_limit(64)
-                    .desired_width(210.0),
+                    .desired_width(field::LG),
             )
             .labelled_by(target.id);
             ui.end_row();
@@ -745,27 +747,19 @@ fn field(ui: &mut egui::Ui, label: &str, value: &mut String, limit: usize) -> eg
 fn text(ui: &mut egui::Ui, value: &mut String, limit: usize) -> egui::Response {
     ui.add(
         egui::TextEdit::singleline(value)
-            .desired_width(220.0)
+            .desired_width(field::XL)
             .char_limit(limit),
     )
 }
 
-fn submit(ui: &mut egui::Ui, label: &str) -> Option<bool> {
-    let p = Palette::for_theme(fixtester_desktop::model::templates::ThemeId::default());
-    let accent = ui.visuals().selection.stroke.color;
-    let fill = ui.visuals().selection.bg_fill;
-    let fg = if accent == p.accent {
-        p.accent_bright
-    } else {
-        accent
-    };
-    ui.add_space(8.0);
+fn submit(ui: &mut egui::Ui, p: &Palette, label: &str) -> Option<bool> {
+    ui.add_space(space::MD);
     ui.horizontal(|ui| {
         if ui
-            .add(theme::tinted_button(
-                RichText::new(label).strong().color(fg),
-                fill,
-                accent,
+            .add(kit::button(
+                p,
+                ButtonKind::Primary,
+                RichText::new(label).strong(),
             ))
             .clicked()
         {

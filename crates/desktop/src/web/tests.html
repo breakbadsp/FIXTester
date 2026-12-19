@@ -2,8 +2,8 @@
   #tests-view {
     display: grid;
     min-height: 0;
-    grid-template-columns: 250px minmax(320px, 1fr) minmax(310px, 32%);
-    gap: 1px;
+    grid-template-columns: var(--field-xl) minmax(var(--field-xxl), 1fr) minmax(var(--field-xxl), 32%);
+    gap: var(--space-xs);
     background: var(--border);
     overflow: auto;
   }
@@ -11,22 +11,22 @@
     background: var(--bg);
     min-width: 0;
     overflow: auto;
-    padding: 14px;
+    padding: var(--space-xl);
   }
   #tests-view h3 {
-    margin: 0 0 8px;
-    font-size: 14px;
+    margin: 0 0 var(--space-md);
+    font-size: var(--font-title);
   }
   #tests-view h4 {
     color: var(--muted);
-    margin: 14px 0 6px;
+    margin: var(--space-lg) 0 var(--space-sm);
     text-transform: uppercase;
-    font-size: 11px;
-    letter-spacing: 1px;
+    font-size: var(--font-caption);
+    letter-spacing:0.0769em;
   }
   #tests-view .stack {
     display: grid;
-    gap: 7px;
+    gap: var(--space-md);
     grid-template-columns: minmax(0, 1fr);
   }
   #tests-view pre,
@@ -38,16 +38,16 @@
     text-align: left;
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: var(--space-md);
     width: 100%;
-    margin: 3px 0;
+    margin: var(--space-xs) 0;
   }
   #tests-view .rule span:last-child {
     margin-left: auto;
   }
   #tests-view .chosen {
     border-color: var(--accent);
-    background: var(--accent-bg);
+    background: var(--accent-fill);
   }
   #tests-view .danger-text {
     color: var(--warn);
@@ -57,12 +57,12 @@
     overflow-wrap: anywhere;
   }
   #tests-view details {
-    margin: 10px 0;
+    margin: var(--space-md) 0;
   }
   #tests-view .oms-case pre {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
-    max-height: 360px;
+    max-height: var(--panel-lg);
     overflow: auto;
   }
   #tests-view summary {
@@ -70,49 +70,49 @@
   }
   #tests-view hr {
     border: 0;
-    border-top: 1px solid var(--border);
-    margin: 16px 0;
+    border-top: var(--stroke-thin) solid var(--border);
+    margin: var(--space-xl) 0;
   }
   #ct-overview {
     line-height: 1.75;
   }
   #tests-view .verdict {
-    margin-bottom: 8px;
-    padding: 10px 12px;
-    border: 1px solid;
-    border-radius: 6px;
+    margin-bottom: var(--space-md);
+    padding: var(--space-lg) var(--space-lg);
+    border: var(--stroke-thin) solid;
+    border-radius: var(--radius-md);
     line-height: 1.5;
   }
   #tests-view .verdict strong {
-    font-size: 15px;
+    font-size: var(--font-title);
   }
   #tests-view .verdict.sell {
-    border-color: var(--sell);
-    background: var(--sell-bg);
+    border-color: var(--sell-bright);
+    background: var(--sell-fill);
   }
   #tests-view .verdict.warn {
     border-color: var(--warn);
-    background: var(--warn-bg);
+    background: var(--warn-fill);
   }
   #tests-view .verdict.buy {
     border-color: var(--buy);
-    background: var(--buy-bg);
+    background: var(--buy-fill);
   }
   #tests-view .chips {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
+    gap: var(--space-sm);
     align-items: center;
-    margin: 6px 0;
+    margin: var(--space-sm) 0;
   }
   #tests-view .chip {
-    border-radius: 999px;
-    padding: 2px 10px;
+    border-radius: var(--radius-pill);
+    padding: var(--space-xs) var(--space-lg);
   }
   #tests-view .problem {
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    margin: 6px 0;
+    border: var(--stroke-thin) solid var(--border);
+    border-radius: var(--radius-md);
+    margin: var(--space-sm) 0;
     background: var(--surface);
   }
   #tests-view .problem.open {
@@ -124,29 +124,29 @@
     text-align: left;
     border: 0;
     background: none;
-    padding: 10px 12px;
+    padding: var(--space-lg) var(--space-lg);
   }
   #tests-view .problem-head .row {
     flex-wrap: wrap;
-    gap: 6px;
+    gap: var(--space-sm);
   }
   #tests-view .problem-head .title {
     font-weight: 600;
-    margin: 4px 0 2px;
+    margin: var(--space-sm) 0 var(--space-xs);
   }
   #tests-view .count {
     margin-left: auto;
     font-weight: 600;
   }
   #tests-view .problem-body {
-    border-top: 1px solid var(--border);
-    padding: 10px 12px;
+    border-top: var(--stroke-thin) solid var(--border);
+    padding: var(--space-lg) var(--space-lg);
   }
   #tests-view dl.explain {
     display: grid;
-    grid-template-columns: 120px 1fr;
-    gap: 4px 10px;
-    margin: 0 0 10px;
+    grid-template-columns: var(--field-md) 1fr;
+    gap: var(--space-sm) var(--space-md);
+    margin: 0 0 var(--space-md);
   }
   #tests-view dl.explain dt {
     color: var(--muted);
@@ -158,19 +158,19 @@
     cursor: pointer;
   }
   #tests-view table.hits tr.pick:hover {
-    background: var(--accent-bg);
+    background: var(--accent-fill);
   }
   #tests-view tr.bad td {
-    background: var(--sell-bg);
+    background: var(--sell-fill);
   }
   #tests-view tr.bad td:first-child {
-    box-shadow: inset 3px 0 var(--sell);
+    box-shadow: inset var(--space-xs) 0 var(--sell);
   }
   #tests-view tr.bad.warn td {
-    background: var(--warn-bg);
+    background: var(--warn-fill);
   }
   #tests-view tr.bad.warn td:first-child {
-    box-shadow: inset 3px 0 var(--warn);
+    box-shadow: inset var(--space-xs) 0 var(--warn);
   }
   #tests-view td:first-child {
     overflow-wrap: normal;
@@ -179,28 +179,28 @@
     overflow-wrap: normal;
   }
   #tests-view .why {
-    color: var(--sell);
-    font-family: var(--sans);
+    color: var(--sell-bright);
+    font-family: var(--family-sans);
     font-weight: 600;
   }
   #tests-view tr.warn .why {
     color: var(--warn);
   }
   #tests-view mark {
-    color: var(--sell);
-    background: var(--sell-bg);
-    outline: 1px solid var(--sell);
+    color: var(--sell-bright);
+    background: var(--sell-fill);
+    outline: var(--stroke-thin) solid var(--sell);
   }
   #tests-view button.link {
     border: 0;
     background: none;
-    color: var(--accent-hi);
+    color: var(--accent-bright);
     text-decoration: underline;
-    padding: 4px 0;
+    padding: var(--space-sm) 0;
   }
   @media (max-width: 920px) {
     #tests-view {
-      grid-template-columns: 220px 1fr;
+      grid-template-columns: var(--field-xl) 1fr;
     }
     #tests-view section:last-child {
       grid-column: 1/-1;
@@ -247,7 +247,7 @@
         </p>
         <select id="ct-case" aria-label="Test scenario"></select>
         <label
-          >Deadline (ms) <input id="ct-ms" type="number" value="2000" min="1" max="60000" style="width: 85px"
+          >Deadline (ms) <input id="ct-ms" type="number" value="2000" min="1" max="60000" style="width: var(--field-sm)"
         /></label>
         <button id="ct-preview">Preview test</button>
         <div id="ct-plan" class="wrap"></div>
@@ -267,7 +267,7 @@
           <label>Venue <select id="ct-oms-venue" aria-label="Venue acceptor"></select></label>
         </div>
         <div class="row" style="flex-wrap: wrap">
-          <label>Symbol <input id="ct-oms-symbol" value="AAPL" style="width: 90px" /></label>
+          <label>Symbol <input id="ct-oms-symbol" value="AAPL" style="width: var(--field-sm)" /></label>
           <label
             >Side
             <select id="ct-oms-side">
@@ -276,12 +276,12 @@
             </select></label
           >
           <label
-            >Quantity <input id="ct-oms-qty" type="number" value="100" min="10" step="10" style="width: 90px"
+            >Quantity <input id="ct-oms-qty" type="number" value="100" min="10" step="10" style="width: var(--field-sm)"
           /></label>
-          <label>Limit price <input id="ct-oms-price" value="100.25" style="width: 90px" /></label>
+          <label>Limit price <input id="ct-oms-price" value="100.25" style="width: var(--field-sm)" /></label>
           <label
             >Deadline (ms)
-            <input id="ct-oms-ms" type="number" value="5000" min="1" max="60000" style="width: 85px"
+            <input id="ct-oms-ms" type="number" value="5000" min="1" max="60000" style="width: var(--field-sm)"
           /></label>
         </div>
         <label
@@ -296,7 +296,7 @@
         <div id="ct-oms-results"></div>
       </div>
     </details>
-    <button id="ct-stop" class="warn" hidden>Stop</button>
+    <button id="ct-stop" class="danger" hidden>Stop</button>
   </section>
   <section>
     <div class="row">
@@ -308,7 +308,7 @@
     </div>
     <div class="wrap" id="ct-comparison"></div>
     <div id="ct-overview"></div>
-    <div class="row" style="margin: 10px 0; flex-wrap: wrap" id="ct-tabs">
+    <div class="row" style="margin: var(--space-md) 0; flex-wrap: wrap" id="ct-tabs">
       <button data-tab="findings">Problems</button>
       <button data-tab="coverage">Coverage</button>
       <button data-tab="untested">Untested</button>
@@ -317,7 +317,7 @@
     <input
       id="ct-search"
       placeholder="Search problem, rule, tag or #message"
-      style="width: 100%; margin-bottom: 8px"
+      style="width: 100%; margin-bottom: var(--space-md)"
     />
     <div id="ct-list"></div>
   </section>

@@ -1,5 +1,6 @@
 use egui::{self, RichText};
 use fix_dict::Version;
+use fixtester_desktop::design::{field as width, space};
 use fixtester_desktop::model::grouped::GROUP_ROWS_MAX;
 use fixtester_desktop::model::multileg::{
     FUTURES_PRESETS, LegKind, MultilegAction, MultilegAssetClass, MultilegLeg, MultilegTicket,
@@ -9,6 +10,7 @@ use fixtester_desktop::model::now;
 use fixtester_desktop::transport::Send;
 
 use super::{Workspace, additional, field};
+use crate::ui::kit::{self, ButtonKind, Tone};
 use crate::ui::theme::{self, Palette};
 
 pub(in crate::ui) struct MultilegDraft {
@@ -24,7 +26,7 @@ impl Workspace {
     pub(super) fn multileg_dialog(&mut self, ui: &mut egui::Ui, draft: &mut MultilegDraft) -> bool {
         let p = self.palette();
         mleg_header_bar(ui, draft, &p);
-        ui.add_space(4.0);
+        ui.add_space(space::SM);
         egui::ScrollArea::vertical()
             .id_salt("mleg-ticket-scroll")
             .auto_shrink([false, true])
@@ -42,20 +44,16 @@ impl Workspace {
         draft: &mut MultilegDraft,
         p: &Palette,
     ) -> bool {
-        ui.add_space(6.0);
-        let (label, fg, fill, border) = match draft.ticket.action {
-            MultilegAction::New => ("Send", p.buy, p.buy_fill, p.buy),
-            MultilegAction::Replace => ("Send Replace", p.warn, p.warn_fill, p.warn),
-            MultilegAction::Cancel => ("Send Cancel", p.sell_bright, p.sell_fill, p.sell),
+        ui.add_space(space::SM);
+        let (label, kind) = match draft.ticket.action {
+            MultilegAction::New => ("Send", ButtonKind::Primary),
+            MultilegAction::Replace => ("Send Replace", ButtonKind::Secondary),
+            MultilegAction::Cancel => ("Send Cancel", ButtonKind::Destructive),
         };
         let mut open = true;
         ui.horizontal(|ui| {
             if ui
-                .add(theme::tinted_button(
-                    RichText::new(label).strong().color(fg),
-                    fill,
-                    border,
-                ))
+                .add(kit::button(p, kind, RichText::new(label).strong()))
                 .clicked()
             {
                 let time = now();
@@ -85,19 +83,12 @@ impl Workspace {
 
 fn mleg_header_bar(ui: &mut egui::Ui, draft: &mut MultilegDraft, p: &Palette) {
     ui.horizontal_wrapped(|ui| {
-        theme::pill_badge(
+        kit::badge(ui, p, Tone::Accent, draft.version.begin_string());
+        kit::badge(
             ui,
-            draft.version.begin_string(),
-            p.accent_bright,
-            p.accent_fill,
-            p.accent,
-        );
-        theme::pill_badge(
-            ui,
+            p,
+            Tone::Info,
             &format!("35={}", draft.ticket.action.msg_type()),
-            p.rx,
-            p.rx_fill,
-            p.rx,
         );
         for asset in [MultilegAssetClass::Options, MultilegAssetClass::Futures] {
             if ui
@@ -150,19 +141,19 @@ fn mleg_ticket_body(
             ui.set_width(ui.available_width());
             egui::Grid::new("mleg-ref-grid")
                 .num_columns(4)
-                .spacing([10.0, 5.0])
+                .spacing([space::MD, space::SM])
                 .show(ui, |ui| {
                     let lbl41 = ui.label("OrigClOrdID (41)");
                     ui.add(
                         egui::TextEdit::singleline(&mut draft.ticket.original)
-                            .desired_width(180.0)
+                            .desired_width(width::LG)
                             .char_limit(128),
                     )
                     .labelled_by(lbl41.id);
                     let lbl37 = ui.label("OrderID (37)");
                     ui.add(
                         egui::TextEdit::singleline(&mut draft.ticket.order_id)
-                            .desired_width(150.0)
+                            .desired_width(width::LG)
                             .char_limit(64)
                             .hint_text("optional"),
                     )
@@ -170,13 +161,13 @@ fn mleg_ticket_body(
                     ui.end_row();
                 });
         });
-        ui.add_space(4.0);
+        ui.add_space(space::SM);
     }
     match draft.ticket.asset_class {
         MultilegAssetClass::Options => options_strategy_card(ui, draft, p),
         MultilegAssetClass::Futures => futures_strategy_card(ui, draft, p),
     }
-    ui.add_space(4.0);
+    ui.add_space(space::SM);
     if draft.ticket.action == MultilegAction::Cancel {
         mleg_cancel_summary(ui, &draft.ticket, p);
     } else {
@@ -185,7 +176,7 @@ fn mleg_ticket_body(
             MultilegAssetClass::Futures => futures_legs_section(ui, draft, p),
         }
     }
-    ui.add_space(4.0);
+    ui.add_space(space::SM);
     additional::show(ui, &mut draft.additional, notice);
 }
 
@@ -201,13 +192,13 @@ fn options_strategy_card(ui: &mut egui::Ui, draft: &mut MultilegDraft, p: &Palet
         );
         egui::Grid::new("mleg-opt-strategy")
             .num_columns(4)
-            .spacing([10.0, 6.0])
+            .spacing([space::MD, space::SM])
             .show(ui, |ui| {
                 let s_lbl = ui.label("Strategy symbol");
-                ui.add(egui::TextEdit::singleline(&mut t.symbol).desired_width(140.0))
+                ui.add(egui::TextEdit::singleline(&mut t.symbol).desired_width(width::MD))
                     .labelled_by(s_lbl.id);
                 let q_lbl = ui.label("Strategy quantity");
-                ui.add(egui::TextEdit::singleline(&mut t.quantity).desired_width(110.0))
+                ui.add(egui::TextEdit::singleline(&mut t.quantity).desired_width(width::MD))
                     .labelled_by(q_lbl.id);
                 ui.end_row();
 
@@ -238,13 +229,13 @@ fn options_strategy_card(ui: &mut egui::Ui, draft: &mut MultilegDraft, p: &Palet
                 let cfi_lbl = ui.label("Strategy CFI override");
                 ui.add(
                     egui::TextEdit::singleline(&mut t.cfi)
-                        .desired_width(110.0)
+                        .desired_width(width::MD)
                         .char_limit(6)
                         .hint_text("OMXXXN"),
                 )
                 .labelled_by(cfi_lbl.id);
                 let acc_lbl = ui.label("Account (1)");
-                ui.add(egui::TextEdit::singleline(&mut t.account).desired_width(120.0))
+                ui.add(egui::TextEdit::singleline(&mut t.account).desired_width(width::MD))
                     .labelled_by(acc_lbl.id);
                 ui.end_row();
             });
@@ -258,7 +249,7 @@ fn options_pricing_and_clearing_rows(ui: &mut egui::Ui, t: &mut MultilegTicket, 
         ui.add_enabled(
             t.order_type == "2",
             egui::TextEdit::singleline(&mut t.price)
-                .desired_width(96.0)
+                .desired_width(width::MD)
                 .hint_text("-1.25 / 2.50"),
         )
         .labelled_by(px_lbl.id);
@@ -302,13 +293,13 @@ fn futures_strategy_card(ui: &mut egui::Ui, draft: &mut MultilegDraft, p: &Palet
         );
         egui::Grid::new("mleg-fut-strategy")
             .num_columns(4)
-            .spacing([10.0, 6.0])
+            .spacing([space::MD, space::SM])
             .show(ui, |ui| {
                 let s_lbl = ui.label("Strategy symbol");
-                ui.add(egui::TextEdit::singleline(&mut t.symbol).desired_width(140.0))
+                ui.add(egui::TextEdit::singleline(&mut t.symbol).desired_width(width::MD))
                     .labelled_by(s_lbl.id);
                 let q_lbl = ui.label("Strategy quantity");
-                ui.add(egui::TextEdit::singleline(&mut t.quantity).desired_width(110.0))
+                ui.add(egui::TextEdit::singleline(&mut t.quantity).desired_width(width::MD))
                     .labelled_by(q_lbl.id);
                 ui.end_row();
 
@@ -342,7 +333,7 @@ fn futures_strategy_card(ui: &mut egui::Ui, draft: &mut MultilegDraft, p: &Palet
                 let cfi_lbl = ui.label("Strategy CFI override");
                 ui.add(
                     egui::TextEdit::singleline(&mut t.cfi)
-                        .desired_width(110.0)
+                        .desired_width(width::MD)
                         .char_limit(6)
                         .hint_text("FMXXS"),
                 )
@@ -350,7 +341,7 @@ fn futures_strategy_card(ui: &mut egui::Ui, draft: &mut MultilegDraft, p: &Palet
                 let ex_lbl = ui.label("ExDest (100)");
                 ui.add(
                     egui::TextEdit::singleline(&mut t.ex_destination)
-                        .desired_width(110.0)
+                        .desired_width(width::MD)
                         .hint_text("XCME / XEUR"),
                 )
                 .labelled_by(ex_lbl.id);
@@ -365,7 +356,7 @@ fn futures_pricing_row(ui: &mut egui::Ui, t: &mut MultilegTicket) {
     ui.add_enabled(
         matches!(t.order_type.as_str(), "2" | "4"),
         egui::TextEdit::singleline(&mut t.price)
-            .desired_width(110.0)
+            .desired_width(width::MD)
             .hint_text("-0.25 / 0.50"),
     )
     .labelled_by(px_lbl.id);
@@ -374,7 +365,7 @@ fn futures_pricing_row(ui: &mut egui::Ui, t: &mut MultilegTicket) {
     ui.end_row();
     if matches!(t.order_type.as_str(), "3" | "4") {
         let stp_lbl = ui.label("StopPx (99)");
-        ui.add(egui::TextEdit::singleline(&mut t.stop_price).desired_width(110.0))
+        ui.add(egui::TextEdit::singleline(&mut t.stop_price).desired_width(width::MD))
             .labelled_by(stp_lbl.id);
         ui.end_row();
     }
@@ -392,7 +383,7 @@ fn mleg_extra_routing_collapse(
         .show(ui, |ui| {
             egui::Grid::new((id, "grid"))
                 .num_columns(4)
-                .spacing([8.0, 5.0])
+                .spacing([space::MD, space::SM])
                 .show(ui, |ui| {
                     field(ui, "HandlInst (21)", &mut t.handl_inst, 4);
                     if version == Version::Fix44 {
@@ -482,24 +473,24 @@ fn options_legs_section(ui: &mut egui::Ui, draft: &mut MultilegDraft, p: &Palett
 fn options_leg_fields_row(ui: &mut egui::Ui, leg: &mut MultilegLeg, num: usize) {
     ui.horizontal_wrapped(|ui| {
         let s_lbl = ui.label(format!("Leg {num} symbol"));
-        ui.add(egui::TextEdit::singleline(&mut leg.symbol).desired_width(82.0))
+        ui.add(egui::TextEdit::singleline(&mut leg.symbol).desired_width(width::SM))
             .labelled_by(s_lbl.id);
         if leg.kind.needs_maturity() {
             let m_lbl = ui.label(format!("Leg {num} maturity"));
             ui.add(
                 egui::TextEdit::singleline(&mut leg.maturity)
-                    .desired_width(86.0)
+                    .desired_width(width::SM)
                     .hint_text("YYYYMMDD"),
             )
             .labelled_by(m_lbl.id);
         }
         if leg.kind.is_option() {
             let k_lbl = ui.label(format!("Leg {num} strike"));
-            ui.add(egui::TextEdit::singleline(&mut leg.strike).desired_width(68.0))
+            ui.add(egui::TextEdit::singleline(&mut leg.strike).desired_width(width::SM))
                 .labelled_by(k_lbl.id);
         }
         let r_lbl = ui.label("Ratio");
-        ui.add(egui::TextEdit::singleline(&mut leg.ratio).desired_width(44.0))
+        ui.add(egui::TextEdit::singleline(&mut leg.ratio).desired_width(width::XS))
             .labelled_by(r_lbl.id);
         if leg.kind.is_option() {
             ui.label("564:");
@@ -519,7 +510,7 @@ fn options_leg_fields_row(ui: &mut egui::Ui, leg: &mut MultilegLeg, num: usize) 
             }
         } else {
             let p_lbl = ui.label("TiePx (566)");
-            ui.add(egui::TextEdit::singleline(&mut leg.leg_price).desired_width(72.0))
+            ui.add(egui::TextEdit::singleline(&mut leg.leg_price).desired_width(width::SM))
                 .labelled_by(p_lbl.id);
         }
     });
@@ -561,21 +552,23 @@ fn futures_legs_section(ui: &mut egui::Ui, draft: &mut MultilegDraft, p: &Palett
                         }
                     }
                     let s_lbl = ui.label(format!("Leg {num} symbol"));
-                    ui.add(egui::TextEdit::singleline(&mut leg.symbol).desired_width(82.0))
+                    ui.add(egui::TextEdit::singleline(&mut leg.symbol).desired_width(width::SM))
                         .labelled_by(s_lbl.id);
                     let m_lbl = ui.label(format!("Leg {num} maturity"));
                     ui.add(
                         egui::TextEdit::singleline(&mut leg.maturity)
-                            .desired_width(82.0)
+                            .desired_width(width::SM)
                             .hint_text("YYYYMM"),
                     )
                     .labelled_by(m_lbl.id);
                     let r_lbl = ui.label("Ratio");
-                    ui.add(egui::TextEdit::singleline(&mut leg.ratio).desired_width(44.0))
+                    ui.add(egui::TextEdit::singleline(&mut leg.ratio).desired_width(width::XS))
                         .labelled_by(r_lbl.id);
                     let ex_lbl = ui.label("Exch (616)");
-                    ui.add(egui::TextEdit::singleline(&mut leg.leg_exchange).desired_width(60.0))
-                        .labelled_by(ex_lbl.id);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut leg.leg_exchange).desired_width(width::SM),
+                    )
+                    .labelled_by(ex_lbl.id);
                     if ui
                         .add_enabled(can_remove, egui::Button::new("Remove").small())
                         .clicked()
@@ -602,7 +595,7 @@ fn mleg_cancel_summary(ui: &mut egui::Ui, ticket: &MultilegTicket, p: &Palette) 
             .color(p.muted),
         );
         if !ticket.legs.is_empty() {
-            ui.add_space(2.0);
+            ui.add_space(space::XS);
             for (i, leg) in ticket.legs.iter().enumerate() {
                 let side = if leg.side == "2" { "SELL" } else { "BUY" };
                 let desc = format!(
@@ -623,14 +616,14 @@ fn mleg_cancel_summary(ui: &mut egui::Ui, ticket: &MultilegTicket, p: &Palette) 
 fn net_price_badge(ui: &mut egui::Ui, price: &str, p: &Palette) {
     let trimmed = price.trim();
     if let Ok(val) = trimmed.parse::<f64>() {
-        let (lbl, fg, fill, border) = if val < 0.0 {
-            ("CREDIT", p.buy, p.buy_fill, p.buy)
+        let (lbl, tone) = if val < 0.0 {
+            ("CREDIT", Tone::Positive)
         } else if val > 0.0 {
-            ("DEBIT", p.warn, p.warn_fill, p.warn)
+            ("DEBIT", Tone::Warning)
         } else {
-            ("EVEN", p.muted, p.surface_recessed, p.border)
+            ("EVEN", Tone::Neutral)
         };
-        theme::pill_badge(ui, lbl, fg, fill, border);
+        kit::badge(ui, p, tone, lbl);
     }
 }
 
@@ -647,7 +640,7 @@ fn tif_combo(ui: &mut egui::Ui, id: &str, tif: &mut String) {
     };
     egui::ComboBox::from_id_salt(id)
         .selected_text(label)
-        .width(96.0)
+        .width(width::MD)
         .show_ui(ui, |ui| {
             for (code, text) in [
                 ("0", "0 · Day"),
@@ -667,7 +660,7 @@ fn tif_combo(ui: &mut egui::Ui, id: &str, tif: &mut String) {
 }
 
 fn mleg_wire_preview(ui: &mut egui::Ui, draft: &MultilegDraft, p: &Palette) {
-    ui.add_space(4.0);
+    ui.add_space(space::SM);
     let preview = draft.ticket.wire_preview(draft.version, &draft.additional);
     theme::recessed_frame(p).show(ui, |ui| {
         ui.set_width(ui.available_width());

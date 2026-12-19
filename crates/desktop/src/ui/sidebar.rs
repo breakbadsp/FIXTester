@@ -2,6 +2,7 @@ use std::fmt::Write as _;
 
 use egui::{self, Color32, RichText, Stroke};
 use fix_session::Role;
+use fixtester_desktop::design::{control, field, font, radius, space, stroke};
 use fixtester_desktop::model::SESSIONS_MAX;
 use fixtester_desktop::model::templates::{
     LeftTab, builtin_automation_presets, is_sell_side, side_badge_label,
@@ -10,19 +11,20 @@ use fixtester_desktop::store::Reset;
 use fixtester_desktop::transport::Phase;
 
 use super::dialogs::{Dialog, ProfileDraft};
+use super::kit::{self, ButtonKind, Tone};
 use super::theme::{self, Palette};
 use super::{Workspace, WorkspaceView, paint_left_accent, phase_visuals};
 
 impl Workspace {
     pub(super) fn draw_navigation(&mut self, ui: &mut egui::Ui, panel_frame: egui::Frame) {
         egui::Panel::top("workspace_tabs")
-            .frame(panel_frame.inner_margin(egui::Margin::symmetric(12, 6)))
+            .frame(panel_frame.inner_margin(egui::vec2(space::LG, space::MD)))
             .show(ui, |ui| self.workspace_tabs(ui));
         let left_resp = egui::Panel::left("sessions")
             .frame(panel_frame)
             .resizable(true)
             .default_size(self.layout.left_width)
-            .size_range(175.0..=330.0)
+            .size_range(field::LG..=field::XXL)
             .show(ui, |ui| self.sidebar(ui));
         self.layout.left_width = left_resp.response.rect.width();
     }
@@ -34,16 +36,14 @@ impl Workspace {
         }
         let p = self.palette();
         let load_running = self.load_panel.coordinator.is_running();
-        ui.add_space(4.0);
+        ui.add_space(space::SM);
         if ui
             .add_enabled(
                 load_running,
-                theme::tinted_button(
-                    RichText::new("Abort load test")
-                        .strong()
-                        .color(p.sell_bright),
-                    p.sell_fill,
-                    p.sell,
+                kit::button(
+                    &p,
+                    ButtonKind::Destructive,
+                    RichText::new("Abort load test").strong(),
                 ),
             )
             .on_hover_text("Stop the load test without waiting for replies.")
@@ -72,10 +72,10 @@ impl Workspace {
         let p = self.palette();
         let active_count = self.sessions.count();
         ui.horizontal(|ui| {
-            theme::status_beacon(ui, p.accent, active_count > 0, 4.0);
+            theme::status_beacon(ui, p.accent, active_count > 0, radius::MD);
             ui.heading(
                 RichText::new(fixtester_desktop::VERSION)
-                    .size(16.0)
+                    .size(font::TITLE)
                     .strong()
                     .color(p.text),
             );
@@ -95,18 +95,12 @@ impl Workspace {
             ui.selectable_value(&mut self.view, WorkspaceView::Tests, "FIX Conformance")
                 .on_hover_text("Analyze FIX messages and test counterparty behaviour");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (fg, fill, border) = if active_count > 0 {
-                    (p.buy, p.buy_fill, p.buy)
+                let tone = if active_count > 0 {
+                    Tone::Positive
                 } else {
-                    (p.muted, p.surface_recessed, p.border)
+                    Tone::Neutral
                 };
-                theme::pill_badge(
-                    ui,
-                    &format!("{active_count}/{SESSIONS_MAX}"),
-                    fg,
-                    fill,
-                    border,
-                );
+                kit::badge(ui, &p, tone, &format!("{active_count}/{SESSIONS_MAX}"));
             });
         });
     }
@@ -115,11 +109,11 @@ impl Workspace {
         let p = self.palette();
         if ui
             .add_sized(
-                [ui.available_width(), 29.0],
-                theme::tinted_button(
-                    RichText::new("+  Add profile").strong().color(p.buy),
-                    p.buy_fill,
-                    p.buy,
+                [ui.available_width(), control::HEIGHT],
+                kit::button(
+                    &p,
+                    ButtonKind::Primary,
+                    RichText::new("+  Add profile").strong(),
                 ),
             )
             .clicked()
@@ -142,7 +136,7 @@ impl Workspace {
                 });
             });
         }
-        ui.add_space(6.0);
+        ui.add_space(space::SM);
         egui::ScrollArea::vertical()
             .id_salt("profiles")
             .show(ui, |ui| {
@@ -171,7 +165,7 @@ impl Workspace {
                     if session_card(ui, saved, card, &p) {
                         next = Some(saved.id);
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(space::SM);
                 }
                 if let Some(id) = next {
                     self.select(id);
@@ -202,10 +196,10 @@ impl Workspace {
             .id_salt("templates-sidebar")
             .show(ui, |ui| {
                 self.sidebar_order_templates(ui);
-                ui.add_space(8.0);
+                ui.add_space(space::MD);
                 ui.separator();
                 self.sidebar_automation_presets(ui);
-                ui.add_space(8.0);
+                ui.add_space(space::MD);
                 ui.separator();
                 self.sidebar_saved_layouts(ui);
             });
@@ -274,8 +268,8 @@ impl Workspace {
                         .color(side_color),
                 );
             });
-            paint_left_accent(ui, frame.response.rect, side_color, 2.5);
-            ui.add_space(4.0);
+            paint_left_accent(ui, frame.response.rect, side_color, stroke::THICK);
+            ui.add_space(space::SM);
         }
     }
 
@@ -385,7 +379,8 @@ fn session_card(
         errors,
     } = state;
     let unconfirmed = reset == Reset::Unconfirmed;
-    let (phase_color, _, pulsing) = phase_visuals(phase, p);
+    let (phase_tone, pulsing) = phase_visuals(phase);
+    let phase_color = phase_tone.colors(p).0;
     let accent = if unconfirmed {
         p.sell_bright
     } else {
@@ -415,13 +410,7 @@ fn session_card(
         saved.profile.version.begin_string(),
         phase.label()
     );
-    let text_color = if selected {
-        Color32::WHITE
-    } else if pulsing {
-        p.text
-    } else {
-        p.muted
-    };
+    let text_color = if selected || pulsing { p.text } else { p.muted };
     let anim_id = egui::Id::unique(("session-card-hover", saved.id));
     let hovered_t = ui.ctx().animate_bool(anim_id, selected);
     let base_fill = if selected {
@@ -432,11 +421,20 @@ fn session_card(
     let border_color = theme::lerp_color(p.border, accent, 0.25 + hovered_t * 0.65);
     let button = egui::Button::selectable(selected, RichText::new(label).color(text_color))
         .fill(base_fill)
-        .stroke(Stroke::new(1.0, border_color))
-        .corner_radius(egui::CornerRadius::same(7))
-        .min_size(egui::vec2(ui.available_width(), 48.0));
+        .stroke(Stroke::new(stroke::THIN, border_color))
+        .corner_radius(radius::LG)
+        .min_size(egui::vec2(ui.available_width(), 2.0 * control::HEIGHT));
     let response = ui.add(button);
-    paint_left_accent(ui, response.rect, accent, if selected { 3.5 } else { 2.5 });
+    paint_left_accent(
+        ui,
+        response.rect,
+        accent,
+        if selected {
+            stroke::THICK + stroke::THIN
+        } else {
+            stroke::THICK
+        },
+    );
     paint_card_dot(ui, response.rect, accent, pulsing);
     response.clicked()
 }
@@ -449,9 +447,12 @@ fn paint_card_dot(ui: &egui::Ui, rect: egui::Rect, color: Color32, pulsing: bool
         let wave = ((time * 1.45).rem_euclid(1.0)) as f32;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let alpha = ((1.0 - wave) * 125.0).clamp(0.0, 255.0) as u8;
-        let ring = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha);
-        ui.painter()
-            .circle_stroke(dot_center, 3.5 + wave * 4.5, Stroke::new(1.3, ring));
+        let ring = theme::with_alpha(color, alpha);
+        ui.painter().circle_stroke(
+            dot_center,
+            3.5 + wave * 4.5,
+            Stroke::new(stroke::THIN, ring),
+        );
     }
-    ui.painter().circle_filled(dot_center, 3.5, color);
+    ui.painter().circle_filled(dot_center, radius::SM, color);
 }

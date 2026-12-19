@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 use egui::RichText;
 use fix_dict::Version;
+use fixtester_desktop::design::{panel, space};
 use fixtester_desktop::model::{
     TEXT_MAX,
     execution::{Action, Context, OrderCalculationBase, Report, Source},
@@ -52,7 +53,7 @@ pub(in crate::ui) fn menu(
     ui.label("Select a list order");
     let mut choice = None;
     egui::ScrollArea::vertical()
-        .max_height(300.0)
+        .max_height(panel::LG)
         .show(ui, |ui| {
             for (index, name) in context.children() {
                 if let Some(Some(action)) = ui
@@ -231,7 +232,7 @@ impl Workspace {
                     .recalculate(&draft.calc_base, &draft.manually_edited);
             }
         }
-        match submit(ui, "Send") {
+        match submit(ui, &self.palette(), "Send") {
             Some(false) => return false,
             Some(true) => match draft.report.validate().and_then(|()| {
                 self.queue(
@@ -258,7 +259,7 @@ fn report_fields(ui: &mut egui::Ui, report: &mut Report, detail: bool) -> Vec<u3
     let mut changed = Vec::new();
     egui::Grid::new(("execution-fields", detail))
         .num_columns(2)
-        .spacing([18.0, 6.0])
+        .spacing([space::XL, space::SM])
         .show(ui, |ui| {
             for item in report
                 .fields_mut()

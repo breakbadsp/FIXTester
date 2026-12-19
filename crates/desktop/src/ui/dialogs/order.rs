@@ -1,5 +1,6 @@
 use egui::{self, RichText};
 use fix_dict::Version;
+use fixtester_desktop::design::{field, panel, space};
 use fixtester_desktop::model::templates::{
     COMMON_ORDER_TAG_SPECS, HANDL_INST_OPTIONS, ORDER_TYPE_OPTIONS, OrderTagSpec, OrderTemplate,
     SECURITY_ID_SOURCE_OPTIONS, SIDE_OPTIONS, TIF_OPTIONS, apply_common_order_defaults,
@@ -9,6 +10,7 @@ use fixtester_desktop::model::{Order, OrderKind, OrderValues};
 use fixtester_desktop::transport::Send;
 
 use super::{OrderDraft, OrderPanelMode, PresetInput, Workspace, additional};
+use crate::ui::kit::{self, Tone};
 use crate::ui::theme::{self, Palette};
 
 impl Workspace {
@@ -24,7 +26,7 @@ impl Workspace {
                 OrderPanelMode::SaveTemplate | OrderPanelMode::None => {}
             }
         }
-        ui.add_space(4.0);
+        ui.add_space(space::SM);
         egui::ScrollArea::vertical()
             .id_salt("order-ticket-scroll")
             .auto_shrink([false, true])
@@ -43,21 +45,21 @@ impl Workspace {
             self.order_reference_row(ui, draft);
         }
         self.order_action_instrument_card(ui, draft);
-        ui.add_space(4.0);
+        ui.add_space(space::SM);
         self.order_sizing_pricing_card(ui, draft);
         if kind != OrderKind::Cancel {
-            ui.add_space(4.0);
+            ui.add_space(space::SM);
             self.order_routing_optional_card(ui, draft);
         }
         if !draft.order.carried().is_empty() {
-            ui.add_space(4.0);
+            ui.add_space(space::SM);
             egui::CollapsingHeader::new(format!(
                 "Carried FIX fields ({})",
                 draft.order.carried().len()
             ))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
-                    .max_height(88.0)
+                    .max_height(panel::XS)
                     .show(ui, |ui| {
                         for (tag, value) in draft.order.carried() {
                             ui.monospace(format!("{tag}={value}"));
@@ -65,7 +67,7 @@ impl Workspace {
                     });
             });
         }
-        ui.add_space(2.0);
+        ui.add_space(space::XS);
         additional::show(ui, &mut draft.additional, &mut self.notice);
         draft.focus = false;
     }
@@ -74,19 +76,13 @@ impl Workspace {
         let p = self.palette();
         let kind = draft.order.kind;
         ui.horizontal_wrapped(|ui| {
-            theme::pill_badge(
-                ui,
-                draft.version.begin_string(),
-                p.accent_bright,
-                p.accent_fill,
-                p.accent,
-            );
+            kit::badge(ui, &p, Tone::Accent, draft.version.begin_string());
             let msg_badge = match kind {
                 OrderKind::New => "35=D",
                 OrderKind::Replace => "35=G",
                 OrderKind::Cancel => "35=F",
             };
-            theme::pill_badge(ui, msg_badge, p.rx, p.rx_fill, p.rx);
+            kit::badge(ui, &p, Tone::Info, msg_badge);
             if kind == OrderKind::New {
                 self.order_template_picker(ui, draft, &p);
             }
@@ -133,7 +129,7 @@ impl Workspace {
             } else {
                 draft.template_name.as_str()
             })
-            .width(180.0)
+            .width(field::LG)
             .show_ui(ui, |ui| {
                 if self.order_templates.is_empty() {
                     ui.label(
@@ -173,7 +169,7 @@ impl Workspace {
             let mut changed = false;
             egui::Grid::new("customize-fields-grid")
                 .num_columns(3)
-                .spacing([12.0, 4.0])
+                .spacing([space::LG, space::SM])
                 .show(ui, |ui| {
                     for row in specs.chunks(3) {
                         for spec in row {
@@ -205,7 +201,7 @@ impl Workspace {
             ui.label("Name");
             ui.add(
                 egui::TextEdit::singleline(&mut draft.save_name)
-                    .desired_width(210.0)
+                    .desired_width(field::LG)
                     .char_limit(64)
                     .hint_text("e.g. AAPL DMA Limit Day"),
             );
@@ -253,7 +249,7 @@ impl Workspace {
                     let lbl = ui.label("OrigClOrdID");
                     ui.add(
                         egui::TextEdit::singleline(&mut draft.order.original)
-                            .desired_width(240.0)
+                            .desired_width(field::XL)
                             .char_limit(128)
                             .hint_text("Tag 41 · Original ClOrdID"),
                     )
@@ -261,7 +257,7 @@ impl Workspace {
                 }
             });
         });
-        ui.add_space(4.0);
+        ui.add_space(space::SM);
     }
 
     fn order_action_instrument_card(&mut self, ui: &mut egui::Ui, draft: &mut OrderDraft) {
@@ -277,10 +273,10 @@ impl Workspace {
                 }
             });
             if kind != OrderKind::Cancel {
-                ui.add_space(4.0);
+                ui.add_space(space::SM);
                 handl_inst_bar(ui, &mut draft.order.values, &mut draft.handl_inst_input);
             }
-            ui.add_space(5.0);
+            ui.add_space(space::SM);
             self.order_symbology_row(ui, draft);
         });
     }
@@ -292,7 +288,7 @@ impl Workspace {
             let symbol = ui
                 .add(
                     egui::TextEdit::singleline(&mut draft.order.values.symbol)
-                        .desired_width(110.0)
+                        .desired_width(field::MD)
                         .char_limit(64)
                         .hint_text("55 · AAPL"),
                 )
@@ -318,17 +314,17 @@ impl Workspace {
                 }
             }
             if kind != OrderKind::Cancel {
-                ui.add_space(6.0);
+                ui.add_space(space::SM);
                 let sec_lbl = ui.label("SecurityID (48)");
                 let sec_id = draft.order.values.optional.entry(48).or_default();
                 ui.add(
                     egui::TextEdit::singleline(sec_id)
-                        .desired_width(135.0)
+                        .desired_width(field::MD)
                         .char_limit(64)
                         .hint_text("ISIN / RIC / SEDOL"),
                 )
                 .labelled_by(sec_lbl.id);
-                ui.add_space(6.0);
+                ui.add_space(space::SM);
                 id_source_picker(ui, draft);
             }
         });
@@ -343,7 +339,7 @@ impl Workspace {
                 let qty_lbl = ui.label("Quantity");
                 ui.add(
                     egui::TextEdit::singleline(&mut draft.order.values.quantity)
-                        .desired_width(95.0)
+                        .desired_width(field::SM)
                         .char_limit(24)
                         .hint_text("38 · Qty"),
                 )
@@ -353,7 +349,7 @@ impl Workspace {
                 }
             });
             if kind != OrderKind::Cancel {
-                ui.add_space(4.0);
+                ui.add_space(space::SM);
                 tif_inline(ui, draft.version, &mut draft.order.values);
             }
         });
@@ -389,7 +385,7 @@ impl Workspace {
             if show_customer {
                 customer_inline(ui, draft.version, &mut draft.order.values.customer);
                 if !visible_specs.is_empty() {
-                    ui.add_space(4.0);
+                    ui.add_space(space::SM);
                 }
             }
             if !visible_specs.is_empty() {
@@ -400,20 +396,20 @@ impl Workspace {
 
     fn order_submit_row(&mut self, ui: &mut egui::Ui, draft: &mut OrderDraft) -> bool {
         let p = self.palette();
-        ui.add_space(6.0);
+        ui.add_space(space::SM);
         let is_sell = is_sell_side(&draft.order.values.side);
-        let (cta_fg, cta_fill, cta_border) = if is_sell {
-            (p.sell_bright, p.sell_fill, p.sell)
+        let side_tone = if is_sell {
+            Tone::Negative
         } else {
-            (p.buy, p.buy_fill, p.buy)
+            Tone::Positive
         };
         let mut keep_open = true;
         ui.horizontal(|ui| {
             if ui
-                .add(theme::tinted_button(
-                    RichText::new("Send").strong().color(cta_fg),
-                    cta_fill,
-                    cta_border,
+                .add(kit::tone_button(
+                    &p,
+                    side_tone,
+                    RichText::new("Send").strong(),
                 ))
                 .clicked()
             {
@@ -474,12 +470,12 @@ fn side_pills(ui: &mut egui::Ui, side: &mut String, p: &Palette) {
     for &(code, label, hover) in SIDE_OPTIONS {
         let selected = side == code;
         let btn = if selected {
-            let (fg, fill, border) = match code {
-                "1" => (p.buy, p.buy_fill, p.buy),
-                "2" => (p.sell_bright, p.sell_fill, p.sell),
-                _ => (p.warn, p.warn_fill, p.warn),
+            let tone = match code {
+                "1" => Tone::Positive,
+                "2" => Tone::Negative,
+                _ => Tone::Warning,
             };
-            theme::tinted_button(RichText::new(label).strong().color(fg), fill, border)
+            kit::tone_button(p, tone, RichText::new(label).strong())
         } else {
             egui::Button::new(RichText::new(label).color(p.muted))
         };
@@ -536,7 +532,7 @@ fn handl_inst_bar(ui: &mut egui::Ui, values: &mut OrderValues, mode: &mut Preset
             let lbl = ui.label("Custom HandlInst (21)");
             ui.add(
                 egui::TextEdit::singleline(entry)
-                    .desired_width(95.0)
+                    .desired_width(field::SM)
                     .char_limit(16)
                     .hint_text("Tag 21"),
             )
@@ -568,7 +564,7 @@ fn id_source_picker(ui: &mut egui::Ui, draft: &mut OrderDraft) {
     };
     egui::ComboBox::from_id_salt("order-id-source-22")
         .selected_text(selected_text)
-        .width(105.0)
+        .width(field::MD)
         .show_ui(ui, |ui| {
             for &(code, name, hover) in SECURITY_ID_SOURCE_OPTIONS {
                 if draft.version == Version::Fix42 && code == "A" {
@@ -600,7 +596,7 @@ fn id_source_picker(ui: &mut egui::Ui, draft: &mut OrderDraft) {
         let lbl = ui.label("Custom IDSource (22)");
         ui.add(
             egui::TextEdit::singleline(entry)
-                .desired_width(64.0)
+                .desired_width(field::SM)
                 .char_limit(16)
                 .hint_text("22"),
         )
@@ -611,7 +607,7 @@ fn id_source_picker(ui: &mut egui::Ui, draft: &mut OrderDraft) {
 fn pricing_inline(ui: &mut egui::Ui, draft: &mut OrderDraft) {
     let ot = draft.order.values.order_type.as_str();
     if matches!(ot, "" | "2" | "4" | "P") {
-        ui.add_space(8.0);
+        ui.add_space(space::MD);
         let lbl = ui.label("Limit price");
         let hint = if ot == "P" {
             "44 · Optional cap"
@@ -621,7 +617,7 @@ fn pricing_inline(ui: &mut egui::Ui, draft: &mut OrderDraft) {
         let price = ui
             .add(
                 egui::TextEdit::singleline(&mut draft.order.values.price)
-                    .desired_width(105.0)
+                    .desired_width(field::MD)
                     .char_limit(24)
                     .hint_text(hint),
             )
@@ -632,23 +628,23 @@ fn pricing_inline(ui: &mut egui::Ui, draft: &mut OrderDraft) {
         }
     }
     if matches!(ot, "3" | "4") {
-        ui.add_space(8.0);
+        ui.add_space(space::MD);
         let lbl = ui.label("Stop price");
         ui.add(
             egui::TextEdit::singleline(&mut draft.order.values.stop_price)
-                .desired_width(105.0)
+                .desired_width(field::MD)
                 .char_limit(24)
                 .hint_text("99 · StopPx"),
         )
         .labelled_by(lbl.id);
     }
     if ot == "P" {
-        ui.add_space(8.0);
+        ui.add_space(space::MD);
         let lbl = ui.label("PegOffset (211)");
         let offset = draft.order.values.optional.entry(211).or_default();
         ui.add(
             egui::TextEdit::singleline(offset)
-                .desired_width(80.0)
+                .desired_width(field::SM)
                 .char_limit(24)
                 .hint_text("e.g. 0.01"),
         )
@@ -673,22 +669,22 @@ fn tif_inline(ui: &mut egui::Ui, version: Version, values: &mut OrderValues) {
         }
     });
     if values.time_in_force == "6" {
-        ui.add_space(3.0);
+        ui.add_space(space::XS);
         ui.horizontal_wrapped(|ui| {
             let lbl = ui.label("ExpireDate (432)");
             ui.add(
                 egui::TextEdit::singleline(&mut values.expire_date)
-                    .desired_width(110.0)
+                    .desired_width(field::MD)
                     .char_limit(8)
                     .hint_text("YYYYMMDD"),
             )
             .labelled_by(lbl.id);
-            ui.add_space(8.0);
+            ui.add_space(space::MD);
             let time_lbl = ui.label("ExpireTime (126)");
             let exp_time = values.optional.entry(126).or_default();
             ui.add(
                 egui::TextEdit::singleline(exp_time)
-                    .desired_width(165.0)
+                    .desired_width(field::LG)
                     .char_limit(24)
                     .hint_text("YYYYMMDD-HH:MM:SS"),
             )
@@ -713,7 +709,7 @@ fn customer_inline(ui: &mut egui::Ui, version: Version, value: &mut String) {
         let label = ui.label("Customer");
         ui.add(
             egui::TextEdit::singleline(value)
-                .desired_width(220.0)
+                .desired_width(field::XL)
                 .char_limit(64)
                 .hint_text(hint),
         )
@@ -725,7 +721,7 @@ fn customer_inline(ui: &mut egui::Ui, version: Version, value: &mut String) {
 fn optional_tags_grid(ui: &mut egui::Ui, draft: &mut OrderDraft, specs: &[&OrderTagSpec]) {
     egui::Grid::new("order-optional")
         .num_columns(4)
-        .spacing([10.0, 5.0])
+        .spacing([space::MD, space::SM])
         .show(ui, |ui| {
             for pair in specs.chunks(2) {
                 for spec in pair {
@@ -786,7 +782,7 @@ fn wire_preview_box(
     additional: &str,
     p: &Palette,
 ) {
-    ui.add_space(4.0);
+    ui.add_space(space::SM);
     let preview = order.wire_preview(version, additional);
     theme::recessed_frame(p).show(ui, |ui| {
         ui.set_width(ui.available_width());

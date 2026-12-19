@@ -1,9 +1,11 @@
 use egui::{self, RichText};
 use fix_session::Role;
+use fixtester_desktop::design::{field, space};
 use fixtester_desktop::store::{Reset, SavedProfile, normalize_sequence};
 use fixtester_desktop::transport::{StartOptions, Status};
 
 use super::dialogs::{Dialog, ProfileDraft};
+use super::kit::{self, ButtonKind};
 use super::{Workspace, theme};
 
 #[derive(Debug, Clone, Copy)]
@@ -97,10 +99,10 @@ impl Workspace {
             if unconfirmed
                 && !running
                 && ui
-                    .add(theme::tinted_button(
-                        RichText::new("Resolve reset…").color(p.warn).strong(),
-                        p.warn_fill,
-                        p.warn,
+                    .add(kit::button(
+                        &p,
+                        ButtonKind::Secondary,
+                        RichText::new("Resolve reset…").strong(),
                     ))
                     .clicked()
             {
@@ -120,11 +122,7 @@ impl Workspace {
 
     fn quick_session_buttons(&mut self, ui: &mut egui::Ui, id: i64, p: &theme::Palette) {
         if ui
-            .add(theme::tinted_button(
-                RichText::new("Clean Start").strong().color(p.accent_bright),
-                p.accent_fill,
-                p.accent,
-            ))
+            .add(kit::button(p, ButtonKind::Primary, RichText::new("Clean Start").strong()))
             .on_hover_text(
                 "Stop (if running), clear timeline & blotter, reset TX/RX to 0 (next 1), and start fresh (Shift+F5).",
             )
@@ -133,11 +131,7 @@ impl Workspace {
             self.trigger_clean_start(id);
         }
         if ui
-            .add(theme::tinted_button(
-                RichText::new("Match Peer").color(p.rx),
-                p.rx_fill,
-                p.rx,
-            ))
+            .add(kit::button(p, ButtonKind::Secondary, RichText::new("Match Peer")))
             .on_hover_text(
                 "Connect and automatically match TX & RX sequence numbers to whatever the peer expects.",
             )
@@ -158,11 +152,7 @@ impl Workspace {
         let p = self.palette();
         let popup_id = Self::session_popup_id(saved.id);
         let btn = if self.is_auto_match(saved.id) {
-            theme::tinted_button(
-                RichText::new("Session ▾").strong().color(p.accent_bright),
-                p.accent_fill,
-                p.accent,
-            )
+            kit::button(&p, ButtonKind::Primary, RichText::new("Session ▾").strong())
         } else {
             egui::Button::new("Session ▾")
         };
@@ -181,7 +171,7 @@ impl Workspace {
             .id(popup_id)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
-                ui.set_min_width(290.0);
+                ui.set_min_width(field::XL);
                 self.render_sequence_section(ui, saved.id, running);
                 ui.separator();
                 self.render_connection_section(ui, saved.id, running, active);
@@ -205,20 +195,20 @@ impl Workspace {
         );
         ui.horizontal(|ui| {
             let clicked = ui
-                .add(theme::tinted_button(
-                    RichText::new("Apply Seq").strong().color(p.buy),
-                    p.buy_fill,
-                    p.buy,
+                .add(kit::button(
+                    &p,
+                    ButtonKind::Primary,
+                    RichText::new("Apply Seq").strong(),
                 ))
                 .clicked();
             if (clicked || submit_enter) && self.apply_sequence_draft(id, running) {
                 ui.close();
             }
             if ui
-                .add(theme::tinted_button(
-                    RichText::new("Reset to 0").color(p.warn),
-                    p.warn_fill,
-                    p.warn,
+                .add(kit::button(
+                    &p,
+                    ButtonKind::Destructive,
+                    RichText::new("Reset to 0"),
                 ))
                 .on_hover_text("Reset TX & RX to 0 (next 1) locally without requiring 141=Y.")
                 .clicked()
@@ -251,13 +241,13 @@ impl Workspace {
         let mut submit_enter = false;
         egui::Grid::new(("seq-edit-grid", id))
             .num_columns(2)
-            .spacing([10.0, 6.0])
+            .spacing([space::MD, space::SM])
             .show(ui, |ui| {
                 let tx_label = ui.label("Outbound (TX)");
                 let tx_resp = ui
                     .add(
                         egui::TextEdit::singleline(&mut self.seq_draft.outbound)
-                            .desired_width(110.0)
+                            .desired_width(field::MD)
                             .char_limit(20)
                             .hint_text("0 or >= 1"),
                     )
@@ -267,7 +257,7 @@ impl Workspace {
                 let rx_resp = ui
                     .add(
                         egui::TextEdit::singleline(&mut self.seq_draft.inbound)
-                            .desired_width(110.0)
+                            .desired_width(field::MD)
                             .char_limit(20)
                             .hint_text("0 or >= 1"),
                     )
@@ -317,10 +307,10 @@ impl Workspace {
                 ui.close();
             }
             let force_btn = if running {
-                theme::tinted_button(
-                    RichText::new("Force Disconnect").color(p.sell_bright),
-                    p.sell_fill,
-                    p.sell,
+                kit::button(
+                    &p,
+                    ButtonKind::Destructive,
+                    RichText::new("Force Disconnect"),
                 )
             } else {
                 egui::Button::new("Force Disconnect")
@@ -355,10 +345,10 @@ impl Workspace {
                 ui.close();
             }
             if ui
-                .add(theme::tinted_button(
-                    RichText::new("Clean Start (Reset 0 + Connect)").color(p.accent_bright),
-                    p.accent_fill,
-                    p.accent,
+                .add(kit::button(
+                    &p,
+                    ButtonKind::Primary,
+                    RichText::new("Clean Start (Reset 0 + Connect)"),
                 ))
                 .on_hover_text("Stop if running, clear history, reset TX/RX to 0, and connect.")
                 .clicked()
@@ -576,18 +566,12 @@ impl Workspace {
 
 fn connect_stop_button(role: Role, running: bool, p: &theme::Palette) -> egui::Button<'static> {
     if running {
-        theme::tinted_button(
-            RichText::new("Stop").strong().color(p.sell_bright),
-            p.sell_fill,
-            p.sell,
-        )
+        kit::button(p, ButtonKind::Destructive, RichText::new("Stop").strong())
     } else {
-        theme::tinted_button(
-            RichText::new(start_stop_label(role, false))
-                .strong()
-                .color(p.buy),
-            p.buy_fill,
-            p.buy,
+        kit::button(
+            p,
+            ButtonKind::Primary,
+            RichText::new(start_stop_label(role, false)).strong(),
         )
     }
 }

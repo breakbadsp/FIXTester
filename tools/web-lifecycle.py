@@ -394,6 +394,31 @@ def check_order_ticket(page):
         page.request.post(f"{url}/api/sessions/{pid}/stop")
 
 
+def check_theme(page):
+    page.goto(url)
+    select, root = page.locator("#theme-sel"), page.locator("html")
+
+    def background():
+        return page.evaluate(
+            "getComputedStyle(document.documentElement).getPropertyValue('--bg').trim()"
+        )
+
+    expect(select.locator("option")).to_have_text(["Dark", "Light"])
+    expect(select).to_have_value("dark")
+    assert background() == "#0c0e0f", background()
+    select.select_option("light")
+    expect(root).to_have_attribute("data-theme", "light")
+    assert background() == "#f6f7f9", background()
+    page.reload()
+    expect(select).to_have_value("light")
+    expect(root).to_have_attribute("data-theme", "light")
+    assert background() == "#f6f7f9", background()
+    page.evaluate("localStorage.setItem('ft_theme', 'matrix')")
+    page.reload()
+    expect(select).to_have_value("dark")
+    assert background() == "#0c0e0f", background()
+
+
 def check_web(directory):
     app = subprocess.Popen([binary, "--web", "--data-dir", directory], env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -412,6 +437,7 @@ def check_web(directory):
             broker_id = check_workstation(page)
             check_counterparty(page)
             check_order_ticket(page)
+            check_theme(page)
             assert not errors, errors
             with urllib.request.urlopen(url + "/api/events", timeout=3):
                 app.terminate()
@@ -485,7 +511,7 @@ def check_package(directory):
 
 with tempfile.TemporaryDirectory() as directory:
     check_web(directory)
-    print("Verified web controls, charts, session ownership, logs, and SSE shutdown.")
+    print("Verified web controls, charts, themes, session ownership, logs, and SSE shutdown.")
 with tempfile.TemporaryDirectory() as directory:
     check_package(Path(directory))
     print("Verified Linux launch, authentication, normal shutdown, and forced exit.")

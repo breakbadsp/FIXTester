@@ -1,4 +1,5 @@
 use fix_dict::Version;
+use fixtester_desktop::design::panel;
 use fixtester_desktop::model::OrderValues;
 use fixtester_desktop::model::grouped::{
     Contract, GROUP_ROWS_MAX, GroupedOrder, Leg, MultilegOrder, Side,
@@ -79,7 +80,7 @@ impl Workspace {
             }
         }
         additional::show(ui, &mut draft.additional, &mut self.notice);
-        match submit(ui, "Send") {
+        match submit(ui, &self.palette(), "Send") {
             Some(false) => false,
             Some(true) => {
                 match self.queue(
@@ -111,7 +112,7 @@ fn entries<T>(
     let mut remove = None;
     let can_remove = rows.len() > minimum;
     egui::ScrollArea::vertical()
-        .max_height(320.0)
+        .max_height(panel::LG)
         .show(ui, |ui| {
             for (index, row) in rows.iter_mut().enumerate() {
                 let label = if name == "leg" { "Leg" } else { "Order" };
