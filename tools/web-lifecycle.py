@@ -504,7 +504,7 @@ def check_blotter_bulk(page):
     preview = page.locator("#br-preview")
     expect(preview.locator("tbody tr")).to_have_count(2)
     expect(preview.locator("tbody tr").first).to_contain_text("10.00 -> 10.02")
-    expect(page.locator("#br-count")).to_have_text("2 of 2 selected orders get a Replace (35=G).")
+    expect(page.locator("#br-count")).to_have_text("2 of 2 orders get a Replace (35=G).")
     with page.expect_response(lambda r: r.url.endswith("/bulk") and r.status == 200):
         page.locator("#br-send").click()
     expect(page.locator("#toast")).to_contain_text("Sent 2 of 2; skipped 0")

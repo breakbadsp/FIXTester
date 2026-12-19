@@ -41,9 +41,8 @@ impl Workspace {
         let count = plan.steps().count();
         ui.label(
             RichText::new(format!(
-                "{count} of {} {} orders get a Replace (35=G).",
-                plan.rows.len(),
-                draft.scope
+                "{count} of {} orders get a Replace (35=G).",
+                plan.rows.len()
             ))
             .small()
             .color(p.muted),

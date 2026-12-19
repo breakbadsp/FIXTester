@@ -68,6 +68,11 @@ th.num,td.num{text-align:right}
 .col-menu{position:relative}
 .col-menu-body{position:absolute;right:0;top:100%;z-index:5;background:var(--surface-elevated);border:var(--stroke-thin) solid var(--border-strong);border-radius:var(--radius-md);padding:var(--space-md);min-width:var(--field-lg);max-height:var(--panel-lg);overflow:auto;display:flex;flex-direction:column;gap:var(--space-xs)}
 .col-menu-body label{flex:1}
+.col-menu-body[hidden]{display:none}
+#blotter-table th,#blotter-table td{padding:var(--space-sm)}
+#blotter-table td{white-space:nowrap}
+#blotter-table .act-cell{position:sticky;right:0;background:var(--surface)}
+#blotter-table td .row{flex-wrap:nowrap}
 .codebox{font-family:var(--family-mono);font-size:var(--font-mono);background:var(--surface-recessed);border:var(--stroke-thin) solid var(--border);border-radius:var(--radius-md);padding:var(--space-md);white-space:pre-wrap;word-break:break-all;user-select:all}
 .diag{padding:var(--space-md);border-radius:var(--radius-md);margin-bottom:var(--space-md);border:var(--stroke-thin) solid var(--sell);background:var(--sell-fill)}
 .diag.warning{border-color:var(--warn);background:var(--warn-fill)}
@@ -938,7 +943,7 @@ function renderColumnPicker() {
     const label = blotterColumn(key).label;
     const word = dir < 0 ? 'up' : 'down';
     const off = dir < 0 ? at === 0 : at === keys.length - 1;
-    return `<button class="sm" data-col-move="${esc(key)}" data-dir="${dir}" ${off ? 'disabled' : ''} aria-label="Move ${esc(label)} ${word}" title="Move ${esc(label)} ${word}">${dir < 0 ? '▴' : '▾'}</button>`;
+    return `<button class="sm" data-col-move="${esc(key)}" data-dir="${dir}" ${off ? 'disabled' : ''} aria-label="Move ${esc(label)} ${word}" title="Move ${esc(label)} ${word}">${dir < 0 ? '↑' : '↓'}</button>`;
   };
   const shown = keys.map((key, at) => `
     <div class="row">
@@ -1020,6 +1025,11 @@ function blotterCell(key, o, p, isAcc, idx) {
   }
 }
 
+/** Numeric cells align right; the Actions cells stay in view when the table scrolls sideways. */
+function cellClass(c, numeric) {
+  return c.key === 'actions' ? 'act-cell' : (c.numeric ? numeric : '');
+}
+
 function renderBlotter(p) {
   const card = $('blotter-card');
   if (!p) { card.style.display = 'none'; return; }
@@ -1043,12 +1053,12 @@ function renderBlotter(p) {
   $('blotter-table').innerHTML = `
     <thead><tr>
       ${isAcc ? '' : `<th><input type="checkbox" id="blotter-all" aria-label="Select all rows" ${all ? 'checked' : ''}></th>`}
-      ${cols.map((c) => `<th class="${c.numeric ? 'num' : ''}">${esc(c.label)}</th>`).join('')}
+      ${cols.map((c) => `<th class="${cellClass(c, 'num')}">${esc(c.label)}</th>`).join('')}
     </tr></thead>
     <tbody>${rows.map((o, idx) => `
       <tr class="clickable ${S.selectedEntry === o.latest_entry_id ? 'selected' : ''}" data-blotter-row="${idx}">
         ${isAcc ? '' : `<td><input type="checkbox" data-sel="${idx}" aria-label="Select ${esc(o.latest_cl_ord_id)}" ${S.blotterSel.has(o.root_cl_ord_id) ? 'checked' : ''}></td>`}
-        ${cols.map((c) => `<td class="${c.numeric ? 'num mono' : ''}">${blotterCell(c.key, o, p, isAcc, idx)}</td>`).join('')}
+        ${cols.map((c) => `<td class="${cellClass(c, 'num mono')}">${blotterCell(c.key, o, p, isAcc, idx)}</td>`).join('')}
       </tr>`).join('')}</tbody>
   `;
   const tbl = $('blotter-table');
@@ -1058,6 +1068,7 @@ function renderBlotter(p) {
     renderBlotter(p);
   };
   tbl.querySelectorAll('[data-sel]').forEach((box) => {
+    box.onmousedown = (ev) => { if (ev.shiftKey) ev.preventDefault(); };
     box.onclick = (ev) => {
       ev.stopPropagation();
       clickBlotterRow(roots, rows[Number(box.dataset.sel)].root_cl_ord_id, ev);
@@ -1187,7 +1198,7 @@ function openBulkReplaceModal(p, roots, scope) {
           <td>${r.skip ? `<span class="pill warn">${esc(r.skip)}</span>` : '<span class="pill">Replace</span>'}</td>
         </tr>`).join('')}</tbody>`;
       const n = plan.rows.filter((r) => !r.skip).length;
-      $('br-count').textContent = `${n} of ${plan.rows.length} ${scope} orders get a Replace (35=G).`;
+      $('br-count').textContent = `${n} of ${plan.rows.length} orders get a Replace (35=G).`;
     } catch (e) {
       toast(e.message, true);
     }

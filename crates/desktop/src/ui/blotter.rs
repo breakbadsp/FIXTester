@@ -1,9 +1,9 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use egui::{self, RichText};
 use fix_dict::Version;
 use fix_session::Role;
-use fixtester_desktop::design::{field, panel, space, stroke};
+use fixtester_desktop::design::{panel, space, stroke};
 use fixtester_desktop::model::OrderKind;
 use fixtester_desktop::model::blotter::{BlotterColumn, ClickKind, ColumnLayout};
 use fixtester_desktop::model::bulk::{self, BulkAction, ReplaceTicket};
@@ -76,6 +76,9 @@ impl Workspace {
 
     /// The Columns menu: a checkbox for each column, and up and down for each shown column.
     fn column_picker(&mut self, ui: &mut egui::Ui) {
+        // A menu draws inactive widgets without a border; an unchecked box would vanish.
+        let border = egui::Stroke::new(stroke::THIN, self.palette().border_strong);
+        ui.visuals_mut().widgets.inactive.bg_stroke = border;
         let mut columns = self.layout.blotter_columns.clone();
         let shown = columns.visible().to_vec();
         egui::Grid::new("blotter-columns")
@@ -95,8 +98,8 @@ impl Workspace {
                     }
                     ui.horizontal(|ui| {
                         for (up, glyph, word, enabled) in [
-                            (true, "▴", "up", at > 0),
-                            (false, "▾", "down", at + 1 < shown.len()),
+                            (true, "Up", "up", at > 0),
+                            (false, "Down", "down", at + 1 < shown.len()),
                         ] {
                             let button = ui.add_enabled(enabled, egui::Button::new(glyph).small());
                             let name = format!("Move {} {word}", column.label());
@@ -259,16 +262,17 @@ impl Workspace {
         let p = self.palette();
         let active = self.active();
         let columns = self.layout.blotter_columns.visible().to_vec();
+        let widths = numeric_widths(ui, &columns, orders);
         egui::Grid::new("init-blotter")
             .num_columns(columns.len() + 1)
             .striped(true)
-            .spacing([space::LG, space::SM])
+            .spacing([space::MD, space::SM])
             .show(ui, |ui| {
                 let all = self.blotter_selection.all_selected(roots);
                 if kit::row_checkbox(ui, all, "Select all rows").clicked() {
                     self.blotter_selection.toggle_all(roots);
                 }
-                header_row(ui, &columns, &p);
+                header_row(ui, &columns, &widths, &p);
                 for order in orders {
                     let checked = self.blotter_selection.contains(&order.root_cl_ord_id);
                     let name = format!("Select {}", order.latest_cl_ord_id);
@@ -288,7 +292,7 @@ impl Workspace {
                         if column == BlotterColumn::Actions {
                             self.initiator_actions(ui, order, active, &p);
                         } else {
-                            self.cell(ui, column, order, &p);
+                            self.cell(ui, column, order, &widths, &p);
                         }
                     }
                     ui.end_row();
@@ -335,6 +339,7 @@ impl Workspace {
         ui: &mut egui::Ui,
         column: BlotterColumn,
         order: &BlotterOrder,
+        widths: &BTreeMap<BlotterColumn, f32>,
         p: &Palette,
     ) {
         match column {
@@ -363,7 +368,7 @@ impl Workspace {
                 );
             }
             _ if column.numeric() => {
-                numeric_cell(ui, RichText::new(column.text(order)).monospace());
+                numeric_cell(ui, value_text(column, order), widths[&column]);
             }
             _ => {
                 ui.label(RichText::new(column.text(order)).monospace());
@@ -380,17 +385,18 @@ impl Workspace {
         let p = self.palette();
         let active = self.active();
         let columns = self.layout.blotter_columns.visible().to_vec();
+        let widths = numeric_widths(ui, &columns, orders);
         let mut selection: Option<ExecutionSelection> = None;
         egui::Grid::new("acc-queue")
             .num_columns(columns.len())
             .striped(true)
-            .spacing([space::LG, space::SM])
+            .spacing([space::MD, space::SM])
             .show(ui, |ui| {
-                header_row(ui, &columns, &p);
+                header_row(ui, &columns, &widths, &p);
                 for order in orders {
                     for &column in &columns {
                         if column != BlotterColumn::Actions {
-                            self.cell(ui, column, order, &p);
+                            self.cell(ui, column, order, &widths, &p);
                         } else if let Some(choice) =
                             self.quick_respond(ui, version, order, active, &p)
                         {
@@ -451,25 +457,70 @@ impl Workspace {
 }
 
 /// Header labels of the shown columns; numeric headers are right-aligned like their cells.
-fn header_row(ui: &mut egui::Ui, columns: &[BlotterColumn], p: &Palette) {
+fn header_row(
+    ui: &mut egui::Ui,
+    columns: &[BlotterColumn],
+    widths: &BTreeMap<BlotterColumn, f32>,
+    p: &Palette,
+) {
     for column in columns {
-        let text = RichText::new(column.label()).small().color(p.muted);
-        if column.numeric() {
-            numeric_cell(ui, text);
-        } else {
-            ui.label(text);
+        let text = header_text(*column).color(p.muted);
+        match widths.get(column) {
+            Some(width) => numeric_cell(ui, text, *width),
+            None => {
+                ui.label(text);
+            }
         }
     }
     ui.end_row();
 }
 
-/// A right-aligned cell of a fixed width, so numbers line up in a column.
-fn numeric_cell(ui: &mut egui::Ui, text: RichText) {
-    let size = egui::vec2(field::SM, ui.spacing().interact_size.y);
+fn header_text(column: BlotterColumn) -> RichText {
+    RichText::new(column.label()).small()
+}
+
+fn value_text(column: BlotterColumn, order: &BlotterOrder) -> RichText {
+    RichText::new(column.text(order)).monospace()
+}
+
+/// Width of the widest header or value of each shown numeric column.
+fn numeric_widths(
+    ui: &egui::Ui,
+    columns: &[BlotterColumn],
+    orders: &[BlotterOrder],
+) -> BTreeMap<BlotterColumn, f32> {
+    let width = |text: RichText| {
+        egui::WidgetText::from(text)
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Body,
+            )
+            .size()
+            .x
+    };
+    columns
+        .iter()
+        .filter(|column| column.numeric())
+        .map(|&column| {
+            let widest = orders
+                .iter()
+                .map(|order| width(value_text(column, order)))
+                .fold(width(header_text(column)), f32::max);
+            (column, widest)
+        })
+        .collect()
+}
+
+/// A right-aligned cell of `width`, so the numbers of a column line up.
+fn numeric_cell(ui: &mut egui::Ui, text: RichText, width: f32) {
+    let size = egui::vec2(width, ui.spacing().interact_size.y);
     ui.allocate_ui_with_layout(
         size,
         egui::Layout::right_to_left(egui::Align::Center),
         |ui| {
+            ui.set_min_width(width);
             ui.label(text);
         },
     );
