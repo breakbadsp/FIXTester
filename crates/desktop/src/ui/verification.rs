@@ -2944,6 +2944,48 @@ fn timeline_toolbar_order_row_click_shows_its_chain_and_categories_persist() {
 /// see the ack in the blotter, and see the order's raw FIX. Before this flow change it took 5
 /// clicks. Focus moves by keyboard; the driver focuses fields through accesskit.
 #[test]
+fn enter_sends_only_from_a_ticket_field_and_activates_a_focused_ticket_button() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ui, addr, profile) = saved_initiator(&dir.path().join("enter.db"), Version::Fix44);
+    ui.click("Connect");
+    let mut peer = Wire::new(accept_pumping(&mut ui, &addr), &profile);
+    peer.receive(b"A", 1);
+    peer.logon(1, false);
+    ui.wait_for(accesskit::Role::Label, "Logon complete.");
+    ui.click("New limit");
+    ui.enter("Symbol", "CLK");
+    ui.enter("Quantity", "100");
+    ui.enter("Limit price", "10.00");
+    let no_order_sent = |ui: &mut Driver, peer: &mut Wire| {
+        for _ in 0..20 {
+            ui.frame(Vec::new(), Modifiers::NONE);
+            if let Some(message) = peer.poll() {
+                assert!(
+                    !message.windows(6).any(|w| w == b"\x0135=D\x01"),
+                    "Enter outside a ticket field sent an order"
+                );
+            }
+            thread::sleep(Duration::from_millis(16));
+        }
+    };
+    // Enter in a field outside the ticket leaves the ticket open and sends nothing.
+    let search = ui.wait_for(accesskit::Role::TextInput, "Search tags, ClOrdID, or text");
+    ui.action(search, accesskit::Action::Focus);
+    ui.key(Key::Enter, Modifiers::NONE);
+    no_order_sent(&mut ui, &mut peer);
+    assert!(
+        ui.workspace.dialog.is_some(),
+        "Enter outside the ticket closed it"
+    );
+    // Enter on the focused Close button closes the ticket and sends nothing.
+    let close = ui.wait_for(accesskit::Role::Button, "Close");
+    ui.action(close, accesskit::Action::Focus);
+    ui.key(Key::Enter, Modifiers::NONE);
+    ui.wait_for_workspace();
+    no_order_sent(&mut ui, &mut peer);
+}
+
+#[test]
 fn main_flow_connect_order_ack_and_raw_takes_at_most_four_clicks() {
     let dir = tempfile::tempdir().unwrap();
     let (mut ui, addr, profile) = saved_initiator(&dir.path().join("clicks.db"), Version::Fix44);

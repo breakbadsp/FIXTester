@@ -1264,13 +1264,11 @@ function openCancelAllModal(p, roots, n) {
       <button onclick="closeModal()">Close</button>
       <button class="danger" id="bulk-confirm">Cancel ${n} orders</button>
     </div>`);
-  const confirm = () => {
-    S.modalEnter = null;
+  // The confirm button has focus, so Enter activates it.
+  $('bulk-confirm').onclick = () => {
     $('bulk-confirm').disabled = true;
     sendBulk(p.id, 'cancel', roots);
   };
-  S.modalEnter = confirm;
-  $('bulk-confirm').onclick = confirm;
   $('bulk-confirm').focus();
 }
 
@@ -2278,7 +2276,7 @@ function openOrderModal(tpl = null, replaceCtx = null) {
 
   S.orderModalProfileId = p.id;
   S.orderModalMode = isReplace ? 'replace' : 'new';
-  // Enter sends from any field of the ticket except the template name.
+  // Enter sends from a typed field of the ticket, except the template name.
   S.modalEnter = () => { if (document.activeElement.id !== 'o-tpl') submitOrder(p.id); };
   S.orderReplaceEntryId = isRefReplace ? replaceCtx.entry_id : null;
   S.orderCarried = carried;
@@ -3334,7 +3332,9 @@ document.addEventListener('keydown', (e) => {
     closeModal();
     if (!modal && S.chain && S.view === 'workstation') setChain(null);
   }
-  if (e.key === 'Enter' && S.modalEnter && $('modal-bg').classList.contains('open')) {
+  // Enter on a focused button, select, checkbox, or text area keeps its own meaning.
+  const typing = e.target.tagName === 'INPUT' && !['checkbox', 'radio', 'button', 'submit'].includes(e.target.type);
+  if (e.key === 'Enter' && typing && S.modalEnter && $('modal-bg').contains(e.target) && $('modal-bg').classList.contains('open')) {
     e.preventDefault();
     S.modalEnter();
   }

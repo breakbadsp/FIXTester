@@ -16,6 +16,8 @@ use crate::ui::theme::{self, Palette};
 impl Workspace {
     pub(super) fn order_dialog(&mut self, ui: &mut egui::Ui, draft: &mut OrderDraft) -> bool {
         let kind = draft.order.kind;
+        // A ticket field gives up focus when Enter is pressed, so read the focus first.
+        let focus = ui.memory(egui::Memory::focused);
         self.order_header_bar(ui, draft);
         if kind != OrderKind::Cancel {
             match draft.panel {
@@ -36,7 +38,7 @@ impl Workspace {
             });
         let p = self.palette();
         wire_preview_box(ui, &draft.order, draft.version, &draft.additional, &p);
-        self.order_submit_row(ui, draft)
+        self.order_submit_row(ui, draft, focus)
     }
 
     fn order_ticket_body(&mut self, ui: &mut egui::Ui, draft: &mut OrderDraft) {
@@ -400,7 +402,12 @@ impl Workspace {
         });
     }
 
-    fn order_submit_row(&mut self, ui: &mut egui::Ui, draft: &mut OrderDraft) -> bool {
+    fn order_submit_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        draft: &mut OrderDraft,
+        focus: Option<egui::Id>,
+    ) -> bool {
         let p = self.palette();
         ui.add_space(space::SM);
         let is_sell = is_sell_side(&draft.order.values.side);
@@ -410,8 +417,17 @@ impl Workspace {
             Tone::Positive
         };
         let mut keep_open = true;
-        // Enter sends from any field of the ticket except the template name.
+        // Enter sends only from a text field of this ticket, not the template name. Enter on
+        // a focused button activates that button, and Enter outside the ticket is not ours.
+        let in_ticket_field = focus.is_some_and(|id| {
+            egui::text_edit::TextEditState::load(ui.ctx(), id).is_some()
+                && ui
+                    .ctx()
+                    .read_response(id)
+                    .is_some_and(|field| field.layer_id == ui.layer_id())
+        });
         let enter = draft.panel != OrderPanelMode::SaveTemplate
+            && in_ticket_field
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
         ui.horizontal(|ui| {
             let send = ui.add(kit::tone_button(

@@ -505,6 +505,24 @@ def check_main_flow_clicks(page):
             expect(page.locator("#o-sym")).to_have_value("CLK")
             page.keyboard.press("Escape")
             expect(page.locator("#modal-bg")).to_be_hidden()
+
+            # Enter sends only from a ticket field. Enter in a field behind the ticket or on
+            # Keep open sends nothing; Enter on Close closes the ticket.
+            page.get_by_role("button", name="+ New Order").click()
+            page.locator("#f-q").focus()
+            page.keyboard.press("Enter")
+            page.locator("#o-keep-open").focus()
+            page.keyboard.press("Enter")
+            expect(page.locator("#modal-bg")).to_be_visible()
+            page.locator("#modal-bg .modal-foot").get_by_role("button", name="Close", exact=True).focus()
+            page.keyboard.press("Enter")
+            expect(page.locator("#modal-bg")).to_be_hidden()
+            stream.settimeout(1)
+            try:
+                stray = read_message(stream, buffer, "D")
+                raise AssertionError(f"Enter outside a ticket field sent {stray!r}")
+            except TimeoutError:
+                pass
         page.request.post(f"{url}/api/sessions/{pid}/stop")
 
 
