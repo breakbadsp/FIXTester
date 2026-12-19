@@ -2310,7 +2310,7 @@ fn counterparty_import_inspect_save_and_replay_offline() {
 
 #[test]
 fn problem_report_names_the_message_and_hides_values_in_private_mode() {
-    use accesskit::Role::{CheckBox, Label};
+    use accesskit::Role::{Button, CheckBox, Label};
     let dir = tempfile::tempdir().unwrap();
     let mut ui = Driver::new(&dir.path().join("lab.db"));
     let path = dir.path().join("raw.log");
@@ -2326,6 +2326,11 @@ fn problem_report_names_the_message_and_hides_values_in_private_mode() {
     ui.wait_for(Label, "! OrderQty (38) has a value of the wrong type");
     assert!(ui.find(Label, "ABC").is_some());
     assert!(ui.find(Label, "secret").is_none());
+    ui.click("Heartbeat (35=0) 1");
+    ui.wait_for(Button, "ExDestination (100) is not allowed in Heartbeat");
+    assert!(ui.find(Button, "OrderQty (38)").is_none());
+    ui.click("All types");
+    ui.click("OrderQty (38) has a value of the wrong type");
     ui.click("Also: Side (54) has an undefined value");
     ui.wait_for(Label, "Map the value to a defined FIX value");
     let private = ui.wait_for(CheckBox, "Private mode");

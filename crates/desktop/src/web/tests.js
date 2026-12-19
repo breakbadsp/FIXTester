@@ -13,6 +13,7 @@ const tests = {
   all: {},
   sev: 'all',
   dir: 'all',
+  kind: 'all',
   byMessage: new Map(),
 };
 const SEVERITY = {
@@ -75,6 +76,7 @@ async function refreshTests() {
       tests.result = data.results;
       tests.selected = tests.base = tests.open = tests.focusProblem = null;
       tests.all = {};
+      tests.kind = 'all';
       tests.byMessage = new Map();
       (tests.result?.problems || []).forEach((p, i) => {
         for (const h of p.hits) tests.byMessage.set(h.id, [...(tests.byMessage.get(h.id) || []), i]);
@@ -183,12 +185,20 @@ function renderProblems(list, q) {
   let html = `<div class="row chips">${chip('sev', 'all', 'All')}${Object.entries(SEVERITY)
     .map(([s, [label]]) => chip('sev', s, `${label} ${count(s)}`))
     .join('')}<span class="muted">|</span>${chip('dir', 'all', 'Both directions')}${chip('dir', 'Sent', 'We sent')}${chip('dir', 'Received', 'Peer sent')}</div>`;
+  const types = new Map();
+  for (const p of r.problems) types.set(p.kind, [p.message, (types.get(p.kind)?.[1] || 0) + 1]);
+  if (types.size > 1)
+    html += `<div class="row chips">${chip('kind', 'all', 'All types')}${[...types]
+      .sort((a, b) => a[1][0].localeCompare(b[1][0]))
+      .map(([kind, [label, n]]) => chip('kind', esc(kind), `${esc(label)} ${n}`))
+      .join('')}</div>`;
   const shown = r.problems
     .map((p, i) => [p, i])
     .filter(
       ([p]) =>
         (tests.sev === 'all' || p.severity === tests.sev) &&
         (tests.dir === 'all' || p.direction === tests.dir) &&
+        (tests.kind === 'all' || p.kind === tests.kind) &&
         (!q || [p.title, p.rule, p.tag, p.severity, ...p.hits.map((h) => '#' + h.id)].join(' ').toLowerCase().includes(q)),
     );
   for (const [s, [label]] of Object.entries(SEVERITY)) {

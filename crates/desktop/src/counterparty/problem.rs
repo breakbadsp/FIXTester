@@ -142,6 +142,10 @@ pub struct Problem {
     pub direction: Direction,
     pub rule: String,
     pub tag: Option<u32>,
+    /// MsgType (35) of the messages, for the type filter.
+    pub kind: String,
+    /// The message type as people read it, such as `Heartbeat (35=0)`.
+    pub message: String,
     /// Private mode can show the observed values.
     pub public: bool,
     pub title: String,
@@ -202,6 +206,13 @@ impl Context<'_> {
             Some(m) => format!("{} (35={kind})", m.name),
             None if kind.is_empty() || kind == "?" => "the message".into(),
             None => format!("35={kind}"),
+        }
+    }
+    fn type_label(&self, kind: &str) -> String {
+        if kind.is_empty() || kind == "?" {
+            "Unknown type".into()
+        } else {
+            self.message(kind)
         }
     }
 }
@@ -281,6 +292,8 @@ fn from_check(
         direction,
         rule: f.rule.clone(),
         tag: f.tag,
+        kind: kind.into(),
+        message: cx.type_label(kind),
         public: f.tag.is_none_or(visible),
         title: fill(text.title),
         what: fill(text.what),
@@ -319,6 +332,7 @@ fn scenario(c: &Case, cx: &Context) -> Option<Problem> {
     let mut reasons: Vec<&str> = evidence.iter().map(|e| e.reason.as_str()).collect();
     reasons.dedup();
     let tag = (s.scenario == fixreagent::Scenario::TestRequest).then_some(112);
+    let kind = hits.first().map_or_default(|h| cx.kind(h.id).to_owned());
     Some(Problem {
         severity,
         fix_first: false,
@@ -328,6 +342,8 @@ fn scenario(c: &Case, cx: &Context) -> Option<Problem> {
             .map_or(Direction::Unknown, |h| cx.direction(h.id)),
         rule: s.reference.into(),
         tag,
+        message: cx.type_label(&kind),
+        kind,
         public: true,
         title: format!(
             "{label} scenario {}",
