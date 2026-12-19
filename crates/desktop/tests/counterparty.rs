@@ -343,11 +343,44 @@ fn framing_problems_come_first_then_larger_problems() {
         (first.rule.as_str(), first.fix_first),
         ("frame.checksum", true)
     );
+    assert_eq!(r.summary.level, Some(Severity::MustFix));
+    assert!(r.summary.fix_first);
+    assert!(
+        r.summary.headline.starts_with("Not conformant · "),
+        "{:?}",
+        r.summary
+    );
+    assert!(
+        r.summary.detail.starts_with("4 of 4 messages affected · "),
+        "{:?}",
+        r.summary
+    );
     let key = |p: &Problem| (p.severity, !p.fix_first, std::cmp::Reverse(p.hits.len()));
     assert!(
         r.problems.windows(2).all(|w| key(&w[0]) <= key(&w[1])),
         "{:?}",
         r.problems
+    );
+}
+
+#[test]
+fn rows_carry_direction_and_a_readable_time() {
+    let mut log = ping();
+    if let fixreagent::EventKind::Message(m) = &mut log.events[0].kind {
+        m.utc_ms = Some(1_797_588_000_123);
+    }
+    let r = analyze(log, Source::Import).unwrap();
+    let rows: Vec<_> = r
+        .rows
+        .iter()
+        .map(|e| (e.direction, e.time.as_str()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (Direction::Sent, "10:00:00.123"),
+            (Direction::Received, "+380 ms")
+        ]
     );
 }
 

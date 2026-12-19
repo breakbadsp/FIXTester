@@ -10,7 +10,7 @@ pub use runner::{Command, Lab, Status};
 mod input;
 pub use input::{MAX_BYTES, import};
 mod problem;
-pub use problem::{Area, Direction, Hit, Problem, Severity};
+pub use problem::{Area, Direction, Hit, Problem, Severity, Summary, plural};
 
 use crate::{Result, invalid, store::escape};
 use fixreagent::{
@@ -44,6 +44,9 @@ pub struct Row {
     pub connection: u64,
     pub ms: u64,
     pub utc_ms: Option<i64>,
+    /// UTC time of day, or the offset from the start when the capture has no clock.
+    pub time: String,
+    pub direction: Direction,
     pub flow: String,
     pub kind: String,
     pub seq: String,
@@ -61,6 +64,7 @@ pub struct Results {
     pub end_ms: u64,
     pub limits: Vec<&'static str>,
     pub cases: Vec<Case>,
+    pub summary: Summary,
     pub problems: Vec<Problem>,
     pub rows: Vec<Row>,
     #[serde(skip)]
@@ -179,6 +183,22 @@ impl Results {
         msg(&event.kind).ok_or_else(|| invalid("This event has no FIX frame."))
     }
 
+    pub fn row(&self, id: u64) -> Option<&Row> {
+        self.rows
+            .binary_search_by_key(&id, |r| r.id)
+            .ok()
+            .map(|i| &self.rows[i])
+            .or_else(|| self.rows.iter().find(|r| r.id == id))
+    }
+
+    /// Problems that list this message, with their index in `problems`.
+    pub fn problems_for(&self, id: u64) -> impl Iterator<Item = (usize, &Problem)> {
+        self.problems
+            .iter()
+            .enumerate()
+            .filter(move |(_, p)| p.hits.binary_search_by_key(&id, |h| h.id).is_ok())
+    }
+
     pub fn inspect(&self, id: u64, base: Option<u64>, view: View) -> Result<Detail> {
         let p = Profile::standard(self.recording.header.version);
         let m = self.message(id)?;
@@ -234,7 +254,8 @@ pub fn analyze(recording: Recording, source: Source) -> Result<Results> {
     }
     let cases = cases_for(&recording, &p)?;
     let rows = timeline(&recording, &p);
-    let problems = problem::problems(&checks, &cases, &rows, &recording, &p);
+    let problems = problem::problems(&checks, &cases, &rows, &p);
+    let summary = problem::summary(&problems, &rows);
     let mut limits = vec![];
     if recording
         .events
@@ -266,6 +287,7 @@ pub fn analyze(recording: Recording, source: Source) -> Result<Results> {
         end_ms: header.end_ms,
         limits,
         cases,
+        summary,
         problems,
         rows,
         recording,
@@ -341,6 +363,8 @@ fn timeline(recording: &Recording, p: &Profile) -> Vec<Row> {
             connection: e.connection.0,
             ms: e.elapsed_ms,
             utc_ms: None,
+            time: format!("+{} ms", e.elapsed_ms),
+            direction: Direction::Unknown,
             flow: String::new(),
             kind: String::new(),
             seq: String::new(),
@@ -350,7 +374,18 @@ fn timeline(recording: &Recording, p: &Profile) -> Vec<Row> {
         if let Some(m) = msg(&e.kind) {
             let a = p.validate(m.input());
             row.flow = format!("{:?}", m.flow);
+            row.direction = m.flow.into();
             row.utc_ms = m.utc_ms;
+            if let Some(ms) = m.utc_ms {
+                let ms = ms.rem_euclid(86_400_000);
+                row.time = format!(
+                    "{:02}:{:02}:{:02}.{:03}",
+                    ms / 3_600_000,
+                    ms / 60_000 % 60,
+                    ms / 1000 % 60,
+                    ms % 1000
+                );
+            }
             row.kind = a.text(35).unwrap_or("?").into();
             row.seq = a.text(34).unwrap_or_default().into();
             row.request = a.text(112).unwrap_or_default().into();

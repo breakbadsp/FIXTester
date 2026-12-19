@@ -941,7 +941,7 @@ impl Workspace {
             )
             .show(ui, |ui| {
                 if self.view == WorkspaceView::Tests {
-                    self.tests.results(ui, &self.store.lab);
+                    self.tests.results(ui, &self.store.lab, p);
                 } else if self.view == WorkspaceView::Load {
                     self.load_panel.show(
                         ui,
@@ -978,12 +978,13 @@ impl Workspace {
     fn draw_test_inspector(&mut self, ui: &mut egui::Ui, panel_frame: egui::Frame) {
         if self.view == WorkspaceView::Tests {
             self.tests.sync(&self.store.lab);
+            let p = self.palette();
             egui::Panel::right("test_evidence")
                 .frame(panel_frame)
                 .resizable(true)
                 .default_size(355.)
                 .size_range(235.0..=540.)
-                .show(ui, |ui| self.tests.evidence(ui, &self.store.lab));
+                .show(ui, |ui| self.tests.evidence(ui, &self.store.lab, p));
         }
     }
     fn draw_inspector_panel(

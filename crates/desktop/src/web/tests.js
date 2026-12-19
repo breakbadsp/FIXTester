@@ -24,32 +24,11 @@ const sevPill = (s) => `<span class="pill ${SEVERITY[s][1]}">${SEVERITY[s][0]}</
 const dirLabel = (d) => ({ Sent: 'We sent', Received: 'Peer sent' })[d] || 'Direction unknown';
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 const testRow = (id) => tests.result.rows.find((e) => e.id === id);
-const rowTime = (row) =>
-  row.utc_ms == null ? `+${row.ms} ms` : new Date(row.utc_ms).toISOString().slice(11, 23);
 function verdictHtml(r) {
-  const count = (s) => r.problems.filter((p) => p.severity === s).length;
-  const [fix, unchecked, notes] = ['MustFix', 'CouldNotCheck', 'Note'].map(count);
-  const failing = r.problems.filter((p) => p.severity === 'MustFix');
-  const affected = new Set(failing.flatMap((p) => p.hits.map((h) => h.id))).size;
-  const messages = r.rows.filter((row) => row.kind).length;
-  const by = (d) => failing.filter((p) => p.direction === d).length;
-  const parts = [
-    [by('Sent'), 'we sent'],
-    [by('Received'), 'the peer sent'],
-    [by('Unknown'), 'direction unknown'],
-    [unchecked, 'could not be checked'],
-  ]
-    .filter(([n]) => n)
-    .map(([n, label]) => `${n} ${label}`);
-  if (notes) parts.push(plural(notes, 'note'));
-  const [cls, head] = fix
-    ? ['sell', `Not conformant · ${plural(fix, 'problem')} to fix`]
-    : unchecked
-      ? ['warn', `No failures · ${unchecked} could not be checked`]
-      : ['buy', 'No problems found'];
-  return `<div class="verdict ${cls}"><strong>${head}</strong>
-    <div>${[`${affected} of ${plural(messages, 'message')} affected`, ...parts].join(' · ')}</div>
-    ${failing.some((p) => p.fix_first) ? '<div>Start with <b>Fix first</b>: later results can depend on it.</div>' : ''}</div>`;
+  const s = r.summary;
+  const cls = { MustFix: 'sell', CouldNotCheck: 'warn' }[s.level] || 'buy';
+  return `<div class="verdict ${cls}"><strong>${esc(s.headline)}</strong><div>${esc(s.detail)}</div>
+    ${s.fix_first ? '<div>Start with <b>Fix first</b>: later results can depend on it.</div>' : ''}</div>`;
 }
 const testLabel = (s) => (s === 'Skipped' ? 'Untested' : s.replaceAll('_', ' '));
 const testPill = (s) =>
@@ -232,7 +211,7 @@ function problemCard(p, i) {
       const row = testRow(h.id);
       const more = (tests.byMessage.get(h.id) || []).length - 1;
       return `<tr class="pick ${tests.selected === h.id && tests.focusProblem === i ? 'chosen' : ''}" data-msg="${h.id}" data-problem="${i}">
-        <td class="mono">#${h.id}</td><td class="mono">${rowTime(row)}</td><td>${dirLabel(row.flow)}</td><td class="mono">${row.kind ? '35=' + esc(row.kind) : esc(row.flow)}</td><td class="mono">${esc(row.seq)}</td>
+        <td class="mono">#${h.id}</td><td class="mono">${row.time}</td><td>${dirLabel(row.direction)}</td><td class="mono">${row.kind ? '35=' + esc(row.kind) : esc(row.flow)}</td><td class="mono">${esc(row.seq)}</td>
         <td class="mono">${hidden ? '🔒 hidden' : esc(h.observed)}${more > 0 ? ` <span class="pill">+${plural(more, 'other problem')}</span>` : ''}</td></tr>`;
     })
     .join('');
@@ -240,7 +219,7 @@ function problemCard(p, i) {
     <button class="problem-head" data-open="${i}">
       <div class="row">${sevPill(p.severity)}${p.fix_first ? '<span class="pill sell">Fix first</span>' : ''}<span class="muted">${p.area} · ${dirLabel(p.direction)}</span><span class="count">${plural(p.hits.length, 'message')}</span></div>
       <div class="title">${esc(p.title)}</div>
-      <div class="muted">First #${first.id} at ${rowTime(first)}${p.hits.length > 1 ? ` · last #${last.id} at ${rowTime(last)}` : ''}</div>
+      <div class="muted">First #${first.id} at ${first.time}${p.hits.length > 1 ? ` · last #${last.id} at ${last.time}` : ''}</div>
     </button>
     ${
       open
@@ -346,7 +325,7 @@ async function inspectTest(id, original = false) {
   const row = testRow(id);
   tests.selected = id;
   const node = ct('inspect');
-  node.innerHTML = `<hr><strong>Message #${id}${row.kind ? ' · 35=' + esc(row.kind) : ''} · ${dirLabel(row.flow)}${row.seq ? ' · 34=' + esc(row.seq) : ''} · ${rowTime(row)}</strong><div class="muted wrap">${esc(row.flow)} · ${esc(row.session)} / ${row.connection} · +${row.ms} ms</div>`;
+  node.innerHTML = `<hr><strong>Message #${id}${row.kind ? ' · 35=' + esc(row.kind) : ''} · ${dirLabel(row.direction)}${row.seq ? ' · 34=' + esc(row.seq) : ''} · ${row.time}</strong><div class="muted wrap">${esc(row.flow)} · ${esc(row.session)} / ${row.connection} · +${row.ms} ms</div>`;
   const view = tests.private ? 'private' : original ? 'original' : 'full';
   const query = new URLSearchParams({ id, generation: tests.generation, view });
   if (tests.base !== null) query.set('base', tests.base);

@@ -1,14 +1,146 @@
+use std::fmt::Write as _;
 use std::io::{Read, Write};
 
+use super::theme::Palette;
 use super::{Workspace, WorkspaceView};
-use egui::{ComboBox, RichText, ScrollArea, Ui};
+use egui::{ComboBox, RichText, ScrollArea, Stroke, Ui};
 use fix_session::Role;
 use fixreagent::{Mode, Outcome, Scenario, Version};
 use fixtester_desktop::{
     Result,
-    counterparty::{Command, Lab, MAX_BYTES, Preview, Results, View, oms, verdict},
+    counterparty::{
+        Command, Detail, Direction, Lab, MAX_BYTES, Preview, Problem, Results, Row, Severity,
+        Summary, View, oms, plural, verdict,
+    },
     invalid,
 };
+
+const SEVERITIES: [Severity; 3] = [Severity::MustFix, Severity::CouldNotCheck, Severity::Note];
+
+fn severity_color(pal: Palette, s: Severity) -> (egui::Color32, egui::Color32) {
+    match s {
+        Severity::MustFix => (pal.sell_bright, pal.sell_fill),
+        Severity::CouldNotCheck => (pal.warn, pal.warn_fill),
+        Severity::Note => (pal.rx, pal.rx_fill),
+    }
+}
+
+fn verdict_box(ui: &mut Ui, s: &Summary, pal: Palette) {
+    let (stroke, fill) = s
+        .level
+        .map_or((pal.buy, pal.buy_fill), |l| severity_color(pal, l));
+    egui::Frame::NONE
+        .fill(fill)
+        .stroke(Stroke::new(1.0, stroke))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(&s.headline).strong().size(15.0).color(stroke));
+            ui.label(&s.detail);
+            if s.fix_first {
+                ui.label("Start with Fix first: later results can depend on it.");
+            }
+        });
+}
+
+type Marks<'a> = [(u32, Option<&'a Problem>)];
+
+/// The colour of a marked field, and the problem that marks it.
+fn mark<'a>(
+    marks: &Marks<'a>,
+    tag: u32,
+    pal: Palette,
+) -> Option<(egui::Color32, Option<&'a Problem>)> {
+    marks.iter().find(|(t, _)| *t == tag).map(|(_, p)| {
+        (
+            p.map_or(pal.warn, |p| severity_color(pal, p.severity).0),
+            *p,
+        )
+    })
+}
+
+fn message_header(ui: &mut Ui, e: &Row, pal: Palette) {
+    ui.separator();
+    let kind = if e.kind.is_empty() {
+        String::new()
+    } else {
+        format!(" · 35={}", e.kind)
+    };
+    let seq = if e.seq.is_empty() {
+        String::new()
+    } else {
+        format!(" · 34={}", e.seq)
+    };
+    let head = format!(
+        "Message #{}{kind} · {}{seq} · {}",
+        e.id,
+        e.direction.label(),
+        e.time
+    );
+    ui.label(RichText::new(head).strong());
+    let place = format!(
+        "{} · {} / {} · +{} ms",
+        e.flow, e.session, e.connection, e.ms
+    );
+    ui.label(RichText::new(place).small().color(pal.muted));
+}
+
+fn fields_grid(ui: &mut Ui, d: &Detail, marks: &Marks, pal: Palette) {
+    ui.strong("Fields");
+    egui::Grid::new("fields")
+        .num_columns(3)
+        .striped(true)
+        .show(ui, |ui| {
+            let row = |ui: &mut Ui, tag: u32, name: &str, value: &str| {
+                let found = mark(marks, tag, pal);
+                let paint = |t: RichText| match found {
+                    Some((c, _)) => t.strong().color(c),
+                    None => t,
+                };
+                ui.label(paint(RichText::new(tag.to_string()).monospace()));
+                ui.label(paint(RichText::new(name)));
+                ui.vertical(|ui| {
+                    ui.label(paint(RichText::new(value).monospace()));
+                    if let Some((c, Some(p))) = found {
+                        let why = RichText::new(format!("! {}", p.title)).color(c);
+                        ui.add(egui::Label::new(why).wrap());
+                    }
+                });
+                ui.end_row();
+            };
+            for f in &d.fields {
+                row(ui, f.tag, &f.name, &f.value);
+            }
+            for (tag, p) in marks {
+                if p.is_some() && !d.fields.iter().any(|f| f.tag == *tag) {
+                    row(ui, *tag, "", "Missing");
+                }
+            }
+        });
+}
+
+fn raw_view(ui: &mut Ui, raw: &str, marks: &Marks, original: bool, pal: Palette) {
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::default();
+    for part in raw.split_inclusive('|') {
+        let tag = part.split('=').next().and_then(|t| t.parse().ok());
+        let marked = !original && tag.and_then(|t| mark(marks, t, pal)).is_some();
+        let format = egui::TextFormat {
+            font_id: font.clone(),
+            color: if marked { pal.sell_bright } else { pal.text },
+            background: if marked {
+                pal.sell_fill
+            } else {
+                egui::Color32::TRANSPARENT
+            },
+            ..Default::default()
+        };
+        job.append(part, 0.0, format);
+    }
+    job.wrap.max_width = ui.available_width();
+    ui.label(job);
+}
 
 #[derive(Default, PartialEq, Eq, Clone, Copy)]
 enum Tab {
@@ -32,6 +164,12 @@ pub(super) struct Panel {
     links: Vec<u64>,
     reason: String,
     reveal: bool,
+    private: bool,
+    open: Option<usize>,
+    problem: Option<usize>,
+    show_all: std::collections::HashSet<usize>,
+    severity: Option<Severity>,
+    direction: Option<Direction>,
     scenario: Scenario,
     deadline: u64,
     preview: Option<Preview>,
@@ -143,6 +281,12 @@ impl Default for Panel {
             links: vec![],
             reason: String::new(),
             reveal: false,
+            private: false,
+            open: None,
+            problem: None,
+            show_all: std::collections::HashSet::new(),
+            severity: None,
+            direction: None,
             scenario: Scenario::TestRequest,
             deadline: 2000,
             preview: None,
@@ -395,6 +539,9 @@ impl Panel {
             self.base = None;
             self.tag = None;
             self.reveal = false;
+            self.open = None;
+            self.problem = None;
+            self.show_all.clear();
             if result.is_some()
                 && let Some(id) = self.focus.take()
             {
@@ -452,14 +599,21 @@ impl Panel {
         ui.separator();
     }
 
-    pub(super) fn results(&mut self, ui: &mut Ui, lab: &Lab) {
-        ui.heading("FIX Conformance");
+    pub(super) fn results(&mut self, ui: &mut Ui, lab: &Lab, pal: Palette) {
+        ui.horizontal(|ui| {
+            ui.heading("FIX Conformance");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.checkbox(&mut self.private, "Private mode")
+                    .on_hover_text("Hide order, account and price values in results");
+            });
+        });
         Self::oms_results(ui, lab);
         let Ok(r) = lab.report_at(self.generation) else {
             ui.label("Analyze history, import a recording or observe a running session. These actions send no FIX messages.");
             ui.label("Results stay in memory until replaced or cleared.");
             return;
         };
+        verdict_box(ui, &r.summary, pal);
         ui.label(format!(
             "{:?} · {} · {} events · {} ms · {} ms reply policy",
             r.source,
@@ -479,7 +633,7 @@ impl Panel {
         });
         ui.horizontal_wrapped(|ui| {
             for (tab, name) in [
-                (Tab::Findings, "Findings"),
+                (Tab::Findings, "Problems"),
                 (Tab::Coverage, "Coverage"),
                 (Tab::Untested, "Untested"),
                 (Tab::Timeline, "Timeline"),
@@ -489,15 +643,15 @@ impl Panel {
         });
         ui.add(
             egui::TextEdit::singleline(&mut self.query)
-                .hint_text("Rule, verdict, 35=, 34=, tag, direction or time")
+                .hint_text("Search problem, rule, tag, #message, 35= or 34=")
                 .desired_width(ui.available_width()),
         );
         ui.separator();
         let query = self.query.to_lowercase();
         ScrollArea::vertical()
             .id_salt("test_results")
-            .show(ui, |ui| {
-                if self.tab == Tab::Timeline {
+            .show(ui, |ui| match self.tab {
+                Tab::Timeline => {
                     for e in &r.rows {
                         let label = format!(
                             "#{} +{} ms · {} 35={} 34={} {} · {:?}",
@@ -508,13 +662,12 @@ impl Panel {
                                 .selectable_label(self.selected == Some(e.id), label)
                                 .clicked()
                         {
-                            self.selected = Some(e.id);
-                            self.reveal = false;
+                            self.select_event(e.id);
                         }
                     }
-                } else {
-                    self.cases(ui, &r, &query);
                 }
+                Tab::Findings => self.problem_list(ui, &r, &query, pal),
+                Tab::Coverage | Tab::Untested => self.cases(ui, &r, &query),
             });
     }
 
@@ -523,9 +676,6 @@ impl Panel {
             if self.tab == Tab::Untested
                 && !matches!(c.outcome, Outcome::Skipped | Outcome::Inconclusive)
             {
-                continue;
-            }
-            if self.tab == Tab::Findings && matches!(c.outcome, Outcome::Skipped | Outcome::Pass) {
                 continue;
             }
             let label = format!(
@@ -566,43 +716,232 @@ impl Panel {
                 self.preview = None;
             }
         }
-        if self.tab == Tab::Findings {
-            self.diagnostics(ui, r, query);
-        }
     }
 
-    fn diagnostics(&mut self, ui: &mut Ui, r: &Results, query: &str) {
-        ui.separator();
-        ui.strong("Diagnostics · both directions");
-        if r.problems.is_empty() {
-            ui.label("No additional diagnostics. Open Coverage for all scenarios.");
+    fn problem_list(&mut self, ui: &mut Ui, r: &Results, query: &str, pal: Palette) {
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.severity, None, "All");
+            for s in SEVERITIES {
+                let n = r.problems.iter().filter(|p| p.severity == s).count();
+                ui.selectable_value(&mut self.severity, Some(s), format!("{} {n}", s.label()));
+            }
+            ui.separator();
+            ui.selectable_value(&mut self.direction, None, "Both directions");
+            for d in [Direction::Sent, Direction::Received] {
+                ui.selectable_value(&mut self.direction, Some(d), d.label());
+            }
+        });
+        let matches = |p: &Problem| {
+            self.severity.is_none_or(|s| p.severity == s)
+                && self.direction.is_none_or(|d| p.direction == d)
+                && (query.is_empty() || {
+                    let ids: Vec<_> = p.hits.iter().map(|h| format!("#{}", h.id)).collect();
+                    format!("{} {} {:?} {}", p.title, p.rule, p.tag, ids.join(" "))
+                        .to_lowercase()
+                        .contains(query)
+                })
+        };
+        let shown: Vec<usize> = (0..r.problems.len())
+            .filter(|&i| matches(&r.problems[i]))
+            .collect();
+        if shown.is_empty() {
+            ui.label(if r.problems.is_empty() {
+                "No problems found. Open Coverage to see every scenario."
+            } else {
+                "No problems match these filters."
+            });
         }
-        for p in &r.problems {
-            let label = format!(
-                "{} · {} · {} message{}",
-                p.severity.label(),
-                p.title,
-                p.hits.len(),
-                if p.hits.len() == 1 { "" } else { "s" }
+        for s in SEVERITIES {
+            let group: Vec<usize> = shown
+                .iter()
+                .copied()
+                .filter(|&i| r.problems[i].severity == s)
+                .collect();
+            if group.is_empty() {
+                continue;
+            }
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(s.label().to_uppercase())
+                    .strong()
+                    .color(pal.muted),
             );
-            if label.to_lowercase().contains(query) && ui.button(&label).clicked() {
-                self.links = p.hits.iter().map(|h| h.id).collect();
-                self.reason = format!(
-                    "{label}\nWhat this means: {}\nWhy it matters: {}\nHow to fix: {}\nRule: {}",
-                    p.what, p.why, p.fix, p.rule
-                );
-                self.select_evidence(p.tag);
+            for i in group {
+                self.card(ui, r, i, pal);
             }
         }
     }
+
+    fn card(&mut self, ui: &mut Ui, r: &Results, i: usize, pal: Palette) {
+        let p = &r.problems[i];
+        let open = self.open == Some(i);
+        let color = severity_color(pal, p.severity).0;
+        egui::Frame::group(ui.style())
+            .stroke(Stroke::new(1.0, if open { pal.accent } else { pal.border }))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(p.severity.label()).strong().color(color));
+                    if p.fix_first {
+                        ui.label(RichText::new("Fix first").strong().color(pal.sell_bright));
+                    }
+                    ui.label(
+                        RichText::new(format!("{:?} · {}", p.area, p.direction.label()))
+                            .color(pal.muted),
+                    );
+                    ui.label(RichText::new(plural(p.hits.len(), "message")).strong());
+                });
+                let title = egui::Button::new(RichText::new(&p.title).strong())
+                    .frame(false)
+                    .wrap();
+                if ui.add(title).clicked() {
+                    if open {
+                        self.open = None;
+                    } else if let Some(h) = p.hits.first() {
+                        self.focus_problem(r, i, h.id);
+                    }
+                }
+                if let (Some(first), Some(last)) = (
+                    p.hits.first().and_then(|h| r.row(h.id)),
+                    p.hits.last().and_then(|h| r.row(h.id)),
+                ) {
+                    let mut text = format!("First #{} at {}", first.id, first.time);
+                    if p.hits.len() > 1 {
+                        let _ = write!(text, " · last #{} at {}", last.id, last.time);
+                    }
+                    ui.label(RichText::new(text).color(pal.muted));
+                }
+                if open {
+                    ui.separator();
+                    self.problem_body(ui, r, i, pal);
+                }
+            });
+    }
+
+    fn problem_body(&mut self, ui: &mut Ui, r: &Results, i: usize, pal: Palette) {
+        let p = &r.problems[i];
+        egui::Grid::new(("explain", i))
+            .num_columns(2)
+            .spacing([10.0, 4.0])
+            .show(ui, |ui| {
+                for (key, value) in [
+                    ("What this means", &p.what),
+                    ("Why it matters", &p.why),
+                    ("How to fix", &p.fix),
+                ] {
+                    ui.label(RichText::new(key).color(pal.muted));
+                    ui.add(egui::Label::new(value.as_str()).wrap());
+                    ui.end_row();
+                }
+                ui.label(RichText::new("Rule").color(pal.muted));
+                ui.monospace(&p.rule);
+                ui.end_row();
+            });
+        ui.label(
+            RichText::new("Messages with this problem · select one to see its fields").strong(),
+        );
+        let limit = if self.show_all.contains(&i) {
+            p.hits.len()
+        } else {
+            5
+        };
+        self.hit_grid(ui, r, i, limit, pal);
+        if p.hits.len() > limit
+            && ui
+                .link(format!("Show all {} messages", p.hits.len()))
+                .clicked()
+        {
+            self.show_all.insert(i);
+        }
+    }
+
+    fn hit_grid(&mut self, ui: &mut Ui, r: &Results, i: usize, limit: usize, pal: Palette) {
+        let p = &r.problems[i];
+        egui::Grid::new(("hits", i))
+            .striped(true)
+            .num_columns(6)
+            .show(ui, |ui| {
+                for head in ["Msg", "Time", "Direction", "Type", "Seq (34)", "Observed"] {
+                    ui.label(RichText::new(head).color(pal.muted));
+                }
+                ui.end_row();
+                for h in p.hits.iter().take(limit) {
+                    let Some(row) = r.row(h.id) else {
+                        continue;
+                    };
+                    let chosen = self.selected == Some(h.id) && self.problem == Some(i);
+                    if ui.selectable_label(chosen, format!("#{}", h.id)).clicked() {
+                        self.focus_problem(r, i, h.id);
+                    }
+                    ui.monospace(&row.time);
+                    ui.label(row.direction.label());
+                    ui.monospace(if row.kind.is_empty() {
+                        row.flow.clone()
+                    } else {
+                        format!("35={}", row.kind)
+                    });
+                    ui.monospace(&row.seq);
+                    let observed = if self.private && !p.public {
+                        "hidden".to_owned()
+                    } else {
+                        h.observed.clone()
+                    };
+                    let others = r.problems_for(h.id).count().saturating_sub(1);
+                    ui.monospace(if others > 0 {
+                        format!("{observed} · +{}", plural(others, "other problem"))
+                    } else {
+                        observed
+                    });
+                    ui.end_row();
+                }
+            });
+    }
+
+    fn focus_problem(&mut self, r: &Results, i: usize, id: u64) {
+        self.open = Some(i);
+        self.problem = Some(i);
+        self.selected = Some(id);
+        self.tag = r.problems.get(i).and_then(|p| p.tag);
+        self.base = None;
+        self.reveal = false;
+        self.links.clear();
+        self.reason.clear();
+    }
+
+    fn select_event(&mut self, id: u64) {
+        self.selected = Some(id);
+        self.problem = None;
+        self.tag = None;
+        self.reveal = false;
+    }
+
     fn select_evidence(&mut self, tag: Option<u32>) {
         self.tag = tag;
+        self.problem = None;
         self.selected = self.links.first().copied();
         self.base = None;
         self.reveal = false;
     }
 
-    pub(super) fn evidence(&mut self, ui: &mut Ui, lab: &Lab) {
+    fn also_in_message(&mut self, ui: &mut Ui, r: &Results, id: u64, pal: Palette) {
+        let others: Vec<(usize, &Problem)> = r
+            .problems_for(id)
+            .filter(|(i, _)| Some(*i) != self.problem)
+            .collect();
+        if others.is_empty() {
+            return;
+        }
+        ui.label(RichText::new("Also in this message:").color(pal.muted));
+        for (i, p) in others {
+            let text = RichText::new(format!("Also: {}", p.title))
+                .color(severity_color(pal, p.severity).0);
+            if ui.add(egui::Button::new(text).wrap()).clicked() {
+                self.focus_problem(r, i, id);
+            }
+        }
+    }
+
+    pub(super) fn evidence(&mut self, ui: &mut Ui, lab: &Lab, pal: Palette) {
         ui.heading("Evidence");
         let Ok(r) = lab.report_at(self.generation) else {
             return;
@@ -610,26 +949,30 @@ impl Panel {
         ScrollArea::vertical()
             .id_salt("test_detail")
             .show(ui, |ui| {
-                ui.label(&self.reason);
+                if !self.reason.is_empty() {
+                    ui.label(&self.reason);
+                }
                 self.context_rows(ui, &r);
                 let Some(id) = self.selected else {
-                    ui.label("Select a finding or timeline event.");
+                    ui.label("Select a problem or timeline event.");
                     return;
                 };
-                if let Some(e) = r.rows.iter().find(|v| v.id == id) {
-                    ui.separator();
-                    ui.label(format!(
-                        "#{} · {} / {} · +{} ms · {} · UTC ms {}",
-                        e.id,
-                        e.session,
-                        e.connection,
-                        e.ms,
-                        e.flow,
-                        e.utc_ms.map_or_else(|| "unknown".into(), |v| v.to_string())
-                    ));
+                if let Some(e) = r.row(id) {
+                    message_header(ui, e, pal);
                 }
-                ui.checkbox(&mut self.reveal, "Show original bytes");
-                let view = if self.reveal {
+                self.also_in_message(ui, &r, id, pal);
+                let mine: Vec<(usize, &Problem)> = r.problems_for(id).collect();
+                ui.horizontal(|ui| {
+                    if ui.small_button(format!("Compare from #{id}")).clicked() {
+                        self.base = Some(id);
+                    }
+                    if !self.private {
+                        ui.checkbox(&mut self.reveal, "Show original bytes");
+                    }
+                });
+                let view = if self.private {
+                    View::Private
+                } else if self.reveal {
                     View::Original
                 } else {
                     View::Full
@@ -637,25 +980,22 @@ impl Panel {
                 let Ok(d) = r.inspect(id, self.base, view) else {
                     return;
                 };
-                if ui.small_button(format!("Compare from #{id}")).clicked() {
-                    self.base = Some(id);
+                let mut marks: Vec<(u32, Option<&Problem>)> = vec![];
+                let tags = mine
+                    .iter()
+                    .filter_map(|(_, p)| p.tag.map(|t| (t, Some(*p))));
+                for (t, p) in tags.chain(self.tag.map(|t| (t, None))) {
+                    if !marks.iter().any(|(b, _)| *b == t) {
+                        marks.push((t, p));
+                    }
                 }
-                ui.strong("Fields");
-                for f in &d.fields {
-                    let text =
-                        RichText::new(format!("{} {} = {}", f.tag, f.name, f.value)).monospace();
-                    ui.label(if Some(f.tag) == self.tag {
-                        text.strong().color(egui::Color32::YELLOW)
-                    } else {
-                        text
-                    });
-                }
-                ui.strong(if self.reveal {
-                    "Raw · original bytes"
-                } else {
-                    "Raw · credentials hidden"
+                fields_grid(ui, &d, &marks, pal);
+                ui.strong(match view {
+                    View::Private => "Raw · private mode",
+                    View::Original => "Raw · original bytes",
+                    View::Full => "Raw · credentials hidden",
                 });
-                ui.monospace(d.raw);
+                raw_view(ui, &d.raw, &marks, view == View::Original, pal);
                 if let Some(base) = self.base {
                     ui.strong(format!("Diff from #{base}"));
                     for diff in d.diff {
