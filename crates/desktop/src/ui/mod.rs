@@ -34,6 +34,7 @@ use fixtester_desktop::model::{
     execution::{ExecutionDefaults, automation::Settings},
     multileg::{MultilegAction, MultilegAssetClass},
 };
+use fixtester_desktop::status::SessionState;
 use fixtester_desktop::store::{Entry, Filter, Reset, SavedProfile, Store};
 use fixtester_desktop::transport::{Handle, Phase, Send, Sessions, Status, UNCONFIRMED_RESET};
 
@@ -180,6 +181,9 @@ pub struct Workspace {
     selected_row: Option<i64>,
     /// Root ClOrdID of the order whose messages the timeline shows; the filter holds its rows.
     order_chain: Option<String>,
+    /// After a New order is sent: the newest history row before it. The first order of the
+    /// selected session with a newer first message becomes the order chain.
+    follow_after: Option<i64>,
     pages: Vec<Option<i64>>,
     filter: Filter,
     layout: WorkspaceLayout,
@@ -249,6 +253,7 @@ impl Workspace {
             error_counts,
             selected_row: None,
             order_chain: None,
+            follow_after: None,
             pages: Vec::new(),
             filter,
             layout,
@@ -305,10 +310,18 @@ impl Workspace {
     /// shows every order again and keeps the selected message.
     fn show_order_chain(&mut self, order: Option<&BlotterOrder>) {
         let kept = self.selected_row;
+        self.follow_after = None;
         self.reset_page();
         self.order_chain = order.map(|order| order.root_cl_ord_id.clone());
         self.filter.chain = order.map(|order| order.chain_entry_ids.clone());
         self.selected_row = order.map_or(kept, |order| order.chain_entry_ids.first().copied());
+    }
+
+    /// Shows the chain of the next order that session `id` sends, as a row click does.
+    fn follow_new_order(&mut self, id: i64) {
+        if self.selected == Some(id) {
+            self.follow_after = Some(self.order_rows.first().map_or(0, |row| row.id));
+        }
     }
 
     /// A message of the timeline page or of the newest unfiltered page.
@@ -524,6 +537,16 @@ impl Workspace {
             .cloned()
             .collect();
         self.order_rows = newest;
+        if let Some(after) = self.follow_after
+            && let Some(order) = self.blotter.iter().find(|order| {
+                !order.incoming && order.chain_entry_ids.first().is_some_and(|id| *id > after)
+            })
+        {
+            self.follow_after = None;
+            self.order_chain = Some(order.root_cl_ord_id.clone());
+            self.selected_row = order.chain_entry_ids.first().copied();
+            self.pages.clear();
+        }
         self.filter.chain = self
             .order_chain
             .as_deref()
@@ -567,11 +590,11 @@ impl Workspace {
         self.motion
             .track_seq(saved.id, status.seq.next_sender, status.seq.next_target);
 
-        let (phase_tone, pulsing) = phase_visuals(status.phase);
-        let phase_color = phase_tone.colors(&p).0;
+        let session = SessionState::of(status.phase, self.sessions.is_stopping(saved.id));
+        let phase_color = kit::colors(session.status().1, &p).0;
         let card = theme::card_frame(&p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            self.session_header_row(ui, saved, &status, phase_tone, pulsing);
+            self.session_header_row(ui, saved, &status, session);
             ui.add_space(space::SM);
             self.session_controls(ui, saved, &status, running);
         });
@@ -598,14 +621,15 @@ impl Workspace {
         ui: &mut egui::Ui,
         saved: &SavedProfile,
         status: &Status,
-        phase_tone: Tone,
-        pulsing: bool,
+        session: SessionState,
     ) {
         let p = self.palette();
+        let (label, tone) = session.status();
+        let pulsing = session != SessionState::Stopped;
         ui.horizontal_wrapped(|ui| {
-            theme::status_beacon(ui, phase_tone.colors(&p).0, pulsing, radius::MD);
+            theme::status_beacon(ui, kit::colors(tone, &p).0, pulsing, radius::MD);
             ui.heading(RichText::new(&saved.profile.name).strong().color(p.text));
-            kit::badge(ui, &p, phase_tone, status.phase.label());
+            kit::badge(ui, &p, tone, label);
             ui.separator();
             self.sequence_counter_pill(ui, saved.id, status);
             if self.is_auto_match(saved.id) {
@@ -645,7 +669,7 @@ impl Workspace {
 
     fn notice_banner(&self, ui: &mut egui::Ui, notice: &str) {
         let p = self.palette();
-        let (icon, fg, fill) = notice_style(notice, &p);
+        let (fg, fill) = notice_style(notice, &p);
         let flash = theme::flash_factor(self.motion.notice_at, 300.0);
         let border = theme::lerp_color(p.border, fg, 0.45 + flash * 0.55);
         let bg = theme::lerp_color(fill, fg, flash * 0.14);
@@ -657,10 +681,7 @@ impl Workspace {
             .shadow(theme::shadow(&p, space::XS, space::MD))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(icon).strong().color(fg));
-                    ui.label(RichText::new(notice).color(fg));
-                });
+                ui.label(RichText::new(notice).color(fg));
             });
         paint_left_accent(ui, frame.response.rect, fg, stroke::THICK);
     }
@@ -1086,15 +1107,6 @@ impl Workspace {
     }
 }
 
-fn phase_visuals(phase: Phase) -> (Tone, bool) {
-    match phase {
-        Phase::Link(State::Active) => (Tone::Positive, true),
-        Phase::Listening => (Tone::Info, true),
-        Phase::Stopped | Phase::Link(State::Disconnected) => (Tone::Negative, false),
-        Phase::Starting | Phase::Link(_) => (Tone::Warning, true),
-    }
-}
-
 fn paint_left_accent(ui: &egui::Ui, rect: egui::Rect, color: Color32, width: f32) {
     let strip = egui::Rect::from_min_max(
         egui::pos2(rect.left(), rect.top() + 2.0),
@@ -1103,7 +1115,7 @@ fn paint_left_accent(ui: &egui::Ui, rect: egui::Rect, color: Color32, width: f32
     ui.painter().rect_filled(strip, radius::SM, color);
 }
 
-fn notice_style(notice: &str, p: &Palette) -> (&'static str, Color32, Color32) {
+fn notice_style(notice: &str, p: &Palette) -> (Color32, Color32) {
     let lower = notice.to_ascii_lowercase();
     if lower.contains("not confirmed")
         || lower.contains("failed")
@@ -1112,13 +1124,13 @@ fn notice_style(notice: &str, p: &Palette) -> (&'static str, Color32, Color32) {
         || lower.contains("reject")
         || lower.contains("closed")
     {
-        ("✕", p.sell_bright, p.sell_fill)
+        (p.sell_bright, p.sell_fill)
     } else if lower.contains("stopping")
         || lower.contains("armed")
         || lower.contains("skipped")
         || lower.contains("disconnect")
     {
-        ("⚠", p.warn, p.warn_fill)
+        (p.warn, p.warn_fill)
     } else if lower.contains("complete")
         || lower.contains("sent")
         || lower.contains("copied")
@@ -1127,9 +1139,9 @@ fn notice_style(notice: &str, p: &Palette) -> (&'static str, Color32, Color32) {
         || lower.contains("auto-match")
         || lower.contains("cleared")
     {
-        ("✓", p.buy, p.buy_fill)
+        (p.buy, p.buy_fill)
     } else {
-        ("●", p.rx, p.rx_fill)
+        (p.rx, p.rx_fill)
     }
 }
 

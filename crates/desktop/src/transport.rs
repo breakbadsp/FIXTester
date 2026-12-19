@@ -38,19 +38,6 @@ pub enum Phase {
     Stopped,
 }
 
-impl Phase {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Starting => "Starting",
-            Self::Listening => "Listening",
-            Self::Link(State::AwaitingLogon | State::LogonSent) => "Logon",
-            Self::Link(State::Active) => "Active",
-            Self::Link(State::LogoutSent | State::Disconnecting) => "Logout",
-            Self::Link(State::Disconnected) | Self::Stopped => "Stopped",
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct Status {
     pub phase: Phase,

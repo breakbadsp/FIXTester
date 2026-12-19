@@ -29,12 +29,14 @@ use crate::model::execution::{
     Action, Context, ExecutionDefaults, PopulatedReport, Report, Source,
 };
 use crate::model::inspect::{
-    build_blotter, chain_rows, decode_tree, diagnose, diff_against_chain, format_pipe,
+    build_blotter, chain_rows, decode_tree, diagnose, diff_against_chain, export_chain_rows,
+    format_pipe,
 };
 use crate::model::multileg::{MultilegAction, MultilegTicket, fresh_multileg_id};
 use crate::model::raw::{RawFixAnalysis, analyze_raw_fix, build_raw_application};
 use crate::model::templates::{LastOrderDraft, OrderTemplate, builtin_automation_presets};
 use crate::model::{Application, FIELDS_MAX, Order, OrderKind, OrderValues, now};
+use crate::status::SessionState;
 use crate::store::{Entry, Filter, Reset, SavedProfile, Store, escape};
 use crate::transport::{Handle, Phase, Send as WireSend, Sessions, StartOptions};
 use crate::{Result, invalid};
@@ -857,7 +859,7 @@ impl Engine {
         if let Some(root) = chain {
             let version = find_profile(&guard.store, id)?.profile.version;
             let rows = guard.store.history(id, &Filter::default(), None)?;
-            filter.chain = chain_rows(&build_blotter(version, &rows), root);
+            filter.chain = Some(export_chain_rows(&build_blotter(version, &rows), root)?);
         }
         guard.store.export_bytes(id, &filter)
     }
@@ -1163,6 +1165,7 @@ fn build_profile_snapshots(guard: &EngineState) -> Result<Vec<ProfileSnapshot>> 
         let status = guard.sessions.status(saved.id);
         let running = guard.sessions.is_running(saved.id);
         let phase = status.as_ref().map_or(Phase::Stopped, |s| s.phase);
+        let state = SessionState::of(phase, guard.sessions.is_stopping(saved.id));
         let seq = status.as_ref().map_or(cp.seq, |s| s.seq);
         let notice = status
             .as_ref()
@@ -1183,12 +1186,8 @@ fn build_profile_snapshots(guard: &EngineState) -> Result<Vec<ProfileSnapshot>> 
             address: saved.profile.address.to_string(),
             heartbeat: saved.profile.heartbeat,
             running,
-            phase: if guard.sessions.is_stopping(saved.id) {
-                "Stopping"
-            } else {
-                phase.label()
-            }
-            .to_owned(),
+            phase: state.label().to_owned(),
+            state,
             active: phase == Phase::Link(fix_session::State::Active),
             next_sender: seq.next_sender,
             next_target: seq.next_target,
@@ -1335,7 +1334,7 @@ mod tests {
             .profiles()
             .unwrap()
             .iter()
-            .any(|p| p.id == acc && p.phase == "Listening")
+            .any(|p| p.id == acc && p.state == SessionState::Listening)
         {
             assert!(Instant::now() < deadline, "acceptor did not listen");
             std::thread::sleep(Duration::from_millis(15));
@@ -1435,6 +1434,30 @@ mod tests {
             assert!(Instant::now() < deadline, "orders not stored");
             std::thread::sleep(Duration::from_millis(15));
         }
+    }
+
+    /// An order chain whose order is no longer known exports nothing and says so, instead of
+    /// exporting every row; the snapshot drops it and shows every row.
+    #[test]
+    fn export_of_an_unknown_order_chain_exports_nothing_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("engine.sqlite3")).unwrap();
+        let (acc, init) = setup_pair(&engine);
+        start_active(&engine, acc, init);
+        let roots = sent_roots(&engine, init, 2);
+        let filter = Filter::default();
+        let (count, _) = engine
+            .export_history_bytes(init, &filter, Some(&roots[0]))
+            .unwrap();
+        assert!(count >= 1, "the known chain exported {count} rows");
+        let error = engine
+            .export_history_bytes(init, &filter, Some("GONE"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no longer known"), "{error}");
+        let all = unfiltered(&engine, init).entries.len();
+        let stale = engine.snapshot(Some(init), &filter, Some("GONE")).unwrap();
+        assert_eq!(stale.entries.len(), all);
     }
 
     #[test]
@@ -1566,7 +1589,7 @@ mod tests {
                 .profiles()
                 .unwrap()
                 .iter()
-                .any(|p| p.id == acc && p.phase == "Listening")
+                .any(|p| p.id == acc && p.state == SessionState::Listening)
         {
             std::thread::sleep(Duration::from_millis(15));
         }

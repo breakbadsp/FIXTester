@@ -4,16 +4,15 @@ use egui::{self, Color32, RichText, Stroke};
 use fix_session::Role;
 use fixtester_desktop::design::{control, field, font, radius, space, stroke};
 use fixtester_desktop::model::SESSIONS_MAX;
-use fixtester_desktop::model::templates::{
-    LeftTab, builtin_automation_presets, is_sell_side, side_badge_label,
-};
+use fixtester_desktop::model::templates::{LeftTab, builtin_automation_presets};
+use fixtester_desktop::status::{self, SessionState, is_sell_side};
 use fixtester_desktop::store::Reset;
 use fixtester_desktop::transport::Phase;
 
 use super::dialogs::{Dialog, ProfileDraft};
 use super::kit::{self, ButtonKind, Tone};
 use super::theme::{self, Palette};
-use super::{Workspace, WorkspaceView, paint_left_accent, phase_visuals};
+use super::{Workspace, WorkspaceView, paint_left_accent};
 
 impl Workspace {
     pub(super) fn draw_navigation(&mut self, ui: &mut egui::Ui, panel_frame: egui::Frame) {
@@ -82,9 +81,9 @@ impl Workspace {
             ui.separator();
             ui.selectable_value(&mut self.view, WorkspaceView::Workstation, "Workstation");
             let load = if self.load_panel.coordinator.is_running() {
-                "⚡ Load & Benchmark · RUN"
+                "Load & Benchmark · RUN"
             } else {
-                "⚡ Load & Benchmark"
+                "Load & Benchmark"
             };
             if ui
                 .selectable_value(&mut self.view, WorkspaceView::Load, load)
@@ -146,6 +145,7 @@ impl Workspace {
                         .sessions
                         .status(saved.id)
                         .map_or(Phase::Stopped, |status| status.phase);
+                    let session = SessionState::of(phase, self.sessions.is_stopping(saved.id));
                     let reset = self
                         .store
                         .checkpoint(saved.id)
@@ -155,7 +155,7 @@ impl Workspace {
                     let sync_on = self.is_auto_match(saved.id);
                     let errors = self.error_counts.get(&saved.id).copied().unwrap_or(0);
                     let card = SessionCardState {
-                        phase,
+                        session,
                         reset,
                         selected: self.selected == Some(saved.id),
                         auto_on,
@@ -257,7 +257,7 @@ impl Workspace {
                         }
                     });
                 });
-                let side = side_badge_label(&tpl.values.side);
+                let (side, _) = status::side(&tpl.values.side);
                 let meta = format!(
                     "{side} {} {} {}",
                     tpl.values.quantity, tpl.values.symbol, tpl.values.price
@@ -357,7 +357,7 @@ impl Workspace {
 
 #[derive(Clone, Copy)]
 struct SessionCardState {
-    phase: Phase,
+    session: SessionState,
     reset: Reset,
     selected: bool,
     auto_on: bool,
@@ -372,7 +372,7 @@ fn session_card(
     p: &Palette,
 ) -> bool {
     let SessionCardState {
-        phase,
+        session,
         reset,
         selected,
         auto_on,
@@ -380,8 +380,9 @@ fn session_card(
         errors,
     } = state;
     let unconfirmed = reset == Reset::Unconfirmed;
-    let (phase_tone, pulsing) = phase_visuals(phase);
-    let phase_color = phase_tone.colors(p).0;
+    let (phase_label, phase_tone) = session.status();
+    let pulsing = session != SessionState::Stopped;
+    let phase_color = kit::colors(phase_tone, p).0;
     let accent = if unconfirmed {
         p.sell_bright
     } else {
@@ -409,7 +410,7 @@ fn session_card(
         "   {}{badges}\n   {} · {role} · {}",
         saved.profile.name,
         saved.profile.version.begin_string(),
-        phase.label()
+        phase_label
     );
     let text_color = if selected || pulsing { p.text } else { p.muted };
     let anim_id = egui::Id::unique(("session-card-hover", saved.id));

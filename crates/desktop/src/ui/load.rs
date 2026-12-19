@@ -123,7 +123,7 @@ impl LoadPanelState {
 
         ui.horizontal(|ui| {
             ui.heading(
-                RichText::new("⚡ Load & Benchmark Studio")
+                RichText::new("Load & Benchmark Studio")
                     .size(font::DISPLAY)
                     .strong()
                     .color(p.accent),
@@ -425,7 +425,7 @@ impl LoadPanelState {
                 if ui
                     .add_enabled(
                         !status.running,
-                        kit::button(p, ButtonKind::Destructive, RichText::new("⏏ Disconnect")),
+                        kit::button(p, ButtonKind::Destructive, RichText::new("Disconnect")),
                     )
                     .on_hover_text("Log out and close persistent Load Studio FIX sessions.")
                     .clicked()
@@ -439,7 +439,7 @@ impl LoadPanelState {
                         || !self.config.acceptor_profile_ids.is_empty())
                     && ready;
                 if ui
-                    .add_enabled(can_connect, egui::Button::new("🔌 Connect Sessions"))
+                    .add_enabled(can_connect, egui::Button::new("Connect Sessions"))
                     .on_hover_text(
                         "Connect and hold selected FIX sessions Active across repeated runs.",
                     )
@@ -458,7 +458,7 @@ impl LoadPanelState {
             if ui
                 .add_enabled(
                     !status.running && ready && has_init,
-                    egui::Button::new("🧪 Smoke Test (1/sym)"),
+                    egui::Button::new("Smoke Test (1/sym)"),
                 )
                 .on_hover_text(
                     "Send 1 test order per symbol to verify FIX connectivity and DMA routing.",
@@ -475,7 +475,7 @@ impl LoadPanelState {
                     .add(kit::button(
                         p,
                         ButtonKind::Secondary,
-                        RichText::new("⏸ Stop (Drain)").strong(),
+                        RichText::new("Stop (Drain)").strong(),
                     ))
                     .clicked()
                 {
@@ -486,7 +486,7 @@ impl LoadPanelState {
                     .add(kit::button(
                         p,
                         ButtonKind::Destructive,
-                        RichText::new("⏹ Abort").strong(),
+                        RichText::new("Abort").strong(),
                     ))
                     .clicked()
                 {
@@ -500,7 +500,7 @@ impl LoadPanelState {
                         kit::button(
                             p,
                             ButtonKind::Primary,
-                            RichText::new("▶  Start Load Test").strong(),
+                            RichText::new("Start Load Test").strong(),
                         ),
                     )
                 })
@@ -637,7 +637,8 @@ impl LoadPanelState {
                 }
                 if !available {
                     ui.label(
-                        RichText::new("Create a profile in Sessions → Add profile.").color(p.muted),
+                        RichText::new("Create a profile in Sessions -> Add profile.")
+                            .color(p.muted),
                     );
                 }
             }
@@ -861,14 +862,18 @@ impl LoadPanelState {
             });
             ui.horizontal(|ui| {
                 ui.checkbox(&mut o.random_symbols, "Random");
-                egui::ComboBox::from_id_salt("lt_side_cb")
-                    .selected_text(format!("{:?}", o.side))
-                    .width(field::SM)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut o.side, SideMix::Mixed, "Mixed");
-                        ui.selectable_value(&mut o.side, SideMix::Buy, "Buy");
-                        ui.selectable_value(&mut o.side, SideMix::Sell, "Sell");
-                    });
+                let sides = [
+                    (SideMix::Mixed, "Mixed"),
+                    (
+                        SideMix::Buy,
+                        fixtester_desktop::status::Side::Buy.status().0,
+                    ),
+                    (
+                        SideMix::Sell,
+                        fixtester_desktop::status::Side::Sell.status().0,
+                    ),
+                ];
+                kit::segmented(ui, p, &mut o.side, &sides);
             });
             ui.horizontal(|ui| {
                 ui.label("Account (1):");
@@ -924,31 +929,15 @@ impl LoadPanelState {
                 ui.horizontal(|ui| {
                     ui.label("Cancel %:");
                     ui.add(egui::DragValue::new(&mut o.cancel_pct).range(0..=100));
-                    let trig_lbl = match o.cancel_trigger {
-                        LifecycleTrigger::OnAck => "OnAck",
-                        LifecycleTrigger::AfterFirstPartial => "After1stPartial",
-                        LifecycleTrigger::AfterDelayMs { .. } => "DelayMs",
-                    };
-                    egui::ComboBox::from_id_salt("lt_cxl_trig_cb")
-                        .selected_text(trig_lbl)
-                        .width(field::MD)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut o.cancel_trigger,
-                                LifecycleTrigger::OnAck,
-                                "OnAck",
-                            );
-                            ui.selectable_value(
-                                &mut o.cancel_trigger,
-                                LifecycleTrigger::AfterFirstPartial,
-                                "After 1st Partial",
-                            );
-                            ui.selectable_value(
-                                &mut o.cancel_trigger,
-                                LifecycleTrigger::AfterDelayMs { delay_ms: 10 },
-                                "After 10ms",
-                            );
-                        });
+                    let triggers = [
+                        (LifecycleTrigger::OnAck, "On ack"),
+                        (LifecycleTrigger::AfterFirstPartial, "After 1st partial"),
+                        (
+                            LifecycleTrigger::AfterDelayMs { delay_ms: 10 },
+                            "After 10 ms",
+                        ),
+                    ];
+                    kit::segmented(ui, p, &mut o.cancel_trigger, &triggers);
                 });
             });
             egui::CollapsingHeader::new("Additional FIX Tags (Optional)")
@@ -980,27 +969,12 @@ impl LoadPanelState {
             ui.horizontal(|ui| {
                 ui.label("Partials:");
                 ui.add(egui::DragValue::new(&mut b.partial_fills).range(0..=20));
-                let split_lbl = match b.partial_split {
-                    PartialSplit::Equal => "Equal",
-                    PartialSplit::FixedChunk { .. } => "FixedChunk",
-                    PartialSplit::Percent { .. } => "Percent",
-                };
-                egui::ComboBox::from_id_salt("lt_split_cb")
-                    .selected_text(split_lbl)
-                    .width(field::SM)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut b.partial_split, PartialSplit::Equal, "Equal");
-                        ui.selectable_value(
-                            &mut b.partial_split,
-                            PartialSplit::FixedChunk { qty: 50 },
-                            "Fixed 50",
-                        );
-                        ui.selectable_value(
-                            &mut b.partial_split,
-                            PartialSplit::Percent { pct: 25 },
-                            "25% each",
-                        );
-                    });
+                let splits = [
+                    (PartialSplit::Equal, "Equal"),
+                    (PartialSplit::FixedChunk { qty: 50 }, "Fixed 50"),
+                    (PartialSplit::Percent { pct: 25 }, "25% each"),
+                ];
+                kit::segmented(ui, p, &mut b.partial_split, &splits);
             });
             ui.horizontal(|ui| {
                 ui.label("Delay µs:");
@@ -1010,34 +984,18 @@ impl LoadPanelState {
             });
             ui.horizontal(|ui| {
                 ui.label("Rep:");
-                egui::ComboBox::from_id_salt("lt_brk_rep")
-                    .selected_text(format!("{:?}", b.replace_policy))
-                    .width(field::SM)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut b.replace_policy, BrokerReplacePolicy::Ack, "Ack");
-                        ui.selectable_value(
-                            &mut b.replace_policy,
-                            BrokerReplacePolicy::Reject,
-                            "Reject",
-                        );
-                    });
+                let replaces = [
+                    (BrokerReplacePolicy::Ack, "Ack"),
+                    (BrokerReplacePolicy::Reject, "Reject"),
+                ];
+                kit::segmented(ui, p, &mut b.replace_policy, &replaces);
                 ui.label("Cxl:");
-                egui::ComboBox::from_id_salt("lt_brk_cxl")
-                    .selected_text(format!("{:?}", b.cancel_policy))
-                    .width(field::MD)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut b.cancel_policy, BrokerCancelPolicy::Ack, "Ack");
-                        ui.selectable_value(
-                            &mut b.cancel_policy,
-                            BrokerCancelPolicy::FillBeforeCancel,
-                            "FillBeforeCancel",
-                        );
-                        ui.selectable_value(
-                            &mut b.cancel_policy,
-                            BrokerCancelPolicy::Reject,
-                            "Reject",
-                        );
-                    });
+                let cancels = [
+                    (BrokerCancelPolicy::Ack, "Ack"),
+                    (BrokerCancelPolicy::FillBeforeCancel, "Fill first"),
+                    (BrokerCancelPolicy::Reject, "Reject"),
+                ];
+                kit::segmented(ui, p, &mut b.cancel_policy, &cancels);
             });
             ui.horizontal(|ui| {
                 ui.label("Reject %:");
@@ -1412,7 +1370,7 @@ impl LoadPanelState {
             }
         });
         ui.label(
-            RichText::new("★ = default for new tests")
+            RichText::new("(default) marks the default for new tests")
                 .small()
                 .color(p.muted),
         );
@@ -1432,7 +1390,7 @@ impl LoadPanelState {
             .show_ui(ui, |ui| {
                 for group in &self.globals.groups {
                     let star = if group.label == self.globals.default_label {
-                        " ★"
+                        " (default)"
                     } else {
                         ""
                     };
@@ -1533,7 +1491,7 @@ fn draw_smoke_card(ui: &mut egui::Ui, smoke: &SmokeTestReport, p: &Palette) -> b
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("🧪 Smoke Test (1 order per symbol)")
+                    RichText::new("Smoke Test (1 order per symbol)")
                         .strong()
                         .color(p.accent),
                 );
@@ -1578,8 +1536,8 @@ fn draw_smoke_card(ui: &mut egui::Ui, smoke: &SmokeTestReport, p: &Palette) -> b
                                 ui.label(RichText::new("Side").small().color(p.muted));
                                 ui.label(RichText::new("Qty").small().color(p.muted));
                                 ui.label(RichText::new("Status").small().color(p.muted));
-                                ui.label(RichText::new("New→Ack").small().color(p.muted));
-                                ui.label(RichText::new("New→Fill").small().color(p.muted));
+                                ui.label(RichText::new("New->Ack").small().color(p.muted));
+                                ui.label(RichText::new("New->Fill").small().color(p.muted));
                                 if smoke.dma {
                                     ui.label(RichText::new("DMA Fwd").small().color(p.muted));
                                     ui.label(RichText::new("DMA Ack").small().color(p.muted));
@@ -1753,7 +1711,7 @@ fn draw_report_body(
     // 1. Warnings
     if report.warnings.is_empty() {
         ui.label(
-            RichText::new("✓ No anomalies detected — zero pacing slips, zero backpressure stalls, zero unacked orphans.")
+            RichText::new("No anomalies detected — zero pacing slips, zero backpressure stalls, zero unacked orphans.")
                 .color(p.buy),
         );
     } else {
@@ -1783,9 +1741,9 @@ fn draw_report_body(
     let total_val = total_secs.map_or_else(|| "—".into(), fmt_secs);
     let total_sub = match report.completion_secs {
         Some(secs) if (report.duration_secs - secs).abs() >= 0.05 => {
-            format!("1st→last · wall {}", fmt_secs(report.duration_secs))
+            format!("1st->last · wall {}", fmt_secs(report.duration_secs))
         }
-        Some(_) => "1st sent → last reply".into(),
+        Some(_) => "1st sent -> last reply".into(),
         None if total_secs.is_some() => "wall time".into(),
         None => "no responses".into(),
     };
@@ -1913,7 +1871,7 @@ fn draw_report_body(
         }
         let mut rows = report.lifecycle();
         if let Some(q) = &dma.pending_new {
-            rows.insert(0, ("New → OMS Pending New", q));
+            rows.insert(0, ("New -> OMS Pending New", q));
         }
         draw_quantiles(ui, p, "End-to-end latency", rows, true);
     } else {
@@ -2029,7 +1987,7 @@ fn draw_progress_section(
                 if let (Some(t0), Some(t1)) =
                     (head_ref.total_test_secs(), head_cur.total_test_secs())
                 {
-                    ui.monospace(format!("{} → {}", fmt_secs(t0), fmt_secs(t1)));
+                    ui.monospace(format!("{} -> {}", fmt_secs(t0), fmt_secs(t1)));
                     if let Some((delta, improved)) = fmt_time_delta(t1, t0) {
                         ui.label(
                             RichText::new(delta)

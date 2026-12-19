@@ -69,7 +69,7 @@ impl Workspace {
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(format!(
-                    "{}  ·  {} → {}  ·  {}",
+                    "{}  ·  {} -> {}  ·  {}",
                     saved.profile.version.begin_string(),
                     saved.profile.sender,
                     saved.profile.target,
@@ -152,9 +152,9 @@ impl Workspace {
         let p = self.palette();
         let popup_id = Self::session_popup_id(saved.id);
         let btn = if self.is_auto_match(saved.id) {
-            kit::button(&p, ButtonKind::Primary, RichText::new("Session ▾").strong())
+            kit::button(&p, ButtonKind::Primary, RichText::new("Session").strong())
         } else {
-            egui::Button::new("Session ▾")
+            egui::Button::new("Session")
         };
         let button = ui
             .add(btn)

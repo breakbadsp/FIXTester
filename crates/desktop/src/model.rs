@@ -629,15 +629,18 @@ pub(crate) fn extract_customer(version: Version, message: Message<'_>) -> String
         .to_owned()
 }
 
+/// The whole and fraction digits of an unsigned decimal. One part may be empty, so ".5" and
+/// "5." are numbers; ".", "1e1", and "1,5" are not. Desktop and web read numbers with it.
+pub(crate) fn decimal_parts(text: &str) -> Option<(&str, &str)> {
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    (digits(whole) && digits(fraction) && !(whole.is_empty() && fraction.is_empty()))
+        .then_some((whole, fraction))
+}
+
 fn positive_decimal(text: &str) -> bool {
-    let mut parts = text.split('.');
-    let whole = parts.next().unwrap_or_default();
-    let fraction = parts.next();
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     text.len() <= 24
-        && digits(whole)
-        && fraction.is_none_or(digits)
-        && parts.next().is_none()
+        && decimal_parts(text).is_some()
         && text.bytes().any(|b| (b'1'..=b'9').contains(&b))
 }
 
@@ -654,6 +657,21 @@ mod tests {
         apply_common_order_defaults,
     };
     use super::*;
+
+    /// Ticket numbers read the decimal form of `decimal_parts`: a missing whole or fraction
+    /// part is allowed; an exponent, a comma, or a sign is not.
+    #[test]
+    fn number_fields_accept_a_missing_whole_or_fraction_and_reject_exponents_and_commas() {
+        for ok in ["5", "0.5", ".5", "5.", "10.25", "007"] {
+            assert!(positive_decimal(ok), "{ok:?} is rejected");
+        }
+        for bad in ["", ".", "1e1", "1,5", "-1", "+1", "1.2.3", "1 5", "0x1"] {
+            assert!(!positive_decimal(bad), "{bad:?} is accepted");
+        }
+        for zero in ["0", "0.0", ".0", "0."] {
+            assert!(!positive_decimal(zero), "{zero:?} is accepted");
+        }
+    }
 
     #[test]
     fn common_order_tags_and_presets_match_all_fix_dictionaries() {

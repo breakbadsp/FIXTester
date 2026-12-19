@@ -493,6 +493,7 @@ async fn index_handler(State(state): State<WebState>, Query(query): Query<IndexQ
                 "/*BLOTTER_COLUMNS*/[]",
                 &crate::model::blotter::catalog_json(),
             )
+            .replace("/*STATUS*/{}", &crate::status::vocabulary_json())
             .replace("<!--VERSION-->", crate::VERSION)
             .replace("<!--LOAD_GUIDE-->", &guide)
             .replace("<!--TESTS-->", include_str!("web/tests.html"))
@@ -737,6 +738,8 @@ mod tests {
         let catalog = crate::model::blotter::catalog_json();
         assert!(page.contains(&format!("const BLOTTER_COLUMNS = {catalog};")));
         assert!(!page.contains("/*BLOTTER_COLUMNS*/"));
+        let vocabulary = crate::status::vocabulary_json();
+        assert!(page.contains(&format!("const STATUS = {vocabulary};")));
         engine.shutdown();
     }
 
@@ -764,6 +767,69 @@ mod tests {
         }
         assert!(APP_HTML.contains("const BLOTTER_COLUMNS = /*BLOTTER_COLUMNS*/[];"));
         assert!(!APP_HTML.contains("rows.slice(0, 30)"));
+    }
+
+    /// The page shows session states, sides, and order statuses only from the injected
+    /// vocabulary: no status label is written in the page code.
+    #[test]
+    fn web_page_has_no_second_status_map() {
+        use crate::status::{OrdStatus, SessionState, Side, Unreported};
+        assert!(APP_HTML.contains("const STATUS = /*STATUS*/{};"));
+        let labels = SessionState::ALL
+            .iter()
+            .map(|s| s.status().0)
+            .chain(Side::ALL.iter().map(|s| s.status().0))
+            .chain(OrdStatus::ALL.iter().map(|s| s.status().0))
+            .chain(Unreported::ALL.iter().map(|s| s.status().0))
+            .chain([
+                "BUY", "SELL", "SHORT", "SHRT-EX", "AS-DEF", "OPP", "Logon", "Logout",
+            ]);
+        // Load smoke outcomes (src/load.rs) are their own states, set by the load engine.
+        let smoke = ["Filled", "Rejected"];
+        for label in labels.filter(|label| !smoke.contains(label)) {
+            for form in [format!("'{label}'"), format!("\"{label}\"")] {
+                assert!(!APP_HTML.contains(&form), "app.html names status {form}");
+            }
+        }
+    }
+
+    /// The kit rule (src/ui/kit.rs) on the web: a select of 2-5 short static choices is a
+    /// segmented control (`data-seg`), and only such a select may be one.
+    #[test]
+    fn web_selects_follow_the_control_type_rule() {
+        const SHORT: usize = 24;
+        // TimeInForce is a dropdown by the rule even with few choices.
+        const DROPDOWN: [&str; 2] = ["lt-tif", "ml-tif"];
+        for page in [APP_HTML, include_str!("web/tests.html")] {
+            for block in page.split("<select").skip(1) {
+                let block = &block[..block.find("</select>").unwrap()];
+                let tag = &block[..block.find('>').unwrap()];
+                let id = tag
+                    .split("id=\"")
+                    .nth(1)
+                    .and_then(|rest| rest.split('"').next())
+                    .unwrap_or(tag);
+                let labels: Vec<&str> = block
+                    .split("<option")
+                    .skip(1)
+                    .filter_map(|option| option.split_once('>'))
+                    .map(|(_, rest)| rest.split("</option>").next().unwrap())
+                    .collect();
+                let fits = (2..=5).contains(&labels.len())
+                    && labels
+                        .iter()
+                        .all(|label| !label.contains("${") && label.chars().count() <= SHORT);
+                let segmented = tag.contains("data-seg");
+                if segmented {
+                    assert!(fits, "{id} is segmented but has {labels:?}");
+                } else {
+                    assert!(
+                        !fits || DROPDOWN.contains(&id),
+                        "{id} has 2-5 short choices {labels:?} and must be segmented"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

@@ -30,6 +30,8 @@ struct Driver {
     workspace: Workspace,
     context: egui::Context,
     nodes: Vec<(accesskit::NodeId, accesskit::Node)>,
+    /// Pointer activations of controls: each accesskit Click.
+    clicks: usize,
 }
 
 impl Driver {
@@ -41,6 +43,7 @@ impl Driver {
             workspace: Workspace::open(path, None).unwrap(),
             context,
             nodes: Vec::new(),
+            clicks: 0,
         };
         driver.frame(Vec::new(), Modifiers::NONE);
         driver
@@ -101,6 +104,7 @@ impl Driver {
     }
 
     fn action(&mut self, id: accesskit::NodeId, action: accesskit::Action) {
+        self.clicks += usize::from(action == accesskit::Action::Click);
         self.frame(
             vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
                 action,
@@ -212,6 +216,7 @@ impl Driver {
 
     fn click_with(&mut self, role: accesskit::Role, text: &str, modifiers: Modifiers) {
         let id = self.wait_for(role, text);
+        self.clicks += 1;
         self.frame(
             vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
                 action: accesskit::Action::Click,
@@ -405,7 +410,7 @@ fn basic_trading_journey_ticket_blotter_replace_cancel_inspector_and_tabs() {
     let original = String::from_utf8(field(&peer.receive(b"D", 2), 11)).unwrap();
     ui.wait_for_workspace();
     report(&mut peer, 2, &original, None, b"0");
-    wait_for_blotter_status(&mut ui, "NEW");
+    wait_for_blotter_status(&mut ui, "New");
 
     ui.click("Rpl");
     ui.assert_selected_reference(original.as_bytes());
@@ -417,7 +422,7 @@ fn basic_trading_journey_ticket_blotter_replace_cancel_inspector_and_tabs() {
     assert_eq!(field(&raw, 44), b"10.25");
     let replace = String::from_utf8(field(&raw, 11)).unwrap();
     report(&mut peer, 3, &replace, Some(&original), b"5");
-    wait_for_blotter_status(&mut ui, "REPLACED");
+    wait_for_blotter_status(&mut ui, "Replaced");
 
     ui.click("Cxl");
     ui.assert_selected_reference(replace.as_bytes());
@@ -427,7 +432,7 @@ fn basic_trading_journey_ticket_blotter_replace_cancel_inspector_and_tabs() {
     assert_eq!(field(&raw, 41), replace.as_bytes());
     let cancel = String::from_utf8(field(&raw, 11)).unwrap();
     report(&mut peer, 4, &cancel, Some(&replace), b"4");
-    wait_for_blotter_status(&mut ui, "CANCELED");
+    wait_for_blotter_status(&mut ui, "Canceled");
 
     ui.click("NewOrderSingle");
     ui.click("Raw");
@@ -442,7 +447,7 @@ fn basic_trading_journey_ticket_blotter_replace_cancel_inspector_and_tabs() {
     ui.click("FIX Conformance");
     ui.wait_for(accesskit::Role::Button, "Import recording");
     ui.click("Workstation");
-    wait_for_blotter_status(&mut ui, "CANCELED");
+    wait_for_blotter_status(&mut ui, "Canceled");
     assert_eq!(ui.workspace.notice, "");
 }
 
@@ -469,6 +474,17 @@ fn connected_workspace(path: &Path) -> (Driver, Wire) {
 }
 
 fn connected_workspace_version(path: &Path, version: Version) -> (Driver, Wire) {
+    let (mut ui, addr, profile) = saved_initiator(path, version);
+    ui.key(Key::F5, Modifiers::NONE);
+    let mut peer = Wire::new(accept(&addr), &profile);
+    peer.receive(b"A", 1);
+    peer.logon(1, false);
+    ui.wait_for(accesskit::Role::Label, "Logon complete.");
+    (ui, peer)
+}
+
+/// A saved, stopped, selected initiator profile and the listener of its peer.
+fn saved_initiator(path: &Path, version: Version) -> (Driver, TcpListener, Profile) {
     let addr = TcpListener::bind("127.0.0.1:0").unwrap();
     let profile = Profile {
         name: "Loopback example".into(),
@@ -482,8 +498,6 @@ fn connected_workspace_version(path: &Path, version: Version) -> (Driver, Wire) 
     let mut ui = Driver::new(path);
     ui.click("Add profile");
     if version != Version::Fix44 {
-        let dropdown = ui.wait_for(accesskit::Role::ComboBox, "FIX.4.4");
-        ui.action(dropdown, accesskit::Action::Click);
         ui.click(version.begin_string());
     }
     ui.enter("Name", &profile.name);
@@ -492,12 +506,7 @@ fn connected_workspace_version(path: &Path, version: Version) -> (Driver, Wire) 
     ui.enter("Peer address", &profile.address.to_string());
     ui.click("Save profile");
     ui.wait_for_workspace();
-    ui.key(Key::F5, Modifiers::NONE);
-    let mut peer = Wire::new(accept(&addr), &profile);
-    peer.receive(b"A", 1);
-    peer.logon(1, false);
-    ui.wait_for(accesskit::Role::Label, "Logon complete.");
-    (ui, peer)
+    (ui, addr, profile)
 }
 
 /// Accepts the connection of the selected initiator profile.
@@ -553,7 +562,7 @@ fn unconfirmed_reset_blocks_connect_until_the_operator_keeps_the_numbers() {
     let profile = peer.profile.clone();
     drop(peer);
     ui.wait_for_stopped();
-    ui.click("Session ▾");
+    ui.click("Session");
     ui.click("Reset sequences (141=Y)");
     ui.click("Reset to 1");
     ui.wait_for_workspace();
@@ -1431,7 +1440,11 @@ fn customizable_order_dialog_templates_keep_open_and_market_ioc() {
 
     ui.key(Key::N, Modifiers::CTRL);
     ui.click("Sell");
+    let order_type = ui.wait_for(accesskit::Role::ComboBox, "Type");
+    ui.action(order_type, accesskit::Action::Click);
     ui.click("Market");
+    let tif = ui.wait_for(accesskit::Role::ComboBox, "Time in force");
+    ui.action(tif, accesskit::Action::Click);
     ui.click("IOC");
     ui.enter("Symbol", "ESZ6");
     ui.enter("Quantity", "50");
@@ -1662,7 +1675,7 @@ fn raw_fix_dialog_validates_delimiters_and_sends_orders() {
         Modifiers::NONE,
     );
     ui.click("Switch to SOH (^A / \\x01)");
-    ui.wait_for(accesskit::Role::Label, "✓ Valid");
+    ui.wait_for(accesskit::Role::Label, "Valid");
     ui.click("Send");
 
     let wire1 = peer.receive(b"D", 2);
@@ -1685,7 +1698,7 @@ fn raw_fix_dialog_validates_delimiters_and_sends_orders() {
     ui.action(keep, accesskit::Action::Click);
     ui.click("Send");
     let wire2 = peer.receive(b"D", 3);
-    ui.wait_for(accesskit::Role::Label, "✓ Valid");
+    ui.wait_for(accesskit::Role::Label, "Valid");
     ui.click("Send");
     let wire3 = peer.receive(b"D", 4);
     ui.click("Close");
@@ -1717,7 +1730,7 @@ fn new_order_and_replace_support_22_48_defaults_common_tags_and_keep_open() {
     // New Order: click Fill defaults, switch to Short (54=5), set ISIN (22=4) & SecurityID (48).
     ui.key(Key::N, Modifiers::CTRL);
     ui.click("Fill defaults");
-    ui.click("Short");
+    ui.click("Sell short");
     ui.enter("SecurityID (48)", "US0378331005");
     let id_src = ui.wait_for(accesskit::Role::ComboBox, "ExchSym (8)");
     ui.action(id_src, accesskit::Action::Click);
@@ -2125,7 +2138,7 @@ fn session_management_custom_sequences_reset_to_zero_and_clean_start() {
     // Stop and set custom outbound/inbound sequence numbers via Session menu.
     drop(peer);
     ui.wait_for_stopped();
-    ui.click("Session ▾");
+    ui.click("Session");
     ui.enter("Outbound (TX)", "40");
     ui.enter("Inbound (RX)", "15");
     ui.click("Apply Seq");
@@ -2168,7 +2181,7 @@ fn session_management_custom_sequences_reset_to_zero_and_clean_start() {
     // Reset to 0 button when stopped sets TX/RX back to 1/1.
     drop(peer);
     ui.wait_for_stopped();
-    ui.click("Session ▾");
+    ui.click("Session");
     ui.click("Reset to 0");
     let cp = ui.workspace.store.checkpoint(id).unwrap();
     assert_eq!((cp.seq.next_sender, cp.seq.next_target), (1, 1));
@@ -2206,7 +2219,7 @@ fn session_management_match_peer_auto_match_toggle_and_test_request() {
     assert_eq!((cp.seq.next_sender, cp.seq.next_target), (26, 10));
 
     // Send TestRequest and Clear history from Session menu while Active.
-    ui.click("Session ▾");
+    ui.click("Session");
     ui.click("Send TestRequest");
     let tr = peer2.receive(b"1", 26);
     let mut decoder = Decoder::new(64);
@@ -2221,7 +2234,7 @@ fn session_management_match_peer_auto_match_toggle_and_test_request() {
     ui.frame(Vec::new(), Modifiers::NONE);
 
     // Toggle persistent Auto-match checkbox and verify it survives reopening the workspace.
-    ui.click("Session ▾");
+    ui.click("Session");
     let checkbox = ui.wait_for(accesskit::Role::CheckBox, "Auto-match peer seq on connect");
     ui.action(checkbox, accesskit::Action::Click);
     ui.click("Clear history");
@@ -2720,7 +2733,7 @@ fn frames_keep_running_while_a_bulk_send_waits_on_the_session() {
         "the frame waited {waited:?} for a bulk send"
     );
     assert!(progress.is_some(), "the bulk bar shows no progress");
-    ui.wait_for(accesskit::Role::Label, "Sent 0 of 1; skipped 0; failed");
+    ui.wait_for(accesskit::Role::Label, "Sent 0 of 1; skipped 0; 1 failed");
 }
 
 #[test]
@@ -2925,4 +2938,88 @@ fn timeline_toolbar_order_row_click_shows_its_chain_and_categories_persist() {
     let mut reopened = Driver::new(&path);
     let heartbeat = reopened.wait_for(CheckBox, "Heartbeat");
     assert_eq!(reopened.toggled(heartbeat), Some(accesskit::Toggled::True));
+}
+
+/// Counted journey from a saved, stopped initiator: connect, open a new order, type it, send,
+/// see the ack in the blotter, and see the order's raw FIX. Before this flow change it took 5
+/// clicks. Focus moves by keyboard; the driver focuses fields through accesskit.
+#[test]
+fn enter_sends_only_from_a_ticket_field_and_activates_a_focused_ticket_button() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ui, addr, profile) = saved_initiator(&dir.path().join("enter.db"), Version::Fix44);
+    ui.click("Connect");
+    let mut peer = Wire::new(accept_pumping(&mut ui, &addr), &profile);
+    peer.receive(b"A", 1);
+    peer.logon(1, false);
+    ui.wait_for(accesskit::Role::Label, "Logon complete.");
+    ui.click("New limit");
+    ui.enter("Symbol", "CLK");
+    ui.enter("Quantity", "100");
+    ui.enter("Limit price", "10.00");
+    let no_order_sent = |ui: &mut Driver, peer: &mut Wire| {
+        for _ in 0..20 {
+            ui.frame(Vec::new(), Modifiers::NONE);
+            if let Some(message) = peer.poll() {
+                assert!(
+                    !message.windows(6).any(|w| w == b"\x0135=D\x01"),
+                    "Enter outside a ticket field sent an order"
+                );
+            }
+            thread::sleep(Duration::from_millis(16));
+        }
+    };
+    // Enter in a field outside the ticket leaves the ticket open and sends nothing.
+    let search = ui.wait_for(accesskit::Role::TextInput, "Search tags, ClOrdID, or text");
+    ui.action(search, accesskit::Action::Focus);
+    ui.key(Key::Enter, Modifiers::NONE);
+    no_order_sent(&mut ui, &mut peer);
+    assert!(
+        ui.workspace.dialog.is_some(),
+        "Enter outside the ticket closed it"
+    );
+    // Enter on the focused Close button closes the ticket and sends nothing.
+    let close = ui.wait_for(accesskit::Role::Button, "Close");
+    ui.action(close, accesskit::Action::Focus);
+    ui.key(Key::Enter, Modifiers::NONE);
+    ui.wait_for_workspace();
+    no_order_sent(&mut ui, &mut peer);
+}
+
+#[test]
+fn main_flow_connect_order_ack_and_raw_takes_at_most_four_clicks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ui, addr, profile) = saved_initiator(&dir.path().join("clicks.db"), Version::Fix44);
+    ui.clicks = 0;
+    ui.click("Connect");
+    let mut peer = Wire::new(accept_pumping(&mut ui, &addr), &profile);
+    peer.receive(b"A", 1);
+    peer.logon(1, false);
+    ui.wait_for(accesskit::Role::Label, "Logon complete.");
+    ui.click("New limit");
+    ui.enter("Symbol", "CLK");
+    ui.enter("Quantity", "100");
+    ui.enter("Limit price", "10.00");
+    ui.key(Key::Enter, Modifiers::NONE);
+    let id = String::from_utf8(field(&peer.receive(b"D", 2), 11)).unwrap();
+    ui.wait_for_workspace();
+    report(&mut peer, 2, &id, None, b"0");
+    wait_for_blotter_status(&mut ui, "New");
+    // The new order is selected: the timeline shows its chain and the inspector its 35=D.
+    ui.wait_for(accesskit::Role::Button, &format!("Order {id} ×"));
+    ui.click("Raw");
+    ui.wait_for(accesskit::Role::MultilineTextInput, "|35=D|");
+    ui.wait_for(accesskit::Role::MultilineTextInput, &format!("|11={id}|"));
+    assert!(ui.clicks <= 4, "the main flow took {} clicks", ui.clicks);
+
+    // The ticket keeps the last values, and Esc closes it.
+    ui.click("New limit");
+    let symbol = ui.wait_for(accesskit::Role::TextInput, "Symbol");
+    let value = ui
+        .nodes
+        .iter()
+        .find(|(n, _)| *n == symbol)
+        .and_then(|(_, n)| n.value());
+    assert_eq!(value, Some("CLK"));
+    ui.key(Key::Escape, Modifiers::NONE);
+    ui.wait_for_workspace();
 }

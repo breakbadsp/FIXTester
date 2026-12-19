@@ -17,6 +17,7 @@ use crate::model::multileg::MultilegTicket;
 use crate::model::raw::{RawDelimiter, RawFixOptions};
 use crate::model::templates::{AutomationPreset, LastOrderDraft, OrderTemplate};
 use crate::model::{OrderKind, Profile};
+use crate::status::{SessionState, Unreported};
 use crate::store::{Direction, Entry};
 use crate::{Result, invalid};
 
@@ -155,7 +156,9 @@ pub struct ProfileSnapshot {
     pub address: String,
     pub heartbeat: u16,
     pub running: bool,
+    /// Label of `state`.
     pub phase: String,
+    pub state: SessionState,
     pub active: bool,
     pub next_sender: u64,
     pub next_target: u64,
@@ -385,12 +388,14 @@ pub struct TimelineEntryDto {
     pub status: String,
     pub severity: String,
     pub badge: Option<String>,
+    /// Tone key of `badge`.
+    pub badge_tone: Option<&'static str>,
 }
 
 impl TimelineEntryDto {
     pub fn from_entry(row: &Entry) -> Self {
         let sev = entry_severity(row);
-        let badge = entry_badge(row).map(|(b, _)| b.to_owned());
+        let badge = entry_badge(row);
         Self {
             id: row.id,
             time_ms: row.time.0,
@@ -403,7 +408,8 @@ impl TimelineEntryDto {
             summary: row.summary.clone(),
             status: row.status.clone(),
             severity: severity_str(sev).into(),
-            badge,
+            badge: badge.map(|(text, _)| text.to_owned()),
+            badge_tone: badge.map(|(_, tone)| tone.key()),
         }
     }
 }
@@ -422,8 +428,7 @@ pub struct BlotterOrderDto {
     pub price: String,
     pub cum_qty: String,
     pub leaves_qty: String,
-    pub status_badge: String,
-    pub severity: String,
+    pub unreported: Unreported,
     pub incoming: bool,
     pub multileg: bool,
     pub mleg_asset: Option<String>,
@@ -458,8 +463,7 @@ impl From<BlotterOrder> for BlotterOrderDto {
             price: o.price,
             cum_qty: o.cum_qty,
             leaves_qty: o.leaves_qty,
-            status_badge: o.status_badge,
-            severity: severity_str(o.severity).into(),
+            unreported: o.unreported,
             incoming: o.incoming,
             multileg: o.multileg,
             mleg_asset: o.mleg_asset,

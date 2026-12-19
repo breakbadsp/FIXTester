@@ -27,11 +27,17 @@ input:focus,select:focus,textarea:focus{outline:var(--stroke-thin) solid var(--a
 .dot.warn{background:var(--warn)}
 .dot.err{background:var(--sell)}
 .dot.rx{background:var(--rx)}
+.dot.positive{background:var(--buy);box-shadow:0 0 var(--space-md) var(--buy)}
+.dot.negative{background:var(--sell)}
+.dot.warning{background:var(--warn)}
+.dot.info{background:var(--rx)}
+.dot.accent{background:var(--accent)}
 .spacer{flex:1}
 .pill{display:inline-flex;align-items:center;gap:var(--space-sm);padding:var(--space-xs) var(--space-md);border-radius:var(--radius-pill);font-size:var(--font-caption);font-weight:600;border:var(--stroke-thin) solid var(--border);background:var(--surface-recessed);font-family:var(--family-mono)}
-.pill.buy,.pill.success{color:var(--buy);background:var(--buy-fill);border-color:var(--buy)}
-.pill.sell,.pill.error{color:var(--sell-bright);background:var(--sell-fill);border-color:var(--sell)}
-.pill.rx{color:var(--rx);background:var(--rx-fill);border-color:var(--rx)}
+.pill.buy,.pill.success,.pill.positive{color:var(--buy);background:var(--buy-fill);border-color:var(--buy)}
+.pill.sell,.pill.error,.pill.negative{color:var(--sell-bright);background:var(--sell-fill);border-color:var(--sell)}
+.pill.accent{color:var(--accent-bright);background:var(--accent-fill);border-color:var(--accent)}
+.pill.rx,.pill.info{color:var(--rx);background:var(--rx-fill);border-color:var(--rx)}
 .pill.warn,.pill.warning{color:var(--warn);background:var(--warn-fill);border-color:var(--warn)}
 .main{display:grid;grid-template-columns:var(--field-xl) 1fr var(--field-xxl);min-height:0;overflow:hidden}
 @media(max-width:1100px){.main{grid-template-columns:var(--field-lg) 1fr var(--field-xl)}}
@@ -96,6 +102,8 @@ th.num,td.num{text-align:right}
 .ot-field label{font-size:var(--font-caption);color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ot-field input,.ot-field select{width:100%;font-size:var(--font-body);padding:var(--space-sm) var(--space-md)}
 .seg-group{display:flex;flex-wrap:wrap;gap:var(--space-sm)}
+td .seg-group{flex-wrap:nowrap;gap:var(--space-xs)}
+td .seg-btn{padding:var(--space-xs) var(--space-sm)}
 /* Chips match ui/kit.rs: a toggle chip is a .chip with aria-pressed; a chip group is a .chip-group. */
 .chip-group{display:flex;flex-wrap:wrap;gap:var(--space-xs)}
 .chip{padding:var(--space-xs) var(--space-md);font-size:var(--font-mono);border-radius:var(--radius-pill);background:var(--surface-recessed);color:var(--muted)}
@@ -103,7 +111,7 @@ th.num,td.num{text-align:right}
 .chip-order{color:var(--accent-bright);background:var(--accent-fill);border-color:var(--accent);font-size:var(--font-mono)}
 .chip-order[hidden]{display:none}
 .chip-order button{padding:0 var(--space-xs);border:0;background:transparent;color:inherit;font-weight:700}
-.seg-btn{padding:var(--space-sm) var(--space-md);font-size:var(--font-mono);border-radius:var(--radius-md);border:var(--stroke-thin) solid var(--border);background:var(--surface);color:var(--muted);cursor:pointer;line-height:1.25}
+.seg-btn{white-space:nowrap;padding:var(--space-sm) var(--space-md);font-size:var(--font-mono);border-radius:var(--radius-md);border:var(--stroke-thin) solid var(--border);background:var(--surface);color:var(--muted);cursor:pointer;line-height:1.25}
 .seg-btn:hover{border-color:var(--accent);color:var(--text)}
 .seg-btn.active{border-color:var(--accent);background:var(--accent-fill);color:var(--accent-bright);font-weight:600}
 .seg-btn.buy.active{border-color:var(--buy);background:var(--buy-fill);color:var(--buy)}
@@ -175,8 +183,8 @@ details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weigh
     <span id="conn-label" class="muted mono" style="font-size:var(--font-caption)">Connecting…</span>
     <div class="spacer"></div>
     <button id="lt-guide-open" hidden>Guide</button>
-    <label class="muted" style="font-size:var(--font-mono)">Theme
-      <select id="theme-sel">
+    <label class="muted" style="font-size:var(--font-mono);display:inline-flex;align-items:center;gap:var(--space-sm)">Theme
+      <select id="theme-sel" data-seg="Theme">
         <option value="dark">Dark</option>
         <option value="light">Light</option>
       </select>
@@ -426,7 +434,7 @@ details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weigh
             </div>
             <div class="lt-field">
               <label>Side Mix</label>
-              <select id="lt-side">
+              <select id="lt-side" data-seg>
                 <option value="mixed">50/50 Mixed</option>
                 <option value="buy">Buy Only (1)</option>
                 <option value="sell">Sell Only (2)</option>
@@ -434,7 +442,7 @@ details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weigh
             </div>
             <div class="lt-field">
               <label>Order Type (40)</label>
-              <select id="lt-ord-type">
+              <select id="lt-ord-type" data-seg>
                 <option value="2">Limit (2)</option>
                 <option value="1">Market (1)</option>
               </select>
@@ -453,7 +461,7 @@ details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weigh
             <div class="lt-field"><label>Replace % (0-100)</label><input id="lt-rep-pct" type="number" min="0" max="100" value="0"></div>
             <div class="lt-field">
               <label>Replace Trigger</label>
-              <select id="lt-rep-trig"><option value="on_ack">Immediately On Ack</option><option value="after_delay_ms">After Delay (ms)</option></select>
+              <select id="lt-rep-trig" data-seg><option value="on_ack">Immediately On Ack</option><option value="after_delay_ms">After Delay (ms)</option></select>
             </div>
             <div class="lt-field"><label>Replace Qty Delta</label><input id="lt-rep-qty" type="number" value="50"></div>
             <div class="lt-field"><label>Replace Px Delta (bps)</label><input id="lt-rep-px" type="number" value="10"></div>
@@ -461,7 +469,7 @@ details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weigh
             <div class="lt-field"><label>Cancel % (0-100)</label><input id="lt-cxl-pct" type="number" min="0" max="100" value="0"></div>
             <div class="lt-field">
               <label>Cancel Trigger</label>
-              <select id="lt-cxl-trig"><option value="on_ack">Immediately On Ack</option><option value="after_first_partial">After 1st Partial Fill</option><option value="after_delay_ms">After Delay (ms)</option></select>
+              <select id="lt-cxl-trig" data-seg><option value="on_ack">Immediately On Ack</option><option value="after_first_partial">After 1st Partial Fill</option><option value="after_delay_ms">After Delay (ms)</option></select>
             </div>
             <div class="lt-field"><label>Cancel Delay (ms)</label><input id="lt-cxl-ms" type="number" min="0" value="15"></div>
           </div>
@@ -482,18 +490,18 @@ details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weigh
             <div class="lt-field"><label>Partial Fills (0-20)</label><input id="lt-brk-partials" type="number" min="0" max="20" value="2"></div>
             <div class="lt-field">
               <label>Partial Split Mode</label>
-              <select id="lt-brk-split"><option value="equal">Equal Chunks</option><option value="fixed_chunk">Fixed Qty Chunk</option><option value="percent">Percent per Partial</option></select>
+              <select id="lt-brk-split" data-seg><option value="equal">Equal Chunks</option><option value="fixed_chunk">Fixed Qty Chunk</option><option value="percent">Percent per Partial</option></select>
             </div>
             <div class="lt-field"><label>Split Param (Qty or %)</label><input id="lt-brk-split-val" type="number" min="1" value="50"></div>
             <div class="lt-field"><label>Venue Delay Min (µs)</label><input id="lt-brk-dmin" type="number" min="0" value="0"></div>
             <div class="lt-field"><label>Venue Delay Max (µs)</label><input id="lt-brk-dmax" type="number" min="0" value="0"></div>
             <div class="lt-field">
               <label>On Replace (35=G)</label>
-              <select id="lt-brk-rep"><option value="ack">Ack Replaced (39=5)</option><option value="reject">Reject (35=9)</option></select>
+              <select id="lt-brk-rep" data-seg><option value="ack">Ack Replaced (39=5)</option><option value="reject">Reject (35=9)</option></select>
             </div>
             <div class="lt-field">
               <label>On Cancel (35=F)</label>
-              <select id="lt-brk-cxl"><option value="ack">Ack Canceled (39=4)</option><option value="fill_before_cancel">Fill Before Cancel</option><option value="reject">Reject (35=9)</option></select>
+              <select id="lt-brk-cxl" data-seg><option value="ack">Ack Canceled (39=4)</option><option value="fill_before_cancel">Fill Before Cancel</option><option value="reject">Reject (35=9)</option></select>
             </div>
             <div class="lt-field"><label>Reject % (0-100)</label><input id="lt-brk-rej" type="number" min="0" max="100" value="0"></div>
             <div class="lt-field"><label>Reject Text (58)</label><input id="lt-brk-rej-txt" value="Simulated Risk Reject"></div>
@@ -601,6 +609,7 @@ const S = {
   // Root ClOrdID of the order whose messages the timeline shows.
   chain: null,
   chainSelectFirst: false,
+  followNew: null,
   blotterSel: new Set(),
   blotterAnchor: null,
   blotterProfile: null,
@@ -736,6 +745,7 @@ function filterParams() {
 
 /** Limits the timeline to the messages of `order` and selects its first message; null shows every order. */
 function setChain(order) {
+  S.followNew = null;
   S.chain = order ? order.root_cl_ord_id : null;
   S.chainSelectFirst = !!order;
   refresh();
@@ -758,6 +768,10 @@ async function refresh() {
       S.selectedProfile = snap.selected_profile;
       localStorage.setItem('ft_profile', S.selectedProfile);
     }
+    const follow = S.followNew;
+    const sent = follow && follow.profile === S.selectedProfile
+      && (snap.blotter || []).find((o) => !o.incoming && !follow.known.has(o.root_cl_ord_id));
+    if (sent) return setChain(sent);
     if (S.chainSelectFirst && S.chain) {
       S.chainSelectFirst = false;
       const rows = snap.entries || [];
@@ -800,11 +814,52 @@ function currentProfile() {
   return S.snap.profiles.find((p) => p.id === S.selectedProfile) || S.snap.profiles[0] || null;
 }
 
-function phaseDot(p) {
-  if (p.active) return 'ok';
-  if (p.phase === 'Listening') return 'rx';
-  if (p.running) return 'warn';
-  return 'err';
+/**
+ * The kit rule (src/ui/kit.rs): a pick of 2-5 short choices is a segmented control. A select
+ * marked data-seg stays the value holder, hidden; its buttons set it and fire change, so code
+ * that reads .value or listens for change works unchanged.
+ */
+function segmentize(select) {
+  select.dataset.segDone = '1';
+  select.style.display = 'none';
+  const group = document.createElement('div');
+  group.className = 'seg-group';
+  group.setAttribute('role', 'group');
+  const name = select.dataset.seg || (select.labels && select.labels[0] ? select.labels[0].textContent.trim() : '');
+  if (name) group.setAttribute('aria-label', name);
+  const draw = () => {
+    group.innerHTML = [...select.options].map((o) =>
+      `<button type="button" class="seg-btn ${o.value === select.value ? 'active' : ''}" data-val="${esc(o.value)}" ${select.disabled ? 'disabled' : ''}>${esc(o.textContent)}</button>`).join('');
+    group.querySelectorAll('[data-val]').forEach((b) => b.onclick = () => {
+      select.value = b.dataset.val;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+  };
+  const native = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
+  Object.defineProperty(select, 'value', {
+    get() { return native.get.call(this); },
+    set(v) { native.set.call(this, v); draw(); },
+  });
+  select.addEventListener('change', draw);
+  draw();
+  select.after(group);
+}
+function segmentizeAll() {
+  document.querySelectorAll('select[data-seg]:not([data-seg-done])').forEach(segmentize);
+}
+
+/** Label and tone key of a status from the injected vocabulary (src/status.rs). */
+function vocab(kind, key) {
+  const known = STATUS[kind][key];
+  return known ? { text: known[0], cls: known[1] } : { text: key, cls: 'neutral' };
+}
+
+function sessionStatus(p) {
+  return vocab('session', p.state);
+}
+
+function orderStatus(o) {
+  return o.ord_status ? vocab('ord_status', o.ord_status) : vocab('unreported', o.unreported);
 }
 
 function fmtTime(ms) {
@@ -834,10 +889,10 @@ function renderProfiles() {
   el.innerHTML = S.snap.profiles.map((p) => `
     <div class="profile-card ${p.id === S.selectedProfile ? 'selected' : ''}" data-pid="${p.id}">
       <div class="profile-row">
-        <strong><span class="dot ${phaseDot(p)}"></span> ${esc(p.name)}</strong>
+        <strong><span class="dot ${sessionStatus(p).cls}"></span> ${esc(p.name)}</strong>
         <span class="pill ${p.role === 'acceptor' ? 'rx' : 'buy'}">${p.role === 'acceptor' ? 'ACC' : 'INIT'}</span>
       </div>
-      <div class="muted mono" style="font-size:var(--font-caption);margin-top:var(--space-xs)">${esc(p.version)} · ${esc(p.sender)}→${esc(p.target)}</div>
+      <div class="muted mono" style="font-size:var(--font-caption);margin-top:var(--space-xs);overflow-wrap:anywhere">${esc(p.version)} · ${esc(p.sender)}→${esc(p.target)}</div>
       <div class="profile-row mono" style="font-size:var(--font-caption);margin-top:var(--space-xs)">
         <span class="muted">${esc(p.phase)}</span>
         <span>TX ${p.next_sender} / RX ${p.next_target}</span>
@@ -858,12 +913,7 @@ function renderProfiles() {
 }
 
 function sideBadge(side) {
-  if (side === '2') return { cls: 'sell', text: 'SELL' };
-  if (side === '5') return { cls: 'warn', text: 'SHORT' };
-  if (side === '6') return { cls: 'warn', text: 'SHRT-EX' };
-  if (side === 'B') return { cls: 'rx', text: 'AS-DEF' };
-  if (side === 'C') return { cls: 'rx', text: 'OPP' };
-  return { cls: 'buy', text: 'BUY' };
+  return vocab('side', side);
 }
 
 function renderTemplates() {
@@ -915,9 +965,9 @@ function renderSessionBar(p) {
   el.innerHTML = `
     <div class="row" style="justify-content:space-between;margin-bottom:var(--space-sm)">
       <div class="row">
-        <span class="dot ${phaseDot(p)}"></span>
+        <span class="dot ${sessionStatus(p).cls}"></span>
         <strong style="font-size:var(--font-title)">${esc(p.name)}</strong>
-        <span class="pill ${p.active ? 'buy' : (p.running ? 'warn' : '')}">${esc(p.phase)}</span>
+        <span class="pill ${sessionStatus(p).cls}">${esc(sessionStatus(p).text)}</span>
         <span class="mono muted" style="font-size:var(--font-mono)">${esc(p.version)} · ${esc(p.sender)} → ${esc(p.target)} · ${esc(p.address)}</span>
       </div>
       <div class="row">
@@ -975,6 +1025,7 @@ function renderAutomation(p) {
 
 // The column catalog comes from the server (model/blotter.rs); this page keeps no second list.
 const BLOTTER_COLUMNS = /*BLOTTER_COLUMNS*/[];
+const STATUS = /*STATUS*/{};
 const BLOTTER_COLUMNS_KEY = 'ft_blotter_columns';
 
 function blotterColumn(key) {
@@ -1015,7 +1066,8 @@ function renderColumnPicker() {
   const hidden = BLOTTER_COLUMNS.filter((c) => !keys.includes(c.key)).map((c) => `
     <div class="row"><label><input type="checkbox" data-col-toggle="${esc(c.key)}"> ${esc(c.label)}</label></div>`).join('');
   const box = $('blotter-cols');
-  box.innerHTML = `${shown}${hidden}<button class="sm" id="blotter-cols-reset">Reset to default</button>`;
+  // Reset comes first, so it shows without a scroll however many columns there are.
+  box.innerHTML = `<button class="sm" id="blotter-cols-reset">Reset to default</button>${shown}${hidden}`;
   box.querySelectorAll('[data-col-toggle]').forEach((input) => {
     input.onchange = () => {
       const key = input.dataset.colToggle;
@@ -1074,7 +1126,7 @@ function blotterCell(key, o, p, isAcc, idx) {
     }
     case 'cl_ord_id': return `<span class="mono">${esc(o.latest_cl_ord_id)}</span>`;
     case 'side': { const sb = sideBadge(o.side); return `<span class="pill ${sb.cls}">${sb.text}</span>`; }
-    case 'status': return `<span class="pill ${esc(o.severity)}">${esc(o.status_badge)}</span>`;
+    case 'status': { const st = orderStatus(o); return `<span class="pill ${st.cls}">${esc(st.text)}</span>`; }
     case 'actions': return `<div class="row">${isAcc ? `
         <button class="sm primary" ${off} data-blotter-act="ack" data-idx="${idx}">Ack</button>
         <button class="sm" ${off} data-blotter-act="part" data-idx="${idx}">Part…</button>
@@ -1212,13 +1264,11 @@ function openCancelAllModal(p, roots, n) {
       <button onclick="closeModal()">Close</button>
       <button class="danger" id="bulk-confirm">Cancel ${n} orders</button>
     </div>`);
-  const confirm = () => {
-    S.modalEnter = null;
+  // The confirm button has focus, so Enter activates it.
+  $('bulk-confirm').onclick = () => {
     $('bulk-confirm').disabled = true;
     sendBulk(p.id, 'cancel', roots);
   };
-  S.modalEnter = confirm;
-  $('bulk-confirm').onclick = confirm;
   $('bulk-confirm').focus();
 }
 
@@ -1290,7 +1340,7 @@ function renderTimeline() {
       <td><span class="pill ${r.direction === 'TX' ? 'buy' : 'rx'}">${esc(r.direction)}</span></td>
       <td class="mono"><strong>${esc(r.kind)}</strong></td>
       <td class="mono muted">${esc(r.seq)}</td>
-      <td>${r.badge ? `<span class="pill ${esc(r.severity)}">${esc(r.badge)}</span>` : ''}</td>
+      <td>${r.badge ? `<span class="pill ${esc(r.badge_tone)}">${esc(r.badge)}</span>` : ''}</td>
       <td class="mono">${esc(r.summary)}</td>
       <td class="muted">${esc(r.status)}</td>
     </tr>
@@ -1565,7 +1615,11 @@ async function exportFix(id) {
     a.click();
     document.body.removeChild(a);
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-  } catch (e) { toast(e.message, true); }
+  } catch (e) {
+    toast(e.message, true);
+    // A chain whose order is gone drops on this refresh.
+    if (S.chain) refresh();
+  }
 }
 
 function loadQuickPref(profileId, key) {
@@ -1672,7 +1726,7 @@ function openProfileModal(edit = false) {
     <div class="form-grid">
       <label>Name</label><input id="p-name" value="${esc(p ? p.name : 'QA Session')}">
       <label>FIX Version</label>
-      <select id="p-ver" ${edit ? 'disabled' : ''}>
+      <select id="p-ver" data-seg ${edit ? 'disabled' : ''}>
         <option ${p && p.version === 'FIX.4.2' ? 'selected' : ''}>FIX.4.2</option>
         <option ${p && p.version === 'FIX.4.3' ? 'selected' : ''}>FIX.4.3</option>
         <option ${!p || p.version === 'FIX.4.4' ? 'selected' : ''}>FIX.4.4</option>
@@ -1680,7 +1734,7 @@ function openProfileModal(edit = false) {
       <label>SenderCompID</label><input id="p-snd" value="${esc(p ? p.sender : 'CLIENT')}" ${edit ? 'disabled' : ''}>
       <label>TargetCompID</label><input id="p-tgt" value="${esc(p ? p.target : 'BROKER')}" ${edit ? 'disabled' : ''}>
       <label>Role</label>
-      <select id="p-role">
+      <select id="p-role" data-seg>
         <option value="initiator" ${!p || p.role === 'initiator' ? 'selected' : ''}>Initiator (Client)</option>
         <option value="acceptor" ${p && p.role === 'acceptor' ? 'selected' : ''}>Acceptor (Broker)</option>
       </select>
@@ -1920,7 +1974,7 @@ function syncOrderFormUI() {
   const sendBtn = $('o-send-btn');
   if (sendBtn) {
     const side = $('o-side')?.value || '1';
-    const isSell = side === '2' || side === '5' || side === '6';
+    const isSell = vocab('side', side).cls === 'negative';
     sendBtn.className = isSell ? 'danger' : 'primary';
   }
   updateOrderWirePreview();
@@ -2222,6 +2276,8 @@ function openOrderModal(tpl = null, replaceCtx = null) {
 
   S.orderModalProfileId = p.id;
   S.orderModalMode = isReplace ? 'replace' : 'new';
+  // Enter sends from a typed field of the ticket, except the template name.
+  S.modalEnter = () => { if (document.activeElement.id !== 'o-tpl') submitOrder(p.id); };
   S.orderReplaceEntryId = isRefReplace ? replaceCtx.entry_id : null;
   S.orderCarried = carried;
   S.orderExtraOptional = extractExtraOptional(opt);
@@ -2346,10 +2402,13 @@ async function submitOrder(id) {
         }),
       });
     } else {
+      const known = new Set((S.snap.blotter || []).map((o) => o.root_cl_ord_id));
       res = await api(`/api/sessions/${id}/order`, {
         method: 'POST',
         body: JSON.stringify(req),
       });
+      // The new order becomes the order chain once it shows in the blotter, as a row click does.
+      S.followNew = { profile: id, known };
     }
     if (res && res.message) toast(res.message);
     await refresh();
@@ -2946,7 +3005,7 @@ function renderMultilegModal() {
   const legsHtml = isCxl ? `
     <div class="warn-box info" style="margin:0">
       <strong>35=F (OrderCancelRequest)</strong> cancels the multileg strategy by <code>OrigClOrdID (41)</code>, <code>Symbol (55)</code>, <code>167=MLEG</code>, and <code>CFI (461)</code>.
-      <div class="mono" style="margin-top:var(--space-sm);font-size:var(--font-mono)">${st.legs.map((l, i) => `Leg ${i + 1}: ${l.side === '2' ? 'SELL' : 'BUY'} ${esc(l.ratio)}× ${esc(l.symbol)} ${esc(l.kind.toUpperCase())} ${esc(l.maturity)} ${esc(l.strike)}`).join('<br>')}</div>
+      <div class="mono" style="margin-top:var(--space-sm);font-size:var(--font-mono)">${st.legs.map((l, i) => `Leg ${i + 1}: ${esc(vocab('side', l.side).text)} ${esc(l.ratio)}× ${esc(l.symbol)} ${esc(l.kind.toUpperCase())} ${esc(l.maturity)} ${esc(l.strike)}`).join('<br>')}</div>
     </div>
   ` : (isOpt ? `
     <div class="ot-sec">
@@ -2961,14 +3020,14 @@ function renderMultilegModal() {
             const isEq = l.kind === 'equity';
             return `<tr>
               <td class="mono muted">${i + 1}</td>
-              <td><select id="ml-l-kind-${i}" onchange="changeMlegLegKind(${i}, this.value)"><option value="call" ${l.kind === 'call' ? 'selected' : ''}>Call</option><option value="put" ${l.kind === 'put' ? 'selected' : ''}>Put</option><option value="equity" ${isEq ? 'selected' : ''}>Stock</option></select></td>
-              <td><select id="ml-l-side-${i}" onchange="updateMlegPreview()"><option value="1" ${l.side === '1' ? 'selected' : ''}>Buy</option><option value="2" ${l.side === '2' ? 'selected' : ''}>Sell</option></select></td>
+              <td><select id="ml-l-kind-${i}" data-seg onchange="changeMlegLegKind(${i}, this.value)"><option value="call" ${l.kind === 'call' ? 'selected' : ''}>Call</option><option value="put" ${l.kind === 'put' ? 'selected' : ''}>Put</option><option value="equity" ${isEq ? 'selected' : ''}>Stock</option></select></td>
+              <td><select id="ml-l-side-${i}" data-seg onchange="updateMlegPreview()"><option value="1" ${l.side === '1' ? 'selected' : ''}>Buy</option><option value="2" ${l.side === '2' ? 'selected' : ''}>Sell</option></select></td>
               <td><input id="ml-l-sym-${i}" value="${esc(l.symbol)}" style="width:var(--field-sm)" oninput="updateMlegPreview()"></td>
               <td><input id="ml-l-mat-${i}" value="${esc(l.maturity)}" placeholder="${isEq ? '—' : 'YYYYMMDD'}" ${isEq ? 'disabled' : ''} style="width:var(--field-sm)" oninput="updateMlegPreview()"></td>
               <td><input id="ml-l-k-${i}" value="${esc(l.strike)}" placeholder="${isEq ? '—' : '195'}" ${isEq ? 'disabled' : ''} style="width:var(--field-sm)" oninput="updateMlegPreview()"></td>
               <td><input id="ml-l-rat-${i}" value="${esc(l.ratio)}" style="width:var(--field-xs)" oninput="updateMlegPreview()"></td>
-              <td><select id="ml-l-pos-${i}" ${isEq ? 'disabled' : ''} onchange="updateMlegPreview()"><option value="O" ${l.position_effect === 'O' ? 'selected' : ''}>O · Open</option><option value="C" ${l.position_effect === 'C' ? 'selected' : ''}>C · Close</option><option value="" ${!l.position_effect ? 'selected' : ''}>—</option></select></td>
-              <td><select id="ml-l-cov-${i}" ${isEq ? 'disabled' : ''} onchange="updateMlegPreview()"><option value="" ${!l.covered ? 'selected' : ''}>—</option><option value="0" ${l.covered === '0' ? 'selected' : ''}>0 · Cov</option><option value="1" ${l.covered === '1' ? 'selected' : ''}>1 · Uncov</option></select></td>
+              <td><select id="ml-l-pos-${i}" data-seg ${isEq ? 'disabled' : ''} onchange="updateMlegPreview()"><option value="O" ${l.position_effect === 'O' ? 'selected' : ''}>O · Open</option><option value="C" ${l.position_effect === 'C' ? 'selected' : ''}>C · Close</option><option value="" ${!l.position_effect ? 'selected' : ''}>—</option></select></td>
+              <td><select id="ml-l-cov-${i}" data-seg ${isEq ? 'disabled' : ''} onchange="updateMlegPreview()"><option value="" ${!l.covered ? 'selected' : ''}>—</option><option value="0" ${l.covered === '0' ? 'selected' : ''}>0 · Cov</option><option value="1" ${l.covered === '1' ? 'selected' : ''}>1 · Uncov</option></select></td>
               <td><input id="ml-l-px-${i}" value="${esc(l.leg_price)}" placeholder="opt" style="width:var(--field-sm)" oninput="updateMlegPreview()"></td>
               <td><button type="button" class="sm danger" ${st.legs.length <= 2 ? 'disabled' : ''} onclick="removeMlegLeg(${i})">×</button></td>
             </tr>`;
@@ -2987,7 +3046,7 @@ function renderMultilegModal() {
           <thead><tr><th>#</th><th>Side (624)</th><th>Leg Symbol (600)</th><th>Contract Month (610)</th><th>Ratio (623)</th><th>LegExch (616)</th><th>LegSecID (602)</th><th>LegPx (566)</th><th></th></tr></thead>
           <tbody>${st.legs.map((l, i) => `<tr>
             <td class="mono muted">${i + 1}</td>
-            <td><select id="ml-l-side-${i}" onchange="updateMlegPreview()"><option value="1" ${l.side === '1' ? 'selected' : ''}>Buy (1)</option><option value="2" ${l.side === '2' ? 'selected' : ''}>Sell (2)</option></select></td>
+            <td><select id="ml-l-side-${i}" data-seg onchange="updateMlegPreview()"><option value="1" ${l.side === '1' ? 'selected' : ''}>Buy (1)</option><option value="2" ${l.side === '2' ? 'selected' : ''}>Sell (2)</option></select></td>
             <td><input id="ml-l-sym-${i}" value="${esc(l.symbol)}" style="width:var(--field-sm)" oninput="updateMlegPreview()"></td>
             <td><input id="ml-l-mat-${i}" value="${esc(l.maturity)}" placeholder="YYYYMM" style="width:var(--field-sm)" oninput="updateMlegPreview()"></td>
             <td><input id="ml-l-rat-${i}" value="${esc(l.ratio)}" style="width:var(--field-xs)" oninput="updateMlegPreview()"></td>
@@ -3007,15 +3066,15 @@ function renderMultilegModal() {
       <div class="ot-row-4">
         <div class="ot-field"><label>Strategy Symbol (55)</label><input id="ml-sym" value="${esc(st.symbol)}" oninput="updateMlegPreview()"></div>
         <div class="ot-field"><label>Combos / Qty (38)</label><input id="ml-qty" value="${esc(st.quantity)}" oninput="updateMlegPreview()"></div>
-        <div class="ot-field"><label>Side (54)</label><select id="ml-side" onchange="updateMlegPreview()"><option value="1" ${st.side === '1' ? 'selected' : ''}>1 · Buy</option><option value="2" ${st.side === '2' ? 'selected' : ''}>2 · Sell</option><option value="B" ${st.side === 'B' ? 'selected' : ''}>B · AsDefined</option><option value="C" ${st.side === 'C' ? 'selected' : ''}>C · Opposite</option></select></div>
-        <div class="ot-field"><label>OrdType (40)</label><select id="ml-otype" ${isCxl ? 'disabled' : ''} onchange="updateMlegPreview()"><option value="2" ${st.order_type === '2' ? 'selected' : ''}>2 · Limit</option><option value="1" ${st.order_type === '1' ? 'selected' : ''}>1 · Market</option></select></div>
+        <div class="ot-field"><label>Side (54)</label><select id="ml-side" data-seg onchange="updateMlegPreview()"><option value="1" ${st.side === '1' ? 'selected' : ''}>1 · Buy</option><option value="2" ${st.side === '2' ? 'selected' : ''}>2 · Sell</option><option value="B" ${st.side === 'B' ? 'selected' : ''}>B · AsDefined</option><option value="C" ${st.side === 'C' ? 'selected' : ''}>C · Opposite</option></select></div>
+        <div class="ot-field"><label>OrdType (40)</label><select id="ml-otype" data-seg ${isCxl ? 'disabled' : ''} onchange="updateMlegPreview()"><option value="2" ${st.order_type === '2' ? 'selected' : ''}>2 · Limit</option><option value="1" ${st.order_type === '1' ? 'selected' : ''}>1 · Market</option></select></div>
       </div>
       ${isCxl ? '' : `
       <div class="ot-row-4">
         <div class="ot-field"><label>Net Debit/Credit (44) <span id="ml-px-badge" class="pill" style="margin-left:var(--space-sm)"></span></label><input id="ml-px" value="${esc(st.price)}" placeholder="-1.25 / 2.50" oninput="updateMlegPreview()"></div>
         <div class="ot-field"><label>TIF (59)</label><select id="ml-tif" onchange="updateMlegPreview()"><option value="0" ${st.time_in_force === '0' ? 'selected' : ''}>0 · Day</option><option value="1" ${st.time_in_force === '1' ? 'selected' : ''}>1 · GTC</option><option value="3" ${st.time_in_force === '3' ? 'selected' : ''}>3 · IOC</option><option value="4" ${st.time_in_force === '4' ? 'selected' : ''}>4 · FOK</option><option value="2" ${st.time_in_force === '2' ? 'selected' : ''}>2 · OPG</option><option value="7" ${st.time_in_force === '7' ? 'selected' : ''}>7 · CLS</option><option value="6" ${st.time_in_force === '6' ? 'selected' : ''}>6 · GTD</option></select></div>
-        <div class="ot-field"><label>Capacity (528)</label><select id="ml-cap" onchange="updateMlegPreview()"><option value="A" ${st.order_capacity === 'A' ? 'selected' : ''}>A · Agency</option><option value="P" ${st.order_capacity === 'P' ? 'selected' : ''}>P · Principal</option><option value="G" ${st.order_capacity === 'G' ? 'selected' : ''}>G · Proprietary</option><option value="I" ${st.order_capacity === 'I' ? 'selected' : ''}>I · Individual</option><option value="" ${!st.order_capacity ? 'selected' : ''}>—</option></select></div>
-        <div class="ot-field"><label>RptTypeReq (563)</label><select id="ml-rpt" onchange="updateMlegPreview()"><option value="1" ${st.rpt_type_req === '1' ? 'selected' : ''}>1 · Strategy+Legs</option><option value="0" ${st.rpt_type_req === '0' ? 'selected' : ''}>0 · Strategy Only</option><option value="2" ${st.rpt_type_req === '2' ? 'selected' : ''}>2 · Legs Only</option><option value="" ${!st.rpt_type_req ? 'selected' : ''}>—</option></select></div>
+        <div class="ot-field"><label>Capacity (528)</label><select id="ml-cap" data-seg onchange="updateMlegPreview()"><option value="A" ${st.order_capacity === 'A' ? 'selected' : ''}>A · Agency</option><option value="P" ${st.order_capacity === 'P' ? 'selected' : ''}>P · Principal</option><option value="G" ${st.order_capacity === 'G' ? 'selected' : ''}>G · Proprietary</option><option value="I" ${st.order_capacity === 'I' ? 'selected' : ''}>I · Individual</option><option value="" ${!st.order_capacity ? 'selected' : ''}>—</option></select></div>
+        <div class="ot-field"><label>RptTypeReq (563)</label><select id="ml-rpt" data-seg onchange="updateMlegPreview()"><option value="1" ${st.rpt_type_req === '1' ? 'selected' : ''}>1 · Strategy+Legs</option><option value="0" ${st.rpt_type_req === '0' ? 'selected' : ''}>0 · Strategy Only</option><option value="2" ${st.rpt_type_req === '2' ? 'selected' : ''}>2 · Legs Only</option><option value="" ${!st.rpt_type_req ? 'selected' : ''}>—</option></select></div>
       </div>`}
       <div class="ot-row-4">
         <div class="ot-field"><label>CFI Override (461)</label><input id="ml-cfi" value="${esc(st.cfi)}" placeholder="OMXXXN" maxlength="6" oninput="updateMlegPreview()"></div>
@@ -3030,8 +3089,8 @@ function renderMultilegModal() {
       <div class="ot-row-4">
         <div class="ot-field"><label>Strategy Symbol (55)</label><input id="ml-sym" value="${esc(st.symbol)}" oninput="updateMlegPreview()"></div>
         <div class="ot-field"><label>Spread Qty (38)</label><input id="ml-qty" value="${esc(st.quantity)}" oninput="updateMlegPreview()"></div>
-        <div class="ot-field"><label>Side (54)</label><select id="ml-side" onchange="updateMlegPreview()"><option value="B" ${st.side === 'B' ? 'selected' : ''}>B · AsDefined</option><option value="1" ${st.side === '1' ? 'selected' : ''}>1 · Buy</option><option value="2" ${st.side === '2' ? 'selected' : ''}>2 · Sell</option><option value="C" ${st.side === 'C' ? 'selected' : ''}>C · Opposite</option></select></div>
-        <div class="ot-field"><label>OrdType (40)</label><select id="ml-otype" ${isCxl ? 'disabled' : ''} onchange="updateMlegPreview()"><option value="2" ${st.order_type === '2' ? 'selected' : ''}>2 · Limit</option><option value="1" ${st.order_type === '1' ? 'selected' : ''}>1 · Market</option><option value="3" ${st.order_type === '3' ? 'selected' : ''}>3 · Stop</option><option value="4" ${st.order_type === '4' ? 'selected' : ''}>4 · StopLimit</option></select></div>
+        <div class="ot-field"><label>Side (54)</label><select id="ml-side" data-seg onchange="updateMlegPreview()"><option value="B" ${st.side === 'B' ? 'selected' : ''}>B · AsDefined</option><option value="1" ${st.side === '1' ? 'selected' : ''}>1 · Buy</option><option value="2" ${st.side === '2' ? 'selected' : ''}>2 · Sell</option><option value="C" ${st.side === 'C' ? 'selected' : ''}>C · Opposite</option></select></div>
+        <div class="ot-field"><label>OrdType (40)</label><select id="ml-otype" data-seg ${isCxl ? 'disabled' : ''} onchange="updateMlegPreview()"><option value="2" ${st.order_type === '2' ? 'selected' : ''}>2 · Limit</option><option value="1" ${st.order_type === '1' ? 'selected' : ''}>1 · Market</option><option value="3" ${st.order_type === '3' ? 'selected' : ''}>3 · Stop</option><option value="4" ${st.order_type === '4' ? 'selected' : ''}>4 · StopLimit</option></select></div>
       </div>
       ${isCxl ? '' : `
       <div class="ot-row-4">
@@ -3236,6 +3295,8 @@ document.querySelectorAll('[data-insp]').forEach((b) => b.onclick = () => {
   document.querySelectorAll('[data-insp]').forEach((x) => x.classList.toggle('active', x === b));
   renderInspector();
 });
+segmentizeAll();
+new MutationObserver(segmentizeAll).observe(document.body, { childList: true, subtree: true });
 // Removed theme names from older versions open in Dark.
 const savedTheme = localStorage.getItem('ft_theme') === 'light' ? 'light' : 'dark';
 document.documentElement.dataset.theme = savedTheme;
@@ -3271,7 +3332,9 @@ document.addEventListener('keydown', (e) => {
     closeModal();
     if (!modal && S.chain && S.view === 'workstation') setChain(null);
   }
-  if (e.key === 'Enter' && S.modalEnter && $('modal-bg').classList.contains('open')) {
+  // Enter on a focused button, select, checkbox, or text area keeps its own meaning.
+  const typing = e.target.tagName === 'INPUT' && !['checkbox', 'radio', 'button', 'submit'].includes(e.target.type);
+  if (e.key === 'Enter' && typing && S.modalEnter && $('modal-bg').contains(e.target) && $('modal-bg').classList.contains('open')) {
     e.preventDefault();
     S.modalEnter();
   }
@@ -3458,7 +3521,7 @@ function renderLoadSessionPickers() {
           <br><span class="muted mono">Local ${esc(p.sender)} · Peer ${esc(p.target)} · ${esc(p.address)}</span>
         </span>
       </label>
-      ${p.phase === 'Stopping' ? `<button class="sm danger" onclick="sessionPost(${p.id}, 'force-stop')">Force disconnect</button>`
+      ${p.state === 'stopping' ? `<button class="sm danger" onclick="sessionPost(${p.id}, 'force-stop')">Force disconnect</button>`
         : p.running ? `<button class="sm warn" onclick="sessionPost(${p.id}, 'stop')">Stop in Workstation</button>`
         : `<button class="sm danger" ${active.has(p.id) ? 'disabled' : ''} onclick="deleteSession(${p.id})">Delete session</button>`}
     `;
@@ -3476,9 +3539,9 @@ function renderLoadSessionPickers() {
     const profiles = S.snap.profiles.filter((p) => selected.has(p.id));
     const names = (role) => profiles.filter((p) => p.role === role).map((p) => esc(p.name)).join(', ') || 'None';
     $('lt-session-summary').innerHTML = `<b>Send orders:</b> ${names('initiator')}<br><b>Receive orders:</b> ${names('acceptor')}`;
-    const busyProfiles = profiles.filter((p) => p.running && p.phase !== 'Stopping');
+    const busyProfiles = profiles.filter((p) => p.running && p.state !== 'stopping');
     const busy = busyProfiles.map((p) => p.name).join(', ');
-    const stopping = profiles.filter((p) => p.phase === 'Stopping').map((p) => p.name).join(', ');
+    const stopping = profiles.filter((p) => p.state === 'stopping').map((p) => p.name).join(', ');
     const liveSessions = S.loadStatus?.sessions || [];
     const inactiveLive = connected ? liveSessions.filter((s) => !s.active) : [];
     const hasInit = profiles.some((p) => p.role === 'initiator');

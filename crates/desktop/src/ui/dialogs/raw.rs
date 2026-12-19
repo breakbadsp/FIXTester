@@ -177,7 +177,7 @@ fn validation_status_pill(ui: &mut egui::Ui, analysis: &RawFixAnalysis, p: &Pale
         } else {
             "errors"
         };
-        (format!("✕ {} {noun}", analysis.error_count), Tone::Negative)
+        (format!("{} {noun}", analysis.error_count), Tone::Negative)
     } else if analysis.warning_count > 0 {
         let noun = if analysis.warning_count == 1 {
             "warning"
@@ -185,12 +185,12 @@ fn validation_status_pill(ui: &mut egui::Ui, analysis: &RawFixAnalysis, p: &Pale
             "warnings"
         };
         (
-            format!("✓ Valid · {} {noun}", analysis.warning_count),
+            format!("Valid · {} {noun}", analysis.warning_count),
             Tone::Warning,
         )
     } else {
         (
-            format!("✓ Valid · {} tags", analysis.fields.len()),
+            format!("Valid · {} tags", analysis.fields.len()),
             Tone::Positive,
         )
     };
@@ -288,9 +288,9 @@ fn raw_validation_panel(ui: &mut egui::Ui, analysis: &RawFixAnalysis, p: &Palett
             .show(ui, |ui| {
                 for issue in &analysis.issues {
                     let (prefix, color) = match issue.severity {
-                        RawValidationSeverity::Error => ("✕", p.sell_bright),
-                        RawValidationSeverity::Warning => ("⚠", p.warn),
-                        RawValidationSeverity::Info => ("ℹ", p.muted),
+                        RawValidationSeverity::Error => ("Error", p.sell_bright),
+                        RawValidationSeverity::Warning => ("Warning", p.warn),
+                        RawValidationSeverity::Info => ("Info", p.muted),
                     };
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(prefix).strong().small().color(color));

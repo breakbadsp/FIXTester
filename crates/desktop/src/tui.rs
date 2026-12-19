@@ -1329,14 +1329,14 @@ mod tests {
         wait_until(&mut app, |app| {
             app.visible_blotter()
                 .first()
-                .is_some_and(|o| o.status_badge == "NEW")
+                .is_some_and(|o| o.ord_status == "0")
         });
         terminal.draw(|f| render::draw(f, &app)).unwrap();
         let screen = buffer_to_string(terminal.backend().buffer());
         assert!(
             screen.lines().any(|line| line.contains("AAPL")
                 && line.contains("0/100")
-                && line.contains("NEW")),
+                && line.contains("New")),
             "{screen}"
         );
 

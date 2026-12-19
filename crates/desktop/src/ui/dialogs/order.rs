@@ -3,10 +3,10 @@ use fix_dict::Version;
 use fixtester_desktop::design::{field, panel, space};
 use fixtester_desktop::model::templates::{
     COMMON_ORDER_TAG_SPECS, HANDL_INST_OPTIONS, ORDER_TYPE_OPTIONS, OrderTagSpec, OrderTemplate,
-    SECURITY_ID_SOURCE_OPTIONS, SIDE_OPTIONS, TIF_OPTIONS, apply_common_order_defaults,
-    is_sell_side, side_title_label,
+    SECURITY_ID_SOURCE_OPTIONS, TICKET_SIDES, TIF_OPTIONS, apply_common_order_defaults,
 };
 use fixtester_desktop::model::{Order, OrderKind, OrderValues};
+use fixtester_desktop::status::{self, is_sell_side};
 use fixtester_desktop::transport::Send;
 
 use super::{OrderDraft, OrderPanelMode, PresetInput, Workspace, additional};
@@ -16,6 +16,8 @@ use crate::ui::theme::{self, Palette};
 impl Workspace {
     pub(super) fn order_dialog(&mut self, ui: &mut egui::Ui, draft: &mut OrderDraft) -> bool {
         let kind = draft.order.kind;
+        // A ticket field gives up focus when Enter is pressed, so read the focus first.
+        let focus = ui.memory(egui::Memory::focused);
         self.order_header_bar(ui, draft);
         if kind != OrderKind::Cancel {
             match draft.panel {
@@ -36,7 +38,7 @@ impl Workspace {
             });
         let p = self.palette();
         wire_preview_box(ui, &draft.order, draft.version, &draft.additional, &p);
-        self.order_submit_row(ui, draft)
+        self.order_submit_row(ui, draft, focus)
     }
 
     fn order_ticket_body(&mut self, ui: &mut egui::Ui, draft: &mut OrderDraft) {
@@ -269,7 +271,13 @@ impl Workspace {
                 side_pills(ui, &mut draft.order.values.side, &p);
                 if kind != OrderKind::Cancel {
                     ui.separator();
-                    order_type_pills(ui, &mut draft.order.values.order_type);
+                    code_dropdown(
+                        ui,
+                        "order-type",
+                        "Type",
+                        &mut draft.order.values.order_type,
+                        ORDER_TYPE_OPTIONS,
+                    );
                 }
             });
             if kind != OrderKind::Cancel {
@@ -394,7 +402,12 @@ impl Workspace {
         });
     }
 
-    fn order_submit_row(&mut self, ui: &mut egui::Ui, draft: &mut OrderDraft) -> bool {
+    fn order_submit_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        draft: &mut OrderDraft,
+        focus: Option<egui::Id>,
+    ) -> bool {
         let p = self.palette();
         ui.add_space(space::SM);
         let is_sell = is_sell_side(&draft.order.values.side);
@@ -404,15 +417,25 @@ impl Workspace {
             Tone::Positive
         };
         let mut keep_open = true;
+        // Enter sends only from a text field of this ticket, not the template name. Enter on
+        // a focused button activates that button, and Enter outside the ticket is not ours.
+        let in_ticket_field = focus.is_some_and(|id| {
+            egui::text_edit::TextEditState::load(ui.ctx(), id).is_some()
+                && ui
+                    .ctx()
+                    .read_response(id)
+                    .is_some_and(|field| field.layer_id == ui.layer_id())
+        });
+        let enter = draft.panel != OrderPanelMode::SaveTemplate
+            && in_ticket_field
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
         ui.horizontal(|ui| {
-            if ui
-                .add(kit::tone_button(
-                    &p,
-                    side_tone,
-                    RichText::new("Send").strong(),
-                ))
-                .clicked()
-            {
+            let send = ui.add(kit::tone_button(
+                &p,
+                side_tone,
+                RichText::new("Send").strong(),
+            ));
+            if send.clicked() || enter {
                 let result = draft.order.validate().and_then(|()| {
                     self.queue(
                         draft.id,
@@ -424,6 +447,9 @@ impl Workspace {
                     Ok(epoch) => {
                         self.persist_order_draft(draft);
                         draft.waiting = Some(epoch);
+                        if draft.order.kind == OrderKind::New {
+                            self.follow_new_order(draft.id);
+                        }
                         self.notice.clear();
                     }
                     Err(error) => self.notice = error.to_string(),
@@ -459,7 +485,7 @@ fn toggle_save_template_panel(draft: &mut OrderDraft) {
         return;
     }
     if draft.save_name.is_empty() && !draft.order.values.symbol.is_empty() {
-        let side = side_title_label(&draft.order.values.side);
+        let (side, _) = status::side(&draft.order.values.side);
         draft.save_name = format!("{} {side}", draft.order.values.symbol);
     }
     draft.panel = OrderPanelMode::SaveTemplate;
@@ -467,14 +493,11 @@ fn toggle_save_template_panel(draft: &mut OrderDraft) {
 
 fn side_pills(ui: &mut egui::Ui, side: &mut String, p: &Palette) {
     ui.label("Side");
-    for &(code, label, hover) in SIDE_OPTIONS {
+    for choice in TICKET_SIDES {
+        let (code, (label, tone)) = (choice.key(), choice.status());
         let selected = side == code;
+        let hover = format!("54={code} · {label}");
         let btn = if selected {
-            let tone = match code {
-                "1" => Tone::Positive,
-                "2" => Tone::Negative,
-                _ => Tone::Warning,
-            };
             kit::tone_button(p, tone, RichText::new(label).strong())
         } else {
             egui::Button::new(RichText::new(label).color(p.muted))
@@ -485,17 +508,35 @@ fn side_pills(ui: &mut egui::Ui, side: &mut String, p: &Palette) {
     }
 }
 
-fn order_type_pills(ui: &mut egui::Ui, order_type: &mut String) {
-    ui.label("Type");
-    for &(code, label, hover) in ORDER_TYPE_OPTIONS {
-        if ui
-            .selectable_label(order_type == code, label)
-            .on_hover_text(hover)
-            .clicked()
-        {
-            *order_type = code.into();
-        }
-    }
+/// A dropdown over `options` of `(code, label, hover)`, as the kit rule asks for OrdType and
+/// TIF.
+fn code_dropdown(
+    ui: &mut egui::Ui,
+    id: &str,
+    label: &str,
+    value: &mut String,
+    options: &[(&str, &str, &str)],
+) {
+    let name = ui.label(label);
+    let shown = options
+        .iter()
+        .find(|(code, ..)| value == code)
+        .map_or(value.clone(), |(_, text, _)| (*text).to_owned());
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(shown)
+        .show_ui(ui, |ui| {
+            for &(code, text, hover) in options {
+                if ui
+                    .selectable_label(value == code, text)
+                    .on_hover_text(hover)
+                    .clicked()
+                {
+                    *value = code.into();
+                }
+            }
+        })
+        .response
+        .labelled_by(name.id);
 }
 
 fn handl_inst_bar(ui: &mut egui::Ui, values: &mut OrderValues, mode: &mut PresetInput) {
@@ -654,19 +695,18 @@ fn pricing_inline(ui: &mut egui::Ui, draft: &mut OrderDraft) {
 
 fn tif_inline(ui: &mut egui::Ui, version: Version, values: &mut OrderValues) {
     ui.horizontal_wrapped(|ui| {
-        ui.label("Time in force");
-        for &(code, label, hover) in TIF_OPTIONS {
-            if version == Version::Fix42 && code == "7" {
-                continue;
-            }
-            if ui
-                .selectable_label(values.time_in_force == code, label)
-                .on_hover_text(hover)
-                .clicked()
-            {
-                values.time_in_force = code.into();
-            }
-        }
+        let tifs: Vec<_> = TIF_OPTIONS
+            .iter()
+            .copied()
+            .filter(|(code, ..)| version != Version::Fix42 || *code != "7")
+            .collect();
+        code_dropdown(
+            ui,
+            "order-tif",
+            "Time in force",
+            &mut values.time_in_force,
+            &tifs,
+        );
     });
     if values.time_in_force == "6" {
         ui.add_space(space::XS);
@@ -756,7 +796,7 @@ fn optional_tag_cell(
         )
         .labelled_by(lbl.id);
         if !spec.presets.is_empty() {
-            ui.menu_button("▾", |ui| {
+            ui.menu_button("Presets", |ui| {
                 if ui.button("Clear").clicked() {
                     entry.clear();
                     ui.close();

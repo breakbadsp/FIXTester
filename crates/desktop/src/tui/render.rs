@@ -22,6 +22,19 @@ const RX: Color = Color::Rgb(56, 189, 248);
 const WARN: Color = Color::Rgb(251, 191, 36);
 const MUTED: Color = Color::Rgb(127, 148, 142);
 
+/// Terminal color of a status tone.
+const fn tone_color(tone: crate::status::Tone) -> Color {
+    use crate::status::Tone;
+    match tone {
+        Tone::Neutral => MUTED,
+        Tone::Accent => ACCENT_HI,
+        Tone::Positive => BUY,
+        Tone::Negative => SELL,
+        Tone::Warning => WARN,
+        Tone::Info => RX,
+    }
+}
+
 pub(crate) fn draw(frame: &mut Frame<'_>, app: &TuiApp) {
     let root = Layout::default()
         .direction(Direction::Vertical)
@@ -55,13 +68,7 @@ fn border_style(focused: bool) -> Style {
 
 fn draw_header(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
     let summary = if let Some(p) = app.current_profile() {
-        let phase_color = if p.active {
-            BUY
-        } else if p.running {
-            WARN
-        } else {
-            SELL
-        };
+        let phase_color = tone_color(p.state.status().1);
         Line::from(vec![
             Span::styled(
                 concat!(" FIXTester TUI ", env!("CARGO_PKG_VERSION"), " "),
@@ -199,7 +206,7 @@ fn draw_blotter(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
         .iter()
         .enumerate()
         .map(|(i, o)| {
-            let side = crate::model::templates::side_badge_label(&o.side);
+            let (side, _) = crate::status::side(&o.side);
             let mut style = Style::default();
             if app.focus == Focus::Blotter && i == app.blotter_idx {
                 style = style
@@ -211,7 +218,9 @@ fn draw_blotter(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
                 side.to_owned(),
                 format!("{}/{}", o.cum_qty, o.quantity),
                 o.price.clone(),
-                o.status_badge.clone(),
+                crate::status::order_status(&o.ord_status, o.unreported)
+                    .0
+                    .to_owned(),
             ])
             .style(style)
         })
@@ -223,7 +232,7 @@ fn draw_blotter(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
         table_rows,
         [
             Constraint::Length(10),
-            Constraint::Length(6),
+            Constraint::Length(17),
             Constraint::Length(12),
             Constraint::Length(10),
             Constraint::Min(10),

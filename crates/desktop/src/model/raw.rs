@@ -711,7 +711,7 @@ fn check_header_mismatches(
             RawValidationSeverity::Info,
             None,
             None,
-            format!("CompIDs {p_s} → {p_t} will be replaced with session {sender} → {target}."),
+            format!("CompIDs {p_s} -> {p_t} will be replaced with session {sender} -> {target}."),
         );
     }
     if !state.stripped_tags.is_empty() {

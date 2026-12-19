@@ -200,6 +200,23 @@ def peer_frame(body):
     return raw + f"10={sum(raw) % 256:03}\x01".encode()
 
 
+def peer_now():
+    return time.strftime("%Y%m%d-%H:%M:%S", time.gmtime())
+
+
+def read_message(stream, buffer, kind):
+    """Reads frames until one of `kind`; returns it and keeps the rest in `buffer`."""
+    while True:
+        while b"\x0110=" in buffer[0]:
+            end = buffer[0].index(b"\x0110=") + 8
+            frame, buffer[0] = buffer[0][:end], buffer[0][end:]
+            if f"\x0135={kind}\x01".encode() in frame:
+                return frame
+        chunk = stream.recv(4096)
+        assert chunk
+        buffer[0] += chunk
+
+
 def read_frame(stream):
     data = b""
     while b"\x0110=" not in data or not data.endswith(b"\x01"):
@@ -320,7 +337,7 @@ def check_basic_trading_journey(page):
             '[data-blotter-act="ack"]').click()
     page.locator(f'#profile-list .profile-card[data-pid="{pair["initiator_id"]}"]').click()
     aapl = page.locator("#blotter-table tr").filter(has_text="AAPL").first
-    expect(aapl.locator(".pill").last).to_have_text("NEW")
+    expect(aapl.locator(".pill").last).to_have_text("New")
 
     # Replace from blotter: pre-populates 21/22/48/common tags, supports Algo (21=2), Keep open, no duplicates.
     page.locator('#blotter-table [data-blotter-act="replace"]').first.click()
@@ -433,6 +450,82 @@ def check_basic_trading_journey(page):
         page.request.post(f"{url}/api/sessions/{pid}/stop")
 
 
+@journey
+def check_main_flow_clicks(page):
+    """Counted journey from a saved, stopped initiator: connect, open a new order, type it,
+    send, see the ack in the blotter, and see the raw FIX. Before this flow change: 5 clicks."""
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(6)
+        pid = page.request.post(url + "/api/profiles", data={
+            "name": "Click count", "version": "FIX.4.4", "sender": "TRAINER",
+            "target": "VENUE", "role": "initiator", "heartbeat": 30,
+            "address": f"127.0.0.1:{listener.getsockname()[1]}",
+        }).json()["id"]
+        page.reload()
+        expect(page.locator("#conn-label")).to_have_text("Live SSE")
+        page.locator("#nav-workstation").click()
+        page.locator(f'#profile-list .profile-card[data-pid="{pid}"]').click()
+        page.evaluate("""window.ftClicks = 0;
+            document.addEventListener('click', (e) => { if (e.detail > 0) window.ftClicks++; }, true);""")
+        page.get_by_role("button", name="Connect", exact=True).click()
+        stream, _ = listener.accept()
+        with stream:
+            stream.settimeout(6)
+            buffer = [b""]
+            read_message(stream, buffer, "A")
+            stream.sendall(peer_frame(f"35=A|49=VENUE|56=TRAINER|34=1|52={peer_now()}|98=0|108=30|"))
+            expect(page.locator("#session-bar")).to_contain_text("Active")
+            page.get_by_role("button", name="+ New Order").click()
+            page.locator("#o-sym").fill("CLK")
+            page.locator("#o-qty").fill("100")
+            page.locator("#o-px").fill("10.00")
+            page.keyboard.press("Enter")
+            order = read_message(stream, buffer, "D").decode()
+            cl = order.split("\x0111=")[1].split("\x01")[0]
+            stream.sendall(peer_frame(
+                f"35=8|49=VENUE|56=TRAINER|34=2|52={peer_now()}|37=O1|17=E1|11={cl}|150=0|39=0|"
+                "55=CLK|54=1|38=100|151=100|14=0|6=0|"))
+            expect(page.locator("#modal-bg")).to_be_hidden()
+            row = page.locator("#blotter-table tbody tr").filter(has_text=cl)
+            expect(row.locator(".pill").last).to_have_text("New")
+            # The new order is selected: the timeline shows its chain and the inspector its 35=D.
+            expect(page.locator("#f-chain")).to_contain_text(f"Order {cl}")
+            if page.locator('[data-insp="raw"].active').count() == 0:
+                page.locator('[data-insp="raw"]').click()
+            expect(page.locator("#insp-body .codebox")).to_contain_text("35=D")
+            expect(page.locator("#insp-body .codebox")).to_contain_text(f"11={cl}")
+            clicks = page.evaluate("window.ftClicks")
+            assert clicks <= 4, f"the main flow took {clicks} clicks"
+            print(f"Main flow clicks on the web: {clicks}")
+
+            # The ticket keeps the last values, and Esc closes it.
+            page.get_by_role("button", name="+ New Order").click()
+            expect(page.locator("#o-sym")).to_have_value("CLK")
+            page.keyboard.press("Escape")
+            expect(page.locator("#modal-bg")).to_be_hidden()
+
+            # Enter sends only from a ticket field. Enter in a field behind the ticket or on
+            # Keep open sends nothing; Enter on Close closes the ticket.
+            page.get_by_role("button", name="+ New Order").click()
+            page.locator("#f-q").focus()
+            page.keyboard.press("Enter")
+            page.locator("#o-keep-open").focus()
+            page.keyboard.press("Enter")
+            expect(page.locator("#modal-bg")).to_be_visible()
+            page.locator("#modal-bg .modal-foot").get_by_role("button", name="Close", exact=True).focus()
+            page.keyboard.press("Enter")
+            expect(page.locator("#modal-bg")).to_be_hidden()
+            stream.settimeout(1)
+            try:
+                stray = read_message(stream, buffer, "D")
+                raise AssertionError(f"Enter outside a ticket field sent {stray!r}")
+            except TimeoutError:
+                pass
+        page.request.post(f"{url}/api/sessions/{pid}/stop")
+
+
 def post_retry(page, path, body):
     """POSTs, and retries while the session still runs the previous command."""
     deadline = time.monotonic() + 8
@@ -515,6 +608,37 @@ def check_blotter_bulk(page):
     expect(headers).to_have_text(["", "Time", "ClOrdID", "Symbol", "Side", "Qty", "Price",
                                   "CumQty", "Leaves", "AvgPx", "Status", "Actions"])
     page.get_by_role("button", name="Columns").click()
+
+    # At 1024 px with every column: no page-level horizontal scroll, the blotter scrolls in its
+    # own box, its Actions column stays visible, and Reset needs no scroll in the menu.
+    every = ",".join(c["key"] for c in page.evaluate("BLOTTER_COLUMNS"))
+    page.evaluate(f"localStorage.setItem('ft_blotter_columns', '{every}')")
+    page.set_viewport_size({"width": 1024, "height": 768})
+    page.reload()
+    page.locator(f'#profile-list .profile-card[data-pid="{init}"]').click()
+    expect(headers).to_have_count(len(page.evaluate("BLOTTER_COLUMNS")) + 1)
+    layout = page.evaluate("""() => {
+        const d = document.documentElement, box = document.querySelector('.blotter-box');
+        const b = box.getBoundingClientRect();
+        const a = [...document.querySelectorAll('#blotter-table thead th')]
+            .find((th) => th.textContent === 'Actions').getBoundingClientRect();
+        return {page: d.scrollWidth - d.clientWidth, inner: box.scrollWidth - box.clientWidth,
+                actions: a.left >= b.left - 1 && a.right <= b.right + 1};
+    }""")
+    assert layout["page"] <= 0, layout
+    assert layout["inner"] > 0 and layout["actions"], layout
+    page.get_by_role("button", name="Columns").click()
+    reset_shown = page.evaluate("""() => {
+        const m = document.getElementById('blotter-cols').getBoundingClientRect();
+        const r = document.getElementById('blotter-cols-reset').getBoundingClientRect();
+        return r.top >= m.top && r.bottom <= m.bottom && r.bottom <= innerHeight;
+    }""")
+    assert reset_shown, "Reset to default needs a scroll"
+    page.locator("#blotter-cols").get_by_role("button", name="Reset to default").click()
+    expect(headers).to_have_text(["", "Time", "ClOrdID", "Symbol", "Side", "Qty", "Price",
+                                  "CumQty", "Leaves", "AvgPx", "Status", "Actions"])
+    page.get_by_role("button", name="Columns").click()
+    page.set_viewport_size({"width": 1280, "height": 720})
 
     # Selection: click row 1, Shift+click row 3, Ctrl+click row 2. Rows show newest first.
     rows = table.locator("tbody tr")
@@ -640,6 +764,14 @@ def check_timeline_filters(page):
     assert len(chained["entries"]) == 2, chained["entries"]
     exported = page.request.get(f"{url}/api/sessions/{init}/export?chain={root}").body()
     assert exported.count(b"8=FIX") == 2, exported
+    # A chain whose order is no longer known exports nothing, and the timeline drops it.
+    stale = page.request.get(f"{url}/api/sessions/{init}/export?chain=GONE")
+    assert not stale.ok and "no longer known" in stale.text(), stale.text()
+    page.evaluate("S.chain = 'GONE'; refresh()")
+    expect(chip).to_be_hidden()
+    expect(page.locator("#timeline-body")).to_contain_text("TLB")
+    click_tla()
+    expect(chip).to_be_visible()
 
     # The chip's × and Esc show every order again.
     chip.get_by_role("button").click()
@@ -699,7 +831,10 @@ def check_theme(page):
     expect(select.locator("option")).to_have_text(["Dark", "Light"])
     expect(select).to_have_value("dark")
     assert background() == "#0c0e0f", background()
-    select.select_option("light")
+    theme = page.get_by_role("group", name="Theme")
+    expect(theme.get_by_role("button")).to_have_text(["Dark", "Light"])
+    theme.get_by_role("button", name="Light").click()
+    expect(theme.get_by_role("button", name="Light")).to_have_class("seg-btn active")
     expect(root).to_have_attribute("data-theme", "light")
     assert background() == "#f6f7f9", background()
     page.reload()
@@ -731,6 +866,7 @@ def check_web(directory):
             broker_id = check_workstation(page)
             check_counterparty(page)
             check_basic_trading_journey(page)
+            check_main_flow_clicks(page)
             check_blotter_bulk(page)
             check_timeline_filters(page)
             check_theme(page)

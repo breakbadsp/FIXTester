@@ -19,31 +19,19 @@
 
 use egui::{Color32, RichText, Stroke};
 use fixtester_desktop::design::{radius, space, stroke};
+pub(super) use fixtester_desktop::status::Tone;
 
 use super::theme::Palette;
 
-/// Meaning of a badge color.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Tone {
-    Neutral,
-    Accent,
-    Positive,
-    Negative,
-    Warning,
-    Info,
-}
-
-impl Tone {
-    /// Text, fill, and border colors of the tone.
-    pub(super) const fn colors(self, p: &Palette) -> (Color32, Color32, Color32) {
-        match self {
-            Self::Neutral => (p.muted, p.surface_recessed, p.border),
-            Self::Accent => (p.accent_bright, p.accent_fill, p.accent),
-            Self::Positive => (p.buy, p.buy_fill, p.buy),
-            Self::Negative => (p.sell_bright, p.sell_fill, p.sell),
-            Self::Warning => (p.warn, p.warn_fill, p.warn),
-            Self::Info => (p.rx, p.rx_fill, p.rx),
-        }
+/// Text, fill, and border colors of `tone`.
+pub(super) const fn colors(tone: Tone, p: &Palette) -> (Color32, Color32, Color32) {
+    match tone {
+        Tone::Neutral => (p.muted, p.surface_recessed, p.border),
+        Tone::Accent => (p.accent_bright, p.accent_fill, p.accent),
+        Tone::Positive => (p.buy, p.buy_fill, p.buy),
+        Tone::Negative => (p.sell_bright, p.sell_fill, p.sell),
+        Tone::Warning => (p.warn, p.warn_fill, p.warn),
+        Tone::Info => (p.rx, p.rx_fill, p.rx),
     }
 }
 
@@ -65,9 +53,9 @@ pub(super) fn button(
     text: impl Into<RichText>,
 ) -> egui::Button<'static> {
     let colors = match kind {
-        ButtonKind::Primary => Tone::Accent.colors(p),
+        ButtonKind::Primary => colors(Tone::Accent, p),
         ButtonKind::Secondary => (p.text, p.surface_elevated, p.border_strong),
-        ButtonKind::Destructive => Tone::Negative.colors(p),
+        ButtonKind::Destructive => colors(Tone::Negative, p),
     };
     filled(colors, text)
 }
@@ -78,7 +66,7 @@ pub(super) fn tone_button(
     tone: Tone,
     text: impl Into<RichText>,
 ) -> egui::Button<'static> {
-    filled(tone.colors(p), text)
+    filled(colors(tone, p), text)
 }
 
 fn filled(
@@ -93,7 +81,7 @@ fn filled(
 
 /// A small badge with the colors of `tone`.
 pub(super) fn badge(ui: &mut egui::Ui, p: &Palette, tone: Tone, text: &str) -> egui::Response {
-    let (fg, fill, border) = tone.colors(p);
+    let (fg, fill, border) = colors(tone, p);
     egui::Frame::NONE
         .fill(fill)
         .stroke(Stroke::new(stroke::THIN, border))
@@ -120,7 +108,7 @@ pub(super) fn segmented<T: Copy + PartialEq>(
         for &(option, label) in options {
             let selected = *value == option;
             let (fg, fill, border) = if selected {
-                Tone::Accent.colors(p)
+                colors(Tone::Accent, p)
             } else {
                 (p.muted, p.surface_recessed, p.border)
             };
@@ -135,6 +123,27 @@ pub(super) fn segmented<T: Copy + PartialEq>(
             }
         }
     });
+    changed
+}
+
+/// A segmented control over FIX codes: `value` holds the code of the chosen `(code, label)`.
+/// Returns true when the user picks a new code.
+pub(super) fn segmented_code(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    value: &mut String,
+    options: &[(&str, &str)],
+) -> bool {
+    let mut at = options.iter().position(|(code, _)| value == code);
+    let indexed: Vec<(Option<usize>, &str)> = options
+        .iter()
+        .enumerate()
+        .map(|(index, (_, label))| (Some(index), *label))
+        .collect();
+    let changed = segmented(ui, p, &mut at, &indexed);
+    if changed && let Some(index) = at {
+        options[index].0.clone_into(value);
+    }
     changed
 }
 
@@ -185,7 +194,7 @@ pub(super) fn chip_group(ui: &mut egui::Ui, p: &Palette, chips: &[(&str, bool)])
 /// One rounded on/off chip. A screen reader reads it as a checkbox.
 fn chip(ui: &mut egui::Ui, p: &Palette, on: bool, label: &str) -> egui::Response {
     let (fg, fill, border) = if on {
-        Tone::Accent.colors(p)
+        colors(Tone::Accent, p)
     } else {
         (p.muted, p.surface_recessed, p.border)
     };

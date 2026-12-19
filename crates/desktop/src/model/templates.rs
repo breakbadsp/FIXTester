@@ -6,42 +6,18 @@ use serde::{Deserialize, Serialize};
 use super::OrderValues;
 use super::blotter::ColumnLayout;
 use super::execution::automation::{Response, Rule, Settings};
+use crate::status::Side;
 use crate::store::Categories;
 use crate::{Result, invalid};
 
-/// Standard FIX tag 54 (Side) choices supported by New Order and Replace dialogs.
-pub const SIDE_OPTIONS: &[(&str, &str, &str)] = &[
-    ("1", "Buy", "54=1 · Buy"),
-    ("2", "Sell", "54=2 · Sell"),
-    ("5", "Short", "54=5 · Sell Short"),
-    ("6", "ShortEx", "54=6 · Sell Short Exempt"),
+/// The Side (54) choices of the New Order and Replace tickets. Labels come from
+/// [`crate::status::Side`].
+pub const TICKET_SIDES: &[Side] = &[
+    Side::Buy,
+    Side::Sell,
+    Side::SellShort,
+    Side::SellShortExempt,
 ];
-
-pub fn is_sell_side(side: &str) -> bool {
-    matches!(side, "2" | "5" | "6")
-}
-
-pub fn side_badge_label(side: &str) -> &'static str {
-    match side {
-        "2" => "SELL",
-        "5" => "SHORT",
-        "6" => "SHRT-EX",
-        "B" => "AS-DEF",
-        "C" => "OPP",
-        _ => "BUY",
-    }
-}
-
-pub fn side_title_label(side: &str) -> &'static str {
-    match side {
-        "2" => "Sell",
-        "5" => "Short",
-        "6" => "ShortEx",
-        "B" => "AsDefined",
-        "C" => "Opposite",
-        _ => "Buy",
-    }
-}
 
 /// Standard FIX tag 40 (OrdType) choices supported by New Order and Replace dialogs.
 pub const ORDER_TYPE_OPTIONS: &[(&str, &str, &str)] = &[

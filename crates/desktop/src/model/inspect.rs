@@ -4,6 +4,7 @@ use fix_codec::{Decoder, Fields, GroupDef, UtcMillis};
 use fix_dict::Version;
 
 use super::{FIELDS_MAX, extract_customer};
+use crate::status::{self, OrdStatus, Tone, Unreported};
 use crate::store::{Direction, Entry, escape};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,8 +80,8 @@ pub struct BlotterOrder {
     pub price: String,
     pub cum_qty: String,
     pub leaves_qty: String,
-    pub status_badge: String,
-    pub severity: Severity,
+    /// The state before the first report; the status shows OrdStatus after it.
+    pub unreported: Unreported,
     pub incoming: bool,
     pub multileg: bool,
     pub mleg_asset: Option<String>,
@@ -95,12 +96,21 @@ pub struct BlotterOrder {
     pub ord_status: String,
     pub exec_type: String,
     pub avg_px: String,
+    /// LastPx (31) of the latest message of the chain; empty when it has none.
     pub last_px: String,
+    /// Text (58) of the latest message of the chain; empty when it has none.
     pub text: String,
     pub first_time: UtcMillis,
     pub last_time: UtcMillis,
     /// ClOrdID of a sent Cancel or Replace that has no report or reject yet.
     pub pending_request: Option<String>,
+}
+
+impl BlotterOrder {
+    /// Label and tone of the Status column.
+    pub fn status(&self) -> (&str, Tone) {
+        status::order_status(&self.ord_status, self.unreported)
+    }
 }
 
 /// The history rows of the order whose root ClOrdID is `root`; `None` when no order has it.
@@ -109,6 +119,14 @@ pub fn chain_rows(orders: &[BlotterOrder], root: &str) -> Option<Vec<i64>> {
         .iter()
         .find(|order| order.root_cl_ord_id == root)
         .map(|order| order.chain_entry_ids.clone())
+}
+
+/// The rows of the order chain to export, or an error when no order has `root` any more: an
+/// export never widens to every row.
+pub fn export_chain_rows(orders: &[BlotterOrder], root: &str) -> crate::Result<Vec<i64>> {
+    chain_rows(orders, root).ok_or_else(|| {
+        crate::invalid("The order of the chain filter is no longer known. Nothing was exported.")
+    })
 }
 
 pub fn is_heartbeat(row: &Entry) -> bool {
@@ -156,48 +174,42 @@ pub fn entry_severity(row: &Entry) -> Severity {
     Severity::Normal
 }
 
-pub fn entry_badge(row: &Entry) -> Option<(&'static str, Severity)> {
+/// The badge of a timeline message. An execution report shows its OrdStatus.
+pub fn entry_badge(row: &Entry) -> Option<(&'static str, Tone)> {
     if row.status == "Automation skipped" {
-        return Some(("AUTO SKIP", Severity::Warning));
+        return Some(("AUTO SKIP", Tone::Warning));
     }
     if !matches!(row.status.as_str(), "Sent" | "Received") && !row.status.is_empty() {
-        return Some(("FAULT", entry_severity(row)));
+        let tone = if entry_severity(row) == Severity::Warning {
+            Tone::Warning
+        } else {
+            Tone::Negative
+        };
+        return Some(("FAULT", tone));
     }
     match row.kind.as_str() {
-        "3" => Some(("SESS REJ", Severity::Error)),
-        "j" => Some(("BIZ REJ", Severity::Error)),
-        "9" => Some(("CXL REJ", Severity::Error)),
-        "2" => Some(("RESEND", Severity::Warning)),
-        "4" => Some(("SEQ RST", Severity::Warning)),
+        "3" => Some(("SESS REJ", Tone::Negative)),
+        "j" => Some(("BIZ REJ", Tone::Negative)),
+        "9" => Some(("CXL REJ", Tone::Negative)),
+        "2" => Some(("RESEND", Tone::Warning)),
+        "4" => Some(("SEQ RST", Tone::Warning)),
         "8" => exec_report_badge(row),
         _ => None,
     }
 }
 
-fn exec_report_badge(row: &Entry) -> Option<(&'static str, Severity)> {
+fn exec_report_badge(row: &Entry) -> Option<(&'static str, Tone)> {
     let mut decoder = Decoder::new(FIELDS_MAX);
     let msg = decoder.decode(&row.raw).ok()?;
     let fields = msg.fields();
     match fields.get(150) {
-        Some(b"H") => return Some(("BUST", Severity::Warning)),
-        Some(b"G") => return Some(("CORRECT", Severity::Warning)),
-        Some(b"8") => return Some(("REJECTED", Severity::Error)),
+        Some(b"H") => return Some(("BUST", Tone::Warning)),
+        Some(b"G") => return Some(("CORRECT", Tone::Warning)),
+        Some(b"8") => return Some(OrdStatus::Rejected.status()),
         _ => {}
     }
-    match fields.get(39) {
-        Some(b"0") => Some(("NEW", Severity::Success)),
-        Some(b"1") => Some(("PARTIAL", Severity::Success)),
-        Some(b"2") => Some(("FILLED", Severity::Success)),
-        Some(b"3") => Some(("DONE", Severity::Normal)),
-        Some(b"4") => Some(("CANCELED", Severity::Warning)),
-        Some(b"5") => Some(("REPLACED", Severity::Success)),
-        Some(b"6") => Some(("PND CXL", Severity::Warning)),
-        Some(b"8") => Some(("REJECTED", Severity::Error)),
-        Some(b"A") => Some(("PND NEW", Severity::Warning)),
-        Some(b"C") => Some(("EXPIRED", Severity::Warning)),
-        Some(b"E") => Some(("PND RPL", Severity::Warning)),
-        _ => None,
-    }
+    let value = std::str::from_utf8(fields.get(39)?).ok()?;
+    OrdStatus::from_key(value).map(OrdStatus::status)
 }
 
 pub fn format_pipe(raw: &[u8]) -> String {
@@ -473,16 +485,31 @@ fn build_diff_rows(version: Version, left: Fields<'_>, right: Fields<'_>) -> Vec
 pub fn build_blotter(version: Version, entries: &[Entry]) -> Vec<BlotterOrder> {
     let mut chains: Vec<BlotterOrder> = Vec::new();
     let mut id_to_chain: BTreeMap<String, usize> = BTreeMap::new();
+    // (sent, MsgSeqNum) of the newest order message with that number, for rejects.
+    let mut seq_to_chain: BTreeMap<(bool, &str), usize> = BTreeMap::new();
     let mut decoder = Decoder::new(FIELDS_MAX);
 
     for row in entries.iter().rev() {
-        if !matches!(row.kind.as_str(), "D" | "AB" | "G" | "AC" | "F" | "8" | "9") {
+        let reject = matches!(row.kind.as_str(), "3" | "j");
+        if !reject && !matches!(row.kind.as_str(), "D" | "AB" | "G" | "AC" | "F" | "8" | "9") {
             continue;
         }
         let Ok(msg) = decoder.decode(&row.raw) else {
             continue;
         };
         let fields = msg.fields();
+        if reject {
+            let text = |tag| fields.get(tag).and_then(|v| std::str::from_utf8(v).ok());
+            // A reject refers to a message of the other direction.
+            let referenced_sent = row.direction == Direction::Received;
+            let chain = text(45)
+                .and_then(|seq| seq_to_chain.get(&(referenced_sent, seq)))
+                .or_else(|| text(379).and_then(|id| id_to_chain.get(id)));
+            if let Some(&idx) = chain {
+                chains[idx].chain_entry_ids.push(row.id);
+            }
+            continue;
+        }
         let str_val = |tag| {
             fields
                 .get(tag)
@@ -508,7 +535,9 @@ pub fn build_blotter(version: Version, entries: &[Entry]) -> Vec<BlotterOrder> {
             let idx = chains.len();
             chains.push(new_blotter_order(version, row, msg, &cl_id, str_val));
             id_to_chain.insert(cl_id, idx);
+            seq_to_chain.insert((row.direction == Direction::Sent, &row.seq), idx);
         } else if let Some(idx) = existing {
+            seq_to_chain.insert((row.direction == Direction::Sent, &row.seq), idx);
             apply_chain_update(
                 &mut chains[idx],
                 &mut id_to_chain,
@@ -537,12 +566,12 @@ fn new_blotter_order(
     } else {
         str_val(44)
     };
-    let badge = if row.status == "Automation skipped" {
-        "AUTO SKIP"
+    let unreported = if row.status == "Automation skipped" {
+        Unreported::AutomationSkipped
     } else if row.direction == Direction::Received {
-        "INCOMING"
+        Unreported::Incoming
     } else {
-        "SENT"
+        Unreported::Sent
     };
     let multileg = row.kind == "AB";
     let mleg_asset = multileg.then(|| {
@@ -566,8 +595,7 @@ fn new_blotter_order(
         price,
         cum_qty: "0".into(),
         leaves_qty: qty,
-        status_badge: badge.into(),
-        severity: entry_severity(row),
+        unreported,
         incoming: row.direction == Direction::Received,
         multileg,
         mleg_asset,
@@ -611,18 +639,16 @@ fn apply_chain_update(
         (41, &mut order.orig_cl_ord_id),
         (1, &mut order.account),
         (59, &mut order.tif),
-        (58, &mut order.text),
     ];
     if matches!(row.kind.as_str(), "8" | "9") {
         latest.push((39, &mut order.ord_status));
     }
     if row.kind == "8" {
-        latest.extend([
-            (150, &mut order.exec_type),
-            (6, &mut order.avg_px),
-            (31, &mut order.last_px),
-        ]);
+        latest.extend([(150, &mut order.exec_type), (6, &mut order.avg_px)]);
     }
+    // Text and LastPx belong to one message: the latest one, even when it has none.
+    order.text = str_val(58);
+    order.last_px = str_val(31);
     for (tag, target) in latest {
         let val = str_val(tag);
         if !val.is_empty() {
@@ -657,10 +683,6 @@ fn apply_chain_update(
                 *target = val;
             }
         }
-    }
-    if let Some((badge, sev)) = entry_badge(row) {
-        order.status_badge = badge.into();
-        order.severity = sev;
     }
 }
 
@@ -808,12 +830,104 @@ pub(crate) mod tests {
         assert_eq!(o.exec_type, "F");
         assert_eq!(o.avg_px, "10.05");
         assert_eq!(o.last_px, "10.05");
-        assert_eq!(o.text, "replaced");
+        assert_eq!(o.text, "");
         assert_eq!(o.first_time, UtcMillis(1_000));
         assert_eq!(o.last_time, UtcMillis(5_000));
         assert_eq!(o.price, "10.05");
         assert_eq!((o.cum_qty.as_str(), o.leaves_qty.as_str()), ("40", "60"));
         assert_eq!(o.pending_request, None);
+    }
+
+    /// A row click and a send show the order's chain, so a reject of one of its messages must
+    /// show there too.
+    #[test]
+    fn session_and_business_rejects_of_an_order_message_join_its_chain() {
+        let (tx, rx) = (Direction::Sent, Direction::Received);
+        let order = |id, cl: &str| {
+            entry(
+                id,
+                1,
+                tx,
+                "D",
+                &[
+                    (11, cl),
+                    (55, "X"),
+                    (54, "1"),
+                    (38, "5"),
+                    (40, "2"),
+                    (44, "1"),
+                ],
+            )
+        };
+        let orders = blotter(vec![
+            order(2, "C1"),
+            order(3, "C2"),
+            entry(4, 2, rx, "3", &[(45, "2"), (371, "44")]),
+            entry(5, 3, rx, "j", &[(379, "C2"), (380, "0")]),
+            entry(6, 4, rx, "3", &[(45, "99")]),
+        ]);
+        let chain = |cl: &str| {
+            orders
+                .iter()
+                .find(|o| o.root_cl_ord_id == cl)
+                .unwrap()
+                .chain_entry_ids
+                .clone()
+        };
+        assert_eq!(chain("C1"), [2, 4]);
+        assert_eq!(chain("C2"), [3, 5]);
+    }
+
+    /// Text (58) and LastPx (31) show the latest message of the chain, and stay empty when
+    /// that message has none: an old reject reason or fill price does not linger.
+    #[test]
+    fn text_and_last_px_come_from_the_latest_message_of_the_chain() {
+        let (tx, rx) = (Direction::Sent, Direction::Received);
+        let new = entry(
+            1,
+            1,
+            tx,
+            "D",
+            &[
+                (11, "C1"),
+                (55, "X"),
+                (54, "1"),
+                (38, "9"),
+                (40, "2"),
+                (44, "1"),
+            ],
+        );
+        let fill = entry(
+            2,
+            2,
+            rx,
+            "8",
+            &[(11, "C1"), (39, "1"), (150, "F"), (31, "1.5"), (58, "part")],
+        );
+        let ack = entry(3, 3, rx, "8", &[(11, "C1"), (39, "1"), (150, "0")]);
+        let cancel = entry(
+            4,
+            4,
+            tx,
+            "F",
+            &[(11, "C2"), (41, "C1"), (55, "X"), (58, "operator")],
+        );
+        let latest = |rows: Vec<Entry>| {
+            let order = blotter(rows).remove(0);
+            (order.text, order.last_px)
+        };
+        assert_eq!(
+            latest(vec![new.clone(), fill.clone()]),
+            ("part".into(), "1.5".into())
+        );
+        assert_eq!(
+            latest(vec![new.clone(), fill.clone(), ack.clone()]),
+            (String::new(), String::new())
+        );
+        assert_eq!(
+            latest(vec![new, fill, ack, cancel]),
+            ("operator".into(), String::new())
+        );
     }
 
     #[test]
