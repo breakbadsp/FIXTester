@@ -2296,8 +2296,8 @@ fn counterparty_import_inspect_save_and_replay_offline() {
     ui.click("Workstation");
     ui.wait_for(accesskit::Role::Button, "Add profile");
     ui.click("FIX Conformance");
-    ui.click("Must fix · Side (54) has an undefined value in NewOrderSingle (35=D) · 1 message");
-    ui.wait_for(accesskit::Role::Label, "54 Side = Z");
+    ui.click("Side (54) has an undefined value in NewOrderSingle (35=D)");
+    ui.wait_for(accesskit::Role::Label, "⚠ Side (54) has an undefined value");
     let saved = dir.path().join("saved.jsonl");
     ui.workspace.tests.set_file_for_test(&saved);
     ui.click("Save recording");
@@ -2306,6 +2306,35 @@ fn counterparty_import_inspect_save_and_replay_offline() {
     ui.wait_for(accesskit::Role::Label, "Replayed offline");
     ui.click("Clear results");
     assert!(ui.workspace.store.lab.report().is_none());
+}
+
+#[test]
+fn problem_report_names_the_message_and_hides_values_in_private_mode() {
+    use accesskit::Role::{CheckBox, Label};
+    let dir = tempfile::tempdir().unwrap();
+    let mut ui = Driver::new(&dir.path().join("lab.db"));
+    let path = dir.path().join("raw.log");
+    std::fs::write(&path, b"35=D|54=Z|38=ABC|554=secret|\n35=0|100=XLON|\n").unwrap();
+    ui.click("FIX Conformance");
+    ui.workspace.tests.set_file_for_test(&path);
+    ui.click("Import recording");
+    ui.wait_for(Label, "Imported offline");
+    ui.wait_for(Label, "Not conformant");
+    ui.click("OrderQty (38) has a value of the wrong type");
+    ui.wait_for(Label, "What this means");
+    ui.wait_for(Label, "Message #1 · 35=D");
+    ui.wait_for(Label, "⚠ OrderQty (38) has a value of the wrong type");
+    assert!(ui.find(Label, "ABC").is_some());
+    assert!(ui.find(Label, "secret").is_none());
+    ui.click("Also: Side (54) has an undefined value");
+    ui.wait_for(Label, "Map the value to a defined FIX value");
+    let private = ui.wait_for(CheckBox, "Private mode");
+    ui.action(private, accesskit::Action::Click);
+    ui.click("Side (54) has an undefined value");
+    ui.click("OrderQty (38) has a value of the wrong type");
+    ui.wait_for(Label, "Raw · private mode");
+    assert!(ui.find(Label, "ABC").is_none());
+    assert!(ui.find(CheckBox, "Show original bytes").is_none());
 }
 
 #[test]

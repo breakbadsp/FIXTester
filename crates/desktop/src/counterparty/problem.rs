@@ -1,6 +1,6 @@
 //! Groups diagnostics and scenario verdicts into problems that a person can act on.
-use super::{Case, Row, msg, visible};
-use fixreagent::{Check, Flow, Mode, Outcome, Profile, Recording};
+use super::{Case, Row, visible};
+use fixreagent::{Check, Flow, Mode, Outcome, Profile};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 
@@ -35,6 +35,96 @@ pub enum Direction {
     Sent,
     Received,
     Unknown,
+}
+
+impl From<Flow> for Direction {
+    fn from(flow: Flow) -> Self {
+        match flow {
+            Flow::Sent => Self::Sent,
+            Flow::Received => Self::Received,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl Direction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sent => "We sent",
+            Self::Received => "Peer sent",
+            Self::Unknown => "Direction unknown",
+        }
+    }
+}
+
+/// The verdict line at the top of the report.
+#[derive(Debug, Serialize)]
+pub struct Summary {
+    /// The worst severity that makes the connection fail or stay unproven.
+    pub level: Option<Severity>,
+    pub headline: String,
+    pub detail: String,
+    pub fix_first: bool,
+}
+
+pub fn plural(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
+pub(super) fn summary(problems: &[Problem], rows: &[Row]) -> Summary {
+    let count = |s| problems.iter().filter(|p| p.severity == s).count();
+    let (fix, unchecked, notes) = (
+        count(Severity::MustFix),
+        count(Severity::CouldNotCheck),
+        count(Severity::Note),
+    );
+    let failing: Vec<_> = problems
+        .iter()
+        .filter(|p| p.severity == Severity::MustFix)
+        .collect();
+    let affected: std::collections::HashSet<_> = failing
+        .iter()
+        .flat_map(|p| p.hits.iter().map(|h| h.id))
+        .collect();
+    let messages = rows.iter().filter(|r| !r.kind.is_empty()).count();
+    let by = |d| failing.iter().filter(|p| p.direction == d).count();
+    let mut parts = vec![format!(
+        "{} of {} affected",
+        affected.len(),
+        plural(messages, "message")
+    )];
+    for (n, label) in [
+        (by(Direction::Sent), "we sent"),
+        (by(Direction::Received), "the peer sent"),
+        (by(Direction::Unknown), "direction unknown"),
+        (unchecked, "could not be checked"),
+    ] {
+        if n > 0 {
+            parts.push(format!("{n} {label}"));
+        }
+    }
+    if notes > 0 {
+        parts.push(plural(notes, "note"));
+    }
+    let (level, headline) = if fix > 0 {
+        (
+            Some(Severity::MustFix),
+            format!("Not conformant · {} to fix", plural(fix, "problem")),
+        )
+    } else if unchecked > 0 {
+        (
+            Some(Severity::CouldNotCheck),
+            format!("No failures · {unchecked} could not be checked"),
+        )
+    } else {
+        (None, "No problems found".into())
+    };
+    Summary {
+        level,
+        headline,
+        detail: parts.join(" · "),
+        fix_first: failing.iter().any(|p| p.fix_first),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -86,20 +176,17 @@ fn area(rule: &str) -> Area {
 
 struct Context<'a> {
     p: &'a Profile,
-    flows: HashMap<u64, Flow>,
-    kinds: HashMap<u64, &'a str>,
+    rows: HashMap<u64, &'a Row>,
 }
 
 impl Context<'_> {
     fn direction(&self, id: u64) -> Direction {
-        match self.flows.get(&id) {
-            Some(Flow::Sent) => Direction::Sent,
-            Some(Flow::Received) => Direction::Received,
-            _ => Direction::Unknown,
-        }
+        self.rows
+            .get(&id)
+            .map_or(Direction::Unknown, |r| r.direction)
     }
     fn kind(&self, id: u64) -> &str {
-        self.kinds.get(&id).copied().unwrap_or_default()
+        self.rows.get(&id).map_or_default(|r| r.kind.as_str())
     }
     fn field(&self, tag: Option<u32>) -> String {
         match tag {
@@ -123,17 +210,11 @@ pub(super) fn problems(
     checks: &[Check],
     cases: &[Case],
     rows: &[Row],
-    recording: &Recording,
     p: &Profile,
 ) -> Vec<Problem> {
     let cx = Context {
         p,
-        flows: recording
-            .events
-            .iter()
-            .filter_map(|e| msg(&e.kind).map(|m| (e.id.0, m.flow)))
-            .collect(),
-        kinds: rows.iter().map(|r| (r.id, r.kind.as_str())).collect(),
+        rows: rows.iter().map(|r| (r.id, r)).collect(),
     };
     let mut groups: BTreeMap<_, Problem> = BTreeMap::new();
     for c in checks {
