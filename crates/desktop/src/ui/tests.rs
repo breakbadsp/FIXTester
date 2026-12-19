@@ -664,7 +664,6 @@ impl Panel {
             ui.add_space(6.0);
             ui.label(
                 RichText::new(s.label().to_uppercase())
-                    .small()
                     .strong()
                     .color(pal.muted),
             );
@@ -711,7 +710,7 @@ impl Panel {
                     if p.hits.len() > 1 {
                         text += &format!(" · last #{} at {}", last.id, last.time);
                     }
-                    ui.label(RichText::new(text).small().color(pal.muted));
+                    ui.label(RichText::new(text).color(pal.muted));
                 }
                 if open {
                     ui.separator();
@@ -752,7 +751,7 @@ impl Panel {
             .num_columns(6)
             .show(ui, |ui| {
                 for head in ["Msg", "Time", "Direction", "Type", "Seq (34)", "Observed"] {
-                    ui.label(RichText::new(head).small().color(pal.muted));
+                    ui.label(RichText::new(head).color(pal.muted));
                 }
                 ui.end_row();
                 for h in p.hits.iter().take(limit) {
@@ -938,7 +937,7 @@ impl Panel {
                                 if let Some((c, Some(p))) = found {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(format!("⚠ {}", p.title)).color(c),
+                                            RichText::new(format!("! {}", p.title)).color(c),
                                         )
                                         .wrap(),
                                     );

@@ -2297,7 +2297,7 @@ fn counterparty_import_inspect_save_and_replay_offline() {
     ui.wait_for(accesskit::Role::Button, "Add profile");
     ui.click("FIX Conformance");
     ui.click("Side (54) has an undefined value in NewOrderSingle (35=D)");
-    ui.wait_for(accesskit::Role::Label, "⚠ Side (54) has an undefined value");
+    ui.wait_for(accesskit::Role::Label, "! Side (54) has an undefined value");
     let saved = dir.path().join("saved.jsonl");
     ui.workspace.tests.set_file_for_test(&saved);
     ui.click("Save recording");
@@ -2323,7 +2323,7 @@ fn problem_report_names_the_message_and_hides_values_in_private_mode() {
     ui.click("OrderQty (38) has a value of the wrong type");
     ui.wait_for(Label, "What this means");
     ui.wait_for(Label, "Message #1 · 35=D");
-    ui.wait_for(Label, "⚠ OrderQty (38) has a value of the wrong type");
+    ui.wait_for(Label, "! OrderQty (38) has a value of the wrong type");
     assert!(ui.find(Label, "ABC").is_some());
     assert!(ui.find(Label, "secret").is_none());
     ui.click("Also: Side (54) has an undefined value");
