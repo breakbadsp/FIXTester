@@ -200,6 +200,23 @@ def peer_frame(body):
     return raw + f"10={sum(raw) % 256:03}\x01".encode()
 
 
+def peer_now():
+    return time.strftime("%Y%m%d-%H:%M:%S", time.gmtime())
+
+
+def read_message(stream, buffer, kind):
+    """Reads frames until one of `kind`; returns it and keeps the rest in `buffer`."""
+    while True:
+        while b"\x0110=" in buffer[0]:
+            end = buffer[0].index(b"\x0110=") + 8
+            frame, buffer[0] = buffer[0][:end], buffer[0][end:]
+            if f"\x0135={kind}\x01".encode() in frame:
+                return frame
+        chunk = stream.recv(4096)
+        assert chunk
+        buffer[0] += chunk
+
+
 def read_frame(stream):
     data = b""
     while b"\x0110=" not in data or not data.endswith(b"\x01"):
@@ -430,6 +447,64 @@ def check_basic_trading_journey(page):
     expect(page.locator("#modal-bg")).to_be_hidden()
 
     for pid in [pair["initiator_id"], pair["acceptor_id"]]:
+        page.request.post(f"{url}/api/sessions/{pid}/stop")
+
+
+@journey
+def check_main_flow_clicks(page):
+    """Counted journey from a saved, stopped initiator: connect, open a new order, type it,
+    send, see the ack in the blotter, and see the raw FIX. Before this flow change: 5 clicks."""
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(6)
+        pid = page.request.post(url + "/api/profiles", data={
+            "name": "Click count", "version": "FIX.4.4", "sender": "TRAINER",
+            "target": "VENUE", "role": "initiator", "heartbeat": 30,
+            "address": f"127.0.0.1:{listener.getsockname()[1]}",
+        }).json()["id"]
+        page.reload()
+        expect(page.locator("#conn-label")).to_have_text("Live SSE")
+        page.locator("#nav-workstation").click()
+        page.locator(f'#profile-list .profile-card[data-pid="{pid}"]').click()
+        page.evaluate("""window.ftClicks = 0;
+            document.addEventListener('click', (e) => { if (e.detail > 0) window.ftClicks++; }, true);""")
+        page.get_by_role("button", name="Connect", exact=True).click()
+        stream, _ = listener.accept()
+        with stream:
+            stream.settimeout(6)
+            buffer = [b""]
+            read_message(stream, buffer, "A")
+            stream.sendall(peer_frame(f"35=A|49=VENUE|56=TRAINER|34=1|52={peer_now()}|98=0|108=30|"))
+            expect(page.locator("#session-bar")).to_contain_text("Active")
+            page.get_by_role("button", name="+ New Order").click()
+            page.locator("#o-sym").fill("CLK")
+            page.locator("#o-qty").fill("100")
+            page.locator("#o-px").fill("10.00")
+            page.keyboard.press("Enter")
+            order = read_message(stream, buffer, "D").decode()
+            cl = order.split("\x0111=")[1].split("\x01")[0]
+            stream.sendall(peer_frame(
+                f"35=8|49=VENUE|56=TRAINER|34=2|52={peer_now()}|37=O1|17=E1|11={cl}|150=0|39=0|"
+                "55=CLK|54=1|38=100|151=100|14=0|6=0|"))
+            expect(page.locator("#modal-bg")).to_be_hidden()
+            row = page.locator("#blotter-table tbody tr").filter(has_text=cl)
+            expect(row.locator(".pill").last).to_have_text("NEW")
+            # The new order is selected: the timeline shows its chain and the inspector its 35=D.
+            expect(page.locator("#f-chain")).to_contain_text(f"Order {cl}")
+            if page.locator('[data-insp="raw"].active').count() == 0:
+                page.locator('[data-insp="raw"]').click()
+            expect(page.locator("#insp-body .codebox")).to_contain_text("35=D")
+            expect(page.locator("#insp-body .codebox")).to_contain_text(f"11={cl}")
+            clicks = page.evaluate("window.ftClicks")
+            assert clicks <= 4, f"the main flow took {clicks} clicks"
+            print(f"Main flow clicks on the web: {clicks}")
+
+            # The ticket keeps the last values, and Esc closes it.
+            page.get_by_role("button", name="+ New Order").click()
+            expect(page.locator("#o-sym")).to_have_value("CLK")
+            page.keyboard.press("Escape")
+            expect(page.locator("#modal-bg")).to_be_hidden()
         page.request.post(f"{url}/api/sessions/{pid}/stop")
 
 
@@ -731,6 +806,7 @@ def check_web(directory):
             broker_id = check_workstation(page)
             check_counterparty(page)
             check_basic_trading_journey(page)
+            check_main_flow_clicks(page)
             check_blotter_bulk(page)
             check_timeline_filters(page)
             check_theme(page)

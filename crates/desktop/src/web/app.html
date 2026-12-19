@@ -601,6 +601,7 @@ const S = {
   // Root ClOrdID of the order whose messages the timeline shows.
   chain: null,
   chainSelectFirst: false,
+  followNew: null,
   blotterSel: new Set(),
   blotterAnchor: null,
   blotterProfile: null,
@@ -736,6 +737,7 @@ function filterParams() {
 
 /** Limits the timeline to the messages of `order` and selects its first message; null shows every order. */
 function setChain(order) {
+  S.followNew = null;
   S.chain = order ? order.root_cl_ord_id : null;
   S.chainSelectFirst = !!order;
   refresh();
@@ -758,6 +760,10 @@ async function refresh() {
       S.selectedProfile = snap.selected_profile;
       localStorage.setItem('ft_profile', S.selectedProfile);
     }
+    const follow = S.followNew;
+    const sent = follow && follow.profile === S.selectedProfile
+      && (snap.blotter || []).find((o) => !o.incoming && !follow.known.has(o.root_cl_ord_id));
+    if (sent) return setChain(sent);
     if (S.chainSelectFirst && S.chain) {
       S.chainSelectFirst = false;
       const rows = snap.entries || [];
@@ -2222,6 +2228,8 @@ function openOrderModal(tpl = null, replaceCtx = null) {
 
   S.orderModalProfileId = p.id;
   S.orderModalMode = isReplace ? 'replace' : 'new';
+  // Enter sends from any field of the ticket except the template name.
+  S.modalEnter = () => { if (document.activeElement.id !== 'o-tpl') submitOrder(p.id); };
   S.orderReplaceEntryId = isRefReplace ? replaceCtx.entry_id : null;
   S.orderCarried = carried;
   S.orderExtraOptional = extractExtraOptional(opt);
@@ -2346,10 +2354,13 @@ async function submitOrder(id) {
         }),
       });
     } else {
+      const known = new Set((S.snap.blotter || []).map((o) => o.root_cl_ord_id));
       res = await api(`/api/sessions/${id}/order`, {
         method: 'POST',
         body: JSON.stringify(req),
       });
+      // The new order becomes the order chain once it shows in the blotter, as a row click does.
+      S.followNew = { profile: id, known };
     }
     if (res && res.message) toast(res.message);
     await refresh();

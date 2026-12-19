@@ -30,6 +30,8 @@ struct Driver {
     workspace: Workspace,
     context: egui::Context,
     nodes: Vec<(accesskit::NodeId, accesskit::Node)>,
+    /// Pointer activations of controls: each accesskit Click.
+    clicks: usize,
 }
 
 impl Driver {
@@ -41,6 +43,7 @@ impl Driver {
             workspace: Workspace::open(path, None).unwrap(),
             context,
             nodes: Vec::new(),
+            clicks: 0,
         };
         driver.frame(Vec::new(), Modifiers::NONE);
         driver
@@ -101,6 +104,7 @@ impl Driver {
     }
 
     fn action(&mut self, id: accesskit::NodeId, action: accesskit::Action) {
+        self.clicks += usize::from(action == accesskit::Action::Click);
         self.frame(
             vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
                 action,
@@ -212,6 +216,7 @@ impl Driver {
 
     fn click_with(&mut self, role: accesskit::Role, text: &str, modifiers: Modifiers) {
         let id = self.wait_for(role, text);
+        self.clicks += 1;
         self.frame(
             vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
                 action: accesskit::Action::Click,
@@ -469,6 +474,17 @@ fn connected_workspace(path: &Path) -> (Driver, Wire) {
 }
 
 fn connected_workspace_version(path: &Path, version: Version) -> (Driver, Wire) {
+    let (mut ui, addr, profile) = saved_initiator(path, version);
+    ui.key(Key::F5, Modifiers::NONE);
+    let mut peer = Wire::new(accept(&addr), &profile);
+    peer.receive(b"A", 1);
+    peer.logon(1, false);
+    ui.wait_for(accesskit::Role::Label, "Logon complete.");
+    (ui, peer)
+}
+
+/// A saved, stopped, selected initiator profile and the listener of its peer.
+fn saved_initiator(path: &Path, version: Version) -> (Driver, TcpListener, Profile) {
     let addr = TcpListener::bind("127.0.0.1:0").unwrap();
     let profile = Profile {
         name: "Loopback example".into(),
@@ -492,12 +508,7 @@ fn connected_workspace_version(path: &Path, version: Version) -> (Driver, Wire) 
     ui.enter("Peer address", &profile.address.to_string());
     ui.click("Save profile");
     ui.wait_for_workspace();
-    ui.key(Key::F5, Modifiers::NONE);
-    let mut peer = Wire::new(accept(&addr), &profile);
-    peer.receive(b"A", 1);
-    peer.logon(1, false);
-    ui.wait_for(accesskit::Role::Label, "Logon complete.");
-    (ui, peer)
+    (ui, addr, profile)
 }
 
 /// Accepts the connection of the selected initiator profile.
@@ -2925,4 +2936,46 @@ fn timeline_toolbar_order_row_click_shows_its_chain_and_categories_persist() {
     let mut reopened = Driver::new(&path);
     let heartbeat = reopened.wait_for(CheckBox, "Heartbeat");
     assert_eq!(reopened.toggled(heartbeat), Some(accesskit::Toggled::True));
+}
+
+/// Counted journey from a saved, stopped initiator: connect, open a new order, type it, send,
+/// see the ack in the blotter, and see the order's raw FIX. Before this flow change it took 5
+/// clicks. Focus moves by keyboard; the driver focuses fields through accesskit.
+#[test]
+fn main_flow_connect_order_ack_and_raw_takes_at_most_four_clicks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ui, addr, profile) = saved_initiator(&dir.path().join("clicks.db"), Version::Fix44);
+    ui.clicks = 0;
+    ui.click("Connect");
+    let mut peer = Wire::new(accept_pumping(&mut ui, &addr), &profile);
+    peer.receive(b"A", 1);
+    peer.logon(1, false);
+    ui.wait_for(accesskit::Role::Label, "Logon complete.");
+    ui.click("New limit");
+    ui.enter("Symbol", "CLK");
+    ui.enter("Quantity", "100");
+    ui.enter("Limit price", "10.00");
+    ui.key(Key::Enter, Modifiers::NONE);
+    let id = String::from_utf8(field(&peer.receive(b"D", 2), 11)).unwrap();
+    ui.wait_for_workspace();
+    report(&mut peer, 2, &id, None, b"0");
+    wait_for_blotter_status(&mut ui, "NEW");
+    // The new order is selected: the timeline shows its chain and the inspector its 35=D.
+    ui.wait_for(accesskit::Role::Button, &format!("Order {id} ×"));
+    ui.click("Raw");
+    ui.wait_for(accesskit::Role::MultilineTextInput, &format!("|35=D|"));
+    ui.wait_for(accesskit::Role::MultilineTextInput, &format!("|11={id}|"));
+    assert!(ui.clicks <= 4, "the main flow took {} clicks", ui.clicks);
+
+    // The ticket keeps the last values, and Esc closes it.
+    ui.click("New limit");
+    let symbol = ui.wait_for(accesskit::Role::TextInput, "Symbol");
+    let value = ui
+        .nodes
+        .iter()
+        .find(|(n, _)| *n == symbol)
+        .and_then(|(_, n)| n.value());
+    assert_eq!(value, Some("CLK"));
+    ui.key(Key::Escape, Modifiers::NONE);
+    ui.wait_for_workspace();
 }

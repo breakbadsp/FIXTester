@@ -180,6 +180,9 @@ pub struct Workspace {
     selected_row: Option<i64>,
     /// Root ClOrdID of the order whose messages the timeline shows; the filter holds its rows.
     order_chain: Option<String>,
+    /// After a New order is sent: the newest history row before it. The first order of the
+    /// selected session with a newer first message becomes the order chain.
+    follow_after: Option<i64>,
     pages: Vec<Option<i64>>,
     filter: Filter,
     layout: WorkspaceLayout,
@@ -249,6 +252,7 @@ impl Workspace {
             error_counts,
             selected_row: None,
             order_chain: None,
+            follow_after: None,
             pages: Vec::new(),
             filter,
             layout,
@@ -305,10 +309,18 @@ impl Workspace {
     /// shows every order again and keeps the selected message.
     fn show_order_chain(&mut self, order: Option<&BlotterOrder>) {
         let kept = self.selected_row;
+        self.follow_after = None;
         self.reset_page();
         self.order_chain = order.map(|order| order.root_cl_ord_id.clone());
         self.filter.chain = order.map(|order| order.chain_entry_ids.clone());
         self.selected_row = order.map_or(kept, |order| order.chain_entry_ids.first().copied());
+    }
+
+    /// Shows the chain of the next order that session `id` sends, as a row click does.
+    fn follow_new_order(&mut self, id: i64) {
+        if self.selected == Some(id) {
+            self.follow_after = Some(self.order_rows.first().map_or(0, |row| row.id));
+        }
     }
 
     /// A message of the timeline page or of the newest unfiltered page.
@@ -524,6 +536,16 @@ impl Workspace {
             .cloned()
             .collect();
         self.order_rows = newest;
+        if let Some(after) = self.follow_after
+            && let Some(order) = self.blotter.iter().find(|order| {
+                !order.incoming && order.chain_entry_ids.first().is_some_and(|id| *id > after)
+            })
+        {
+            self.follow_after = None;
+            self.order_chain = Some(order.root_cl_ord_id.clone());
+            self.selected_row = order.chain_entry_ids.first().copied();
+            self.pages.clear();
+        }
         self.filter.chain = self
             .order_chain
             .as_deref()

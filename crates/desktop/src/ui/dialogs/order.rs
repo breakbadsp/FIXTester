@@ -404,15 +404,16 @@ impl Workspace {
             Tone::Positive
         };
         let mut keep_open = true;
+        // Enter sends from any field of the ticket except the template name.
+        let enter = draft.panel != OrderPanelMode::SaveTemplate
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
         ui.horizontal(|ui| {
-            if ui
-                .add(kit::tone_button(
-                    &p,
-                    side_tone,
-                    RichText::new("Send").strong(),
-                ))
-                .clicked()
-            {
+            let send = ui.add(kit::tone_button(
+                &p,
+                side_tone,
+                RichText::new("Send").strong(),
+            ));
+            if send.clicked() || enter {
                 let result = draft.order.validate().and_then(|()| {
                     self.queue(
                         draft.id,
@@ -424,6 +425,9 @@ impl Workspace {
                     Ok(epoch) => {
                         self.persist_order_draft(draft);
                         draft.waiting = Some(epoch);
+                        if draft.order.kind == OrderKind::New {
+                            self.follow_new_order(draft.id);
+                        }
                         self.notice.clear();
                     }
                     Err(error) => self.notice = error.to_string(),
