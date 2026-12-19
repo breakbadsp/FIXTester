@@ -394,6 +394,148 @@ def check_order_ticket(page):
         page.request.post(f"{url}/api/sessions/{pid}/stop")
 
 
+def post_retry(page, path, body):
+    """POSTs, and retries while the session still runs the previous command."""
+    deadline = time.monotonic() + 8
+    while True:
+        response = page.request.post(url + path, data=body)
+        if response.ok or "cannot accept another command" not in response.text():
+            assert response.ok, response.text()
+            return response.json()
+        assert time.monotonic() < deadline, response.text()
+        time.sleep(0.02)
+
+
+def snapshot(page, pid):
+    return page.request.get(f"{url}/api/snapshot?profile={pid}").json()
+
+
+def wait_until(check):
+    deadline = time.monotonic() + 8
+    while not check():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.05)
+
+
+def check_blotter_bulk(page):
+    """Columns, selection, and bulk Cancel/Replace on 40 orders: 3 filled, 37 open."""
+    pair = page.request.post(url + "/api/load/loopback").json()
+    init, acc = pair["initiator_id"], pair["acceptor_id"]
+    page.evaluate("localStorage.removeItem('ft_blotter_columns')")
+    page.reload()
+    page.locator("#nav-workstation").click()
+    for pid, action in [(acc, "Listen"), (init, "Connect")]:
+        page.locator(f'#profile-list .profile-card[data-pid="{pid}"]').click()
+        page.get_by_role("button", name=action, exact=True).click()
+    expect(page.locator("#session-bar")).to_contain_text("Active")
+    for n in range(40):
+        post_retry(page, f"/api/sessions/{init}/order", {
+            "kind": "new", "symbol": f"W{n:02}", "side": "1", "order_type": "2",
+            "quantity": "100", "price": "10.00",
+        })
+    wait_until(lambda: len(snapshot(page, acc)["blotter"]) == 40)
+    incoming = snapshot(page, acc)["blotter"]
+    for order in [o for o in incoming if o["symbol"] in ("W00", "W01", "W02")]:
+        post_retry(page, f"/api/sessions/{acc}/execute", {
+            "entry_id": order["latest_order_entry_id"], "action": "fill", "price": "10.00",
+        })
+    wait_until(lambda: sum(o["ord_status"] == "2" for o in snapshot(page, init)["blotter"]) == 3)
+
+    table = page.locator("#blotter-table")
+    expect(page.locator("#blotter-title")).to_have_text("Live Order Blotter (40)")
+    expect(table.locator("tbody tr")).to_have_count(40)
+    expect(table.locator("tbody tr").last).to_contain_text("W00")
+    bar = page.locator("#blotter-bulk")
+    expect(bar.get_by_role("button", name="Cancel all (37)")).to_be_enabled()
+    expect(bar.get_by_role("button", name="Cancel selected (0)")).to_be_disabled()
+
+    # Column picker: hide Time, move Symbol up, show OrderID; the choice survives a reload.
+    headers = table.locator("thead th")
+    expect(headers).to_have_text(["", "Time", "ClOrdID", "Symbol", "Side", "Qty", "Price",
+                                  "CumQty", "Leaves", "AvgPx", "Status", "Actions"])
+    page.get_by_role("button", name="Columns").click()
+    picker = page.locator("#blotter-cols")
+    expect(picker.get_by_role("checkbox", name="Actions", exact=True)).to_be_disabled()
+    picker.get_by_role("checkbox", name="Time", exact=True).uncheck()
+    picker.get_by_role("button", name="Move Symbol up").click()
+    picker.get_by_role("checkbox", name="OrderID", exact=True).check()
+    chosen = ["", "Symbol", "ClOrdID", "Side", "Qty", "Price", "CumQty", "Leaves", "AvgPx",
+              "Status", "OrderID", "Actions"]
+    expect(headers).to_have_text(chosen)
+    page.reload()
+    expect(page.locator("#conn-label")).to_have_text("Live SSE")
+    page.locator(f'#profile-list .profile-card[data-pid="{init}"]').click()
+    expect(headers).to_have_text(chosen)
+    page.evaluate("localStorage.setItem('ft_blotter_columns', 'old_key,symbol,symbol')")
+    page.reload()
+    page.locator(f'#profile-list .profile-card[data-pid="{init}"]').click()
+    expect(headers).to_have_text(["", "Symbol", "Actions"])
+    page.get_by_role("button", name="Columns").click()
+    page.locator("#blotter-cols").get_by_role("button", name="Reset to default").click()
+    expect(headers).to_have_text(["", "Time", "ClOrdID", "Symbol", "Side", "Qty", "Price",
+                                  "CumQty", "Leaves", "AvgPx", "Status", "Actions"])
+    page.get_by_role("button", name="Columns").click()
+
+    # Selection: click row 1, Shift+click row 3, Ctrl+click row 2. Rows show newest first.
+    rows = table.locator("tbody tr")
+    box = lambda at: rows.nth(at).locator("input[type=checkbox]")
+    box(0).click()
+    box(2).click(modifiers=["Shift"])
+    expect(bar.get_by_role("button", name="Cancel selected (3)")).to_be_enabled()
+    box(1).click(modifiers=["Control"])
+    expect(bar.get_by_role("button", name="Cancel selected (2)")).to_be_enabled()
+    with page.expect_response(lambda r: r.url.endswith("/bulk") and r.status == 200):
+        bar.get_by_role("button", name="Cancel selected (2)").click()
+    expect(page.locator("#modal-bg")).to_be_hidden()
+    expect(page.locator("#toast")).to_contain_text("Sent 2 of 2; skipped 0")
+    expect(page.locator("#bulk-notice")).to_have_text("Sent 2 of 2; skipped 0")
+    # The two cancels wait for an answer: those orders are not eligible now.
+    expect(bar.get_by_role("button", name="Cancel all (35)")).to_be_enabled()
+
+    # Bulk Replace of two more rows by +2 ticks, with a preview.
+    page.locator("#blotter-all").click()
+    page.locator("#blotter-all").click()
+    box(3).click()
+    box(4).click(modifiers=["Control"])
+    bar.get_by_role("button", name="Replace selected (2)").click()
+    expect(page.locator("#modal-title")).to_have_text("Replace selected orders")
+    page.locator("#br-pmode").get_by_role("button", name="+/- ticks").click()
+    page.locator("#br-px").fill("2")
+    preview = page.locator("#br-preview")
+    expect(preview.locator("tbody tr")).to_have_count(2)
+    expect(preview.locator("tbody tr").first).to_contain_text("10.00 -> 10.02")
+    expect(page.locator("#br-count")).to_have_text("2 of 2 orders get a Replace (35=G).")
+    with page.expect_response(lambda r: r.url.endswith("/bulk") and r.status == 200):
+        page.locator("#br-send").click()
+    expect(page.locator("#toast")).to_contain_text("Sent 2 of 2; skipped 0")
+    wait_until(lambda: sum(e["kind"] == "G" for e in snapshot(page, init)["entries"]) == 2)
+    g_id = next(e["id"] for e in snapshot(page, init)["entries"] if e["kind"] == "G")
+    pipe = page.request.get(f"{url}/api/sessions/{init}/entries/{g_id}").json()["pipe_text"]
+    assert "|44=10.02|" in pipe and "|38=100|" in pipe, pipe
+
+    # Cancel all confirms once: Esc closes, Enter sends.
+    cancel_all = bar.get_by_role("button", name="Cancel all (33)")
+    cancel_all.click()
+    expect(page.locator("#modal-title")).to_have_text("Cancel all orders?")
+    expect(page.locator("#modal-content")).to_contain_text("each of the 33 open orders in session")
+    page.keyboard.press("Escape")
+    expect(page.locator("#modal-bg")).to_be_hidden()
+    cancel_all.click()
+    with page.expect_response(lambda r: r.url.endswith("/bulk") and r.status == 200):
+        page.keyboard.press("Enter")
+    expect(page.locator("#toast")).to_contain_text("Sent 33 of 40; skipped 7")
+    wait_until(lambda: sum(e["kind"] == "F" for e in snapshot(page, init)["entries"]) == 35)
+
+    # The acceptor queue has the columns but no selection and no bulk bar.
+    page.locator(f'#profile-list .profile-card[data-pid="{acc}"]').click()
+    expect(page.locator("#blotter-title")).to_contain_text("Incoming Orders Queue")
+    expect(page.locator("#blotter-bulk")).to_be_hidden()
+    expect(page.locator("#blotter-all")).to_have_count(0)
+    expect(page.get_by_role("button", name="Columns")).to_be_visible()
+    for pid in [init, acc]:
+        page.request.post(f"{url}/api/sessions/{pid}/stop")
+
+
 def check_theme(page):
     page.goto(url)
     select, root = page.locator("#theme-sel"), page.locator("html")
@@ -437,6 +579,7 @@ def check_web(directory):
             broker_id = check_workstation(page)
             check_counterparty(page)
             check_order_ticket(page)
+            check_blotter_bulk(page)
             check_theme(page)
             assert not errors, errors
             with urllib.request.urlopen(url + "/api/events", timeout=3):
@@ -511,7 +654,8 @@ def check_package(directory):
 
 with tempfile.TemporaryDirectory() as directory:
     check_web(directory)
-    print("Verified web controls, charts, themes, session ownership, logs, and SSE shutdown.")
+    print("Verified web controls, charts, blotter bulk actions, themes, session ownership, logs, "
+          "and SSE shutdown.")
 with tempfile.TemporaryDirectory() as directory:
     check_package(Path(directory))
     print("Verified Linux launch, authentication, normal shutdown, and forced exit.")

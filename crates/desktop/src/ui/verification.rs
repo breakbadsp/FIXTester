@@ -7,6 +7,7 @@
 
 use std::net::TcpListener;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,10 @@ use egui::{self, Event, Key, Modifiers, accesskit};
 use fix_codec::Decoder;
 use fix_dict::Version;
 use fix_session::Role;
-use fixtester_desktop::model::Profile;
+use fixtester_desktop::model::blotter::BlotterColumn;
+use fixtester_desktop::model::bulk;
+use fixtester_desktop::model::{Order, OrderKind, OrderValues, Profile};
+use fixtester_desktop::transport::{Handle, Send};
 
 use super::Workspace;
 
@@ -182,6 +186,19 @@ impl Driver {
         assert!(
             self.find(accesskit::Role::TextInput, "OrigClOrdID")
                 .is_none()
+        );
+    }
+
+    fn click_with(&mut self, role: accesskit::Role, text: &str, modifiers: Modifiers) {
+        let id = self.wait_for(role, text);
+        self.frame(
+            vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target_node: id,
+                target_tree: accesskit::TreeId::ROOT,
+                data: None,
+            })],
+            modifiers,
         );
     }
 
@@ -1771,6 +1788,23 @@ fn acceptor_one_click_queue_acknowledges_incoming_order() {
 
     // Wait for the incoming order to appear in the 1-click Incoming Orders Queue and click Ack.
     ui.wait_for(accesskit::Role::Label, "Incoming Orders Queue (1)");
+    // The queue has the column picker, but no row selection and no bulk bar.
+    ui.wait_for(accesskit::Role::Button, "Columns");
+    for absent in [
+        "Cancel all",
+        "Replace all",
+        "Cancel selected",
+        "Replace selected",
+    ] {
+        assert!(
+            ui.find(accesskit::Role::Button, absent).is_none(),
+            "{absent}"
+        );
+    }
+    assert!(
+        ui.find(accesskit::Role::CheckBox, "Select all rows")
+            .is_none()
+    );
     ui.click("Ack");
     ui.click("Send");
     let raw = peer.receive(b"8", 2);
@@ -2484,4 +2518,215 @@ fn dma_toggle_clears_replace_and_cancel_and_smoke_test_keeps_sessions_connected(
     assert!(ui.workspace.load_panel.coordinator.has_connected_sessions());
     ui.click("Disconnect");
     assert!(!ui.workspace.load_panel.coordinator.has_connected_sessions());
+}
+
+fn field(raw: &[u8], tag: u32) -> Vec<u8> {
+    let mut decoder = Decoder::new(256);
+    let message = decoder.decode(raw).unwrap();
+    message.fields().get(tag).unwrap_or_default().to_vec()
+}
+
+/// Sends `count` limit orders from the selected session; returns their ClOrdIDs.
+fn send_orders(ui: &mut Driver, peer: &mut Wire, count: u64, first_seq: u64) -> Vec<String> {
+    let id = ui.workspace.selected.unwrap();
+    (0..count)
+        .map(|n| {
+            let values = OrderValues {
+                symbol: "BULK".into(),
+                side: "1".into(),
+                quantity: "100".into(),
+                price: "10.00".into(),
+                ..OrderValues::default()
+            };
+            let order = Order::new(OrderKind::New, values, String::new());
+            bulk::send_and_wait(
+                &ui.workspace.sessions.handle(id).unwrap(),
+                Send::Order(order),
+            )
+            .unwrap();
+            String::from_utf8(field(&peer.receive(b"D", first_seq + n), 11)).unwrap()
+        })
+        .collect()
+}
+
+/// The peer reports `status` (39 and 150) for `cl_ord_id`.
+fn report(peer: &mut Wire, seq: u64, cl_ord_id: &str, orig: Option<&str>, status: &[u8]) {
+    let filled = status == b"2";
+    let mut fields: Vec<(u32, &[u8])> = vec![
+        (37, b"VENUE-1"),
+        (11, cl_ord_id.as_bytes()),
+        (55, b"BULK"),
+        (54, b"1"),
+        (38, b"100"),
+        (39, status),
+        (150, status),
+        (14, if filled { b"100" } else { b"0" }),
+        (151, if filled { b"0" } else { b"100" }),
+        (6, b"0"),
+    ];
+    let exec_id = format!("EX-{seq}");
+    fields.push((17, exec_id.as_bytes()));
+    if let Some(orig) = orig {
+        fields.push((41, orig.as_bytes()));
+    }
+    peer.send(b"8", seq, &fields);
+}
+
+#[test]
+fn blotter_shows_every_order_without_a_row_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ui, mut peer) = connected_workspace(&dir.path().join("rows.db"));
+    let ids = send_orders(&mut ui, &mut peer, 40, 2);
+    ui.wait_for(accesskit::Role::Label, "Live Order Blotter (40)");
+    for id in &ids {
+        assert!(
+            ui.find(accesskit::Role::CheckBox, &format!("Select {id}"))
+                .is_some(),
+            "row {id} is not reachable"
+        );
+    }
+}
+
+static STALL_RELEASED: AtomicBool = AtomicBool::new(false);
+
+/// A session that does not confirm: waits until the test releases it, or 2 s.
+fn stalled_send(_: &Handle, _: Send) -> fixtester_desktop::Result<()> {
+    let since = Instant::now();
+    while !STALL_RELEASED.load(Ordering::SeqCst) && since.elapsed() < Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(1));
+    }
+    Err(fixtester_desktop::invalid(
+        "The session did not confirm the send.",
+    ))
+}
+
+#[test]
+fn frames_keep_running_while_a_bulk_send_waits_on_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ui, mut peer) = connected_workspace(&dir.path().join("stall.db"));
+    let ids = send_orders(&mut ui, &mut peer, 1, 2);
+    report(&mut peer, 2, &ids[0], None, b"0");
+    ui.wait_for(accesskit::Role::Button, "Cancel all (1)");
+    ui.click_with(
+        accesskit::Role::CheckBox,
+        &format!("Select {}", ids[0]),
+        Modifiers::NONE,
+    );
+    ui.workspace.bulk_send = stalled_send;
+    let cancel = ui.wait_for(accesskit::Role::Button, "Cancel selected (1)");
+    let begin = Instant::now();
+    ui.action(cancel, accesskit::Action::Click);
+    let waited = begin.elapsed();
+    ui.frame(Vec::new(), Modifiers::NONE);
+    let progress = ui.find(accesskit::Role::Label, "Sending 0 of 1");
+    STALL_RELEASED.store(true, Ordering::SeqCst);
+    assert!(
+        waited < Duration::from_millis(500),
+        "the frame waited {waited:?} for a bulk send"
+    );
+    assert!(progress.is_some(), "the bulk bar shows no progress");
+    ui.wait_for(accesskit::Role::Label, "Sent 0 of 1; skipped 0; failed");
+}
+
+#[test]
+fn blotter_columns_selection_and_bulk_cancel_and_replace() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bulk.db");
+    let (mut ui, mut peer) = connected_workspace(&path);
+    let ids = send_orders(&mut ui, &mut peer, 4, 2);
+    for (seq, id) in (2..).zip(&ids) {
+        report(&mut peer, seq, id, None, if seq == 5 { b"2" } else { b"0" });
+    }
+    ui.wait_for(accesskit::Role::Label, "Live Order Blotter (4)");
+    ui.wait_for(accesskit::Role::Button, "Cancel all (3)");
+    ui.wait_for(accesskit::Role::Button, "Cancel selected (0)");
+
+    // Column picker: hide Time, move Symbol up, show OrderID.
+    ui.click("Columns");
+    let time = ui.wait_for(accesskit::Role::CheckBox, "Time");
+    ui.action(time, accesskit::Action::Click);
+    ui.click("Move Symbol up");
+    let order_id = ui.wait_for(accesskit::Role::CheckBox, "OrderID");
+    ui.action(order_id, accesskit::Action::Click);
+    ui.key(Key::Escape, Modifiers::NONE);
+    let expected =
+        "symbol,cl_ord_id,side,quantity,price,cum_qty,leaves_qty,avg_px,status,order_id,actions";
+    assert_eq!(ui.workspace.layout.blotter_columns.encode(), expected);
+    ui.wait_for(accesskit::Role::Label, "VENUE-1");
+
+    // Rows show newest first: 4 (filled), 3, 2, 1. Click 3, Shift+click 1, Ctrl+click 2.
+    let select = |id: &String| format!("Select {id}");
+    ui.click_with(accesskit::Role::CheckBox, &select(&ids[2]), Modifiers::NONE);
+    ui.click_with(
+        accesskit::Role::CheckBox,
+        &select(&ids[0]),
+        Modifiers::SHIFT,
+    );
+    ui.wait_for(accesskit::Role::Button, "Cancel selected (3)");
+    ui.click_with(
+        accesskit::Role::CheckBox,
+        &select(&ids[1]),
+        Modifiers::COMMAND,
+    );
+    ui.click("Cancel selected (2)");
+    let mut cancelled = vec![
+        field(&peer.receive(b"F", 6), 41),
+        field(&peer.receive(b"F", 7), 41),
+    ];
+    cancelled.sort();
+    assert_eq!(cancelled, [ids[0].as_bytes(), ids[2].as_bytes()]);
+    ui.wait_for(accesskit::Role::Label, "Sent 2 of 2; skipped 0");
+    assert!(
+        ui.workspace.dialog.is_none(),
+        "Cancel selected does not confirm"
+    );
+    report(&mut peer, 6, &ids[0], None, b"4");
+    report(&mut peer, 7, &ids[2], None, b"4");
+    ui.wait_for(accesskit::Role::Button, "Replace all (1)");
+
+    // Bulk Replace ticket: +2 ticks on every shown order; only order 2 is open.
+    ui.click("Replace all (1)");
+    ui.click("+/- ticks");
+    ui.enter("New price", "2");
+    ui.wait_for(accesskit::Role::Label, "10.00 -> 10.02");
+    ui.wait_for(accesskit::Role::Label, "not eligible");
+    ui.click("Send");
+    let replace = peer.receive(b"G", 8);
+    ui.wait_for_workspace();
+    assert_eq!(field(&replace, 41), ids[1].as_bytes());
+    assert_eq!(field(&replace, 44), b"10.02");
+    assert_eq!(field(&replace, 38), b"100");
+    ui.wait_for(accesskit::Role::Label, "Sent 1 of 4; skipped 3");
+    let latest = String::from_utf8(field(&replace, 11)).unwrap();
+    report(&mut peer, 8, &latest, Some(&ids[1]), b"5");
+    ui.wait_for(accesskit::Role::Label, "10.02");
+
+    // Cancel all asks once: Esc closes it, Enter confirms it.
+    ui.click("Cancel all (1)");
+    ui.wait_for(
+        accesskit::Role::Label,
+        "for each of the 1 open orders in session Loopback example",
+    );
+    ui.key(Key::Escape, Modifiers::NONE);
+    ui.wait_for_workspace();
+    assert!(peer.poll().is_none());
+    ui.click("Cancel all (1)");
+    ui.wait_for(accesskit::Role::Label, "for each of the 1 open orders");
+    ui.key(Key::Enter, Modifiers::NONE);
+    let cancel = peer.receive(b"F", 9);
+    assert_eq!(field(&cancel, 41), latest.as_bytes());
+    ui.wait_for_workspace();
+    ui.wait_for(accesskit::Role::Label, "Sent 1 of 4; skipped 3");
+
+    // The column choice is kept in the workspace layout.
+    drop(ui);
+    let reopened = Driver::new(&path);
+    assert_eq!(reopened.workspace.layout.blotter_columns.encode(), expected);
+    assert!(
+        !reopened
+            .workspace
+            .layout
+            .blotter_columns
+            .is_visible(BlotterColumn::Time)
+    );
 }

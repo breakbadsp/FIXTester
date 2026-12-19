@@ -12,9 +12,10 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{
-    AutomationSettingsDto, Engine, EngineSnapshot, EntryInspection, ExecutionDraftDto,
-    ExecutionRequest, MultilegDraftDto, MultilegOrderRequest, OrderRequest, ProfileInput,
-    QuickExecutionRequest, RawFixRequest, ReplaceOrderDraftDto, ReplaceOverrides, TemplateInput,
+    AutomationSettingsDto, BulkPlanDto, BulkReportDto, BulkRequest, Engine, EngineSnapshot,
+    EntryInspection, ExecutionDraftDto, ExecutionRequest, MultilegDraftDto, MultilegOrderRequest,
+    OrderRequest, ProfileInput, QuickExecutionRequest, RawFixRequest, ReplaceOrderDraftDto,
+    ReplaceOverrides, TemplateInput,
 };
 use crate::load::{
     BenchmarkReport, LoadConfig, LoadGlobals, LoadGlobalsBook, LoadPreset, LoadStatus,
@@ -397,6 +398,32 @@ pub async fn send_order_action(
         .await?;
     }
     Ok(ok_msg(format!("{kind:?} sent.")))
+}
+
+pub async fn bulk_preview(
+    State(state): State<WebState>,
+    Path(id): Path<i64>,
+    Json(body): Json<BulkRequest>,
+) -> std::result::Result<Json<BulkPlanDto>, ApiError> {
+    let action = body.parse_action()?;
+    run_blocking(&state.engine, move |e| {
+        e.bulk_preview(id, &body.roots, &action)
+    })
+    .await
+    .map(|plan| Json(BulkPlanDto::from(&plan)))
+}
+
+pub async fn send_bulk(
+    State(state): State<WebState>,
+    Path(id): Path<i64>,
+    Json(body): Json<BulkRequest>,
+) -> std::result::Result<Json<BulkReportDto>, ApiError> {
+    let action = body.parse_action()?;
+    run_blocking(&state.engine, move |e| {
+        e.send_bulk(id, &body.roots, &action)
+    })
+    .await
+    .map(|report| Json(BulkReportDto::from(&report)))
 }
 
 #[derive(Debug, Deserialize)]

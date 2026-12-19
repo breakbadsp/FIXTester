@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 7680735201725fa54d3566ed64987bf99e7c27ae8e11768e32a9632c483616d2 # shrinks to orders = [BlotterOrder { root_cl_ord_id: "R14", latest_cl_ord_id: "R14-latest", latest_order_entry_id: 1, latest_entry_id: 1, symbol: "X", customer: "", side: "1", order_type: "1", quantity: "1", price: "MKT", cum_qty: "0", leaves_qty: "", status_badge: "", severity: Normal, incoming: false, multileg: false, mleg_asset: None, chain_entry_ids: [], order_id: "", orig_cl_ord_id: "", account: "", tif: "", ord_status: "", exec_type: "", avg_px: "", last_px: "", text: "", first_time: UtcMillis(0), last_time: UtcMillis(0), pending_request: None }], picks = [14], action = Cancel

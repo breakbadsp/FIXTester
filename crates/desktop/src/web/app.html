@@ -61,7 +61,18 @@ tr.selected{background:var(--accent-fill)!important}
 tr.sev-error td{color:var(--sell-bright)}
 tr.sev-warning td{color:var(--warn)}
 tr.sev-success td:first-child{border-left:var(--stroke-thick) solid var(--buy)}
-.blotter-box{max-height:var(--panel-sm);overflow:auto}
+.blotter-box{max-height:var(--panel-md);overflow:auto}
+th.num,td.num{text-align:right}
+.bulk-bar{margin-bottom:var(--space-sm)}
+.bulk-gap{width:var(--space-xxl)}
+.col-menu{position:relative}
+.col-menu-body{position:absolute;right:0;top:100%;z-index:5;background:var(--surface-elevated);border:var(--stroke-thin) solid var(--border-strong);border-radius:var(--radius-md);padding:var(--space-md);min-width:var(--field-lg);max-height:var(--panel-lg);overflow:auto;display:flex;flex-direction:column;gap:var(--space-xs)}
+.col-menu-body label{flex:1}
+.col-menu-body[hidden]{display:none}
+#blotter-table th,#blotter-table td{padding:var(--space-sm)}
+#blotter-table td{white-space:nowrap}
+#blotter-table .act-cell{position:sticky;right:0;background:var(--surface)}
+#blotter-table td .row{flex-wrap:nowrap}
 .codebox{font-family:var(--family-mono);font-size:var(--font-mono);background:var(--surface-recessed);border:var(--stroke-thin) solid var(--border);border-radius:var(--radius-md);padding:var(--space-md);white-space:pre-wrap;word-break:break-all;user-select:all}
 .diag{padding:var(--space-md);border-radius:var(--radius-md);margin-bottom:var(--space-md);border:var(--stroke-thin) solid var(--sell);background:var(--sell-fill)}
 .diag.warning{border-color:var(--warn);background:var(--warn-fill)}
@@ -191,7 +202,13 @@ details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weigh
       <div id="blotter-card" class="card" style="display:none">
         <div class="row" style="margin-bottom:var(--space-sm)">
           <strong id="blotter-title" style="color:var(--accent-bright)">Live Order Blotter</strong>
+          <span style="flex:1"></span>
+          <div class="col-menu">
+            <button class="sm" id="blotter-cols-btn" aria-expanded="false">Columns</button>
+            <div class="col-menu-body" id="blotter-cols" hidden></div>
+          </div>
         </div>
+        <div class="row bulk-bar" id="blotter-bulk"></div>
         <div class="blotter-box"><table id="blotter-table"></table></div>
       </div>
       <div class="card" style="flex:1;display:flex;flex-direction:column;min-height:0">
@@ -560,6 +577,11 @@ details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weigh
 
 <script>
 const S = {
+  blotterSel: new Set(),
+  blotterAnchor: null,
+  blotterProfile: null,
+  bulkNotice: '',
+  modalEnter: null,
   snap: null,
   selectedProfile: Number(localStorage.getItem('ft_profile')) || null,
   selectedEntry: null,
@@ -627,6 +649,7 @@ function showAuthModal() {
 }
 
 function closeModal(saveDraft = true) {
+  S.modalEnter = null;
   if (saveDraft && S.orderModalProfileId != null && S.orderModalMode === 'new' && $('o-sym')) {
     persistOrderDraft(S.orderModalProfileId, true);
   }
@@ -643,6 +666,7 @@ function closeModal(saveDraft = true) {
   if (box) box.classList.remove('wide');
 }
 function openModal(title, html, wide = false) {
+  S.modalEnter = null;
   S.orderModalProfileId = null;
   S.orderModalMode = null;
   S.orderReplaceEntryId = null;
@@ -887,54 +911,180 @@ function renderAutomation(p) {
   };
 }
 
+// The column catalog comes from the server (model/blotter.rs); this page keeps no second list.
+const BLOTTER_COLUMNS = /*BLOTTER_COLUMNS*/[];
+const BLOTTER_COLUMNS_KEY = 'ft_blotter_columns';
+
+function blotterColumn(key) {
+  return BLOTTER_COLUMNS.find((c) => c.key === key);
+}
+
+/** Saved column keys in display order; unknown keys are dropped and Actions stays. */
+function loadBlotterColumns() {
+  const keys = [];
+  for (const raw of (localStorage.getItem(BLOTTER_COLUMNS_KEY) || '').split(',')) {
+    const key = raw.trim();
+    if (blotterColumn(key) && !keys.includes(key)) keys.push(key);
+  }
+  if (!keys.length) return BLOTTER_COLUMNS.filter((c) => c.default).map((c) => c.key);
+  if (!keys.includes('actions')) keys.push('actions');
+  return keys;
+}
+
+function saveBlotterColumns(keys) {
+  localStorage.setItem(BLOTTER_COLUMNS_KEY, keys.join(','));
+  renderColumnPicker();
+  renderBlotter(currentProfile());
+}
+
+function renderColumnPicker() {
+  const keys = loadBlotterColumns();
+  const moveBtn = (key, at, dir) => {
+    const label = blotterColumn(key).label;
+    const word = dir < 0 ? 'up' : 'down';
+    const off = dir < 0 ? at === 0 : at === keys.length - 1;
+    return `<button class="sm" data-col-move="${esc(key)}" data-dir="${dir}" ${off ? 'disabled' : ''} aria-label="Move ${esc(label)} ${word}" title="Move ${esc(label)} ${word}">${dir < 0 ? '↑' : '↓'}</button>`;
+  };
+  const shown = keys.map((key, at) => `
+    <div class="row">
+      <label><input type="checkbox" checked data-col-toggle="${esc(key)}" ${key === 'actions' ? 'disabled title="Actions cannot be hidden."' : ''}> ${esc(blotterColumn(key).label)}</label>
+      ${moveBtn(key, at, -1)}${moveBtn(key, at, 1)}
+    </div>`).join('');
+  const hidden = BLOTTER_COLUMNS.filter((c) => !keys.includes(c.key)).map((c) => `
+    <div class="row"><label><input type="checkbox" data-col-toggle="${esc(c.key)}"> ${esc(c.label)}</label></div>`).join('');
+  const box = $('blotter-cols');
+  box.innerHTML = `${shown}${hidden}<button class="sm" id="blotter-cols-reset">Reset to default</button>`;
+  box.querySelectorAll('[data-col-toggle]').forEach((input) => {
+    input.onchange = () => {
+      const key = input.dataset.colToggle;
+      const next = keys.filter((k) => k !== key);
+      if (input.checked) next.splice(next.indexOf('actions'), 0, key);
+      saveBlotterColumns(next);
+    };
+  });
+  box.querySelectorAll('[data-col-move]').forEach((btn) => {
+    btn.onclick = () => {
+      const at = keys.indexOf(btn.dataset.colMove);
+      const to = at + Number(btn.dataset.dir);
+      [keys[at], keys[to]] = [keys[to], keys[at]];
+      saveBlotterColumns(keys);
+    };
+  });
+  $('blotter-cols-reset').onclick = () => {
+    localStorage.removeItem(BLOTTER_COLUMNS_KEY);
+    saveBlotterColumns(loadBlotterColumns());
+  };
+}
+
+$('blotter-cols-btn').onclick = () => {
+  const box = $('blotter-cols');
+  box.hidden = !box.hidden;
+  $('blotter-cols-btn').setAttribute('aria-expanded', String(!box.hidden));
+  if (!box.hidden) renderColumnPicker();
+};
+
+/** Row selection by root ClOrdID; the same rules as model/blotter.rs Selection. */
+function clickBlotterRow(roots, root, ev) {
+  const sel = S.blotterSel;
+  const from = roots.indexOf(S.blotterAnchor);
+  const to = roots.indexOf(root);
+  if (ev.shiftKey && from >= 0 && to >= 0) {
+    S.blotterSel = new Set(roots.slice(Math.min(from, to), Math.max(from, to) + 1));
+    return;
+  }
+  if (ev.ctrlKey || ev.metaKey) {
+    if (!sel.delete(root)) sel.add(root);
+  } else {
+    const only = sel.size === 1 && sel.has(root);
+    sel.clear();
+    if (!only) sel.add(root);
+  }
+  S.blotterAnchor = root;
+}
+
+function blotterCell(key, o, p, isAcc, idx) {
+  const off = p.active ? '' : 'disabled';
+  switch (key) {
+    case 'time': return `<span class="mono muted">${fmtTime(o.first_time_ms)}</span>`;
+    case 'symbol': {
+      const mleg = o.multileg ? `<span class="pill rx" style="margin-right:var(--space-sm)">${o.mleg_asset === 'futures' ? 'MLEG-FUT' : 'MLEG-OPT'}</span>` : '';
+      return `${mleg}<strong class="mono">${esc(o.symbol)}</strong>`;
+    }
+    case 'cl_ord_id': return `<span class="mono">${esc(o.latest_cl_ord_id)}</span>`;
+    case 'side': { const sb = sideBadge(o.side); return `<span class="pill ${sb.cls}">${sb.text}</span>`; }
+    case 'status': return `<span class="pill ${esc(o.severity)}">${esc(o.status_badge)}</span>`;
+    case 'actions': return `<div class="row">${isAcc ? `
+        <button class="sm primary" ${off} data-blotter-act="ack" data-idx="${idx}">Ack</button>
+        <button class="sm" ${off} data-blotter-act="part" data-idx="${idx}">Part…</button>
+        <button class="sm primary" ${off} data-blotter-act="fill" data-idx="${idx}">Fill</button>
+        <button class="sm danger" ${off} data-blotter-act="reject" data-idx="${idx}">Rej</button>
+        <button class="sm" ${off} data-blotter-act="more" data-idx="${idx}" title="All execution actions">More…</button>` : `
+        <button class="sm" ${off} data-blotter-act="replace" data-idx="${idx}">Replace</button>
+        <button class="sm danger" ${off} data-blotter-act="cancel" data-idx="${idx}">Cancel</button>`}</div>`;
+    default: return `<span class="mono">${esc(o[key])}</span>`;
+  }
+}
+
+/** Numeric cells align right; the Actions cells stay in view when the table scrolls sideways. */
+function cellClass(c, numeric) {
+  return c.key === 'actions' ? 'act-cell' : (c.numeric ? numeric : '');
+}
+
 function renderBlotter(p) {
   const card = $('blotter-card');
   if (!p) { card.style.display = 'none'; return; }
   const isAcc = p.role === 'acceptor';
   const rows = (S.snap.blotter || []).filter((o) => isAcc ? o.incoming : !o.incoming);
+  const roots = rows.map((o) => o.root_cl_ord_id);
+  if (S.blotterProfile !== p.id) {
+    S.blotterProfile = p.id;
+    S.blotterSel = new Set();
+    S.blotterAnchor = null;
+    S.bulkNotice = '';
+  }
+  S.blotterSel = new Set([...S.blotterSel].filter((r) => roots.includes(r)));
+  if (!roots.includes(S.blotterAnchor)) S.blotterAnchor = null;
   if (!rows.length) { card.style.display = 'none'; return; }
   card.style.display = 'block';
   $('blotter-title').textContent = isAcc ? `Incoming Orders Queue (${rows.length})` : `Live Order Blotter (${rows.length})`;
-  const visible = rows.slice(0, 30);
+  renderBulkBar(p, isAcc, rows);
+  const cols = loadBlotterColumns().map(blotterColumn);
+  const all = rows.length > 0 && rows.every((o) => S.blotterSel.has(o.root_cl_ord_id));
   $('blotter-table').innerHTML = `
-    <thead><tr><th>Symbol / ClOrdID</th><th>Side</th><th>Qty / Fill</th><th>Px</th><th>Status</th><th>Actions</th></tr></thead>
-    <tbody>${visible.map((o, idx) => {
-      const sb = sideBadge(o.side);
-      const mlegPill = o.multileg ? `<span class="pill rx" style="margin-right:var(--space-sm)">${o.mleg_asset === 'futures' ? 'MLEG-FUT' : 'MLEG-OPT'}</span>` : '';
-      return `
+    <thead><tr>
+      ${isAcc ? '' : `<th><input type="checkbox" id="blotter-all" aria-label="Select all rows" ${all ? 'checked' : ''}></th>`}
+      ${cols.map((c) => `<th class="${cellClass(c, 'num')}">${esc(c.label)}</th>`).join('')}
+    </tr></thead>
+    <tbody>${rows.map((o, idx) => `
       <tr class="clickable ${S.selectedEntry === o.latest_entry_id ? 'selected' : ''}" data-blotter-row="${idx}">
-        <td class="mono">${mlegPill}<strong>${esc(o.symbol)}</strong> <span class="muted">${esc(o.latest_cl_ord_id)}</span></td>
-        <td><span class="pill ${sb.cls}">${sb.text}</span></td>
-        <td class="mono">${esc(o.cum_qty)}/${esc(o.quantity)} <span class="muted">(lv ${esc(o.leaves_qty)})</span></td>
-        <td class="mono">${esc(o.price)}</td>
-        <td><span class="pill ${esc(o.severity)}">${esc(o.status_badge)}</span></td>
-        <td class="row">
-          ${isAcc ? `
-            <button class="sm primary" ${p.active ? '' : 'disabled'} data-blotter-act="ack" data-idx="${idx}">Ack</button>
-            <button class="sm" ${p.active ? '' : 'disabled'} data-blotter-act="part" data-idx="${idx}">Part…</button>
-            <button class="sm primary" ${p.active ? '' : 'disabled'} data-blotter-act="fill" data-idx="${idx}">Fill</button>
-            <button class="sm danger" ${p.active ? '' : 'disabled'} data-blotter-act="reject" data-idx="${idx}">Rej</button>
-            <button class="sm" ${p.active ? '' : 'disabled'} data-blotter-act="more" data-idx="${idx}" title="All execution actions">More…</button>
-          ` : `
-            <button class="sm" ${p.active ? '' : 'disabled'} data-blotter-act="replace" data-idx="${idx}">Replace</button>
-            <button class="sm danger" ${p.active ? '' : 'disabled'} data-blotter-act="cancel" data-idx="${idx}">Cancel</button>
-          `}
-        </td>
-      </tr>
-    `;
-    }).join('')}</tbody>
+        ${isAcc ? '' : `<td><input type="checkbox" data-sel="${idx}" aria-label="Select ${esc(o.latest_cl_ord_id)}" ${S.blotterSel.has(o.root_cl_ord_id) ? 'checked' : ''}></td>`}
+        ${cols.map((c) => `<td class="${cellClass(c, 'num mono')}">${blotterCell(c.key, o, p, isAcc, idx)}</td>`).join('')}
+      </tr>`).join('')}</tbody>
   `;
   const tbl = $('blotter-table');
+  const allBox = $('blotter-all');
+  if (allBox) allBox.onclick = () => {
+    S.blotterSel = all ? new Set() : new Set(roots);
+    renderBlotter(p);
+  };
+  tbl.querySelectorAll('[data-sel]').forEach((box) => {
+    box.onmousedown = (ev) => { if (ev.shiftKey) ev.preventDefault(); };
+    box.onclick = (ev) => {
+      ev.stopPropagation();
+      clickBlotterRow(roots, rows[Number(box.dataset.sel)].root_cl_ord_id, ev);
+      renderBlotter(p);
+    };
+  });
   tbl.querySelectorAll('[data-blotter-row]').forEach((tr) => {
     tr.onclick = () => {
-      const o = visible[Number(tr.dataset.blotterRow)];
+      const o = rows[Number(tr.dataset.blotterRow)];
       if (o) selectEntry(o.latest_entry_id);
     };
   });
   tbl.querySelectorAll('[data-blotter-act]').forEach((btn) => {
     btn.onclick = (ev) => {
       ev.stopPropagation();
-      const o = visible[Number(btn.dataset.idx)];
+      const o = rows[Number(btn.dataset.idx)];
       if (!o) return;
       const act = btn.dataset.blotterAct;
       const px = o.price === 'MKT' ? '' : o.price;
@@ -952,6 +1102,117 @@ function renderBlotter(p) {
       }
     };
   });
+}
+
+/** Bulk Cancel and Replace for the initiator blotter; counts are eligible orders. */
+function renderBulkBar(p, isAcc, rows) {
+  const bar = $('blotter-bulk');
+  bar.hidden = isAcc;
+  if (isAcc) { bar.innerHTML = ''; return; }
+  const selected = rows.filter((o) => S.blotterSel.has(o.root_cl_ord_id));
+  const groups = [['selected', selected], ['all', rows]];
+  bar.innerHTML = groups.map(([scope, list], at) => {
+    const n = list.filter((o) => o.eligible).length;
+    const off = p.active && n ? '' : 'disabled';
+    return `${at ? '<span class="bulk-gap"></span>' : ''}
+      <button class="sm danger" ${off} data-bulk="cancel" data-scope="${scope}">Cancel ${scope} (${n})</button>
+      <button class="sm" ${off} data-bulk="replace" data-scope="${scope}">Replace ${scope} (${n})</button>`;
+  }).join('') + `<span class="muted" id="bulk-notice">${esc(S.bulkNotice || '')}</span>`;
+  bar.querySelectorAll('[data-bulk]').forEach((btn) => {
+    btn.onclick = () => {
+      const scope = btn.dataset.scope;
+      const list = scope === 'all' ? rows : selected;
+      const roots = list.map((o) => o.root_cl_ord_id);
+      const n = list.filter((o) => o.eligible).length;
+      if (btn.dataset.bulk === 'replace') openBulkReplaceModal(p, roots, scope);
+      else if (scope === 'all') openCancelAllModal(p, roots, n);
+      else sendBulk(p.id, 'cancel', roots);
+    };
+  });
+}
+
+async function sendBulk(pid, action, roots, ticket = null) {
+  try {
+    const r = await api(`/api/sessions/${pid}/bulk`, { method: 'POST', body: JSON.stringify({ action, roots, ticket }) });
+    S.bulkNotice = r.notice;
+    closeModal();
+    toast(r.notice, r.failed > 0);
+    await refresh();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+function openCancelAllModal(p, roots, n) {
+  openModal('Cancel all orders?', `
+    <div>Send an Order Cancel Request (35=F) for each of the ${n} open orders in session ${esc(p.name)}?</div>
+    <div class="modal-foot">
+      <button onclick="closeModal()">Close</button>
+      <button class="danger" id="bulk-confirm">Cancel ${n} orders</button>
+    </div>`);
+  const confirm = () => {
+    S.modalEnter = null;
+    $('bulk-confirm').disabled = true;
+    sendBulk(p.id, 'cancel', roots);
+  };
+  S.modalEnter = confirm;
+  $('bulk-confirm').onclick = confirm;
+  $('bulk-confirm').focus();
+}
+
+const BULK_PRICE_MODES = [['absolute', 'Absolute'], ['amount', '+/- amount'], ['ticks', '+/- ticks'], ['percent', '+/- %']];
+const BULK_QTY_MODES = [['absolute', 'Absolute'], ['amount', '+/- amount'], ['percent', '+/- %']];
+
+function openBulkReplaceModal(p, roots, scope) {
+  const seg = (id, modes) => `<div class="seg-group" id="${id}">${modes.map(([v, label], at) =>
+    `<button type="button" class="seg-btn ${at ? '' : 'active'}" data-val="${v}">${esc(label)}</button>`).join('')}</div>`;
+  openModal(scope === 'all' ? 'Replace all orders' : 'Replace selected orders', `
+    <div class="form-grid">
+      <label for="br-px">New price</label><div class="row">${seg('br-pmode', BULK_PRICE_MODES)}<input id="br-px" placeholder="no change"></div>
+      <label for="br-qty">New qty</label><div class="row">${seg('br-qmode', BULK_QTY_MODES)}<input id="br-qty" placeholder="no change"></div>
+      <label for="br-tick">Tick size</label><input id="br-tick" value="0.01" title="Rounds +/- ticks and +/- % prices">
+    </div>
+    <div class="blotter-box"><table id="br-preview"></table></div>
+    <div class="muted" id="br-count"></div>
+    <div class="modal-foot">
+      <button onclick="closeModal()">Close</button>
+      <button class="primary" id="br-send">Send</button>
+    </div>`, true);
+  const ticket = () => ({
+    price_mode: $('br-pmode').querySelector('.active').dataset.val,
+    price: $('br-px').value,
+    qty_mode: $('br-qmode').querySelector('.active').dataset.val,
+    qty: $('br-qty').value,
+    tick: $('br-tick').value,
+  });
+  const preview = async () => {
+    try {
+      const plan = await api(`/api/sessions/${p.id}/bulk/preview`, { method: 'POST', body: JSON.stringify({ action: 'replace', roots, ticket: ticket() }) });
+      if (!$('br-preview')) return;
+      const change = (old, next) => next == null ? esc(old) : `${esc(old)} -> ${esc(next)}`;
+      $('br-preview').innerHTML = `
+        <thead><tr><th>ClOrdID</th><th>Symbol</th><th class="num">Price</th><th class="num">Qty</th><th>Result</th></tr></thead>
+        <tbody>${plan.rows.map((r) => `<tr>
+          <td class="mono">${esc(r.cl_ord_id)}</td><td class="mono">${esc(r.symbol)}</td>
+          <td class="num mono">${change(r.old_price, r.new_price)}</td><td class="num mono">${change(r.old_qty, r.new_qty)}</td>
+          <td>${r.skip ? `<span class="pill warn">${esc(r.skip)}</span>` : '<span class="pill">Replace</span>'}</td>
+        </tr>`).join('')}</tbody>`;
+      const n = plan.rows.filter((r) => !r.skip).length;
+      $('br-count').textContent = `${n} of ${plan.rows.length} orders get a Replace (35=G).`;
+    } catch (e) {
+      toast(e.message, true);
+    }
+  };
+  const schedule = () => { clearTimeout(S.bulkPreviewTimer); S.bulkPreviewTimer = setTimeout(preview, 120); };
+  ['br-pmode', 'br-qmode'].forEach((id) => $(id).querySelectorAll('[data-val]').forEach((btn) => {
+    btn.onclick = () => {
+      $(id).querySelectorAll('[data-val]').forEach((b) => b.classList.toggle('active', b === btn));
+      schedule();
+    };
+  }));
+  ['br-px', 'br-qty', 'br-tick'].forEach((id) => { $(id).oninput = schedule; });
+  $('br-send').onclick = () => sendBulk(p.id, 'replace', roots, ticket());
+  preview();
 }
 
 function renderTimeline() {
@@ -2915,6 +3176,10 @@ $('btn-logout').onclick = async () => {
 document.addEventListener('keydown', (e) => {
   if ($('lt-guide').open) return;
   if (e.key === 'Escape') closeModal();
+  if (e.key === 'Enter' && S.modalEnter && $('modal-bg').classList.contains('open')) {
+    e.preventDefault();
+    S.modalEnter();
+  }
   if (S.view === 'tests') return;
   if (e.key === '/' && document.activeElement.tagName !== 'INPUT' && document.activeElement.tagName !== 'TEXTAREA') {
     e.preventDefault(); $('f-q').focus();

@@ -3,7 +3,7 @@ pub mod sync;
 
 use std::collections::BTreeMap;
 use std::net::{TcpListener, TcpStream};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{self, Receiver, SyncSender, sync_channel};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -95,6 +95,8 @@ pub enum Send {
 struct SendRequest {
     message: Send,
     additional: String,
+    /// Gets the outcome of this command alone: `None` when sent, or the error.
+    ack: Option<mpsc::Sender<Option<String>>>,
 }
 
 #[derive(Debug)]
@@ -161,10 +163,41 @@ impl Handle {
 
     /// Waits up to one second for the session to take the message.
     pub fn send(&self, message: Application) -> Result<()> {
-        let mut command = Command::App(Box::new(SendRequest {
-            message: Send::Tags(message),
+        self.queue(Send::Tags(message))
+    }
+
+    /// Waits up to one second for the session to take the message.
+    pub fn queue(&self, message: Send) -> Result<()> {
+        self.offer_request(SendRequest {
+            message,
             additional: String::new(),
-        }));
+            ack: None,
+        })
+    }
+
+    /// Queues `message` and waits up to `wait` for the session's outcome of this command
+    /// alone, so the completion of another sender's command cannot confirm it.
+    pub fn send_confirmed(&self, message: Send, wait: Duration) -> Result<()> {
+        let (ack, outcome) = mpsc::channel();
+        self.offer_request(SendRequest {
+            message,
+            additional: String::new(),
+            ack: Some(ack),
+        })?;
+        match outcome.recv_timeout(wait) {
+            Ok(None) => Ok(()),
+            Ok(Some(error)) => Err(invalid(error)),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                Err(invalid("The session did not confirm the send."))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(invalid("The session stopped before it sent the message."))
+            }
+        }
+    }
+
+    fn offer_request(&self, request: SendRequest) -> Result<()> {
+        let mut command = Command::App(Box::new(request));
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
         loop {
             match offer(&self.stop, &self.status, &self.send, command) {
@@ -449,6 +482,7 @@ impl Sessions {
             Command::App(Box::new(SendRequest {
                 message,
                 additional: additional.to_owned(),
+                ack: None,
             })),
         )
     }

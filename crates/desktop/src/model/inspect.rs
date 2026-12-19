@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use fix_codec::{Decoder, Fields, GroupDef};
+use fix_codec::{Decoder, Fields, GroupDef, UtcMillis};
 use fix_dict::Version;
 
 use super::{FIELDS_MAX, extract_customer};
@@ -85,6 +85,22 @@ pub struct BlotterOrder {
     pub multileg: bool,
     pub mleg_asset: Option<String>,
     pub chain_entry_ids: Vec<i64>,
+    /// OrderID (37) from the latest report that has it.
+    pub order_id: String,
+    /// OrigClOrdID (41) from the latest message that has it.
+    pub orig_cl_ord_id: String,
+    pub account: String,
+    pub tif: String,
+    /// Raw OrdStatus (39) code from the latest report; empty before the first report.
+    pub ord_status: String,
+    pub exec_type: String,
+    pub avg_px: String,
+    pub last_px: String,
+    pub text: String,
+    pub first_time: UtcMillis,
+    pub last_time: UtcMillis,
+    /// ClOrdID of a sent Cancel or Replace that has no report or reject yet.
+    pub pending_request: Option<String>,
 }
 
 pub fn is_heartbeat(row: &Entry) -> bool {
@@ -548,6 +564,18 @@ fn new_blotter_order(
         multileg,
         mleg_asset,
         chain_entry_ids: vec![row.id],
+        order_id: String::new(),
+        orig_cl_ord_id: String::new(),
+        account: str_val(1),
+        tif: str_val(59),
+        ord_status: String::new(),
+        exec_type: String::new(),
+        avg_px: String::new(),
+        last_px: String::new(),
+        text: str_val(58),
+        first_time: row.time,
+        last_time: row.time,
+        pending_request: None,
     }
 }
 
@@ -560,7 +588,39 @@ fn apply_chain_update(
     str_val: impl Fn(u32) -> String,
 ) {
     order.latest_entry_id = row.id;
+    order.last_time = row.time;
     order.chain_entry_ids.push(row.id);
+    let request = matches!(row.kind.as_str(), "F" | "G" | "AC");
+    if request && row.direction == Direction::Sent && !cl_id.is_empty() {
+        order.pending_request = Some(cl_id.to_owned());
+    } else if matches!(row.kind.as_str(), "8" | "9")
+        && order.pending_request.as_deref() == Some(cl_id)
+    {
+        order.pending_request = None;
+    }
+    let mut latest: Vec<(u32, &mut String)> = vec![
+        (37, &mut order.order_id),
+        (41, &mut order.orig_cl_ord_id),
+        (1, &mut order.account),
+        (59, &mut order.tif),
+        (58, &mut order.text),
+    ];
+    if matches!(row.kind.as_str(), "8" | "9") {
+        latest.push((39, &mut order.ord_status));
+    }
+    if row.kind == "8" {
+        latest.extend([
+            (150, &mut order.exec_type),
+            (6, &mut order.avg_px),
+            (31, &mut order.last_px),
+        ]);
+    }
+    for (tag, target) in latest {
+        let val = str_val(tag);
+        if !val.is_empty() {
+            *target = val;
+        }
+    }
     if !cl_id.is_empty() {
         id_to_chain.insert(cl_id.to_owned(), idx);
         if matches!(row.kind.as_str(), "G" | "AC") {
@@ -593,5 +653,189 @@ fn apply_chain_update(
     if let Some((badge, sev)) = entry_badge(row) {
         order.status_badge = badge.into();
         order.severity = sev;
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::too_many_lines)]
+pub(crate) mod tests {
+    use fix_codec::Encoder;
+
+    use super::*;
+
+    /// A stored message with session header tag 34 and `body`.
+    pub(crate) fn entry(
+        id: i64,
+        time: u64,
+        direction: Direction,
+        kind: &str,
+        body: &[(u32, &str)],
+    ) -> Entry {
+        let mut encoder = Encoder::new(1024);
+        let mut message = encoder.start(kind.as_bytes());
+        message.field(34, id.to_string().as_bytes());
+        for (tag, value) in body {
+            message.field(*tag, value.as_bytes());
+        }
+        let raw = message
+            .finish(Version::Fix44.begin_string().as_bytes())
+            .unwrap()
+            .to_vec();
+        Entry {
+            id,
+            time: UtcMillis(time),
+            direction,
+            kind: kind.into(),
+            seq: id.to_string(),
+            summary: String::new(),
+            status: match direction {
+                Direction::Received => "Received".into(),
+                Direction::Sent => "Sent".into(),
+            },
+            transferred: raw.len(),
+            raw,
+        }
+    }
+
+    /// `build_blotter` reads the store order: newest first.
+    pub(crate) fn blotter(mut oldest_first: Vec<Entry>) -> Vec<BlotterOrder> {
+        oldest_first.reverse();
+        build_blotter(Version::Fix44, &oldest_first)
+    }
+
+    #[test]
+    fn blotter_order_carries_the_latest_fields_of_its_chain() {
+        let (tx, rx) = (Direction::Sent, Direction::Received);
+        let orders = blotter(vec![
+            entry(
+                1,
+                1_000,
+                tx,
+                "D",
+                &[
+                    (11, "C1"),
+                    (1, "ACC1"),
+                    (55, "AAPL"),
+                    (54, "1"),
+                    (38, "100"),
+                    (40, "2"),
+                    (44, "10.00"),
+                    (59, "0"),
+                    (58, "first"),
+                ],
+            ),
+            entry(
+                2,
+                2_000,
+                rx,
+                "8",
+                &[
+                    (37, "O1"),
+                    (11, "C1"),
+                    (39, "0"),
+                    (150, "0"),
+                    (6, "0"),
+                    (14, "0"),
+                    (151, "100"),
+                ],
+            ),
+            entry(
+                3,
+                3_000,
+                tx,
+                "G",
+                &[
+                    (11, "C2"),
+                    (41, "C1"),
+                    (55, "AAPL"),
+                    (54, "1"),
+                    (38, "100"),
+                    (40, "2"),
+                    (44, "10.05"),
+                    (59, "1"),
+                ],
+            ),
+            entry(
+                4,
+                4_000,
+                rx,
+                "8",
+                &[
+                    (37, "O1"),
+                    (11, "C2"),
+                    (41, "C1"),
+                    (39, "5"),
+                    (150, "5"),
+                    (6, "0"),
+                    (58, "replaced"),
+                ],
+            ),
+            entry(
+                5,
+                5_000,
+                rx,
+                "8",
+                &[
+                    (37, "O1"),
+                    (11, "C2"),
+                    (39, "1"),
+                    (150, "F"),
+                    (6, "10.05"),
+                    (31, "10.05"),
+                    (32, "40"),
+                    (14, "40"),
+                    (151, "60"),
+                ],
+            ),
+        ]);
+        assert_eq!(orders.len(), 1);
+        let o = &orders[0];
+        assert_eq!(o.root_cl_ord_id, "C1");
+        assert_eq!(o.latest_cl_ord_id, "C2");
+        assert_eq!(o.order_id, "O1");
+        assert_eq!(o.orig_cl_ord_id, "C1");
+        assert_eq!(o.account, "ACC1");
+        assert_eq!(o.tif, "1");
+        assert_eq!(o.ord_status, "1");
+        assert_eq!(o.exec_type, "F");
+        assert_eq!(o.avg_px, "10.05");
+        assert_eq!(o.last_px, "10.05");
+        assert_eq!(o.text, "replaced");
+        assert_eq!(o.first_time, UtcMillis(1_000));
+        assert_eq!(o.last_time, UtcMillis(5_000));
+        assert_eq!(o.price, "10.05");
+        assert_eq!((o.cum_qty.as_str(), o.leaves_qty.as_str()), ("40", "60"));
+        assert_eq!(o.pending_request, None);
+    }
+
+    #[test]
+    fn a_sent_request_is_pending_until_its_report_or_reject() {
+        let (tx, rx) = (Direction::Sent, Direction::Received);
+        let new = entry(
+            1,
+            1,
+            tx,
+            "D",
+            &[
+                (11, "C1"),
+                (55, "X"),
+                (54, "1"),
+                (38, "5"),
+                (40, "2"),
+                (44, "1"),
+            ],
+        );
+        let ack = entry(2, 2, rx, "8", &[(11, "C1"), (39, "0"), (150, "0")]);
+        let cancel = entry(3, 3, tx, "F", &[(11, "C2"), (41, "C1"), (55, "X")]);
+        let fill = entry(4, 4, rx, "8", &[(11, "C1"), (39, "1"), (150, "F")]);
+        let reject = entry(5, 5, rx, "9", &[(11, "C2"), (41, "C1"), (39, "1")]);
+        let orders = blotter(vec![new.clone(), ack.clone()]);
+        assert_eq!(orders[0].ord_status, "0");
+        assert_eq!(orders[0].pending_request, None);
+        let orders = blotter(vec![new.clone(), ack.clone(), cancel.clone(), fill.clone()]);
+        assert_eq!(orders[0].pending_request.as_deref(), Some("C2"));
+        let orders = blotter(vec![new, ack, cancel, fill, reject]);
+        assert_eq!(orders[0].pending_request, None);
+        assert_eq!(orders[0].ord_status, "1");
     }
 }

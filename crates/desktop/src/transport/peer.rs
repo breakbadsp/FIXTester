@@ -402,11 +402,22 @@ impl Peer<'_> {
     }
 
     fn send(&mut self, command: SendRequest) -> Result<()> {
+        let SendRequest {
+            message,
+            additional,
+            ack,
+        } = command;
+        let finish = |peer: &Self, error: Option<String>| {
+            peer.complete_command(error.clone());
+            if let Some(ack) = &ack {
+                let _ = ack.send(error);
+            }
+        };
         let time = self.time();
         let result = self
-            .prepare(command.message, time.utc)
+            .prepare(message, time.utc)
             .and_then(|(application, values)| {
-                let application = application.with_additional_tags(&command.additional)?;
+                let application = application.with_additional_tags(&additional)?;
                 self.queue_application(time, &application)?;
                 Ok((application, values))
             });
@@ -423,11 +434,11 @@ impl Peer<'_> {
             }
             Err(error @ Error::Database(_)) => return Err(error),
             Err(error) => {
-                self.complete_command(Some(error.to_string()));
+                finish(self, Some(error.to_string()));
                 return Ok(());
             }
         };
-        self.complete_command(result.as_ref().err().map(ToString::to_string));
+        finish(self, result.as_ref().err().map(ToString::to_string));
         result
     }
 

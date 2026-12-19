@@ -7,6 +7,7 @@ use fix_dict::Version;
 use fix_session::Role;
 use serde::{Deserialize, Serialize};
 
+use crate::model::bulk::{self, BulkAction, BulkPlan, BulkReport, ReplaceTicket, Step};
 use crate::model::execution::Action;
 use crate::model::execution::automation::{Response, Rule, Settings};
 use crate::model::inspect::{
@@ -426,10 +427,24 @@ pub struct BlotterOrderDto {
     pub incoming: bool,
     pub multileg: bool,
     pub mleg_asset: Option<String>,
+    pub order_id: String,
+    pub orig_cl_ord_id: String,
+    pub account: String,
+    pub tif: String,
+    pub ord_status: String,
+    pub exec_type: String,
+    pub avg_px: String,
+    pub last_px: String,
+    pub text: String,
+    pub first_time_ms: u64,
+    pub last_time_ms: u64,
+    /// Open and not pending: a bulk action may act on it.
+    pub eligible: bool,
 }
 
 impl From<BlotterOrder> for BlotterOrderDto {
     fn from(o: BlotterOrder) -> Self {
+        let eligible = bulk::is_eligible(&o);
         Self {
             root_cl_ord_id: o.root_cl_ord_id,
             latest_cl_ord_id: o.latest_cl_ord_id,
@@ -448,6 +463,108 @@ impl From<BlotterOrder> for BlotterOrderDto {
             incoming: o.incoming,
             multileg: o.multileg,
             mleg_asset: o.mleg_asset,
+            order_id: o.order_id,
+            orig_cl_ord_id: o.orig_cl_ord_id,
+            account: o.account,
+            tif: o.tif,
+            ord_status: o.ord_status,
+            exec_type: o.exec_type,
+            avg_px: o.avg_px,
+            last_px: o.last_px,
+            text: o.text,
+            first_time_ms: o.first_time.0,
+            last_time_ms: o.last_time.0,
+            eligible,
+        }
+    }
+}
+
+/// A bulk Cancel or Replace over the orders with these root ClOrdIDs.
+#[derive(Debug, Clone, Deserialize)]
+pub struct BulkRequest {
+    pub action: String,
+    pub roots: Vec<String>,
+    #[serde(default)]
+    pub ticket: Option<ReplaceTicket>,
+}
+
+impl BulkRequest {
+    pub fn parse_action(&self) -> Result<BulkAction> {
+        match (self.action.trim(), &self.ticket) {
+            ("cancel", _) => Ok(BulkAction::Cancel),
+            ("replace", Some(ticket)) => Ok(BulkAction::Replace(ticket.clone())),
+            _ => Err(invalid(
+                "Bulk action must be cancel, or replace with a ticket.",
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BulkRowDto {
+    pub root_cl_ord_id: String,
+    pub cl_ord_id: String,
+    pub symbol: String,
+    pub action: &'static str,
+    pub old_price: String,
+    pub new_price: Option<String>,
+    pub old_qty: String,
+    pub new_qty: Option<String>,
+    pub skip: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BulkPlanDto {
+    pub rows: Vec<BulkRowDto>,
+}
+
+impl From<&BulkPlan> for BulkPlanDto {
+    fn from(plan: &BulkPlan) -> Self {
+        let rows = plan
+            .rows
+            .iter()
+            .map(|row| {
+                let (action, new_price, new_qty, skip) = match &row.outcome {
+                    Ok(Step::Cancel { .. }) => ("cancel", None, None, None),
+                    Ok(Step::Replace { price, qty }) => {
+                        ("replace", price.clone(), qty.clone(), None)
+                    }
+                    Err(reason) => ("skip", None, None, Some(reason.label())),
+                };
+                BulkRowDto {
+                    root_cl_ord_id: row.root_cl_ord_id.clone(),
+                    cl_ord_id: row.cl_ord_id.clone(),
+                    symbol: row.symbol.clone(),
+                    action,
+                    old_price: row.old_price.clone(),
+                    new_price,
+                    old_qty: row.old_qty.clone(),
+                    new_qty,
+                    skip,
+                }
+            })
+            .collect();
+        Self { rows }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BulkReportDto {
+    pub notice: String,
+    pub total: usize,
+    pub sent: usize,
+    pub skipped: usize,
+    pub failed: usize,
+}
+
+impl From<&BulkReport> for BulkReportDto {
+    fn from(report: &BulkReport) -> Self {
+        Self {
+            notice: report.notice(),
+            total: report.total,
+            sent: report.sent,
+            skipped: report.skipped.len(),
+            failed: report.failed.len(),
         }
     }
 }

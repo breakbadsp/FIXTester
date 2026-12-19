@@ -4,6 +4,7 @@ use fix_dict::Version;
 use serde::{Deserialize, Serialize};
 
 use super::OrderValues;
+use super::blotter::ColumnLayout;
 use super::execution::automation::{Response, Rule, Settings};
 use crate::{Result, invalid};
 
@@ -720,6 +721,7 @@ pub struct WorkspaceLayout {
     pub left_tab: LeftTab,
     pub hide_heartbeats: bool,
     pub visible_optional_tags: Vec<u32>,
+    pub blotter_columns: ColumnLayout,
 }
 
 impl Default for WorkspaceLayout {
@@ -736,6 +738,7 @@ impl Default for WorkspaceLayout {
             left_tab: LeftTab::Sessions,
             hide_heartbeats: false,
             visible_optional_tags: default_visible_optional_tags(),
+            blotter_columns: ColumnLayout::default(),
         }
     }
 }
@@ -829,13 +832,14 @@ pub fn encode_layout(layout: &WorkspaceLayout) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "dock={dock}\nleft={:.1}\nright={:.1}\nbottom={:.1}\nblotter={}\ntab={tab}\nhide_hb={}\ntags={tags}\ntheme={}",
+        "dock={dock}\nleft={:.1}\nright={:.1}\nbottom={:.1}\nblotter={}\ntab={tab}\nhide_hb={}\ntags={tags}\ntheme={}\nblotter_cols={}",
         layout.left_width,
         layout.right_width,
         layout.bottom_height,
         u8::from(layout.show_blotter),
         u8::from(layout.hide_heartbeats),
         layout.theme.key(),
+        layout.blotter_columns.encode(),
     )
 }
 
@@ -888,6 +892,7 @@ pub fn decode_layout(id: Option<i64>, name: String, raw: &str) -> WorkspaceLayou
                     .collect();
             }
             "theme" => layout.theme = ThemeId::from_key(value),
+            "blotter_cols" => layout.blotter_columns = ColumnLayout::parse(value),
             _ => {}
         }
     }
@@ -1135,7 +1140,35 @@ fn unescape_field(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::ThemeId;
+    use super::{ThemeId, WorkspaceLayout, decode_layout, encode_layout};
+    use crate::model::blotter::{BlotterColumn, ColumnLayout};
+
+    #[test]
+    fn layout_keeps_blotter_columns_and_old_layouts_load_the_default() {
+        let old = "dock=right\nleft=224.0\nright=350.0\nbottom=235.0\nblotter=1\ntab=sessions\nhide_hb=0\ntags=\ntheme=light";
+        let layout = decode_layout(None, "Old".into(), old);
+        assert_eq!(layout.blotter_columns, ColumnLayout::default());
+        assert_eq!(layout.theme, ThemeId::Light);
+        let mut columns = ColumnLayout::default();
+        columns.set_visible(BlotterColumn::Time, false);
+        columns.set_visible(BlotterColumn::OrderId, true);
+        columns.shift(BlotterColumn::Status, true);
+        let saved = WorkspaceLayout {
+            blotter_columns: columns.clone(),
+            ..WorkspaceLayout::default()
+        };
+        let reopened = decode_layout(None, "Saved".into(), &encode_layout(&saved));
+        assert_eq!(reopened.blotter_columns, columns);
+        for (value, expected) in [
+            ("", ColumnLayout::default()),
+            ("nope,also_nope", ColumnLayout::default()),
+            ("text,text,zzz", ColumnLayout::parse("text,actions")),
+        ] {
+            let text = format!("{old}\nblotter_cols={value}");
+            let layout = decode_layout(None, "Edited".into(), &text);
+            assert_eq!(layout.blotter_columns, expected, "{value:?}");
+        }
+    }
 
     #[test]
     fn theme_keys_round_trip_and_old_keys_open_in_dark() {
