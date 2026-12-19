@@ -1,4 +1,5 @@
 """Run with Python, Playwright and Chrome or Chromium on Linux."""
+import functools
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,19 @@ for alias in ["-V", "version"]:
     assert subprocess.check_output([binary, alias], text=True).strip() == version
 
 
+def journey(check):
+    """Names the journey that failed, so the gate log shows which basic path broke."""
+    @functools.wraps(check)
+    def run(*args):
+        try:
+            return check(*args)
+        except BaseException:
+            print(f"FAILED journey: {check.__name__}", file=sys.stderr, flush=True)
+            raise
+    return run
+
+
+@journey
 def check_workstation(page):
     page.set_default_timeout(8000)
     page.goto(url)
@@ -195,6 +209,7 @@ def read_frame(stream):
     return data
 
 
+@journey
 def check_counterparty(page):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -238,7 +253,9 @@ def check_counterparty(page):
         expect(page.locator("#ct-comparison")).to_contain_text("matching profiles and response deadlines")
 
 
-def check_order_ticket(page):
+@journey
+def check_basic_trading_journey(page):
+    """Ticket, ack in the blotter, single-row Replace and Cancel, raw FIX, and more order types."""
     pair = page.request.post(url + "/api/load/loopback").json()
     page.locator("#nav-workstation").click()
     for pid, action in [(pair["acceptor_id"], "Listen"), (pair["initiator_id"], "Connect")]:
@@ -294,6 +311,16 @@ def check_order_ticket(page):
     expect(page.locator("#o-qty")).to_have_value("100")
     expect(page.locator("#o-handl")).to_have_value("1")
     page.locator("#modal-bg .modal-foot").get_by_role("button", name="Close").click()
+
+    # The acceptor acks the order from its queue; the initiator blotter shows NEW.
+    page.locator(f'#profile-list .profile-card[data-pid="{pair["acceptor_id"]}"]').click()
+    expect(page.locator("#blotter-title")).to_contain_text("Incoming Orders Queue")
+    with page.expect_response(lambda r: r.url.endswith("/execute") and r.status == 200):
+        page.locator("#blotter-table tr").filter(has_text="AAPL").first.locator(
+            '[data-blotter-act="ack"]').click()
+    page.locator(f'#profile-list .profile-card[data-pid="{pair["initiator_id"]}"]').click()
+    aapl = page.locator("#blotter-table tr").filter(has_text="AAPL").first
+    expect(aapl.locator(".pill").last).to_have_text("NEW")
 
     # Replace from blotter: pre-populates 21/22/48/common tags, supports Algo (21=2), Keep open, no duplicates.
     page.locator('#blotter-table [data-blotter-act="replace"]').first.click()
@@ -376,6 +403,18 @@ def check_order_ticket(page):
         page.locator("#ml-send-btn").click()
     expect(page.locator("#blotter-table")).to_contain_text("MLEG-FUT")
 
+    # Single-row Cancel sends one OrderCancelRequest (35=F) for the replaced AAPL order.
+    init = pair["initiator_id"]
+    cancels = lambda: [e for e in snapshot(page, init)["entries"] if e["kind"] == "F"]
+    before = {e["id"] for e in cancels()}
+    with page.expect_response(lambda r: r.url.endswith("/order-action") and r.status == 200):
+        page.locator("#blotter-table tr").filter(has_text="AAPL", has_not_text="MLEG").locator(
+            '[data-blotter-act="cancel"]').click()
+    wait_until(lambda: len(cancels()) == len(before) + 1)
+    cancel = next(e["id"] for e in cancels() if e["id"] not in before)
+    pipe = page.request.get(f"{url}/api/sessions/{init}/entries/{cancel}").json()
+    assert "|55=AAPL|" in pipe["pipe_text"], pipe
+
     # Acceptor: every execution action is offered from the incoming queue, not only Ack/Fill/Reject.
     page.locator(f'#profile-list .profile-card[data-pid="{pair["acceptor_id"]}"]').click()
     expect(page.locator("#blotter-title")).to_contain_text("Incoming Orders Queue")
@@ -417,6 +456,7 @@ def wait_until(check):
         time.sleep(0.05)
 
 
+@journey
 def check_blotter_bulk(page):
     """Columns, selection, and bulk Cancel/Replace on 40 orders: 3 filled, 37 open."""
     pair = page.request.post(url + "/api/load/loopback").json()
@@ -536,6 +576,7 @@ def check_blotter_bulk(page):
         page.request.post(f"{url}/api/sessions/{pid}/stop")
 
 
+@journey
 def check_theme(page):
     page.goto(url)
     select, root = page.locator("#theme-sel"), page.locator("html")
@@ -561,6 +602,7 @@ def check_theme(page):
     assert background() == "#0c0e0f", background()
 
 
+@journey
 def check_web(directory):
     app = subprocess.Popen([binary, "--web", "--data-dir", directory], env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -578,7 +620,7 @@ def check_web(directory):
             page.on("pageerror", lambda error: errors.append(str(error)))
             broker_id = check_workstation(page)
             check_counterparty(page)
-            check_order_ticket(page)
+            check_basic_trading_journey(page)
             check_blotter_bulk(page)
             check_theme(page)
             assert not errors, errors
@@ -597,6 +639,7 @@ def check_web(directory):
             app.wait()
 
 
+@journey
 def check_package(directory):
     package = Path(__file__).parent / "package"
     for script in ["start.sh", "kill.sh"]:
