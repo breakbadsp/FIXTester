@@ -29,7 +29,7 @@ use crate::model::execution::{
     Action, Context, ExecutionDefaults, PopulatedReport, Report, Source,
 };
 use crate::model::inspect::{
-    BlotterOrder, build_blotter, decode_tree, diagnose, diff_against_chain, format_pipe,
+    build_blotter, decode_tree, diagnose, diff_against_chain, format_pipe,
 };
 use crate::model::multileg::{MultilegAction, MultilegTicket, fresh_multileg_id};
 use crate::model::raw::{RawFixAnalysis, analyze_raw_fix, build_raw_application};
@@ -455,10 +455,11 @@ impl Engine {
         Ok(())
     }
 
-    /// Plans a bulk action over the initiator orders with these root ClOrdIDs.
+    /// Plans a bulk action over the orders this session sent, by root ClOrdID.
     pub fn bulk_preview(&self, id: i64, roots: &[String], action: &BulkAction) -> Result<BulkPlan> {
         let guard = self.lock();
-        let (_, _, orders) = initiator_orders(&guard.store, id)?;
+        let version = find_profile(&guard.store, id)?.profile.version;
+        let (_, orders) = bulk::sent_orders(&guard.store, id, version)?;
         Ok(bulk::plan(
             &orders,
             &roots.iter().cloned().collect(),
@@ -470,16 +471,9 @@ impl Engine {
     pub fn send_bulk(&self, id: i64, roots: &[String], action: &BulkAction) -> Result<BulkReport> {
         let report = {
             let guard = self.lock();
-            let (version, rows, orders) = initiator_orders(&guard.store, id)?;
-            let plan = bulk::plan(&orders, &roots.iter().cloned().collect(), action);
-            bulk::execute(&plan, |row, step| {
-                let entry = rows
-                    .iter()
-                    .find(|entry| entry.id == row.entry_id)
-                    .ok_or_else(|| invalid("The order message is no longer stored."))?;
-                let message = bulk::message(version, entry, step, now())?;
-                bulk::send_and_wait(&guard.sessions, id, message)
-            })
+            let version = find_profile(&guard.store, id)?.profile.version;
+            let targets = roots.iter().cloned().collect();
+            bulk::run(&guard.store, &guard.sessions, id, version, &targets, action)?
         };
         self.bump();
         Ok(report)
@@ -1105,17 +1099,6 @@ fn execution_menu(version: Version, row: &Entry) -> Option<ExecutionMenuDto> {
             .map(|(index, label)| ExecutionChildDto { index, label })
             .collect(),
     })
-}
-
-/// Stored rows and the orders this session sent, from the unfiltered history.
-fn initiator_orders(store: &Store, id: i64) -> Result<(Version, Vec<Entry>, Vec<BlotterOrder>)> {
-    let version = find_profile(store, id)?.profile.version;
-    let rows = store.history(id, &Filter::default(), None)?;
-    let orders = build_blotter(version, &rows)
-        .into_iter()
-        .filter(|order| !order.incoming)
-        .collect();
-    Ok((version, rows, orders))
 }
 
 fn find_entry(store: &Store, profile_id: i64, entry_id: i64) -> Result<Entry> {

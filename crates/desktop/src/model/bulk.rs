@@ -10,10 +10,10 @@ use fix_codec::{Decoder, UtcMillis};
 use fix_dict::Version;
 use serde::{Deserialize, Serialize};
 
-use super::inspect::BlotterOrder;
+use super::inspect::{BlotterOrder, build_blotter};
 use super::multileg::{MultilegAction, MultilegTicket, fresh_multileg_id};
-use super::{FIELDS_MAX, Order, OrderKind};
-use crate::store::Entry;
+use super::{FIELDS_MAX, Order, OrderKind, now};
+use crate::store::{Entry, Filter, Store};
 use crate::transport::{Send, Sessions};
 use crate::{Result, invalid};
 
@@ -479,6 +479,41 @@ pub fn execute(plan: &BulkPlan, mut send: impl FnMut(&PlanRow, &Step) -> Result<
         }
     }
     report
+}
+
+/// The stored rows of a session and the orders it sent, from the unfiltered history, so a
+/// timeline filter cannot hide a fill.
+pub fn sent_orders(
+    store: &Store,
+    id: i64,
+    version: Version,
+) -> Result<(Vec<Entry>, Vec<BlotterOrder>)> {
+    let rows = store.history(id, &Filter::default(), None)?;
+    let orders = build_blotter(version, &rows)
+        .into_iter()
+        .filter(|order| !order.incoming)
+        .collect();
+    Ok((rows, orders))
+}
+
+/// Plans `action` on the current order state of session `id` and sends each step.
+pub fn run(
+    store: &Store,
+    sessions: &Sessions,
+    id: i64,
+    version: Version,
+    targets: &BTreeSet<String>,
+    action: &BulkAction,
+) -> Result<BulkReport> {
+    let (rows, orders) = sent_orders(store, id, version)?;
+    let plan = plan(&orders, targets, action);
+    Ok(execute(&plan, |row, step| {
+        let entry = rows
+            .iter()
+            .find(|entry| entry.id == row.entry_id)
+            .ok_or_else(|| invalid("The order message is no longer stored."))?;
+        send_and_wait(sessions, id, message(version, entry, step, now())?)
+    }))
 }
 
 /// Sends one message and waits until the session has run it. A session holds one command at

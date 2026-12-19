@@ -9,6 +9,7 @@
 //! | Pick one of more than 5 choices, or long labels (OrdType, TIF) | Dropdown: `egui::ComboBox` |
 //! | On/off filter | Toggle chip |
 //! | On/off setting in a form | Checkbox: `ui.checkbox` |
+//! | On/off for a table row, with no visible text | Row checkbox: [`row_checkbox`] |
 //! | Pick several | Chip group |
 //! | Typed value | Text or number field, checked while you type |
 //! | Command | Primary, secondary, or destructive button: [`button`] |
@@ -133,4 +134,17 @@ pub(super) fn segmented<T: Copy + PartialEq>(
         }
     });
     changed
+}
+
+/// A checkbox with no visible text, such as a table row selection. `name` is the accessible
+/// name that a screen reader or a test reads. Returns the response; the caller reads the
+/// click and its modifiers.
+pub(super) fn row_checkbox(ui: &mut egui::Ui, checked: bool, name: &str) -> egui::Response {
+    let mut value = checked;
+    let response = ui.add(egui::Checkbox::without_text(&mut value));
+    let enabled = ui.is_enabled();
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::accesskit::Role::CheckBox, enabled, checked, name)
+    });
+    response
 }

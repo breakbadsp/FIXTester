@@ -23,6 +23,8 @@ use fix_dict::Version;
 use fix_session::State;
 use fixtester_desktop::Result;
 use fixtester_desktop::design::{dialog, field, panel, radius, space, stroke};
+use fixtester_desktop::model::blotter::Selection;
+use fixtester_desktop::model::bulk;
 use fixtester_desktop::model::inspect::{BlotterOrder, build_blotter};
 use fixtester_desktop::model::templates::{
     AutomationPreset, InspectorDock, OrderTemplate, ThemeId, WorkspaceLayout, builtin_layouts,
@@ -163,6 +165,11 @@ pub struct Workspace {
     selected: Option<i64>,
     entries: Vec<Entry>,
     blotter: Vec<BlotterOrder>,
+    /// Current state of the orders this session sent, from the unfiltered history.
+    order_book: Vec<BlotterOrder>,
+    blotter_selection: Selection,
+    /// Result of the last bulk action, shown in the blotter.
+    bulk_notice: Option<String>,
     error_counts: BTreeMap<i64, usize>,
     selected_row: Option<i64>,
     chain_filter: Option<Vec<i64>>,
@@ -225,6 +232,9 @@ impl Workspace {
             selected,
             entries: Vec::new(),
             blotter: Vec::new(),
+            order_book: Vec::new(),
+            blotter_selection: Selection::default(),
+            bulk_notice: None,
             error_counts,
             selected_row: None,
             chain_filter: None,
@@ -267,6 +277,8 @@ impl Workspace {
             self.selected = Some(id);
             self.notice.clear();
             self.chain_filter = None;
+            self.blotter_selection = Selection::default();
+            self.bulk_notice = None;
             self.reset_page();
         }
     }
@@ -470,6 +482,8 @@ impl Workspace {
                     }
                     self.blotter = build_blotter(version, &rows);
                     self.entries = rows;
+                    self.order_book = bulk::sent_orders(&self.store, id, version)
+                        .map_or_else(|_| Vec::new(), |(_, orders)| orders);
                 }
                 Err(error) => self.notice = error.to_string(),
             }

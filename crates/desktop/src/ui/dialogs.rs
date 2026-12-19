@@ -1,5 +1,6 @@
 mod additional;
 mod automation;
+mod bulk;
 pub(super) mod execution;
 mod grouped;
 mod multileg;
@@ -27,6 +28,8 @@ use super::Workspace;
 use super::kit::{self, ButtonKind};
 use super::theme::{self, Palette};
 
+pub(super) use bulk::{BulkReplaceDraft, CancelAllDraft};
+
 pub(super) enum Dialog {
     Profile(ProfileDraft),
     Order(Box<OrderDraft>),
@@ -40,6 +43,8 @@ pub(super) enum Dialog {
     SaveLayout(String),
     ExportTemplates(String),
     ImportTemplates(String),
+    BulkReplace(Box<BulkReplaceDraft>),
+    CancelAll(Box<CancelAllDraft>),
 }
 
 pub(super) struct ProfileDraft {
@@ -445,6 +450,8 @@ impl Workspace {
             Dialog::SaveLayout(name) => self.save_layout_dialog(ui, name),
             Dialog::ExportTemplates(path) => self.export_templates_dialog(ui, path),
             Dialog::ImportTemplates(path) => self.import_templates_dialog(ui, path),
+            Dialog::BulkReplace(draft) => self.bulk_replace_dialog(ui, draft),
+            Dialog::CancelAll(draft) => self.cancel_all_dialog(ui, draft),
         }
     }
 
@@ -653,11 +660,15 @@ fn dialog_title(dialog: &Dialog) -> &'static str {
         Dialog::SaveLayout(_) => "Save workspace layout",
         Dialog::ExportTemplates(_) => "Export order templates",
         Dialog::ImportTemplates(_) => "Import order templates",
+        Dialog::BulkReplace(draft) if draft.scope == "all" => "Replace all orders",
+        Dialog::BulkReplace(_) => "Replace selected orders",
+        Dialog::CancelAll(_) => "Cancel all orders?",
     }
 }
 
 fn dialog_width(dialog: &Dialog) -> f32 {
     match dialog {
+        Dialog::BulkReplace(_) => fixtester_desktop::design::dialog::MD,
         Dialog::Multileg(_) => 720.0,
         Dialog::Raw(_) => 680.0,
         Dialog::Order(draft) if draft.order.kind != OrderKind::Cancel => 620.0,
