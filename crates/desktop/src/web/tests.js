@@ -7,7 +7,50 @@ const tests = {
   plan: null,
   selected: null,
   base: null,
+  private: false,
+  open: null,
+  focusProblem: null,
+  all: {},
+  sev: 'all',
+  dir: 'all',
+  byMessage: new Map(),
 };
+const SEVERITY = {
+  MustFix: ['Must fix', 'sell'],
+  CouldNotCheck: ['Could not check', 'warn'],
+  Note: ['Note', 'rx'],
+};
+const sevPill = (s) => `<span class="pill ${SEVERITY[s][1]}">${SEVERITY[s][0]}</span>`;
+const dirLabel = (d) => ({ Sent: 'We sent', Received: 'Peer sent' })[d] || 'Direction unknown';
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+const testRow = (id) => tests.result.rows.find((e) => e.id === id);
+const rowTime = (row) =>
+  row.utc_ms == null ? `+${row.ms} ms` : new Date(row.utc_ms).toISOString().slice(11, 23);
+function verdictHtml(r) {
+  const count = (s) => r.problems.filter((p) => p.severity === s).length;
+  const [fix, unchecked, notes] = ['MustFix', 'CouldNotCheck', 'Note'].map(count);
+  const failing = r.problems.filter((p) => p.severity === 'MustFix');
+  const affected = new Set(failing.flatMap((p) => p.hits.map((h) => h.id))).size;
+  const messages = r.rows.filter((row) => row.kind).length;
+  const by = (d) => failing.filter((p) => p.direction === d).length;
+  const parts = [
+    [by('Sent'), 'we sent'],
+    [by('Received'), 'the peer sent'],
+    [by('Unknown'), 'direction unknown'],
+    [unchecked, 'could not be checked'],
+  ]
+    .filter(([n]) => n)
+    .map(([n, label]) => `${n} ${label}`);
+  if (notes) parts.push(plural(notes, 'note'));
+  const [cls, head] = fix
+    ? ['sell', `Not conformant · ${plural(fix, 'problem')} to fix`]
+    : unchecked
+      ? ['warn', `No failures · ${unchecked} could not be checked`]
+      : ['buy', 'No problems found'];
+  return `<div class="verdict ${cls}"><strong>${head}</strong>
+    <div>${[`${affected} of ${plural(messages, 'message')} affected`, ...parts].join(' · ')}</div>
+    ${failing.some((p) => p.fix_first) ? '<div>Start with <b>Fix first</b>: later results can depend on it.</div>' : ''}</div>`;
+}
 const testLabel = (s) => (s === 'Skipped' ? 'Untested' : s.replaceAll('_', ' '));
 const testPill = (s) =>
   `<span class="pill ${s === 'Fail' ? 'sell' : s === 'Pass' ? 'buy' : s === 'Skipped' ? '' : 'warn'}">${esc(testLabel(s))}</span>`;
@@ -51,7 +94,12 @@ async function refreshTests() {
       const data = await api('/api/tests/results');
       tests.generation = data.generation;
       tests.result = data.results;
-      tests.selected = tests.base = null;
+      tests.selected = tests.base = tests.open = tests.focusProblem = null;
+      tests.all = {};
+      tests.byMessage = new Map();
+      (tests.result?.problems || []).forEach((p, i) => {
+        for (const h of p.hits) tests.byMessage.set(h.id, [...(tests.byMessage.get(h.id) || []), i]);
+      });
       if (tests.result && !tests.result.rows.some((row) => row.id === tests.focus)) tests.focus = null;
       tests.highlight = null;
       tests.more = 150;
@@ -67,8 +115,8 @@ async function refreshTests() {
           .join('');
       const r = tests.result;
       ct('overview').innerHTML = r
-        ? `<strong>${r.source} · ${r.version}</strong> · ${r.rows.length} events · ${r.end_ms} ms<br>
-        ${r.cases.filter((c) => c.outcome === 'Fail').length} failed · ${r.cases.filter((c) => c.outcome === 'Skipped').length} untested · ${r.reply_ms} ms reply policy
+        ? `${verdictHtml(r)}<strong>${r.source} · ${r.version}</strong> · ${r.rows.length} events · ${r.end_ms} ms<br>
+        ${r.cases.filter((c) => c.outcome === 'Skipped').length} scenarios untested · ${r.reply_ms} ms reply policy
         ${r.limits.map((v) => `<div class="danger-text">${esc(v)}</div>`).join('')}
         <details><summary>Analysis details</summary><div class="wrap mono">FIXReagent ${r.revision}<br>Dictionary ${esc(r.digest)}</div></details>`
         : 'Analyze a saved session, import a recording or observe a running connection. These actions send no FIX messages.';
@@ -117,27 +165,20 @@ function renderTests() {
         '',
         `#${row.id} · ${row.ms} ms · ${row.flow}`,
         `${row.kind ? '35=' + row.kind + ' 34=' + row.seq : ''} ${row.request ? '112=' + row.request : ''} · tags ${row.tags.join(' ')}`,
-        () => inspectTest(row.id),
+        () => {
+          tests.focusProblem = tests.highlight = null;
+          inspectTest(row.id);
+        },
       );
+  } else if (tab === 'findings') {
+    renderProblems(list, q);
+    return;
   } else {
     for (const c of r.cases) {
-      if (tab === 'findings' && ['Pass', 'Skipped'].includes(c.outcome)) continue;
       if (tab === 'untested' && !['Skipped', 'Inconclusive'].includes(c.outcome)) continue;
       item(c.outcome, testLabel(c.spec.scenario), c.suggested ? 'Suggested test' : c.spec.mode, () =>
         showCase(c),
       );
-    }
-    if (tab === 'findings') {
-      list.insertAdjacentHTML('beforeend', '<h4>Diagnostics · both directions</h4>');
-      for (const { finding: f, events } of r.checks)
-        item(
-          f.outcome,
-          f.rule,
-          `${f.source} ${f.tag ? '· tag ' + f.tag : ''} · #${events.join(', #')}`,
-          () => {
-            explain(`${f.rule} · ${f.source}\nExpected ${f.expected}\nObserved ${f.observed}`, events, f.tag);
-          },
-        );
     }
   }
   if (!count)
@@ -155,6 +196,96 @@ function renderTests() {
     list.append(more);
   }
 }
+function renderProblems(list, q) {
+  const r = tests.result;
+  const chip = (key, value, label) =>
+    `<button class="chip ${tests[key] === value ? 'chosen' : ''}" data-filter="${key}" data-value="${value}">${label}</button>`;
+  const count = (s) => r.problems.filter((p) => p.severity === s).length;
+  let html = `<div class="row chips">${chip('sev', 'all', 'All')}${Object.entries(SEVERITY)
+    .map(([s, [label]]) => chip('sev', s, `${label} ${count(s)}`))
+    .join('')}<span class="muted">|</span>${chip('dir', 'all', 'Both directions')}${chip('dir', 'Sent', 'We sent')}${chip('dir', 'Received', 'Peer sent')}</div>`;
+  const shown = r.problems
+    .map((p, i) => [p, i])
+    .filter(
+      ([p]) =>
+        (tests.sev === 'all' || p.severity === tests.sev) &&
+        (tests.dir === 'all' || p.direction === tests.dir) &&
+        (!q || [p.title, p.rule, p.tag, p.severity, ...p.hits.map((h) => '#' + h.id)].join(' ').toLowerCase().includes(q)),
+    );
+  for (const [s, [label]] of Object.entries(SEVERITY)) {
+    const group = shown.filter(([p]) => p.severity === s);
+    if (group.length) html += `<h4>${label}</h4>${group.map(([p, i]) => problemCard(p, i)).join('')}`;
+  }
+  if (!shown.length)
+    html += `<p class="muted">${r.problems.length ? 'No problems match these filters.' : 'No problems found. Open Coverage to see every scenario.'}</p>`;
+  list.innerHTML = html;
+}
+function problemCard(p, i) {
+  const open = tests.open === i;
+  const first = testRow(p.hits[0].id),
+    last = testRow(p.hits.at(-1).id);
+  const limit = tests.all[i] ? p.hits.length : 5;
+  const hidden = tests.private && !p.public;
+  const rows = p.hits
+    .slice(0, limit)
+    .map((h) => {
+      const row = testRow(h.id);
+      const more = (tests.byMessage.get(h.id) || []).length - 1;
+      return `<tr class="pick ${tests.selected === h.id && tests.focusProblem === i ? 'chosen' : ''}" data-msg="${h.id}" data-problem="${i}">
+        <td class="mono">#${h.id}</td><td class="mono">${rowTime(row)}</td><td>${dirLabel(row.flow)}</td><td class="mono">${row.kind ? '35=' + esc(row.kind) : esc(row.flow)}</td><td class="mono">${esc(row.seq)}</td>
+        <td class="mono">${hidden ? '🔒 hidden' : esc(h.observed)}${more > 0 ? ` <span class="pill">+${plural(more, 'other problem')}</span>` : ''}</td></tr>`;
+    })
+    .join('');
+  return `<div class="problem ${open ? 'open' : ''}">
+    <button class="problem-head" data-open="${i}">
+      <div class="row">${sevPill(p.severity)}${p.fix_first ? '<span class="pill sell">Fix first</span>' : ''}<span class="muted">${p.area} · ${dirLabel(p.direction)}</span><span class="count">${plural(p.hits.length, 'message')}</span></div>
+      <div class="title">${esc(p.title)}</div>
+      <div class="muted">First #${first.id} at ${rowTime(first)}${p.hits.length > 1 ? ` · last #${last.id} at ${rowTime(last)}` : ''}</div>
+    </button>
+    ${
+      open
+        ? `<div class="problem-body">
+      <dl class="explain"><dt>What this means</dt><dd>${esc(p.what)}</dd><dt>Why it matters</dt><dd>${esc(p.why)}</dd><dt>How to fix</dt><dd>${esc(p.fix)}</dd><dt>Rule</dt><dd class="mono muted">${esc(p.rule)}</dd></dl>
+      <strong>Messages with this problem</strong> <span class="muted">· select one to see its fields</span>
+      <table class="hits"><tr><th>Msg</th><th>Time</th><th>Direction</th><th>Type</th><th>Seq (34)</th><th>Observed</th></tr>${rows}</table>
+      ${p.hits.length > limit ? `<button class="link" data-all="${i}">Show all ${p.hits.length} messages</button>` : ''}
+    </div>`
+        : ''
+    }</div>`;
+}
+function selectProblemMessage(i, id) {
+  tests.open = i;
+  tests.focusProblem = i;
+  tests.selected = id;
+  const p = tests.result.problems[i];
+  ct('explain').textContent = '';
+  ct('links').replaceChildren();
+  tests.highlight = p.tag;
+  tests.base = null;
+  renderTests();
+  inspectTest(id);
+}
+ct('list').addEventListener('click', (e) => {
+  const t = e.target.closest('[data-open],[data-msg],[data-all],[data-filter]');
+  if (!t) return;
+  const d = t.dataset;
+  if (d.filter) {
+    tests[d.filter] = d.value;
+    renderTests();
+  } else if (d.all) {
+    tests.all[d.all] = true;
+    renderTests();
+  } else if (d.msg) selectProblemMessage(Number(d.problem), Number(d.msg));
+  else if (Number(d.open) === tests.open) {
+    tests.open = null;
+    renderTests();
+  } else selectProblemMessage(Number(d.open), tests.result.problems[d.open].hits[0].id);
+});
+ct('private').onchange = () => {
+  tests.private = ct('private').checked;
+  if (tests.result) renderTests();
+  if (tests.selected !== null) inspectTest(tests.selected);
+};
 function showCase(c) {
   const s = c.spec;
   const evidence = c.evidence.filter((e) => e.outcome === c.outcome);
@@ -181,6 +312,7 @@ function explain(text, ids, tag) {
   ct('links').replaceChildren();
   ct('inspect').replaceChildren();
   tests.highlight = tag;
+  tests.focusProblem = null;
   tests.base = null;
   const rows = tests.result.rows;
   const linked = new Set(ids);
@@ -208,29 +340,52 @@ function explain(text, ids, tag) {
   }
   inspectTest(rows[first].id);
 }
-async function inspectTest(id, reveal = false) {
+async function inspectTest(id, original = false) {
   const request = ++tests.detailRequest;
-  const row = tests.result.rows.find((e) => e.id === id);
+  const r = tests.result;
+  const row = testRow(id);
   tests.selected = id;
   const node = ct('inspect');
-  node.innerHTML = `<hr><strong>#${id} · ${esc(row.flow)} · +${row.ms} ms</strong><div class="muted wrap">${esc(row.session)} / ${row.connection} · UTC ms ${row.utc_ms ?? 'unknown'}</div>`;
-  const query = new URLSearchParams({ id, generation: tests.generation, reveal });
+  node.innerHTML = `<hr><strong>Message #${id}${row.kind ? ' · 35=' + esc(row.kind) : ''} · ${dirLabel(row.flow)}${row.seq ? ' · 34=' + esc(row.seq) : ''} · ${rowTime(row)}</strong><div class="muted wrap">${esc(row.flow)} · ${esc(row.session)} / ${row.connection} · +${row.ms} ms</div>`;
+  const view = tests.private ? 'private' : original ? 'original' : 'full';
+  const query = new URLSearchParams({ id, generation: tests.generation, view });
   if (tests.base !== null) query.set('base', tests.base);
   try {
     const d = await api('/api/tests/detail?' + query);
     if (request !== tests.detailRequest) return;
+    const mine = (tests.byMessage.get(id) || []).map((i) => [i, r.problems[i]]);
+    const bad = new Map();
+    for (const [, p] of mine) if (p.tag != null && !bad.has(p.tag)) bad.set(p.tag, p);
+    if (tests.highlight != null && !bad.has(tests.highlight)) bad.set(tests.highlight, null);
+    const fieldRow = (tag, name, value, p) =>
+      `<tr class="${!bad.has(tag) ? '' : p && p.severity !== 'MustFix' ? 'bad warn' : 'bad'}"><td>${tag}</td><td class="name">${esc(name)}</td><td class="mono">${value}${p ? `<div class="why">⚠ ${esc(p.title)}</div>` : ''}</td></tr>`;
+    const rows = d.fields.map((f) => fieldRow(f.tag, f.name, esc(f.value), bad.get(f.tag)));
+    for (const [tag, p] of bad)
+      if (p && !d.fields.some((f) => f.tag === tag))
+        rows.splice(Math.max(rows.length - 1, 0), 0, fieldRow(tag, '', '<span class="why">Missing</span>', p));
+    const raw = original
+      ? esc(d.raw)
+      : d.raw
+          .split('|')
+          .filter(Boolean)
+          .map((part) => (bad.has(Number(part.split('=')[0])) ? `<mark>${esc(part)}|</mark>` : `${esc(part)}|`))
+          .join('');
+    const others = mine.filter(([i]) => i !== tests.focusProblem);
     node.insertAdjacentHTML(
       'beforeend',
-      `<div class="row"><button id="ct-pin">Compare from #${id}</button><button id="ct-reveal">${reveal ? 'Mask values' : 'Reveal original'}</button></div>
-      <h4>Fields</h4><table>${d.fields.map((f) => `<tr class="${f.tag === tests.highlight ? 'important' : ''}"><td>${f.tag}</td><td>${esc(f.name)}</td><td class="mono">${esc(f.value)}</td></tr>`).join('')}</table>
-      <h4>Raw · ${reveal ? 'escaped bytes' : 'masked'}</h4><pre>${esc(d.raw)}</pre>
+      `${others.length ? `<div class="chips"><span class="muted">Also in this message:</span>${others.map(([i, p]) => `<button class="chip" data-jump="${i}">${sevPill(p.severity)} ${esc(p.title)}</button>`).join('')}</div>` : ''}
+      <div class="row"><button id="ct-pin">Compare from #${id}</button>${tests.private ? '' : `<button id="ct-reveal">${original ? 'Hide original bytes' : 'Show original bytes'}</button>`}</div>
+      <h4>Fields</h4><table>${rows.join('')}</table>
+      <h4>Raw · ${tests.private ? 'private mode' : original ? 'original bytes' : 'credentials hidden'}</h4><pre>${raw}</pre>
       ${tests.base !== null ? `<h4>Diff from #${tests.base}</h4>${d.diff.map((v) => esc(v.kind) + ' ' + (v.tag ?? '')).join(' · ') || 'No differences'}` : ''}`,
     );
+    for (const b of node.querySelectorAll('[data-jump]'))
+      b.onclick = () => selectProblemMessage(Number(b.dataset.jump), id);
     ct('pin').onclick = () => {
       tests.base = id;
       inspectTest(id);
     };
-    ct('reveal').onclick = () => inspectTest(id, !reveal);
+    if (ct('reveal')) ct('reveal').onclick = () => inspectTest(id, !original);
   } catch (e) {
     if (request === tests.detailRequest) node.append(e.message);
   }

@@ -6,7 +6,7 @@ use fix_session::Role;
 use fixreagent::{Mode, Outcome, Scenario, Version};
 use fixtester_desktop::{
     Result,
-    counterparty::{Command, Lab, MAX_BYTES, Preview, Results, oms, verdict},
+    counterparty::{Command, Lab, MAX_BYTES, Preview, Results, View, oms, verdict},
     invalid,
 };
 
@@ -574,23 +574,24 @@ impl Panel {
     fn diagnostics(&mut self, ui: &mut Ui, r: &Results, query: &str) {
         ui.separator();
         ui.strong("Diagnostics · both directions");
-        if r.checks.is_empty() {
+        if r.problems.is_empty() {
             ui.label("No additional diagnostics. Open Coverage for all scenarios.");
         }
-        for c in &r.checks {
-            let f = &c.finding;
+        for p in &r.problems {
             let label = format!(
-                "{} · {} · {:?} · tag {} · #{}",
-                verdict(f.outcome),
-                f.rule,
-                f.source,
-                f.tag.map_or_else(|| "—".into(), |t| t.to_string()),
-                c.events.first().map_or(0, |e| e.0)
+                "{} · {} · {} message{}",
+                p.severity.label(),
+                p.title,
+                p.hits.len(),
+                if p.hits.len() == 1 { "" } else { "s" }
             );
             if label.to_lowercase().contains(query) && ui.button(&label).clicked() {
-                self.links = c.events.iter().map(|i| i.0).collect();
-                self.reason = format!("{label}\nExpected {}\nObserved {}", f.expected, f.observed);
-                self.select_evidence(f.tag);
+                self.links = p.hits.iter().map(|h| h.id).collect();
+                self.reason = format!(
+                    "{label}\nWhat this means: {}\nWhy it matters: {}\nHow to fix: {}\nRule: {}",
+                    p.what, p.why, p.fix, p.rule
+                );
+                self.select_evidence(p.tag);
             }
         }
     }
@@ -627,8 +628,13 @@ impl Panel {
                         e.utc_ms.map_or_else(|| "unknown".into(), |v| v.to_string())
                     ));
                 }
-                ui.checkbox(&mut self.reveal, "Reveal original");
-                let Ok(d) = r.inspect(id, self.base, self.reveal) else {
+                ui.checkbox(&mut self.reveal, "Show original bytes");
+                let view = if self.reveal {
+                    View::Original
+                } else {
+                    View::Full
+                };
+                let Ok(d) = r.inspect(id, self.base, view) else {
                     return;
                 };
                 if ui.small_button(format!("Compare from #{id}")).clicked() {
@@ -645,9 +651,9 @@ impl Panel {
                     });
                 }
                 ui.strong(if self.reveal {
-                    "Raw · escaped bytes"
+                    "Raw · original bytes"
                 } else {
-                    "Raw · masked"
+                    "Raw · credentials hidden"
                 });
                 ui.monospace(d.raw);
                 if let Some(base) = self.base {

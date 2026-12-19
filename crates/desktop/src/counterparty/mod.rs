@@ -9,13 +9,14 @@ use live::Tap;
 pub use runner::{Command, Lab, Status};
 mod input;
 pub use input::{MAX_BYTES, import};
+mod problem;
+pub use problem::{Area, Direction, Hit, Problem, Severity};
 
 use crate::{Result, invalid, store::escape};
 use fixreagent::{
-    Check, Difference, EventKind, Evidence, Outcome, Profile, RecordedMessage, Recording,
-    Specification,
+    Difference, EventKind, Evidence, Outcome, Profile, RecordedMessage, Recording, Specification,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub const REVISION: &str = "d24bb05500ae331417adbd07658871467ef2e31d";
 
@@ -60,7 +61,7 @@ pub struct Results {
     pub end_ms: u64,
     pub limits: Vec<&'static str>,
     pub cases: Vec<Case>,
-    pub checks: Vec<Check>,
+    pub problems: Vec<Problem>,
     pub rows: Vec<Row>,
     #[serde(skip)]
     pub recording: Recording,
@@ -112,6 +113,23 @@ fn visible(tag: u32) -> bool {
     )
 }
 
+/// How much of each value the inspector shows.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum View {
+    /// Every value except credentials.
+    #[default]
+    Full,
+    /// Only session and routing values.
+    Private,
+    /// The original bytes, credentials included.
+    Original,
+}
+
+fn credential(tag: u32) -> bool {
+    matches!(tag, 89 | 91 | 96 | 553 | 554 | 925)
+}
+
 fn msg(kind: &EventKind) -> Option<&RecordedMessage> {
     match kind {
         EventKind::Message(m) | EventKind::Attempt(m) => Some(m),
@@ -161,7 +179,7 @@ impl Results {
         msg(&event.kind).ok_or_else(|| invalid("This event has no FIX frame."))
     }
 
-    pub fn inspect(&self, id: u64, base: Option<u64>, reveal: bool) -> Result<Detail> {
+    pub fn inspect(&self, id: u64, base: Option<u64>, view: View) -> Result<Detail> {
         let p = Profile::standard(self.recording.header.version);
         let m = self.message(id)?;
         let a = p.validate(m.input());
@@ -177,16 +195,21 @@ impl Results {
             .map(|f| Field {
                 tag: f.tag,
                 name: p.field(f.tag).map_or_default(|d| d.name.clone()),
-                value: if !f.masked && (reveal || visible(f.tag)) {
-                    escape(f.value)
-                } else {
+                value: if f.masked
+                    || match view {
+                        View::Full => credential(f.tag),
+                        View::Private => !visible(f.tag),
+                        View::Original => false,
+                    } {
                     "••••".into()
+                } else {
+                    escape(f.value)
                 },
                 offset: f.span.start,
                 path: f.path.clone(),
             })
             .collect();
-        let raw = if reveal {
+        let raw = if view == View::Original {
             escape(&m.bytes)
         } else {
             use std::fmt::Write;
@@ -204,19 +227,14 @@ pub fn analyze(recording: Recording, source: Source) -> Result<Results> {
     let header = &recording.header;
     let p = Profile::standard(header.version);
     let mut checks = recording.replay(&p).map_err(invalid)?.checks;
-    checks.retain(|c| c.finding.outcome != Outcome::Pass);
     for c in &mut checks {
-        let f = &mut c.finding;
-        if f.tag.is_some_and(|t| !visible(t)) && f.observed != "absent" {
-            f.observed = "Masked value".into();
-        }
-        if f.rule == "session.test_request" {
-            f.tag = Some(112);
+        if c.finding.rule == "session.test_request" {
+            c.finding.tag = Some(112);
         }
     }
-    checks.sort_by_key(|c| priority(c.finding.outcome));
     let cases = cases_for(&recording, &p)?;
     let rows = timeline(&recording, &p);
+    let problems = problem::problems(&checks, &cases, &rows, &recording, &p);
     let mut limits = vec![];
     if recording
         .events
@@ -248,7 +266,7 @@ pub fn analyze(recording: Recording, source: Source) -> Result<Results> {
         end_ms: header.end_ms,
         limits,
         cases,
-        checks,
+        problems,
         rows,
         recording,
     })

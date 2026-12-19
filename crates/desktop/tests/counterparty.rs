@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use fixreagent::{Flow, Outcome, Policy, Profile, RecordedMessage, Recording, Scenario, Version};
-use fixtester_desktop::counterparty::{Source, analyze, import};
+use fixtester_desktop::counterparty::{
+    Direction, Problem, Severity, Source, View, analyze, import,
+};
 
 fn frame(fields: &str) -> Vec<u8> {
     let body = fields.replace('|', "\x01");
@@ -47,7 +49,7 @@ fn replay_links_the_request_and_shows_the_unmatched_heartbeat_as_context() {
         .unwrap();
     assert_eq!(case.outcome, Outcome::Fail);
     assert_eq!(case.evidence[0].events[0].0, 1);
-    let detail = report.inspect(2, Some(1), false).unwrap();
+    let detail = report.inspect(2, Some(1), View::Private).unwrap();
     assert!(
         detail
             .fields
@@ -247,13 +249,13 @@ fn untrusted_logs_stay_diagnostic_and_masked() {
     assert!(r.cases.iter().all(|c| c.outcome == Outcome::Skipped));
     assert!(!serde_json::to_string(&r).unwrap().contains("private-test"));
     assert!(
-        !r.inspect(1, None, false)
+        !r.inspect(1, None, View::Full)
             .unwrap()
             .raw
             .contains("private-test")
     );
     assert!(
-        r.inspect(1, None, true)
+        r.inspect(1, None, View::Original)
             .unwrap()
             .raw
             .contains("private-test")
@@ -262,6 +264,139 @@ fn untrusted_logs_stay_diagnostic_and_masked() {
     let mut log = ping();
     log.events[0].elapsed_ms = 501;
     assert!(analyze(log, Source::Import).is_err());
+}
+
+fn sent(bodies: &[String]) -> Recording {
+    let profile = Profile::standard(Version::Fix44);
+    let mut log = Recording::new(&profile, Policy::default(), 0, vec![]);
+    for (i, body) in bodies.iter().enumerate() {
+        let bytes = if let Some(b) = body.strip_prefix("BADSUM|") {
+            let mut f = frame(b);
+            let n = f.len();
+            let sum = if &f[n - 4..n - 1] == b"001" {
+                b"002"
+            } else {
+                b"001"
+            };
+            f[n - 4..n - 1].copy_from_slice(sum);
+            f
+        } else {
+            frame(body)
+        };
+        log.push_message(i as u64 * 100, RecordedMessage::wire(Flow::Sent, bytes))
+            .unwrap();
+    }
+    log.header.end_ms = 2000;
+    log
+}
+
+fn heartbeat(seq: u32) -> String {
+    format!("35=0|49=CLIENT|56=BROKER|34={seq}|52=20261213-10:00:00|100=XLON|")
+}
+
+#[test]
+fn repeated_problem_is_one_card_that_lists_every_message() {
+    let r = analyze(
+        sent(&[heartbeat(1), heartbeat(2), heartbeat(3)]),
+        Source::Import,
+    )
+    .unwrap();
+    let p = r
+        .problems
+        .iter()
+        .find(|p| p.rule == "field.disallowed")
+        .unwrap();
+    assert_eq!(
+        p.title,
+        "ExDestination (100) is not allowed in Heartbeat (35=0)"
+    );
+    assert_eq!(
+        (p.severity, p.direction, p.tag),
+        (Severity::MustFix, Direction::Sent, Some(100))
+    );
+    let heartbeats: Vec<u64> = r
+        .rows
+        .iter()
+        .filter(|e| e.kind == "0")
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(p.hits.iter().map(|h| h.id).collect::<Vec<_>>(), heartbeats);
+    assert!(p.hits.iter().all(|h| h.observed == "XLON"), "{:?}", p.hits);
+    assert!(!p.public);
+    assert!(
+        [&p.what, &p.why, &p.fix]
+            .iter()
+            .all(|t| !t.is_empty() && !t.contains('{'))
+    );
+}
+
+#[test]
+fn framing_problems_come_first_then_larger_problems() {
+    let bad = format!("BADSUM|{}", heartbeat(4));
+    let r = analyze(
+        sent(&[heartbeat(1), heartbeat(2), heartbeat(3), bad]),
+        Source::Import,
+    )
+    .unwrap();
+    let first = &r.problems[0];
+    assert_eq!(
+        (first.rule.as_str(), first.fix_first),
+        ("frame.checksum", true)
+    );
+    let key = |p: &Problem| (p.severity, !p.fix_first, std::cmp::Reverse(p.hits.len()));
+    assert!(
+        r.problems.windows(2).all(|w| key(&w[0]) <= key(&w[1])),
+        "{:?}",
+        r.problems
+    );
+}
+
+#[test]
+fn inspector_shows_values_unless_private_and_credentials_only_in_original() {
+    let r = analyze(
+        import(b"35=A|100=XLON|554=private-test|\n", Version::Fix44).unwrap(),
+        Source::Import,
+    )
+    .unwrap();
+    let value = |view, tag| {
+        let d = r.inspect(1, None, view).unwrap();
+        (
+            d.fields.into_iter().find(|f| f.tag == tag).unwrap().value,
+            d.raw,
+        )
+    };
+    let (exdest, raw) = value(View::Full, 100);
+    assert_eq!(exdest, "XLON");
+    assert_eq!(value(View::Full, 554).0, "••••");
+    assert!(!raw.contains("private-test"));
+    let (exdest, raw) = value(View::Private, 100);
+    assert_eq!(exdest, "••••");
+    assert!(!raw.contains("XLON"));
+    assert!(value(View::Original, 554).1.contains("private-test"));
+}
+
+#[test]
+fn masked_capture_field_says_the_check_could_not_run() {
+    let mut log = import(b"35=D|100=PRIVATE-VENUE|\n", Version::Fix44).unwrap();
+    for e in &mut log.events {
+        if let fixreagent::EventKind::Message(m) = &mut e.kind {
+            m.masked_tags = vec![100];
+        }
+    }
+    let r = analyze(log, Source::Import).unwrap();
+    let p = r
+        .problems
+        .iter()
+        .find(|p| p.rule == "field.masked")
+        .unwrap();
+    assert_eq!(p.severity, Severity::CouldNotCheck);
+    assert!(
+        p.title
+            .starts_with("ExDestination (100) was hidden in the capture"),
+        "{}",
+        p.title
+    );
+    assert!(!serde_json::to_string(&r).unwrap().contains("PRIVATE-VENUE"));
 }
 
 fn test_profile(engine: &Engine, listener: &TcpListener) -> i64 {
@@ -402,16 +537,9 @@ fn lost_evidence_never_establishes_a_peer_timeout() {
         };
         m.flow = flow;
         let r = analyze(log, Source::Replay).unwrap();
-        let expected = if flow == Flow::Failed {
-            Outcome::TestError
-        } else {
-            Outcome::Inconclusive
-        };
-        assert!(
-            r.checks
-                .iter()
-                .any(|c| c.finding.rule == "session.test_request" && c.finding.outcome == expected)
-        );
+        assert!(r.problems.iter().any(|p| p.rule == "session.test_request"
+            && p.severity == Severity::CouldNotCheck
+            && p.direction == Direction::Unknown));
         assert!(!r.cases.iter().any(|c| c.outcome == Outcome::Fail));
     }
 }
