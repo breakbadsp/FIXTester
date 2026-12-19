@@ -1290,6 +1290,105 @@ mod tests {
         engine.shutdown();
     }
 
+    /// The basic trading path must keep working from the keyboard: connect a loopback pair,
+    /// `n` sends a new order, the acceptor acks it with `a`, the blotter shows NEW, `c` cancels.
+    #[test]
+    fn tui_basic_trading_journey_connect_order_ack_and_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("journey.sqlite3")).unwrap();
+        let pair = engine.create_loopback_pair().unwrap();
+        let mut app = TuiApp::new(engine.clone()).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+
+        select_profile(&mut app, pair.acceptor_id);
+        press(&mut app, KeyCode::Char('s'));
+        select_profile(&mut app, pair.initiator_id);
+        press(&mut app, KeyCode::Char('s'));
+        wait_until(&mut app, |app| {
+            app.current_profile().is_some_and(|p| p.active)
+        });
+
+        press(&mut app, KeyCode::Char('n'));
+        terminal.draw(|f| render::draw(f, &app)).unwrap();
+        assert!(buffer_to_string(terminal.backend().buffer()).contains("New Order Single"));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.modal.is_none());
+        assert_eq!(app.notice, "Order sent.");
+
+        select_profile(&mut app, pair.acceptor_id);
+        wait_until(&mut app, |app| app.visible_blotter().len() == 1);
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Char('a'));
+        assert!(!app.notice_error, "{}", app.notice);
+
+        press(&mut app, KeyCode::BackTab);
+        select_profile(&mut app, pair.initiator_id);
+        wait_until(&mut app, |app| {
+            app.visible_blotter()
+                .first()
+                .is_some_and(|o| o.status_badge == "NEW")
+        });
+        terminal.draw(|f| render::draw(f, &app)).unwrap();
+        let screen = buffer_to_string(terminal.backend().buffer());
+        assert!(
+            screen.lines().any(|line| line.contains("AAPL")
+                && line.contains("0/100")
+                && line.contains("NEW")),
+            "{screen}"
+        );
+
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Char('c'));
+        assert!(!app.notice_error, "{}", app.notice);
+        let filter = Filter::default();
+        wait_until(&mut app, |_| {
+            engine
+                .snapshot(Some(pair.acceptor_id), &filter)
+                .unwrap()
+                .entries
+                .iter()
+                .any(|e| e.kind == "F" && e.direction == "RX")
+        });
+        engine.shutdown();
+    }
+
+    fn press(app: &mut TuiApp, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    /// Moves the Profiles selection to `id`. Focus must be on Profiles.
+    fn select_profile(app: &mut TuiApp, id: i64) {
+        assert_eq!(app.focus, Focus::Profiles);
+        let len = app.snap.profiles.len();
+        for step in 0..2 * len {
+            if app.selected_profile == Some(id) {
+                return;
+            }
+            press(
+                app,
+                if step < len {
+                    KeyCode::Down
+                } else {
+                    KeyCode::Up
+                },
+            );
+        }
+        assert_eq!(app.selected_profile, Some(id));
+    }
+
+    fn wait_until(app: &mut TuiApp, done: impl Fn(&TuiApp) -> bool) {
+        let since = Instant::now();
+        while !done(app) {
+            assert!(
+                since.elapsed() < Duration::from_secs(5),
+                "timed out: {}",
+                app.notice
+            );
+            std::thread::sleep(Duration::from_millis(20));
+            app.poll();
+        }
+    }
+
     fn buffer_to_string(buf: &ratatui::buffer::Buffer) -> String {
         let mut out = String::new();
         for y in 0..buf.area.height {

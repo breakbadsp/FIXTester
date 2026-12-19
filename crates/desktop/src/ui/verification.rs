@@ -369,6 +369,80 @@ fn workspace_price_only_replace_keeps_selected_instructions() {
     order_flow(true);
 }
 
+/// The basic trading path must keep working: ticket, ack in the blotter, single-row Replace
+/// and Cancel, the order's raw FIX, and a round trip through the other tabs.
+/// `workspace_new_report_replace_and_cancel` covers the keyboard Replace and Cancel.
+#[test]
+fn basic_trading_journey_ticket_blotter_replace_cancel_inspector_and_tabs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ui, mut peer) = connected_workspace(&dir.path().join("journey.db"));
+    ui.click("New limit");
+    ui.enter("Symbol", "BULK");
+    ui.enter("Quantity", "100");
+    ui.enter("Limit price", "10.00");
+    ui.click("Send");
+    let original = String::from_utf8(field(&peer.receive(b"D", 2), 11)).unwrap();
+    ui.wait_for_workspace();
+    report(&mut peer, 2, &original, None, b"0");
+    wait_for_blotter_status(&mut ui, "NEW");
+
+    ui.click("Rpl");
+    ui.assert_selected_reference(original.as_bytes());
+    ui.enter("Limit price", "10.25");
+    ui.click("Send");
+    let raw = peer.receive(b"G", 3);
+    ui.wait_for_workspace();
+    assert_eq!(field(&raw, 41), original.as_bytes());
+    assert_eq!(field(&raw, 44), b"10.25");
+    let replace = String::from_utf8(field(&raw, 11)).unwrap();
+    report(&mut peer, 3, &replace, Some(&original), b"5");
+    wait_for_blotter_status(&mut ui, "REPLACED");
+
+    ui.click("Cxl");
+    ui.assert_selected_reference(replace.as_bytes());
+    ui.click("Send");
+    let raw = peer.receive(b"F", 4);
+    ui.wait_for_workspace();
+    assert_eq!(field(&raw, 41), replace.as_bytes());
+    let cancel = String::from_utf8(field(&raw, 11)).unwrap();
+    report(&mut peer, 4, &cancel, Some(&replace), b"4");
+    wait_for_blotter_status(&mut ui, "CANCELED");
+
+    ui.click("NewOrderSingle");
+    ui.click("Raw");
+    ui.wait_for(
+        accesskit::Role::MultilineTextInput,
+        &format!("|11={original}|"),
+    );
+    ui.click("Fields");
+
+    ui.click("Load & Benchmark");
+    ui.wait_for(accesskit::Role::Button, "Start Load Test");
+    ui.click("FIX Conformance");
+    ui.wait_for(accesskit::Role::Button, "Import recording");
+    ui.click("Workstation");
+    wait_for_blotter_status(&mut ui, "CANCELED");
+    assert_eq!(ui.workspace.notice, "");
+}
+
+/// Waits for a blotter Status pill. The timeline shows the same text, but never alone.
+fn wait_for_blotter_status(ui: &mut Driver, status: &str) {
+    let pill = format!("[{status}]");
+    let since = Instant::now();
+    while !ui
+        .nodes
+        .iter()
+        .any(|(_, node)| node.label().or_else(|| node.value()) == Some(&pill))
+    {
+        assert!(
+            since.elapsed() < Duration::from_secs(4),
+            "No blotter row shows {pill}"
+        );
+        thread::sleep(Duration::from_millis(16));
+        ui.frame(Vec::new(), Modifiers::NONE);
+    }
+}
+
 fn connected_workspace(path: &Path) -> (Driver, Wire) {
     connected_workspace_version(path, Version::Fix44)
 }
