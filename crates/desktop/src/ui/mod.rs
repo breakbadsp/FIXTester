@@ -173,6 +173,7 @@ pub struct Workspace {
     /// Sends one bulk message and waits for the session; tests replace it.
     bulk_send: fn(&Handle, Send) -> Result<()>,
     bulk_run: Option<blotter::BulkRun>,
+    bulk_gate: bulk::BulkGate,
     error_counts: BTreeMap<i64, usize>,
     selected_row: Option<i64>,
     chain_filter: Option<Vec<i64>>,
@@ -240,6 +241,7 @@ impl Workspace {
             bulk_notice: None,
             bulk_send: bulk::send_and_wait,
             bulk_run: None,
+            bulk_gate: bulk::BulkGate::default(),
             error_counts,
             selected_row: None,
             chain_filter: None,

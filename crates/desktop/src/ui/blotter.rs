@@ -221,6 +221,7 @@ impl Workspace {
             return;
         }
         let job = match BulkJob::prepare(
+            &self.bulk_gate,
             &self.store,
             saved.id,
             saved.profile.version,

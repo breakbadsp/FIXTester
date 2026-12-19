@@ -23,7 +23,7 @@ use crate::load::{
     BenchmarkReport, LoadConfig, LoadCoordinator, LoadGlobals, LoadGlobalsBook, LoadPreset,
     LoadStatus, globals as load_globals, report as load_report,
 };
-use crate::model::bulk::{self, BulkAction, BulkJob, BulkPlan, BulkReport};
+use crate::model::bulk::{self, BulkAction, BulkGate, BulkJob, BulkPlan, BulkReport};
 use crate::model::execution::automation::Settings;
 use crate::model::execution::{
     Action, Context, ExecutionDefaults, PopulatedReport, Report, Source,
@@ -56,6 +56,8 @@ struct EngineState {
     automation: BTreeMap<i64, Settings>,
     auto_match: BTreeMap<i64, bool>,
     load: LoadCoordinator,
+    /// One bulk send per session at a time.
+    bulk_gate: BulkGate,
 }
 
 /// Thread-safe handle to the FIXTester session & storage engine.
@@ -81,6 +83,7 @@ impl Engine {
                 automation,
                 auto_match,
                 load: LoadCoordinator::default(),
+                bulk_gate: BulkGate::default(),
             })),
             revision: Arc::new(AtomicU64::new(1)),
         })
@@ -485,7 +488,14 @@ impl Engine {
             let guard = self.lock();
             let version = find_profile(&guard.store, id)?.profile.version;
             let targets = roots.iter().cloned().collect();
-            let job = BulkJob::prepare(&guard.store, id, version, &targets, action)?;
+            let job = BulkJob::prepare(
+                &guard.bulk_gate,
+                &guard.store,
+                id,
+                version,
+                &targets,
+                action,
+            )?;
             (job, guard.sessions.handle(id))
         };
         let report = job.run(|message| {
@@ -1369,6 +1379,101 @@ mod tests {
             assert!(waited < bound, "snapshot waited {waited:?} for a bulk send");
             assert_eq!((report.sent, report.failed.len()), (0, 1));
         });
+    }
+
+    /// Sends `count` limit orders from `init` and returns their root ClOrdIDs once stored.
+    fn sent_roots(engine: &Engine, init: i64, count: usize) -> Vec<String> {
+        for n in 0..count {
+            let request = OrderRequest {
+                kind: "new".into(),
+                symbol: format!("S{n}"),
+                side: "1".into(),
+                order_type: "2".into(),
+                quantity: "100".into(),
+                price: "10.00".into(),
+                ..OrderRequest::default()
+            };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while let Err(error) = engine.send_order(init, request.clone()) {
+                assert!(Instant::now() < deadline, "{error}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = engine.snapshot(Some(init), &Filter::default()).unwrap();
+            let roots: Vec<String> = snap
+                .blotter
+                .iter()
+                .filter(|o| !o.incoming)
+                .map(|o| o.root_cl_ord_id.clone())
+                .collect();
+            if roots.len() == count {
+                return roots;
+            }
+            assert!(Instant::now() < deadline, "orders not stored");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    #[test]
+    fn a_second_bulk_send_on_a_busy_session_is_rejected_and_sends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("engine.sqlite3")).unwrap();
+        let (acc, init) = setup_pair(&engine);
+        start_active(&engine, acc, init);
+        let roots = sent_roots(&engine, init, 2);
+
+        let (entered, on_entered) = std::sync::mpsc::channel();
+        let (release, on_release) = std::sync::mpsc::channel::<()>();
+        let on_release = Mutex::new(on_release);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                engine.send_bulk_with(init, &roots, &BulkAction::Cancel, |session, message| {
+                    let _ = entered.send(());
+                    let _ = on_release
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(2));
+                    bulk::send_and_wait(session, message)
+                })
+            });
+            on_entered.recv().unwrap();
+            let second = engine.send_bulk(init, &roots, &BulkAction::Cancel);
+            let _ = release.send(());
+            let first = first.join().unwrap().unwrap();
+            assert!(second.is_err(), "the second bulk send ran: {second:?}");
+            assert_eq!(first.sent, 2, "{}", first.notice());
+        });
+        let snap = engine.snapshot(Some(init), &Filter::default()).unwrap();
+        let cancels = snap.entries.iter().filter(|e| e.kind == "F").count();
+        assert_eq!(cancels, 2, "one Cancel for each eligible order");
+    }
+
+    #[test]
+    fn another_send_on_the_session_cannot_confirm_a_failed_bulk_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("engine.sqlite3")).unwrap();
+        let (acc, init) = setup_pair(&engine);
+        start_active(&engine, acc, init);
+        let session = engine.lock().sessions.handle(init).unwrap();
+        let order = |symbol: &str| {
+            let values = OrderValues {
+                symbol: symbol.into(),
+                side: "1".into(),
+                order_type: "2".into(),
+                quantity: "100".into(),
+                price: "10.00".into(),
+                ..OrderValues::default()
+            };
+            WireSend::Order(Order::new(OrderKind::New, values, String::new()))
+        };
+        for _ in 0..20 {
+            // Another sender's valid order is in flight when the step (no symbol) is queued.
+            session.queue(order("AAPL")).unwrap();
+            let step = bulk::send_and_wait(&session, order(""));
+            assert!(step.is_err(), "a step the session rejected was confirmed");
+        }
     }
 
     #[test]

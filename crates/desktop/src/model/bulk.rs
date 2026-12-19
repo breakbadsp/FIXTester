@@ -4,7 +4,8 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use fix_codec::{Decoder, UtcMillis};
 use fix_dict::Version;
@@ -496,24 +497,63 @@ pub fn sent_orders(
     Ok((rows, orders))
 }
 
+/// The sessions with a bulk send in flight; web and desktop each hold one. A job needs a pass
+/// from the gate, so a session runs at most one bulk send at a time.
+#[derive(Debug, Clone, Default)]
+pub struct BulkGate(Arc<Mutex<BTreeSet<i64>>>);
+
+impl BulkGate {
+    fn enter(&self, id: i64) -> Result<BulkPass> {
+        let mut busy = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if !busy.insert(id) {
+            return Err(invalid(
+                "A bulk action is still sending on this session. Wait for its result.",
+            ));
+        }
+        Ok(BulkPass {
+            gate: self.clone(),
+            id,
+        })
+    }
+}
+
+/// Holds a session in the gate; dropping it, on any exit path, frees the session.
+#[derive(Debug)]
+struct BulkPass {
+    gate: BulkGate,
+    id: i64,
+}
+
+impl Drop for BulkPass {
+    fn drop(&mut self) {
+        let mut busy = self.gate.0.lock().unwrap_or_else(PoisonError::into_inner);
+        busy.remove(&self.id);
+    }
+}
+
 /// A bulk action planned at click time. It owns everything the send loop needs, so the loop
-/// runs without the store, the session list, or any lock on them.
+/// runs without the store, the session list, or any lock on them. It holds its session's pass
+/// until it is dropped.
 #[derive(Debug)]
 pub struct BulkJob {
     version: Version,
     plan: BulkPlan,
     entries: Vec<Entry>,
+    _pass: BulkPass,
 }
 
 impl BulkJob {
     /// Plans `action` on the current order state of session `id`; eligibility is checked now.
+    /// Fails while another job of this session is alive.
     pub fn prepare(
+        gate: &BulkGate,
         store: &Store,
         id: i64,
         version: Version,
         targets: &BTreeSet<String>,
         action: &BulkAction,
     ) -> Result<Self> {
+        let pass = gate.enter(id)?;
         let (rows, orders) = sent_orders(store, id, version)?;
         let plan = plan(&orders, targets, action);
         let entries = rows
@@ -524,6 +564,7 @@ impl BulkJob {
             version,
             plan,
             entries,
+            _pass: pass,
         })
     }
 
@@ -548,21 +589,7 @@ impl BulkJob {
 /// Sends one message and waits until the session has run it. A session holds one command at
 /// a time, so the next message of a bulk action can only go after this one.
 pub fn send_and_wait(session: &Handle, message: Send) -> Result<()> {
-    let before = session.status().completed;
-    session.queue(message)?;
-    let deadline = Instant::now() + Duration::from_secs(4);
-    loop {
-        let status = session.status();
-        if status.completed > before {
-            return status
-                .send_error
-                .map_or(Ok(()), |error| Err(invalid(error)));
-        }
-        if Instant::now() >= deadline {
-            return Err(invalid("The session did not confirm the send."));
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    session.send_confirmed(message, Duration::from_secs(4))
 }
 
 /// Builds the message of `step` from the order's latest order message, with the same
