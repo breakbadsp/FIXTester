@@ -3,10 +3,10 @@ use fix_dict::Version;
 use fixtester_desktop::design::{field, panel, space};
 use fixtester_desktop::model::templates::{
     COMMON_ORDER_TAG_SPECS, HANDL_INST_OPTIONS, ORDER_TYPE_OPTIONS, OrderTagSpec, OrderTemplate,
-    SECURITY_ID_SOURCE_OPTIONS, SIDE_OPTIONS, TIF_OPTIONS, apply_common_order_defaults,
-    is_sell_side, side_title_label,
+    SECURITY_ID_SOURCE_OPTIONS, TICKET_SIDES, TIF_OPTIONS, apply_common_order_defaults,
 };
 use fixtester_desktop::model::{Order, OrderKind, OrderValues};
+use fixtester_desktop::status::{self, is_sell_side};
 use fixtester_desktop::transport::Send;
 
 use super::{OrderDraft, OrderPanelMode, PresetInput, Workspace, additional};
@@ -463,7 +463,7 @@ fn toggle_save_template_panel(draft: &mut OrderDraft) {
         return;
     }
     if draft.save_name.is_empty() && !draft.order.values.symbol.is_empty() {
-        let side = side_title_label(&draft.order.values.side);
+        let (side, _) = status::side(&draft.order.values.side);
         draft.save_name = format!("{} {side}", draft.order.values.symbol);
     }
     draft.panel = OrderPanelMode::SaveTemplate;
@@ -471,14 +471,11 @@ fn toggle_save_template_panel(draft: &mut OrderDraft) {
 
 fn side_pills(ui: &mut egui::Ui, side: &mut String, p: &Palette) {
     ui.label("Side");
-    for &(code, label, hover) in SIDE_OPTIONS {
+    for choice in TICKET_SIDES {
+        let (code, (label, tone)) = (choice.key(), choice.status());
         let selected = side == code;
+        let hover = format!("54={code} · {label}");
         let btn = if selected {
-            let tone = match code {
-                "1" => Tone::Positive,
-                "2" => Tone::Negative,
-                _ => Tone::Warning,
-            };
             kit::tone_button(p, tone, RichText::new(label).strong())
         } else {
             egui::Button::new(RichText::new(label).color(p.muted))

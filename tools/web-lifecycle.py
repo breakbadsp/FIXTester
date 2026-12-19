@@ -337,7 +337,7 @@ def check_basic_trading_journey(page):
             '[data-blotter-act="ack"]').click()
     page.locator(f'#profile-list .profile-card[data-pid="{pair["initiator_id"]}"]').click()
     aapl = page.locator("#blotter-table tr").filter(has_text="AAPL").first
-    expect(aapl.locator(".pill").last).to_have_text("NEW")
+    expect(aapl.locator(".pill").last).to_have_text("New")
 
     # Replace from blotter: pre-populates 21/22/48/common tags, supports Algo (21=2), Keep open, no duplicates.
     page.locator('#blotter-table [data-blotter-act="replace"]').first.click()
@@ -489,7 +489,7 @@ def check_main_flow_clicks(page):
                 "55=CLK|54=1|38=100|151=100|14=0|6=0|"))
             expect(page.locator("#modal-bg")).to_be_hidden()
             row = page.locator("#blotter-table tbody tr").filter(has_text=cl)
-            expect(row.locator(".pill").last).to_have_text("NEW")
+            expect(row.locator(".pill").last).to_have_text("New")
             # The new order is selected: the timeline shows its chain and the inspector its 35=D.
             expect(page.locator("#f-chain")).to_contain_text(f"Order {cl}")
             if page.locator('[data-insp="raw"].active').count() == 0:

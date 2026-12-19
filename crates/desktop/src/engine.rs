@@ -35,6 +35,7 @@ use crate::model::multileg::{MultilegAction, MultilegTicket, fresh_multileg_id};
 use crate::model::raw::{RawFixAnalysis, analyze_raw_fix, build_raw_application};
 use crate::model::templates::{LastOrderDraft, OrderTemplate, builtin_automation_presets};
 use crate::model::{Application, FIELDS_MAX, Order, OrderKind, OrderValues, now};
+use crate::status::SessionState;
 use crate::store::{Entry, Filter, Reset, SavedProfile, Store, escape};
 use crate::transport::{Handle, Phase, Send as WireSend, Sessions, StartOptions};
 use crate::{Result, invalid};
@@ -1163,6 +1164,7 @@ fn build_profile_snapshots(guard: &EngineState) -> Result<Vec<ProfileSnapshot>> 
         let status = guard.sessions.status(saved.id);
         let running = guard.sessions.is_running(saved.id);
         let phase = status.as_ref().map_or(Phase::Stopped, |s| s.phase);
+        let state = SessionState::of(phase, guard.sessions.is_stopping(saved.id));
         let seq = status.as_ref().map_or(cp.seq, |s| s.seq);
         let notice = status
             .as_ref()
@@ -1183,12 +1185,8 @@ fn build_profile_snapshots(guard: &EngineState) -> Result<Vec<ProfileSnapshot>> 
             address: saved.profile.address.to_string(),
             heartbeat: saved.profile.heartbeat,
             running,
-            phase: if guard.sessions.is_stopping(saved.id) {
-                "Stopping"
-            } else {
-                phase.label()
-            }
-            .to_owned(),
+            phase: state.label().to_owned(),
+            state,
             active: phase == Phase::Link(fix_session::State::Active),
             next_sender: seq.next_sender,
             next_target: seq.next_target,
@@ -1335,7 +1333,7 @@ mod tests {
             .profiles()
             .unwrap()
             .iter()
-            .any(|p| p.id == acc && p.phase == "Listening")
+            .any(|p| p.id == acc && p.state == SessionState::Listening)
         {
             assert!(Instant::now() < deadline, "acceptor did not listen");
             std::thread::sleep(Duration::from_millis(15));
@@ -1566,7 +1564,7 @@ mod tests {
                 .profiles()
                 .unwrap()
                 .iter()
-                .any(|p| p.id == acc && p.phase == "Listening")
+                .any(|p| p.id == acc && p.state == SessionState::Listening)
         {
             std::thread::sleep(Duration::from_millis(15));
         }

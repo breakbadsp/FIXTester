@@ -34,6 +34,7 @@ use fixtester_desktop::model::{
     execution::{ExecutionDefaults, automation::Settings},
     multileg::{MultilegAction, MultilegAssetClass},
 };
+use fixtester_desktop::status::SessionState;
 use fixtester_desktop::store::{Entry, Filter, Reset, SavedProfile, Store};
 use fixtester_desktop::transport::{Handle, Phase, Send, Sessions, Status, UNCONFIRMED_RESET};
 
@@ -589,11 +590,11 @@ impl Workspace {
         self.motion
             .track_seq(saved.id, status.seq.next_sender, status.seq.next_target);
 
-        let (phase_tone, pulsing) = phase_visuals(status.phase);
-        let phase_color = phase_tone.colors(&p).0;
+        let session = SessionState::of(status.phase, self.sessions.is_stopping(saved.id));
+        let phase_color = kit::colors(session.status().1, &p).0;
         let card = theme::card_frame(&p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            self.session_header_row(ui, saved, &status, phase_tone, pulsing);
+            self.session_header_row(ui, saved, &status, session);
             ui.add_space(space::SM);
             self.session_controls(ui, saved, &status, running);
         });
@@ -620,14 +621,15 @@ impl Workspace {
         ui: &mut egui::Ui,
         saved: &SavedProfile,
         status: &Status,
-        phase_tone: Tone,
-        pulsing: bool,
+        session: SessionState,
     ) {
         let p = self.palette();
+        let (label, tone) = session.status();
+        let pulsing = session != SessionState::Stopped;
         ui.horizontal_wrapped(|ui| {
-            theme::status_beacon(ui, phase_tone.colors(&p).0, pulsing, radius::MD);
+            theme::status_beacon(ui, kit::colors(tone, &p).0, pulsing, radius::MD);
             ui.heading(RichText::new(&saved.profile.name).strong().color(p.text));
-            kit::badge(ui, &p, phase_tone, status.phase.label());
+            kit::badge(ui, &p, tone, label);
             ui.separator();
             self.sequence_counter_pill(ui, saved.id, status);
             if self.is_auto_match(saved.id) {
@@ -1105,15 +1107,6 @@ impl Workspace {
             Stroke::new(stroke::THICK, p.accent),
             egui::StrokeKind::Inside,
         );
-    }
-}
-
-fn phase_visuals(phase: Phase) -> (Tone, bool) {
-    match phase {
-        Phase::Link(State::Active) => (Tone::Positive, true),
-        Phase::Listening => (Tone::Info, true),
-        Phase::Stopped | Phase::Link(State::Disconnected) => (Tone::Negative, false),
-        Phase::Starting | Phase::Link(_) => (Tone::Warning, true),
     }
 }
 

@@ -85,7 +85,7 @@ impl BlotterColumn {
             Self::CumQty => order.cum_qty.clone(),
             Self::Leaves => order.leaves_qty.clone(),
             Self::AvgPx => order.avg_px.clone(),
-            Self::Status => order.status_badge.clone(),
+            Self::Status => order.status().0.to_owned(),
             Self::Actions => String::new(),
             Self::OrderId => order.order_id.clone(),
             Self::OrigClOrdId => order.orig_cl_ord_id.clone(),

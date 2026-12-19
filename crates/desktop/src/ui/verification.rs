@@ -410,7 +410,7 @@ fn basic_trading_journey_ticket_blotter_replace_cancel_inspector_and_tabs() {
     let original = String::from_utf8(field(&peer.receive(b"D", 2), 11)).unwrap();
     ui.wait_for_workspace();
     report(&mut peer, 2, &original, None, b"0");
-    wait_for_blotter_status(&mut ui, "NEW");
+    wait_for_blotter_status(&mut ui, "New");
 
     ui.click("Rpl");
     ui.assert_selected_reference(original.as_bytes());
@@ -422,7 +422,7 @@ fn basic_trading_journey_ticket_blotter_replace_cancel_inspector_and_tabs() {
     assert_eq!(field(&raw, 44), b"10.25");
     let replace = String::from_utf8(field(&raw, 11)).unwrap();
     report(&mut peer, 3, &replace, Some(&original), b"5");
-    wait_for_blotter_status(&mut ui, "REPLACED");
+    wait_for_blotter_status(&mut ui, "Replaced");
 
     ui.click("Cxl");
     ui.assert_selected_reference(replace.as_bytes());
@@ -432,7 +432,7 @@ fn basic_trading_journey_ticket_blotter_replace_cancel_inspector_and_tabs() {
     assert_eq!(field(&raw, 41), replace.as_bytes());
     let cancel = String::from_utf8(field(&raw, 11)).unwrap();
     report(&mut peer, 4, &cancel, Some(&replace), b"4");
-    wait_for_blotter_status(&mut ui, "CANCELED");
+    wait_for_blotter_status(&mut ui, "Canceled");
 
     ui.click("NewOrderSingle");
     ui.click("Raw");
@@ -447,7 +447,7 @@ fn basic_trading_journey_ticket_blotter_replace_cancel_inspector_and_tabs() {
     ui.click("FIX Conformance");
     ui.wait_for(accesskit::Role::Button, "Import recording");
     ui.click("Workstation");
-    wait_for_blotter_status(&mut ui, "CANCELED");
+    wait_for_blotter_status(&mut ui, "Canceled");
     assert_eq!(ui.workspace.notice, "");
 }
 
@@ -1728,7 +1728,7 @@ fn new_order_and_replace_support_22_48_defaults_common_tags_and_keep_open() {
     // New Order: click Fill defaults, switch to Short (54=5), set ISIN (22=4) & SecurityID (48).
     ui.key(Key::N, Modifiers::CTRL);
     ui.click("Fill defaults");
-    ui.click("Short");
+    ui.click("Sell short");
     ui.enter("SecurityID (48)", "US0378331005");
     let id_src = ui.wait_for(accesskit::Role::ComboBox, "ExchSym (8)");
     ui.action(id_src, accesskit::Action::Click);
@@ -2959,11 +2959,11 @@ fn main_flow_connect_order_ack_and_raw_takes_at_most_four_clicks() {
     let id = String::from_utf8(field(&peer.receive(b"D", 2), 11)).unwrap();
     ui.wait_for_workspace();
     report(&mut peer, 2, &id, None, b"0");
-    wait_for_blotter_status(&mut ui, "NEW");
+    wait_for_blotter_status(&mut ui, "New");
     // The new order is selected: the timeline shows its chain and the inspector its 35=D.
     ui.wait_for(accesskit::Role::Button, &format!("Order {id} ×"));
     ui.click("Raw");
-    ui.wait_for(accesskit::Role::MultilineTextInput, &format!("|35=D|"));
+    ui.wait_for(accesskit::Role::MultilineTextInput, "|35=D|");
     ui.wait_for(accesskit::Role::MultilineTextInput, &format!("|11={id}|"));
     assert!(ui.clicks <= 4, "the main flow took {} clicks", ui.clicks);
 

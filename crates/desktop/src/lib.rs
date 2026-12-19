@@ -13,6 +13,7 @@ pub mod design;
 pub mod engine;
 pub mod load;
 pub mod model;
+pub mod status;
 pub mod store;
 pub mod transport;
 #[cfg(feature = "tui")]

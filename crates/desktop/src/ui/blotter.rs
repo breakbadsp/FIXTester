@@ -15,6 +15,7 @@ use fixtester_desktop::model::execution::Action;
 use fixtester_desktop::model::execution::automation::REQUESTS;
 use fixtester_desktop::model::inspect::{BlotterOrder, Severity};
 use fixtester_desktop::model::templates::builtin_automation_presets;
+use fixtester_desktop::status;
 use fixtester_desktop::store::SavedProfile;
 
 use super::dialogs::{
@@ -417,7 +418,7 @@ impl Workspace {
                     .strong(),
             ),
             BlotterColumn::Side => side_badge(ui, &order.side, p),
-            BlotterColumn::Status => status_pill(ui, &order.status_badge, order.severity, p),
+            BlotterColumn::Status => status_pill(ui, order, p),
             BlotterColumn::Time => ui.label(
                 RichText::new(column.text(order))
                     .monospace()
@@ -602,31 +603,13 @@ fn blotter_symbol_label(order: &BlotterOrder) -> String {
 }
 
 pub(super) fn side_badge(ui: &mut egui::Ui, side: &str, p: &Palette) -> egui::Response {
-    let (label, tone) = match side {
-        "1" => ("BUY", Tone::Positive),
-        "2" => ("SELL", Tone::Negative),
-        "5" => ("SHORT", Tone::Warning),
-        "6" => ("SHRT-EX", Tone::Warning),
-        "B" => ("AS-DEF", Tone::Info),
-        "C" => ("OPP", Tone::Info),
-        _ => (side, Tone::Neutral),
-    };
+    let (label, tone) = status::side(side);
     kit::badge(ui, p, tone, label)
 }
 
-pub(super) fn status_pill(
-    ui: &mut egui::Ui,
-    text: &str,
-    severity: Severity,
-    p: &Palette,
-) -> egui::Response {
-    let tone = match severity {
-        Severity::Error => Tone::Negative,
-        Severity::Warning => Tone::Warning,
-        Severity::Success => Tone::Positive,
-        Severity::Normal => Tone::Neutral,
-    };
-    kit::badge(ui, p, tone, &format!("[{text}]"))
+fn status_pill(ui: &mut egui::Ui, order: &BlotterOrder, p: &Palette) -> egui::Response {
+    let (label, tone) = order.status();
+    kit::badge(ui, p, tone, &format!("[{label}]"))
 }
 
 pub(super) fn severity_color(severity: Severity, p: &Palette) -> egui::Color32 {

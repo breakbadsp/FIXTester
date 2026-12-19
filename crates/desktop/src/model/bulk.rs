@@ -631,7 +631,6 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::model::inspect::Severity;
 
     fn order(
         root: &str,
@@ -654,8 +653,7 @@ mod tests {
             price: price.into(),
             cum_qty: cum.into(),
             leaves_qty: String::new(),
-            status_badge: String::new(),
-            severity: Severity::Normal,
+            unreported: crate::status::Unreported::Sent,
             incoming: false,
             multileg: false,
             mleg_asset: None,

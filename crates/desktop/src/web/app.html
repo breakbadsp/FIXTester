@@ -27,11 +27,17 @@ input:focus,select:focus,textarea:focus{outline:var(--stroke-thin) solid var(--a
 .dot.warn{background:var(--warn)}
 .dot.err{background:var(--sell)}
 .dot.rx{background:var(--rx)}
+.dot.positive{background:var(--buy);box-shadow:0 0 var(--space-md) var(--buy)}
+.dot.negative{background:var(--sell)}
+.dot.warning{background:var(--warn)}
+.dot.info{background:var(--rx)}
+.dot.accent{background:var(--accent)}
 .spacer{flex:1}
 .pill{display:inline-flex;align-items:center;gap:var(--space-sm);padding:var(--space-xs) var(--space-md);border-radius:var(--radius-pill);font-size:var(--font-caption);font-weight:600;border:var(--stroke-thin) solid var(--border);background:var(--surface-recessed);font-family:var(--family-mono)}
-.pill.buy,.pill.success{color:var(--buy);background:var(--buy-fill);border-color:var(--buy)}
-.pill.sell,.pill.error{color:var(--sell-bright);background:var(--sell-fill);border-color:var(--sell)}
-.pill.rx{color:var(--rx);background:var(--rx-fill);border-color:var(--rx)}
+.pill.buy,.pill.success,.pill.positive{color:var(--buy);background:var(--buy-fill);border-color:var(--buy)}
+.pill.sell,.pill.error,.pill.negative{color:var(--sell-bright);background:var(--sell-fill);border-color:var(--sell)}
+.pill.accent{color:var(--accent-bright);background:var(--accent-fill);border-color:var(--accent)}
+.pill.rx,.pill.info{color:var(--rx);background:var(--rx-fill);border-color:var(--rx)}
 .pill.warn,.pill.warning{color:var(--warn);background:var(--warn-fill);border-color:var(--warn)}
 .main{display:grid;grid-template-columns:var(--field-xl) 1fr var(--field-xxl);min-height:0;overflow:hidden}
 @media(max-width:1100px){.main{grid-template-columns:var(--field-lg) 1fr var(--field-xl)}}
@@ -806,11 +812,18 @@ function currentProfile() {
   return S.snap.profiles.find((p) => p.id === S.selectedProfile) || S.snap.profiles[0] || null;
 }
 
-function phaseDot(p) {
-  if (p.active) return 'ok';
-  if (p.phase === 'Listening') return 'rx';
-  if (p.running) return 'warn';
-  return 'err';
+/** Label and tone key of a status from the injected vocabulary (src/status.rs). */
+function vocab(kind, key) {
+  const known = STATUS[kind][key];
+  return known ? { text: known[0], cls: known[1] } : { text: key, cls: 'neutral' };
+}
+
+function sessionStatus(p) {
+  return vocab('session', p.state);
+}
+
+function orderStatus(o) {
+  return o.ord_status ? vocab('ord_status', o.ord_status) : vocab('unreported', o.unreported);
 }
 
 function fmtTime(ms) {
@@ -840,7 +853,7 @@ function renderProfiles() {
   el.innerHTML = S.snap.profiles.map((p) => `
     <div class="profile-card ${p.id === S.selectedProfile ? 'selected' : ''}" data-pid="${p.id}">
       <div class="profile-row">
-        <strong><span class="dot ${phaseDot(p)}"></span> ${esc(p.name)}</strong>
+        <strong><span class="dot ${sessionStatus(p).cls}"></span> ${esc(p.name)}</strong>
         <span class="pill ${p.role === 'acceptor' ? 'rx' : 'buy'}">${p.role === 'acceptor' ? 'ACC' : 'INIT'}</span>
       </div>
       <div class="muted mono" style="font-size:var(--font-caption);margin-top:var(--space-xs)">${esc(p.version)} · ${esc(p.sender)}→${esc(p.target)}</div>
@@ -864,12 +877,7 @@ function renderProfiles() {
 }
 
 function sideBadge(side) {
-  if (side === '2') return { cls: 'sell', text: 'SELL' };
-  if (side === '5') return { cls: 'warn', text: 'SHORT' };
-  if (side === '6') return { cls: 'warn', text: 'SHRT-EX' };
-  if (side === 'B') return { cls: 'rx', text: 'AS-DEF' };
-  if (side === 'C') return { cls: 'rx', text: 'OPP' };
-  return { cls: 'buy', text: 'BUY' };
+  return vocab('side', side);
 }
 
 function renderTemplates() {
@@ -921,9 +929,9 @@ function renderSessionBar(p) {
   el.innerHTML = `
     <div class="row" style="justify-content:space-between;margin-bottom:var(--space-sm)">
       <div class="row">
-        <span class="dot ${phaseDot(p)}"></span>
+        <span class="dot ${sessionStatus(p).cls}"></span>
         <strong style="font-size:var(--font-title)">${esc(p.name)}</strong>
-        <span class="pill ${p.active ? 'buy' : (p.running ? 'warn' : '')}">${esc(p.phase)}</span>
+        <span class="pill ${sessionStatus(p).cls}">${esc(sessionStatus(p).text)}</span>
         <span class="mono muted" style="font-size:var(--font-mono)">${esc(p.version)} · ${esc(p.sender)} → ${esc(p.target)} · ${esc(p.address)}</span>
       </div>
       <div class="row">
@@ -981,6 +989,7 @@ function renderAutomation(p) {
 
 // The column catalog comes from the server (model/blotter.rs); this page keeps no second list.
 const BLOTTER_COLUMNS = /*BLOTTER_COLUMNS*/[];
+const STATUS = /*STATUS*/{};
 const BLOTTER_COLUMNS_KEY = 'ft_blotter_columns';
 
 function blotterColumn(key) {
@@ -1080,7 +1089,7 @@ function blotterCell(key, o, p, isAcc, idx) {
     }
     case 'cl_ord_id': return `<span class="mono">${esc(o.latest_cl_ord_id)}</span>`;
     case 'side': { const sb = sideBadge(o.side); return `<span class="pill ${sb.cls}">${sb.text}</span>`; }
-    case 'status': return `<span class="pill ${esc(o.severity)}">${esc(o.status_badge)}</span>`;
+    case 'status': { const st = orderStatus(o); return `<span class="pill ${st.cls}">${esc(st.text)}</span>`; }
     case 'actions': return `<div class="row">${isAcc ? `
         <button class="sm primary" ${off} data-blotter-act="ack" data-idx="${idx}">Ack</button>
         <button class="sm" ${off} data-blotter-act="part" data-idx="${idx}">Part…</button>
@@ -1296,7 +1305,7 @@ function renderTimeline() {
       <td><span class="pill ${r.direction === 'TX' ? 'buy' : 'rx'}">${esc(r.direction)}</span></td>
       <td class="mono"><strong>${esc(r.kind)}</strong></td>
       <td class="mono muted">${esc(r.seq)}</td>
-      <td>${r.badge ? `<span class="pill ${esc(r.severity)}">${esc(r.badge)}</span>` : ''}</td>
+      <td>${r.badge ? `<span class="pill ${esc(r.badge_tone)}">${esc(r.badge)}</span>` : ''}</td>
       <td class="mono">${esc(r.summary)}</td>
       <td class="muted">${esc(r.status)}</td>
     </tr>
@@ -1926,7 +1935,7 @@ function syncOrderFormUI() {
   const sendBtn = $('o-send-btn');
   if (sendBtn) {
     const side = $('o-side')?.value || '1';
-    const isSell = side === '2' || side === '5' || side === '6';
+    const isSell = vocab('side', side).cls === 'negative';
     sendBtn.className = isSell ? 'danger' : 'primary';
   }
   updateOrderWirePreview();
@@ -2957,7 +2966,7 @@ function renderMultilegModal() {
   const legsHtml = isCxl ? `
     <div class="warn-box info" style="margin:0">
       <strong>35=F (OrderCancelRequest)</strong> cancels the multileg strategy by <code>OrigClOrdID (41)</code>, <code>Symbol (55)</code>, <code>167=MLEG</code>, and <code>CFI (461)</code>.
-      <div class="mono" style="margin-top:var(--space-sm);font-size:var(--font-mono)">${st.legs.map((l, i) => `Leg ${i + 1}: ${l.side === '2' ? 'SELL' : 'BUY'} ${esc(l.ratio)}× ${esc(l.symbol)} ${esc(l.kind.toUpperCase())} ${esc(l.maturity)} ${esc(l.strike)}`).join('<br>')}</div>
+      <div class="mono" style="margin-top:var(--space-sm);font-size:var(--font-mono)">${st.legs.map((l, i) => `Leg ${i + 1}: ${esc(vocab('side', l.side).text)} ${esc(l.ratio)}× ${esc(l.symbol)} ${esc(l.kind.toUpperCase())} ${esc(l.maturity)} ${esc(l.strike)}`).join('<br>')}</div>
     </div>
   ` : (isOpt ? `
     <div class="ot-sec">
@@ -3469,7 +3478,7 @@ function renderLoadSessionPickers() {
           <br><span class="muted mono">Local ${esc(p.sender)} · Peer ${esc(p.target)} · ${esc(p.address)}</span>
         </span>
       </label>
-      ${p.phase === 'Stopping' ? `<button class="sm danger" onclick="sessionPost(${p.id}, 'force-stop')">Force disconnect</button>`
+      ${p.state === 'stopping' ? `<button class="sm danger" onclick="sessionPost(${p.id}, 'force-stop')">Force disconnect</button>`
         : p.running ? `<button class="sm warn" onclick="sessionPost(${p.id}, 'stop')">Stop in Workstation</button>`
         : `<button class="sm danger" ${active.has(p.id) ? 'disabled' : ''} onclick="deleteSession(${p.id})">Delete session</button>`}
     `;
@@ -3487,9 +3496,9 @@ function renderLoadSessionPickers() {
     const profiles = S.snap.profiles.filter((p) => selected.has(p.id));
     const names = (role) => profiles.filter((p) => p.role === role).map((p) => esc(p.name)).join(', ') || 'None';
     $('lt-session-summary').innerHTML = `<b>Send orders:</b> ${names('initiator')}<br><b>Receive orders:</b> ${names('acceptor')}`;
-    const busyProfiles = profiles.filter((p) => p.running && p.phase !== 'Stopping');
+    const busyProfiles = profiles.filter((p) => p.running && p.state !== 'stopping');
     const busy = busyProfiles.map((p) => p.name).join(', ');
-    const stopping = profiles.filter((p) => p.phase === 'Stopping').map((p) => p.name).join(', ');
+    const stopping = profiles.filter((p) => p.state === 'stopping').map((p) => p.name).join(', ');
     const liveSessions = S.loadStatus?.sessions || [];
     const inactiveLive = connected ? liveSessions.filter((s) => !s.active) : [];
     const hasInit = profiles.some((p) => p.role === 'initiator');

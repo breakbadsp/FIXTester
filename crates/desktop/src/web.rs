@@ -493,6 +493,7 @@ async fn index_handler(State(state): State<WebState>, Query(query): Query<IndexQ
                 "/*BLOTTER_COLUMNS*/[]",
                 &crate::model::blotter::catalog_json(),
             )
+            .replace("/*STATUS*/{}", &crate::status::vocabulary_json())
             .replace("<!--VERSION-->", crate::VERSION)
             .replace("<!--LOAD_GUIDE-->", &guide)
             .replace("<!--TESTS-->", include_str!("web/tests.html"))
@@ -737,6 +738,8 @@ mod tests {
         let catalog = crate::model::blotter::catalog_json();
         assert!(page.contains(&format!("const BLOTTER_COLUMNS = {catalog};")));
         assert!(!page.contains("/*BLOTTER_COLUMNS*/"));
+        let vocabulary = crate::status::vocabulary_json();
+        assert!(page.contains(&format!("const STATUS = {vocabulary};")));
         engine.shutdown();
     }
 
@@ -764,6 +767,30 @@ mod tests {
         }
         assert!(APP_HTML.contains("const BLOTTER_COLUMNS = /*BLOTTER_COLUMNS*/[];"));
         assert!(!APP_HTML.contains("rows.slice(0, 30)"));
+    }
+
+    /// The page shows session states, sides, and order statuses only from the injected
+    /// vocabulary: no status label is written in the page code.
+    #[test]
+    fn web_page_has_no_second_status_map() {
+        use crate::status::{OrdStatus, SessionState, Side, Unreported};
+        assert!(APP_HTML.contains("const STATUS = /*STATUS*/{};"));
+        let labels = SessionState::ALL
+            .iter()
+            .map(|s| s.status().0)
+            .chain(Side::ALL.iter().map(|s| s.status().0))
+            .chain(OrdStatus::ALL.iter().map(|s| s.status().0))
+            .chain(Unreported::ALL.iter().map(|s| s.status().0))
+            .chain([
+                "BUY", "SELL", "SHORT", "SHRT-EX", "AS-DEF", "OPP", "Logon", "Logout",
+            ]);
+        // Load smoke outcomes (src/load.rs) are their own states, set by the load engine.
+        let smoke = ["Filled", "Rejected"];
+        for label in labels.filter(|label| !smoke.contains(label)) {
+            for form in [format!("'{label}'"), format!("\"{label}\"")] {
+                assert!(!APP_HTML.contains(&form), "app.html names status {form}");
+            }
+        }
     }
 
     #[tokio::test]
