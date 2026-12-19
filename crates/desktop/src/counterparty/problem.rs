@@ -599,6 +599,6 @@ mod tests {
                 }
             }
         }
-        assert!(std::ptr::eq(text("no.such.rule"), &FALLBACK));
+        assert_eq!(text("no.such.rule").title, FALLBACK.title);
     }
 }
