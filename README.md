@@ -39,6 +39,10 @@ binary**:
 ./fixtester --load-config ./load-config.json --load-report-out ./report.html
 ```
 
+The headless runner exits 0 only when the run status is Passed or Completed
+with Warnings. It exits 1 for an invalid configuration, a session error, or an
+SLA limit that failed or had no samples, at run level or at a ladder step.
+
 You can also compile a minimal headless binary (Web + TUI only, zero windowing
 crates) with `cargo build --release --no-default-features --features web,tui`.
 

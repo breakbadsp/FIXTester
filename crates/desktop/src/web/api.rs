@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use axum::Json;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -638,18 +639,38 @@ pub async fn load_disconnect(
     Ok(ok_msg("Load Studio sessions disconnected."))
 }
 
+/// A load config body that does not fit the types gets a 400 that names the field. Range rules
+/// are in [`LoadConfig::validate`], which the CLI uses too.
+fn load_config(
+    body: std::result::Result<Json<LoadConfig>, JsonRejection>,
+) -> std::result::Result<LoadConfig, ApiError> {
+    body.map(|Json(config)| config).map_err(|rejection| {
+        let text = rejection.body_text();
+        let text = text
+            .strip_prefix("Failed to deserialize the JSON body into the target type: ")
+            .unwrap_or(&text);
+        let text = text.rsplit_once(" at line ").map_or(text, |(head, _)| head);
+        ApiError {
+            status: StatusCode::BAD_REQUEST,
+            message: format!("Invalid load config: {text}"),
+        }
+    })
+}
+
 pub async fn load_smoke(
     State(state): State<WebState>,
-    Json(config): Json<LoadConfig>,
+    body: std::result::Result<Json<LoadConfig>, JsonRejection>,
 ) -> std::result::Result<Json<OkResponse>, ApiError> {
+    let config = load_config(body)?;
     run_blocking(&state.engine, move |e| e.start_smoke_test(config)).await?;
     Ok(ok_msg("Smoke test started (1 order per symbol)."))
 }
 
 pub async fn load_start(
     State(state): State<WebState>,
-    Json(config): Json<LoadConfig>,
+    body: std::result::Result<Json<LoadConfig>, JsonRejection>,
 ) -> std::result::Result<Json<OkResponse>, ApiError> {
+    let config = load_config(body)?;
     run_blocking(&state.engine, move |e| e.start_load_test(config)).await?;
     Ok(ok_msg("Load benchmark started."))
 }

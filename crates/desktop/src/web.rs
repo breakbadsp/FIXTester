@@ -1115,6 +1115,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn web_api_rejects_a_bad_load_config_with_the_field_or_the_validation_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("bad_load.sqlite3")).unwrap();
+        let app = build_router(WebState::new(engine.clone(), None, false, false));
+        let pair = engine.create_loopback_pair().unwrap();
+        let config = serde_json::to_value(crate::load::LoadConfig {
+            initiator_profile_ids: vec![pair.initiator_id],
+            acceptor_profile_ids: vec![pair.acceptor_id],
+            ..crate::load::LoadConfig::default()
+        })
+        .unwrap();
+        // A smoke test sets its own schedule and order mix, so it checks only the JSON shape.
+        for (path, value, message, smoke) in [
+            (
+                "/sla/max_p99_ack_us",
+                serde_json::json!(0.001),
+                "sla.max_p99_ack_us",
+                true,
+            ),
+            (
+                "/orders/replace_pct",
+                serde_json::json!(-5),
+                "orders.replace_pct",
+                true,
+            ),
+            (
+                "/orders/replace_pct",
+                serde_json::json!(150),
+                "Replace % and Cancel % must be between 0 and 100.",
+                false,
+            ),
+            (
+                "/schedule/count",
+                serde_json::json!(0),
+                "Order count must be > 0",
+                false,
+            ),
+        ] {
+            let mut body = config.clone();
+            *body.pointer_mut(path).unwrap() = value;
+            for uri in ["/api/load/start", "/api/load/smoke"] {
+                if uri.ends_with("smoke") && !smoke {
+                    continue;
+                }
+                let (status, error) = call(&app, "POST", uri, Some(body.clone())).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {path}");
+                let text = error["error"].as_str().unwrap();
+                assert!(text.contains(message), "{uri} {path}: {text}");
+            }
+        }
+        assert!(!engine.load_status().running);
+        engine.shutdown();
+    }
+
+    #[tokio::test]
     async fn web_api_lists_oms_scenarios_and_accepts_the_suite_command_shape() {
         use axum::body::to_bytes;
 

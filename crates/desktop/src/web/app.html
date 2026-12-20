@@ -629,7 +629,6 @@ const S = {
   loadReports: [],
   selectedReportId: null,
   baselineReportId: '',
-  progressSameWorkload: null,
   selectedInitIds: new Set(),
   selectedAccIds: new Set(),
   authRequired: false,
@@ -3405,6 +3404,9 @@ function reportWorkloadKey(r) {
   return `${Boolean(r.config?.dma)}|${JSON.stringify(r.config?.schedule || {})}`;
 }
 
+// Times and rates of runs with other schedules differ by design, so only like runs are compared.
+const comparable = (a, b) => reportWorkloadKey(a) === reportWorkloadKey(b);
+
 const guideSections = $('lt-guide-body').textContent.trim().split(/\r?\n\r?\n/);
 function filterGuide() {
   const query = $('lt-guide-search').value.trim().toLowerCase();
@@ -3583,33 +3585,35 @@ function renderLoadSessionPickers() {
   updateSummary();
 }
 
+// The server checks each value with the same rule as the CLI, so the page sends what was typed.
 function readLoadConfig() {
+  const num = (id) => Number($(id).value);
   const schedType = $('lt-sched-type').value;
   let schedule;
   if (schedType === 'count_in_duration') {
-    schedule = { type: 'count_in_duration', count: Math.max(1, Number($('lt-count').value) || 1), duration_secs: Math.max(0.1, Number($('lt-duration').value) || 1) };
+    schedule = { type: 'count_in_duration', count: num('lt-count'), duration_secs: num('lt-duration') };
   } else if (schedType === 'target_rate') {
-    schedule = { type: 'target_rate', rate_per_sec: Math.max(1, Number($('lt-rate').value) || 1), duration_secs: Math.max(0.1, Number($('lt-duration').value) || 1) };
+    schedule = { type: 'target_rate', rate_per_sec: num('lt-rate'), duration_secs: num('lt-duration') };
   } else if (schedType === 'step_ladder') {
     schedule = {
       type: 'step_ladder',
-      start_rate: Math.max(1, Number($('lt-step-start').value) || 100),
-      end_rate: Math.max(1, Number($('lt-step-end').value) || 1000),
-      step_rate: Math.max(1, Number($('lt-step-inc').value) || 100),
-      step_secs: Math.max(0.5, Number($('lt-step-secs').value) || 3),
-      drain_secs: Math.max(0, Number($('lt-step-drain').value) || 0),
+      start_rate: num('lt-step-start'),
+      end_rate: num('lt-step-end'),
+      step_rate: num('lt-step-inc'),
+      step_secs: num('lt-step-secs'),
+      drain_secs: num('lt-step-drain'),
     };
     schedule.stop_at_first_fail = schedule.drain_secs > 0 && $('lt-step-stop').checked;
   } else {
-    schedule = { type: 'max_burst', count: Math.max(1, Number($('lt-count').value) || 1) };
+    schedule = { type: 'max_burst', count: num('lt-count') };
   }
   const injection = $('lt-inj-mode').value === 'closed_loop'
-    ? { type: 'closed_loop', max_inflight: Math.max(1, Number($('lt-max-inflight').value) || 64) }
+    ? { type: 'closed_loop', max_inflight: num('lt-max-inflight') }
     : { type: 'open_loop' };
   const capture_mode = $('lt-capture').value === 'sampled' ? { sampled: { every_n: 100 } } : 'turbo';
   const trig = (selId, msId) => {
     const v = $(selId).value;
-    if (v === 'after_delay_ms') return { type: 'after_delay_ms', delay_ms: Math.max(0, Number($(msId).value) || 0) };
+    if (v === 'after_delay_ms') return { type: 'after_delay_ms', delay_ms: num(msId) };
     return { type: v };
   };
   const splitMode = $('lt-brk-split').value;
@@ -3634,17 +3638,17 @@ function readLoadConfig() {
     acceptor_profile_ids: accIds,
     schedule,
     injection,
-    warmup_secs: Math.max(0, Number($('lt-warmup').value) || 0),
+    warmup_secs: num('lt-warmup'),
     dma,
     dma_pending_new: $('lt-pending-new').checked,
     keep_connected: $('lt-keep-connected').checked,
-    drain_timeout_secs: Math.max(0, Number($('lt-drain').value) || 0),
+    drain_timeout_secs: num('lt-drain'),
     batching: {
-      batch_size: Math.max(1, Number($('lt-batch-size').value) || 1),
-      flush_interval_us: Math.max(0, Number($('lt-flush-us').value) || 0),
+      batch_size: num('lt-batch-size'),
+      flush_interval_us: num('lt-flush-us'),
       busy_poll: $('lt-busy-poll').checked,
       tcp_nodelay: $('lt-nodelay').checked,
-      socket_buf_kb: Math.max(0, Number($('lt-sock-kb').value) || 0),
+      socket_buf_kb: num('lt-sock-kb'),
       capture_mode,
     },
     orders: {
@@ -3652,31 +3656,31 @@ function readLoadConfig() {
       random_symbols: $('lt-rand-sym').checked,
       side: $('lt-side').value,
       order_type: $('lt-ord-type').value,
-      qty_min: Math.max(1, Number($('lt-qty-min').value) || 100),
-      qty_max: Math.max(1, Number($('lt-qty-max').value) || 500),
-      price_min: Math.max(0.01, Number($('lt-px-min').value) || 100),
-      price_max: Math.max(0.01, Number($('lt-px-max').value) || 200),
+      qty_min: num('lt-qty-min'),
+      qty_max: num('lt-qty-max'),
+      price_min: num('lt-px-min'),
+      price_max: num('lt-px-max'),
       time_in_force: $('lt-tif').value,
       account: $('lt-account').value.trim(),
       customer: $('lt-customer').value.trim(),
       additional_tags: $('lt-extra-tags').value.trim(),
-      replace_pct: dma ? 0 : Math.min(100, Math.max(0, Number($('lt-rep-pct').value) || 0)),
-      replace_qty_delta: Number($('lt-rep-qty').value) || 0,
-      replace_price_bps: Number($('lt-rep-px').value) || 0,
+      replace_pct: dma ? 0 : num('lt-rep-pct'),
+      replace_qty_delta: num('lt-rep-qty'),
+      replace_price_bps: num('lt-rep-px'),
       replace_trigger: trig('lt-rep-trig', 'lt-rep-ms'),
-      cancel_pct: dma ? 0 : Math.min(100, Math.max(0, Number($('lt-cxl-pct').value) || 0)),
+      cancel_pct: dma ? 0 : num('lt-cxl-pct'),
       cancel_trigger: trig('lt-cxl-trig', 'lt-cxl-ms'),
     },
     broker: {
       auto_ack: $('lt-brk-ack').checked,
-      partial_fills: Math.min(20, Math.max(0, Number($('lt-brk-partials').value) || 0)),
+      partial_fills: num('lt-brk-partials'),
       partial_split,
       full_fill_remainder: $('lt-brk-full').checked,
-      venue_delay_min_us: Math.max(0, Number($('lt-brk-dmin').value) || 0),
-      venue_delay_max_us: Math.max(0, Number($('lt-brk-dmax').value) || 0),
+      venue_delay_min_us: num('lt-brk-dmin'),
+      venue_delay_max_us: num('lt-brk-dmax'),
       replace_policy: $('lt-brk-rep').value,
       cancel_policy: $('lt-brk-cxl').value,
-      reject_pct: Math.min(100, Math.max(0, Number($('lt-brk-rej').value) || 0)),
+      reject_pct: num('lt-brk-rej'),
       reject_text: $('lt-brk-rej-txt').value.trim() || 'Simulated broker reject',
     },
     sla: {
@@ -3882,7 +3886,7 @@ function renderRunHistory(selectedId) {
   const runs = S.loadReports.filter((r) => !key || r.sessions.some((s) => String(s.profile_id) === key));
   const run = runs.find((r) => r.id === selectedId) || runs[0];
   S.selectedReportId = run?.id || null;
-  const baselines = runs.filter((r) => r !== run);
+  const baselines = runs.filter((r) => r !== run && comparable(r, run));
   if (!baselines.some((r) => r.id === S.baselineReportId)) S.baselineReportId = '';
   $('lt-rep-sel').replaceChildren(...(run
     ? runs.map((r) => new Option(runLabel(r), r.id, false, r === run))
@@ -3994,7 +3998,7 @@ async function refreshLoadStatus() {
     const pp = $('lt-phase-pill');
     pp.textContent = st.phase;
     const isWaitPhase = st.phase === 'Waiting for FIX' || st.phase === 'Draining' || st.phase === 'Smoke Draining';
-    pp.className = 'pill ' + (st.last_error ? 'sell' : (isWaitPhase ? 'warn' : (st.running || st.phase === 'Connected' ? 'buy' : (st.phase === 'Complete' ? 'rx' : ''))));
+    pp.className = 'pill ' + (st.last_error || st.phase === 'Aborted' ? 'sell' : (isWaitPhase ? 'warn' : (st.running || st.phase === 'Connected' ? 'buy' : (st.phase === 'Complete' ? 'rx' : ''))));
     $('lt-live-rate').textContent = `${Math.round(st.current_rate).toLocaleString()} ord/s · ${st.elapsed_secs.toFixed(1)}s`;
     const pct = (st.running && (st.phase === 'Draining' || st.phase === 'Smoke Draining') && st.orders_sent > 0)
       ? Math.min(100, ((Math.max(0, st.orders_sent - st.inflight)) / st.orders_sent) * 100)
@@ -4260,16 +4264,10 @@ function svgProgressChart(series, currentRun, refRun) {
 
 function renderProgressCard(r, base) {
   const sysKey = reportSystemKey(r);
-  const sameSystem = S.loadReports.filter((x) => reportSystemKey(x) === sysKey && reportTotalSecs(x) != null);
-  if (sameSystem.length < 2) return '';
-  const wKey = reportWorkloadKey(r);
-  const sameWorkload = sameSystem.filter((x) => reportWorkloadKey(x) === wKey);
-  const hasMixed = sameWorkload.length < sameSystem.length;
-  const useSameWorkload = S.progressSameWorkload !== null
-    ? S.progressSameWorkload
-    : sameWorkload.length >= 2;
-  const chosen = (useSameWorkload && sameWorkload.length >= 2) ? sameWorkload : sameSystem;
-  const series = chosen.slice().sort((a, b) => a.started_ms - b.started_ms);
+  const series = S.loadReports
+    .filter((x) => reportSystemKey(x) === sysKey && comparable(x, r) && reportTotalSecs(x) != null)
+    .sort((a, b) => a.started_ms - b.started_ms);
+  if (series.length < 2) return '';
   const refRun = (base && series.some((x) => x.id === base.id)) ? base : series[0];
   const refIsBase = Boolean(base && refRun.id === base.id);
   const refColLabel = refIsBase ? 'vs Base' : 'vs First';
@@ -4322,13 +4320,12 @@ function renderProgressCard(r, base) {
   return `<div class="card">
     <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:var(--space-md);margin-bottom:var(--space-sm)">
       <div class="row" style="gap:var(--space-md);flex-wrap:wrap">
-        <strong style="color:var(--accent-bright)">Benchmark Progress · Same Test System</strong>
+        <strong style="color:var(--accent-bright)">Benchmark Progress · Same Test System and Workload</strong>
         <span class="pill">${series.length} runs</span>
         <span class="muted" style="font-size:var(--font-mono)">${esc(sysName)}</span>
       </div>
       <div class="row" style="gap:var(--space-md);flex-wrap:wrap">
         ${headlineDelta ? `<span class="mono" style="font-size:var(--font-mono)"><b>${esc(fmtSecs(reportTotalSecs(headlineRef)))}</b> → <b>${esc(fmtSecs(reportTotalSecs(headlineCur)))}</b> <span style="color:${headlineDelta.improved ? 'var(--buy)' : 'var(--sell)'};font-weight:700">${esc(headlineDelta.text)}</span></span>` : ''}
-        ${hasMixed && sameWorkload.length >= 2 ? `<label class="lt-chk" style="font-size:var(--font-mono)"><input id="lt-prog-same-workload" type="checkbox" ${useSameWorkload ? 'checked' : ''}> Same workload only (${sameWorkload.length}/${sameSystem.length})</label>` : ''}
       </div>
     </div>
     ${svgProgressChart(series, r, refRun)}
@@ -4467,8 +4464,6 @@ function renderLoadReport() {
     </div>
     ${rejHtml}
   `;
-  const wlChk = $('lt-prog-same-workload');
-  if (wlChk) wlChk.onchange = (e) => { S.progressSameWorkload = e.target.checked; renderLoadReport(); };
   el.querySelectorAll('[data-prog-select]').forEach((node) => {
     node.onclick = (e) => {
       e.preventDefault();

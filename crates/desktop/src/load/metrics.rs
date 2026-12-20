@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use hdrhistogram::Histogram;
 use serde::{Deserialize, Serialize};
 
-use super::config::{LoadConfig, SlaTargets};
+use super::config::{LoadConfig, ScheduleKind, SlaTargets};
 
 pub(super) const MAX_HIST_US: u64 = 600_000_000; // 10 minutes in microseconds
 const HIST_SIGFIGS: u8 = 3;
@@ -642,8 +642,40 @@ fn detect_latency_warnings(
     }
 }
 
+pub const PASSED: &str = "Passed";
+pub const COMPLETED_WITH_WARNINGS: &str = "Completed with Warnings";
+pub const SLA_FAILED: &str = "SLA Failed";
+pub const FAILED: &str = "Failed";
+pub const ABORTED: &str = "Aborted";
+
+/// The one rule for a run status. An abort comes first because the run did not finish, then a
+/// session or correlation error, then the SLA checks, then the warnings.
+#[allow(clippy::fn_params_excessive_bools)]
+pub fn run_status(aborted: bool, failed: bool, sla_passed: bool, warned: bool) -> &'static str {
+    if aborted {
+        ABORTED
+    } else if failed {
+        FAILED
+    } else if !sla_passed {
+        SLA_FAILED
+    } else if warned {
+        COMPLETED_WITH_WARNINGS
+    } else {
+        PASSED
+    }
+}
+
+impl BenchmarkReport {
+    /// True when the run finished, no session failed, and every SLA check passed. The headless
+    /// runner exits 0 only then.
+    pub fn succeeded(&self) -> bool {
+        self.status == PASSED || self.status == COMPLETED_WITH_WARNINGS
+    }
+}
+
 fn latency_checks(
     sla: &SlaTargets,
+    sends: bool,
     ack_service: &Quantiles,
     dma: Option<&super::DmaReport>,
 ) -> Vec<SlaCheck> {
@@ -673,8 +705,9 @@ fn latency_checks(
             }
         }
     }
+    // A set limit with no samples fails: all orders in warmup, or no Acks, prove nothing.
     if let Some(limit) = sla.max_p99_ack_us
-        && (ack_service.count > 0 || dma.is_some())
+        && sends
     {
         checks.push(SlaCheck {
             name: "End-to-end p99 Ack Latency".into(),
@@ -690,26 +723,38 @@ fn latency_checks(
     checks
 }
 
-/// Evaluates user-defined SLA targets against measured results.
-pub fn evaluate_sla(
-    sla: &SlaTargets,
-    target_rate: Option<f64>,
-    sustained_rate: f64,
-    funnel: &OrderFunnel,
-    ack_service: &Quantiles,
-    dma: Option<&super::DmaReport>,
-) -> (bool, Vec<SlaCheck>) {
-    let mut checks = latency_checks(sla, ack_service, dma);
+/// Measured results that the SLA targets are checked against.
+#[derive(Debug)]
+pub struct SlaInputs<'a> {
+    pub target_rate: Option<f64>,
+    pub sustained_rate: f64,
+    pub funnel: &'a OrderFunnel,
+    pub ack_service: &'a Quantiles,
+    pub dma: Option<&'a super::DmaReport>,
+    /// Ladder steps after [`super::capacity::evaluate`] set their verdicts.
+    pub steps: &'a [StepSummary],
+}
+
+/// Evaluates user-defined SLA targets against measured results. The configuration alone decides
+/// which limits apply: a limit on the orders that FIXTester sends needs an initiator, Min Rate
+/// needs a target rate, and a DMA limit needs DMA timing. A limit that applies always gets a row,
+/// and a row with no data to check fails.
+pub fn evaluate_sla(config: &LoadConfig, measured: &SlaInputs<'_>) -> (bool, Vec<SlaCheck>) {
+    let sla = &config.sla;
+    let sends = !config.initiator_profile_ids.is_empty();
+    let funnel = measured.funnel;
+    let mut checks = latency_checks(sla, sends, measured.ack_service, measured.dma);
     if let Some(max_rej) = sla.max_reject_pct
-        && funnel.orders_sent > 0
+        && sends
     {
         #[allow(clippy::cast_precision_loss)]
-        let actual_pct = (funnel.rejected as f64 / funnel.orders_sent as f64) * 100.0;
+        let actual_pct = (funnel.orders_sent > 0)
+            .then(|| (funnel.rejected as f64 / funnel.orders_sent as f64) * 100.0);
         checks.push(SlaCheck {
             name: "Reject Rate".into(),
             target: format!("<= {max_rej:.2}%"),
-            actual: format!("{actual_pct:.2}%"),
-            passed: actual_pct <= max_rej,
+            actual: actual_pct.map_or_else(|| "No orders sent".into(), |p| format!("{p:.2}%")),
+            passed: actual_pct.is_some_and(|p| p <= max_rej),
         });
     }
     if let Some(max_unacked) = sla.max_unacked {
@@ -720,9 +765,10 @@ pub fn evaluate_sla(
             passed: funnel.unacked_or_orphan <= max_unacked,
         });
     }
-    if let (Some(min_pct), Some(tgt)) = (sla.min_sustained_rate_pct, target_rate)
+    if let (Some(min_pct), Some(tgt)) = (sla.min_sustained_rate_pct, measured.target_rate)
         && tgt > 0.0
     {
+        let sustained_rate = measured.sustained_rate;
         let achieved_pct = (sustained_rate / tgt) * 100.0;
         checks.push(SlaCheck {
             name: "Sustained Rate vs Target".into(),
@@ -731,8 +777,35 @@ pub fn evaluate_sla(
             passed: achieved_pct >= min_pct,
         });
     }
+    if sends
+        && matches!(config.schedule, ScheduleKind::StepLadder { .. })
+        && super::capacity::judges_steps(config)
+    {
+        checks.push(ladder_check(measured.steps));
+    }
     let all_passed = checks.iter().all(|c| c.passed);
     (all_passed, checks)
+}
+
+/// One row for the whole ladder: it passes only when every step ran and passed.
+fn ladder_check(steps: &[StepSummary]) -> SlaCheck {
+    use super::capacity::StepVerdict;
+    let first_bad = steps.iter().find(|s| s.verdict != Some(StepVerdict::Pass));
+    SlaCheck {
+        name: "Every Capacity Ladder step".into(),
+        target: "PASS".into(),
+        actual: match first_bad {
+            _ if steps.is_empty() => "No steps measured".into(),
+            None => format!("{} of {} PASS", steps.len(), steps.len()),
+            Some(s) => format!(
+                "Step {} {}: {}",
+                s.step_index,
+                s.verdict.map_or("has no verdict", StepVerdict::label),
+                s.failures.join("; ")
+            ),
+        },
+        passed: !steps.is_empty() && first_bad.is_none(),
+    }
 }
 
 pub fn fmt_us(us: u64) -> String {

@@ -3,6 +3,7 @@ import functools
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import socket
@@ -999,6 +1000,200 @@ def check_theme(page):
     assert background() == "#0c0e0f", background()
 
 
+def load_run(page, name, fields):
+    """Fills a short Count in Duration run, starts it, and waits for its report."""
+    page.locator("#lt-name").fill(name)
+    page.locator("#lt-sched-type").select_option("count_in_duration")
+    values = {"count": 20, "duration": 0.2, "warmup": 0, "drain": 2, "sla-p99": 2000000,
+              "sla-rate": "", "sla-rej": "", "sla-unacked": 0, **fields}
+    for field, value in values.items():
+        page.locator("#lt-" + field).fill(str(value))
+    page.locator("#lt-start").click()
+    expect(page.locator("#lt-report-body strong").first).to_have_text(name, timeout=10000)
+    expect(page.locator("#lt-start")).to_be_visible()
+
+
+@journey
+def check_load_studio(page):
+    """Presets, the one validation rule, the SLA verdict, baselines, downloads, Stop and Abort."""
+    page.locator("#nav-load").click()
+    presets = page.locator("#lt-preset-sel")
+    page.once("dialog", lambda dialog: dialog.accept("Journey preset"))
+    page.locator("#lt-preset-save").click()
+    saved = presets.locator("option", has_text="Journey preset")
+    expect(saved).to_have_count(1)
+    presets.select_option(value=saved.get_attribute("value"))
+    page.locator("#lt-preset-del").click()
+    expect(saved).to_have_count(0)
+
+    page.locator("#lt-loopback").click()
+    expect(page.locator("#lt-start")).to_be_enabled()
+    page.locator("summary", has_text="Optional SLA Pass/Fail Thresholds").click()
+    page.locator("#lt-dma").uncheck()
+    page.locator("#lt-keep-connected").uncheck()
+    page.locator("#lt-rep-pct").fill("0")
+    page.locator("#lt-cxl-pct").fill("0")
+    # The page sends what was typed; the server answers with the CLI rule or the field name.
+    toast = page.locator("#toast")
+    for field, value, message in [("count", "0", "Order count must be > 0"),
+                                  ("rep-pct", "150", "Replace % and Cancel % must be between 0 and 100."),
+                                  ("sla-p99", "0.001", "sla.max_p99_ack_us")]:
+        page.locator("#lt-sched-type").select_option("count_in_duration")
+        for name, good in [("count", "20"), ("rep-pct", "0"), ("sla-p99", "")]:
+            page.locator("#lt-" + name).fill(good)
+        page.locator("#lt-" + field).fill(value)
+        page.locator("#lt-start").click()
+        expect(toast).to_contain_text(message)
+        assert not page.request.get(url + "/api/load/status").json()["running"]
+    page.locator("#lt-rep-pct").fill("0")
+
+    status = page.locator("#lt-report-body .pill").first
+    sla = page.locator("#lt-report-body tr").filter(has_text="End-to-end p99 Ack Latency")
+    load_run(page, "Journey A", {})
+    expect(status).to_have_text(re.compile("^(Passed|Completed with Warnings)$"))
+    expect(page.locator("#lt-report-body")).to_contain_text("SLA Verification")
+    expect(sla).to_contain_text("PASS")
+    # All orders go out in warmup: the set p99 limit has no samples, so the run fails.
+    load_run(page, "Journey B", {"warmup": 30})
+    expect(status).to_have_text("SLA Failed")
+    expect(sla).to_contain_text("No samples")
+    expect(sla).to_contain_text("FAIL")
+
+    base = page.locator("#lt-base-sel")
+    run_a = base.locator("option", has_text="Journey A")
+    expect(run_a).to_have_count(1)
+    base.select_option(value=run_a.get_attribute("value"))
+    expect(page.locator("#lt-report-body")).to_contain_text("vs base")
+    expect(page.locator("#lt-report-body")).to_contain_text("Same Test System and Workload")
+    # Another schedule is a different workload: no baseline choice and no progress card.
+    load_run(page, "Journey C", {"count": 40})
+    expect(base.locator("option")).to_have_count(1)
+    expect(page.locator("#lt-report-body")).not_to_contain_text("Benchmark Progress")
+    expect(page.locator("#lt-report-body")).not_to_contain_text("vs base")
+
+    for button, check in [("html", lambda data: b"Journey C" in data),
+                          ("json", lambda data: json.loads(data)["name"] == "Journey C"),
+                          ("csv", lambda data: data.startswith(b"# FIXTester Benchmark Report\n"
+                                                              b"# Name,Journey C\n# Status,"))]:
+        with page.expect_download() as download:
+            page.locator("#lt-dl-" + button).click()
+        assert check(download.value.path().read_bytes()), button
+    page.locator("#lt-del-rep").click()
+    expect(toast).to_contain_text("Report deleted.")
+    expect(page.locator("#lt-rep-sel option", has_text="Journey C")).to_have_count(0)
+    names = [r["name"] for r in page.request.get(url + "/api/load/reports").json()]
+    assert "Journey C" not in names and "Journey A" in names, names
+
+    phase = page.locator("#lt-phase-pill")
+    for button, name, expected, ended in [("#lt-stop", "Journey stop", "^(Passed|Completed with Warnings)$", "Complete"),
+                                          ("#lt-abort", "Journey abort", "^Aborted$", "Aborted")]:
+        page.locator("#lt-name").fill(name)
+        page.locator("#lt-count").fill("1500")
+        page.locator("#lt-duration").fill("30")
+        page.locator("#lt-warmup").fill("0")
+        page.locator("#lt-start").click()
+        expect(page.locator(button)).to_be_visible()
+        wait_until(lambda: page.request.get(url + "/api/load/status").json()["orders_sent"] > 0)
+        page.locator(button).click()
+        expect(page.locator("#lt-report-body strong").first).to_have_text(name, timeout=10000)
+        expect(status).to_have_text(re.compile(expected))
+        expect(phase).to_have_text(ended)
+
+    for role in ["init", "acc"]:
+        pid = page.locator(f"#lt-{role}-list input").get_attribute("data-lt-prof")
+        assert page.request.delete(f"{url}/api/profiles/{pid}").ok
+
+
+def recording_with_flows(page, log, flows):
+    """Imports a raw log in FIX Conformance, saves it as JSONL, and sets each message flow."""
+    page.locator("#ct-file").set_input_files({"name": "m.log", "mimeType": "text/plain", "buffer": log})
+    expect(page.locator("#ct-status")).to_have_text("Imported offline")
+    with page.expect_download() as download:
+        page.locator("#ct-save").click()
+    lines = download.value.path().read_text().splitlines()
+    events = [json.loads(line) for line in lines[1:]]
+    for event, flow in zip(events, flows):
+        event["kind"]["Message"]["flow"] = flow
+    return "\n".join([lines[0], *map(json.dumps, events)]).encode()
+
+
+@journey
+def check_conformance_tools(page):
+    """Severity, direction and type filters, Analyze history from the Workstation, and an OMS run."""
+    page.get_by_role("button", name="FIX Conformance").click()
+    data = recording_with_flows(page, b"35=D|54=Z|38=ABC|\n35=0|100=XLON|", ["Sent", "Received"])
+    page.locator("#ct-file").set_input_files({"name": "m.jsonl", "mimeType": "text/plain", "buffer": data})
+    expect(page.locator("#ct-status")).to_have_text("Imported offline")
+    page.locator("#ct-tabs [data-tab=findings]").click()
+    heads = page.locator(".problem-head")
+    chip = lambda key, value: page.locator(f'#ct-list [data-filter={key}][data-value="{value}"]')
+    texts = lambda: [" ".join(t.split()) for t in heads.all_text_contents()]
+    def shown(count, *parts):
+        expect(heads).to_have_count(count)
+        assert all(all(p in t for p in parts) for t in texts()), texts()
+
+    chip("sev", "MustFix").click()
+    shown(5, "Must fix")
+    chip("dir", "Sent").click()
+    shown(2, "Must fix", "We sent", "NewOrderSingle (35=D)")
+    chip("dir", "Received").click()
+    shown(3, "Must fix", "Peer sent")
+    expect(heads.filter(has_text="ExDestination (100) is not allowed in Heartbeat")).to_have_count(1)
+    chip("dir", "all").click()
+    page.locator("#ct-list [data-filter=kind]").filter(has_text="NewOrderSingle").click()
+    shown(2, "Must fix", "NewOrderSingle (35=D)")
+    chip("sev", "CouldNotCheck").click()
+    shown(12, "Could not check", "NewOrderSingle (35=D)")
+    chip("kind", "all").click()
+    chip("sev", "all").click()
+    page.locator("#ct-clear").click()
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(4)
+        pid = page.request.post(url + "/api/profiles", data={
+            "name": "History probe", "version": "FIX.4.4", "sender": "HISTORY",
+            "target": "PEER", "role": "initiator", "heartbeat": 30,
+            "address": f"127.0.0.1:{listener.getsockname()[1]}",
+        }).json()["id"]
+        post_retry(page, f"/api/sessions/{pid}/start", {"auto_match_once": False})
+        stream, _ = listener.accept()
+        with stream:
+            stream.settimeout(3)
+            assert b"35=A" in read_frame(stream)
+            stream.sendall(peer_frame(f"35=A|49=PEER|56=HISTORY|34=1|52={peer_now()}|98=0|108=30|"))
+            stream.sendall(peer_frame(f"35=0|49=PEER|56=HISTORY|34=2|52={peer_now()}|100=XLON|"))
+            wait_until(lambda: len(snapshot(page, pid)["entries"]) >= 3)
+            page.locator("#nav-workstation").click()
+            page.locator(f'#profile-list .profile-card[data-pid="{pid}"]').click()
+            page.locator("#f-more").click()
+            page.locator("#tests-history").click()
+            expect(page.locator("#nav-tests")).to_have_attribute("aria-current", "page")
+            page.locator("#ct-tabs [data-tab=findings]").click()
+            expect(heads.filter(has_text="ExDestination (100) is not allowed in Heartbeat")).to_have_count(1)
+            post_retry(page, f"/api/sessions/{pid}/stop", {})
+    page.locator("#ct-clear").click()
+
+    pair = page.request.post(url + "/api/load/loopback").json()
+    for pid in [pair["acceptor_id"], pair["initiator_id"]]:
+        post_retry(page, f"/api/sessions/{pid}/start", {"auto_match_once": False})
+    wait_until(lambda: all(p["active"] for p in page.request.get(url + "/api/snapshot").json()["profiles"]
+                           if p["id"] in pair.values()))
+    if page.locator("#ct-oms").get_attribute("open") is None:
+        page.locator("#ct-oms summary").click()
+    page.locator("#ct-oms-client").select_option(str(pair["initiator_id"]))
+    page.locator("#ct-oms-venue").select_option(str(pair["acceptor_id"]))
+    case = page.locator("#ct-oms-case option").nth(1)
+    page.locator("#ct-oms-case").select_option(case.get_attribute("value"))
+    page.locator("#ct-oms-run").click()
+    expect(page.locator("#ct-oms-summary")).to_contain_text("1 pass · 0 fail", timeout=15000)
+    expect(page.locator("#ct-oms-results")).to_contain_text(case.text_content())
+    expect(page.locator("#ct-oms-results pre")).to_contain_text("35=D")
+    for pid in pair.values():
+        post_retry(page, f"/api/sessions/{pid}/stop", {})
+
+
 @journey
 def check_web(directory):
     app = subprocess.Popen([binary, "--web", "--data-dir", directory], env=env,
@@ -1016,7 +1211,9 @@ def check_web(directory):
             errors = []
             page.on("pageerror", lambda error: errors.append(str(error)))
             broker_id = check_workstation(page)
+            check_load_studio(page)
             check_counterparty(page)
+            check_conformance_tools(page)
             check_basic_trading_journey(page)
             check_main_flow_clicks(page)
             check_session_controls(page)

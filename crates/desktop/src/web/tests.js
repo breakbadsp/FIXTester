@@ -441,13 +441,13 @@ function omsProfiles() {
     list
       .filter((p) => p.role === role)
       .map((p) => `<option value="${p.id}">${esc(p.name)} · ${esc(p.phase)}</option>`)
-      .join('') || `<option value="">No ${role.toLowerCase()} sessions</option>`;
+      .join('') || `<option value="">No ${role} sessions</option>`;
   const key = list.map((p) => `${p.id}${p.role}${p.name}${p.phase}`).join();
   if (tests.omsProfiles === key) return;
   tests.omsProfiles = key;
   for (const [id, role] of [
-    ['oms-client', 'Initiator'],
-    ['oms-venue', 'Acceptor'],
+    ['oms-client', 'initiator'],
+    ['oms-venue', 'acceptor'],
   ]) {
     const prior = ct(id).value;
     ct(id).innerHTML = options(role);
