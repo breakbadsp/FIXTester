@@ -549,6 +549,158 @@ def wait_until(check):
         time.sleep(0.05)
 
 
+def messages(page, pid, kind, status):
+    """The pipe text of each `kind` entry with `status` (Sent or Received), oldest first."""
+    rows = [e for e in snapshot(page, pid)["entries"] if e["kind"] == kind and e["status"] == status]
+    return [page.request.get(f"{url}/api/sessions/{pid}/entries/{e['id']}").json()["pipe_text"]
+            for e in sorted(rows, key=lambda e: e["id"])]
+
+
+@journey
+def check_session_controls(page):
+    """The session buttons on a loopback pair: an automation preset after Stop, Sequences,
+    Reset, Arm 141=Y, TestReq, HB, Clear History, Force Drop, Match Peer, Auto-Match, and the
+    acceptor's Ack, Part, Fill, and Rej."""
+    pair = page.request.post(url + "/api/load/loopback").json()
+    init, acc = pair["initiator_id"], pair["acceptor_id"]
+    page.reload()
+    expect(page.locator("#conn-label")).to_have_text("Live SSE")
+    page.locator("#nav-workstation").click()
+    bar = page.locator("#session-bar")
+
+    def select(pid):
+        page.locator(f'#profile-list .profile-card[data-pid="{pid}"]').click()
+
+    def press(pid, name):
+        select(pid)
+        bar.get_by_role("button", name=name, exact=True).click()
+
+    def profile(pid):
+        return next(p for p in snapshot(page, pid)["profiles"] if p["id"] == pid)
+
+    def numbers(pid):
+        p = profile(pid)
+        return p["next_sender"], p["next_target"]
+
+    def sequences(pid, button):
+        select(pid)
+        bar.get_by_role("button", name="Sequences…").click()
+        page.get_by_role("button", name=button).click()
+        expect(page.locator("#modal-bg")).to_be_hidden()
+
+    def expect_inbound(pid, inbound):
+        select(pid)
+        bar.get_by_role("button", name="Sequences…").click()
+        page.locator("#s-in").fill(str(inbound))
+        page.get_by_role("button", name="Apply Sequences").click()
+        wait_until(lambda: numbers(pid)[1] == inbound)
+
+    def connect_pair(match_peer=False):
+        press(acc, "Listen")
+        press(init, "Match Peer" if match_peer else "Connect")
+        wait_until(lambda: profile(init)["active"] and profile(acc)["active"])
+
+    def stop_pair():
+        for pid in [init, acc]:
+            press(pid, "Stop")
+            wait_until(lambda: not profile(pid)["running"])
+
+    # The acceptor has run once (Listen, Stop); a preset applied after the Stop stays armed.
+    press(acc, "Listen")
+    press(acc, "Stop")
+    wait_until(lambda: not profile(acc)["running"])
+    with page.expect_response(lambda r: r.url.endswith("/automation") and r.status == 200):
+        page.locator("#auto-preset-sel").select_option(label="Instant Full Fill")
+    expect(page.locator("#auto-strip")).to_contain_text("AUTO ON")
+
+    # Sequences and Reset set the next numbers of the stopped initiator.
+    select(init)
+    bar.get_by_role("button", name="Sequences…").click()
+    page.locator("#s-out").fill("40")
+    page.locator("#s-in").fill("15")
+    page.get_by_role("button", name="Apply Sequences").click()
+    wait_until(lambda: numbers(init) == (40, 15))
+    sequences(init, "Reset to 0 (next=1)")
+    wait_until(lambda: numbers(init) == (1, 1))
+
+    # Arm 141=Y on both sides: the next Logon resets the numbers.
+    for pid in [init, acc]:
+        sequences(pid, "Arm 141=Y Reset")
+    expect(bar).to_contain_text("RESET ARMED")
+    connect_pair()
+    assert "|141=Y|" in messages(page, init, "A", "Sent")[-1]
+
+    # The armed preset answers an order with a full fill.
+    post_retry(page, f"/api/sessions/{init}/order", {
+        "kind": "new", "symbol": "AUTO", "side": "1", "order_type": "2",
+        "quantity": "100", "price": "10.00"})
+    wait_until(lambda: any("|39=2|" in m for m in messages(page, init, "8", "Received")))
+
+    # TestReq and HB reach the peer; the peer answers the TestRequest.
+    press(init, "TestReq")
+    wait_until(lambda: messages(page, acc, "1", "Received"))
+    test_id = messages(page, acc, "1", "Received")[0].split("|112=")[1].split("|")[0]
+    wait_until(lambda: any(f"|112={test_id}|" in m for m in messages(page, init, "0", "Received")))
+    beats = len(messages(page, acc, "0", "Received"))
+    press(init, "HB")
+    wait_until(lambda: len(messages(page, acc, "0", "Received")) == beats + 1)
+
+    # Clear History removes the rows and keeps the numbers.
+    kept = numbers(init)
+    press(init, "Clear History")
+    wait_until(lambda: not snapshot(page, init)["entries"])
+    assert numbers(init) == kept
+
+    # Force Drop closes the link with no Logout; Stop disarms the acceptor's automation.
+    press(init, "Force Drop")
+    wait_until(lambda: not profile(init)["running"])
+    wait_until(lambda: profile(acc)["running"] and not profile(acc)["active"])
+    assert not messages(page, acc, "5", "Received")
+    press(acc, "Stop")
+    expect(page.locator("#auto-strip")).to_contain_text("AUTO OFF")
+
+    # Match Peer takes the acceptor's Logon number once: the initiator expects 30.
+    expect_inbound(init, 30)
+    connect_pair(match_peer=True)
+    assert numbers(init)[1] == numbers(acc)[0]
+    stop_pair()
+
+    # Auto-Match lets the acceptor take a Logon below the number it expects (80).
+    expect_inbound(acc, 80)
+    with page.expect_response(lambda r: r.url.endswith("/auto-match") and r.status == 200):
+        bar.get_by_label("Auto-Match").check()
+    connect_pair()
+    assert numbers(acc)[1] == numbers(init)[0] < 80
+
+    # The acceptor's buttons: Ack, Part, Ack again, Fill, and Rej. No report lowers CumQty.
+    for symbol in ["QAPL", "QMSF"]:
+        post_retry(page, f"/api/sessions/{init}/order", {
+            "kind": "new", "symbol": symbol, "side": "1", "order_type": "2",
+            "quantity": "100", "price": "10.00"})
+    select(acc)
+    expect(page.locator("#blotter-title")).to_contain_text("Incoming Orders Queue")
+
+    def act(symbol, name, expected):
+        before = len(messages(page, init, "8", "Received"))
+        with page.expect_response(lambda r: r.url.endswith("/execute") and r.status == 200):
+            row = page.locator("#blotter-table tr").filter(has_text=symbol).first
+            row.locator(f'[data-blotter-act="{name}"]').click()
+            if name == "part":
+                page.locator("#pf-qty").fill("30")
+                page.locator("#pf-submit").click()
+        wait_until(lambda: len(messages(page, init, "8", "Received")) > before)
+        report = messages(page, init, "8", "Received")[-1]
+        for needle in expected:
+            assert needle in report, (name, needle, report)
+
+    act("QAPL", "ack", ["|39=0|", "|14=0|", "|151=100|"])
+    act("QAPL", "part", ["|39=1|", "|14=30|", "|151=70|"])
+    act("QAPL", "ack", ["|150=0|", "|14=30|", "|151=70|"])
+    act("QAPL", "fill", ["|39=2|", "|14=100|", "|151=0|"])
+    act("QMSF", "reject", ["|39=8|", "|55=QMSF|"])
+    stop_pair()
+
+
 @journey
 def check_blotter_bulk(page):
     """Columns, selection, and bulk Cancel/Replace on 40 orders: 3 filled, 37 open."""
@@ -867,6 +1019,7 @@ def check_web(directory):
             check_counterparty(page)
             check_basic_trading_journey(page)
             check_main_flow_clicks(page)
+            check_session_controls(page)
             check_blotter_bulk(page)
             check_timeline_filters(page)
             check_theme(page)
