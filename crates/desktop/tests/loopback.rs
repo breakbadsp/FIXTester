@@ -836,6 +836,28 @@ fn auto_match_syncs_inbound_and_outbound_sequences_for_initiator_and_acceptor() 
     assert_eq!((cp.seq.next_sender, cp.seq.next_target), (61, 10));
 }
 
+/// An initiator started right after an acceptor in the same process must never find the
+/// port closed: the acceptor listens before `start` returns, and a busy port fails `start`.
+#[test]
+fn acceptor_listens_before_start_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let busy = reserve();
+    let address = busy.local_addr().unwrap();
+    let (_, store, saved) = setup(
+        dir.path(),
+        profile(Role::Acceptor, Version::Fix44, address, 1),
+    );
+    let mut sessions = Sessions::default();
+    let error = sessions.start(&store, saved.clone()).unwrap_err();
+    assert!(!sessions.is_running(saved.id), "{error}");
+    drop(busy);
+
+    sessions.start(&store, saved.clone()).unwrap();
+    let stream = TcpStream::connect(address).expect("the acceptor was not listening");
+    let mut wire = Wire::new(stream, &saved.profile);
+    handshake(&sessions, saved.id, &mut wire, 1, 1, false);
+}
+
 #[test]
 fn manual_test_request_heartbeat_and_force_disconnect() {
     let dir = tempfile::tempdir().unwrap();

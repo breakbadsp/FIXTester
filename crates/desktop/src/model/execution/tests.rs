@@ -603,6 +603,32 @@ fn populated_full_fill_and_bust_compute_exact_weighted_totals() {
     assert!(pop_bust.report.validate().is_ok());
 }
 
+/// No execution report lowers the CumQty (14) of an order: an Ack, Pending New, or Reject
+/// after fills carries the order's CumQty, LeavesQty, and AvgPx.
+#[test]
+fn initial_reports_after_fills_never_lower_cum_qty() {
+    let (d, ack, fill1, fill2) = sample_aapl_chain();
+    let ctx = Context::read(Version::Fix44, &d).unwrap();
+    let defaults = ExecutionDefaults::default();
+    let totals = |action, history: &[Entry]| {
+        let report = Report::draft_populated(&ctx, None, action, history, &defaults)
+            .unwrap()
+            .report;
+        assert!(report.validate().is_ok(), "{action:?}");
+        [14, 151, 6].map(|tag| report.value(tag).to_owned())
+    };
+    let filled = [fill2, fill1, ack.clone(), d.clone()];
+    for action in [Action::Acknowledge, Action::PendingNew] {
+        assert_eq!(totals(action, std::slice::from_ref(&d)), ["0", "100", "0"]);
+        assert_eq!(totals(action, &filled), ["50", "50", "149.9"]);
+    }
+    assert_eq!(
+        totals(Action::Reject, std::slice::from_ref(&d)),
+        ["0", "0", "0"]
+    );
+    assert_eq!(totals(Action::Reject, &filled), ["50", "0", "149.9"]);
+}
+
 fn sample_msft_chain() -> (Entry, Entry, Entry, Entry) {
     let v = Version::Fix44;
     let d = entry(

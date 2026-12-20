@@ -653,6 +653,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
+    use std::time::Instant;
     use tower::ServiceExt;
 
     #[test]
@@ -2057,6 +2058,334 @@ mod tests {
         assert_eq!(
             status["connected_profile_ids"].as_array().map(Vec::len),
             Some(0)
+        );
+        engine.shutdown();
+    }
+
+    /// Calls the API; a reply that is not JSON comes back as a JSON string.
+    async fn call(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut req = HttpRequest::builder().method(method).uri(uri);
+        if body.is_some() {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+        }
+        let req = req
+            .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 4 << 20)
+            .await
+            .unwrap();
+        let text = || serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned());
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or_else(|_| text()),
+        )
+    }
+
+    async fn post_ok(app: &Router, uri: &str, body: Option<serde_json::Value>) {
+        let (status, reply) = call(app, "POST", uri, body).await;
+        assert_eq!(status, StatusCode::OK, "POST {uri}: {reply}");
+    }
+
+    async fn profile(app: &Router, id: i64) -> serde_json::Value {
+        let (_, snap) = call(app, "GET", "/api/snapshot", None).await;
+        snap["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == id)
+            .unwrap()
+            .clone()
+    }
+
+    async fn wait_profile(
+        app: &Router,
+        id: i64,
+        what: &str,
+        check: impl Fn(&serde_json::Value) -> bool,
+    ) -> serde_json::Value {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let p = profile(app, id).await;
+            if check(&p) {
+                return p;
+            }
+            assert!(Instant::now() < deadline, "{what}: {p}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The id and pipe text of each `kind` entry with `status` (Sent or Received), oldest first.
+    async fn messages(app: &Router, id: i64, kind: &str, status: &str) -> Vec<(i64, String)> {
+        let (_, snap) = call(app, "GET", &format!("/api/snapshot?profile={id}"), None).await;
+        let mut out = Vec::new();
+        for row in snap["entries"].as_array().unwrap() {
+            if row["kind"] == kind && row["status"] == status {
+                let entry = row["id"].as_i64().unwrap();
+                let uri = format!("/api/sessions/{id}/entries/{entry}");
+                let (_, insp) = call(app, "GET", &uri, None).await;
+                out.push((entry, insp["pipe_text"].as_str().unwrap().to_owned()));
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// Waits for a `kind` entry newer than `after` whose pipe text contains `needle`.
+    async fn wait_message(
+        app: &Router,
+        id: i64,
+        kind: &str,
+        status: &str,
+        after: i64,
+        needle: &str,
+    ) -> (i64, String) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let found = messages(app, id, kind, status).await;
+            if let Some(hit) = found
+                .iter()
+                .find(|(entry, pipe)| *entry > after && pipe.contains(needle))
+            {
+                return hit.clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no {kind}/{status} after {after} with {needle}: {found:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Starts the acceptor, then at once the initiator, and waits until both are active.
+    async fn start_pair(app: &Router, acc: i64, init: i64, init_body: Option<serde_json::Value>) {
+        post_ok(app, &format!("/api/sessions/{acc}/start"), None).await;
+        post_ok(app, &format!("/api/sessions/{init}/start"), init_body).await;
+        for id in [init, acc] {
+            wait_profile(app, id, "not active", |p| p["active"] == true).await;
+        }
+    }
+
+    async fn stop(app: &Router, id: i64) {
+        post_ok(app, &format!("/api/sessions/{id}/stop"), None).await;
+        wait_profile(app, id, "still running", |p| p["running"] == false).await;
+    }
+
+    /// A Stop never leaves an acceptor unable to arm automation, and Stop still disarms it.
+    #[tokio::test]
+    async fn web_acceptor_automation_arms_after_a_stop_and_answers_orders() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("web_automation.sqlite3")).unwrap();
+        let pair = engine.create_loopback_pair().unwrap();
+        let app = build_router(WebState::new(engine.clone(), None, false, false));
+        let (acc, init) = (pair.acceptor_id, pair.initiator_id);
+        let (_, snap) = call(&app, "GET", "/api/snapshot", None).await;
+        let preset = snap["automation_presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "Instant Full Fill")
+            .unwrap()["settings"]
+            .clone();
+        let automation = format!("/api/sessions/{acc}/automation");
+
+        // The acceptor has run once: Listen, then Stop.
+        post_ok(&app, &format!("/api/sessions/{acc}/start"), None).await;
+        stop(&app, acc).await;
+        post_ok(&app, &automation, Some(preset.clone())).await;
+        for _ in 0..3 {
+            assert_eq!(profile(&app, acc).await["automation"]["enabled"], true);
+        }
+
+        start_pair(&app, acc, init, None).await;
+        let order = serde_json::json!({"kind": "new", "symbol": "AAPL", "side": "1",
+            "order_type": "2", "quantity": "100", "price": "190.00", "time_in_force": "0"});
+        post_ok(&app, &format!("/api/sessions/{init}/order"), Some(order)).await;
+        let (_, fill) = wait_message(&app, init, "8", "Received", 0, "|39=2|").await;
+        assert!(fill.contains("|14=100|"), "{fill}");
+
+        // Stop disarms automation; arming again after an automated run works.
+        stop(&app, acc).await;
+        assert_eq!(profile(&app, acc).await["automation"]["enabled"], false);
+        post_ok(&app, &automation, Some(preset)).await;
+        assert_eq!(profile(&app, acc).await["automation"]["enabled"], true);
+        engine.shutdown();
+    }
+
+    /// Sequences, Reset, and Arm 141=Y set the next Logon; TestRequest and Heartbeat reach
+    /// the peer; Clear History keeps the numbers; Force Drop closes the link with no Logout.
+    #[tokio::test]
+    async fn web_session_controls_set_the_next_logon_and_probe_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("web_controls.sqlite3")).unwrap();
+        let pair = engine.create_loopback_pair().unwrap();
+        let app = build_router(WebState::new(engine.clone(), None, false, false));
+        let (acc, init) = (pair.acceptor_id, pair.initiator_id);
+        let session = |action: &str| format!("/api/sessions/{init}/{action}");
+        let numbers = |p: &serde_json::Value| (p["next_sender"].clone(), p["next_target"].clone());
+
+        let seq = serde_json::json!({"outbound": 40, "inbound": 15});
+        post_ok(&app, &session("sequences"), Some(seq.clone())).await;
+        assert_eq!(numbers(&profile(&app, init).await), (40.into(), 15.into()));
+        post_ok(&app, &session("reset-local"), None).await;
+        assert_eq!(numbers(&profile(&app, init).await), (1.into(), 1.into()));
+
+        // The acceptor takes a reset Logon only when it is armed too.
+        for id in [init, acc] {
+            post_ok(&app, &format!("/api/sessions/{id}/arm-reset"), None).await;
+        }
+        assert_eq!(profile(&app, init).await["reset_state"], "armed");
+        start_pair(&app, acc, init, None).await;
+        let (_, logon) = wait_message(&app, init, "A", "Sent", 0, "|34=1|").await;
+        assert!(logon.contains("|141=Y|"), "{logon}");
+        assert_eq!(profile(&app, init).await["reset_state"], "none");
+        let (status, _) = call(&app, "POST", &session("sequences"), Some(seq)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        post_ok(&app, &session("test-request"), None).await;
+        let (_, request) = wait_message(&app, acc, "1", "Received", 0, "|112=").await;
+        let id = request
+            .split("|112=")
+            .nth(1)
+            .unwrap()
+            .split('|')
+            .next()
+            .unwrap();
+        wait_message(&app, init, "0", "Received", 0, &format!("|112={id}|")).await;
+        let heartbeats = messages(&app, acc, "0", "Received").await;
+        let last = heartbeats.last().map_or(0, |(entry, _)| *entry);
+        post_ok(&app, &session("heartbeat"), None).await;
+        let (_, beat) = wait_message(&app, acc, "0", "Received", last, "|35=0|").await;
+        assert!(!beat.contains("|112="), "{beat}");
+
+        let kept = numbers(&profile(&app, init).await);
+        post_ok(&app, &session("clear-history"), None).await;
+        let (_, snap) = call(&app, "GET", &format!("/api/snapshot?profile={init}"), None).await;
+        assert_eq!(snap["entries"].as_array().unwrap().len(), 0, "{snap}");
+        assert_eq!(numbers(&profile(&app, init).await), kept);
+
+        post_ok(&app, &session("force-stop"), None).await;
+        wait_profile(&app, init, "still running", |p| p["running"] == false).await;
+        wait_profile(&app, acc, "not listening", |p| {
+            p["running"] == true && p["active"] == false
+        })
+        .await;
+        assert_eq!(messages(&app, acc, "5", "Received").await, []);
+        engine.shutdown();
+    }
+
+    /// Match Peer lets an initiator take the peer's Logon number once; Auto-Match lets an
+    /// acceptor take a Logon below the number it expects, on every connect.
+    #[tokio::test]
+    async fn web_match_peer_and_auto_match_adopt_the_peer_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("web_match.sqlite3")).unwrap();
+        let pair = engine.create_loopback_pair().unwrap();
+        let app = build_router(WebState::new(engine.clone(), None, false, false));
+        let (acc, init) = (pair.acceptor_id, pair.initiator_id);
+        let expect_inbound = |id: i64, inbound: u64| {
+            let uri = format!("/api/sessions/{id}/sequences");
+            let app = app.clone();
+            async move {
+                let outbound = profile(&app, id).await["next_sender"].clone();
+                let body = serde_json::json!({"outbound": outbound, "inbound": inbound});
+                post_ok(&app, &uri, Some(body)).await;
+            }
+        };
+        let matched = || async {
+            let sender = profile(&app, acc).await["next_sender"].clone();
+            let target = profile(&app, init).await["next_target"].clone();
+            (sender, target)
+        };
+
+        // The initiator expects 30; the acceptor sends its Logon with 1.
+        expect_inbound(init, 30).await;
+        let once = serde_json::json!({"auto_match_once": true});
+        start_pair(&app, acc, init, Some(once)).await;
+        let (sender, target) = matched().await;
+        assert_eq!(sender, target);
+        assert_eq!(profile(&app, init).await["auto_match"], false);
+        stop(&app, init).await;
+        stop(&app, acc).await;
+
+        // The acceptor expects 80; the initiator sends its Logon with a lower number.
+        expect_inbound(acc, 80).await;
+        post_ok(
+            &app,
+            &format!("/api/sessions/{acc}/auto-match"),
+            Some(serde_json::json!({"enabled": true})),
+        )
+        .await;
+        assert_eq!(profile(&app, acc).await["auto_match"], true);
+        start_pair(&app, acc, init, None).await;
+        let (sender, target) = (
+            profile(&app, init).await["next_sender"].as_u64().unwrap(),
+            profile(&app, acc).await["next_target"].as_u64().unwrap(),
+        );
+        assert_eq!(sender, target);
+        assert!(target < 80, "{target}");
+        engine.shutdown();
+    }
+
+    /// The acceptor's Ack, Part, Fill, and Rej buttons send the reports, and no report
+    /// lowers the CumQty (14) of an order: an Ack after a partial fill keeps it.
+    #[tokio::test]
+    async fn web_acceptor_quick_actions_never_lower_cum_qty() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("web_quick.sqlite3")).unwrap();
+        let pair = engine.create_loopback_pair().unwrap();
+        let app = build_router(WebState::new(engine.clone(), None, false, false));
+        let (acc, init) = (pair.acceptor_id, pair.initiator_id);
+        start_pair(&app, acc, init, None).await;
+        let execute = format!("/api/sessions/{acc}/execute");
+        let order = |symbol: &str| {
+            serde_json::json!({"kind": "new", "symbol": symbol, "side": "1",
+                "order_type": "2", "quantity": "100", "price": "190.00", "time_in_force": "0"})
+        };
+
+        post_ok(
+            &app,
+            &format!("/api/sessions/{init}/order"),
+            Some(order("AAPL")),
+        )
+        .await;
+        let (aapl, _) = wait_message(&app, acc, "D", "Received", 0, "|55=AAPL|").await;
+        let mut last = 0;
+        for (action, quantity, expected) in [
+            ("ack", None, ["|39=0|", "|14=0|", "|151=100|"]),
+            ("partial", Some("30"), ["|39=1|", "|14=30|", "|151=70|"]),
+            ("ack", None, ["|150=0|", "|14=30|", "|151=70|"]),
+            ("fill", None, ["|39=2|", "|14=100|", "|151=0|"]),
+        ] {
+            let body = serde_json::json!({"entry_id": aapl, "action": action,
+                "quantity": quantity, "price": "190.00"});
+            post_ok(&app, &execute, Some(body)).await;
+            let (entry, pipe) = wait_message(&app, init, "8", "Received", last, "|35=8|").await;
+            for needle in expected {
+                assert!(pipe.contains(needle), "{action}: no {needle} in {pipe}");
+            }
+            last = entry;
+        }
+
+        post_ok(
+            &app,
+            &format!("/api/sessions/{init}/order"),
+            Some(order("MSFT")),
+        )
+        .await;
+        let (msft, _) = wait_message(&app, acc, "D", "Received", 0, "|55=MSFT|").await;
+        let body = serde_json::json!({"entry_id": msft, "action": "reject", "text": "No"});
+        post_ok(&app, &execute, Some(body)).await;
+        let (_, pipe) = wait_message(&app, init, "8", "Received", last, "|39=8|").await;
+        assert!(
+            pipe.contains("|55=MSFT|") && pipe.contains("|14=0|"),
+            "{pipe}"
         );
         engine.shutdown();
     }
