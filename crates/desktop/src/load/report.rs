@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use crate::store::Store;
 use crate::{Result, invalid};
 
+use super::charts::ChartRun;
 use super::config::{LoadPreset, builtin_load_presets};
 use super::measurements::{Measurements, VERSION};
 use super::metrics::{BenchmarkReport, Quantiles, WarningSeverity, fmt_secs, fmt_us};
@@ -46,7 +47,7 @@ pub fn delete_report(store: &Store, id: &str) -> Result<()> {
 }
 
 fn read_measurements(store: &Store, report: &BenchmarkReport) -> Result<Measurements> {
-    if report.measurement_version != Some(VERSION) {
+    if !matches!(report.measurement_version, Some(1..=VERSION)) {
         return Err(invalid(
             "This run has no supported measurements. Use the standard report.",
         ));
@@ -54,34 +55,39 @@ fn read_measurements(store: &Store, report: &BenchmarkReport) -> Result<Measurem
     let inputs = store.benchmark_measurements(&report.id)?;
     let measurements: Measurements = serde_json::from_str(&inputs)
         .map_err(|err| invalid(format!("Corrupt benchmark measurements: {err}")))?;
-    if measurements.version != VERSION || measurements.run_id != report.id {
+    if Some(measurements.version) != report.measurement_version || measurements.run_id != report.id
+    {
         return Err(invalid("Measurements do not match the saved run."));
     }
     Ok(measurements)
 }
 
+#[derive(serde::Serialize)]
+struct Archive {
+    report: BenchmarkReport,
+    measurements: Measurements,
+}
+
 pub fn export_report(store: &Store, id: &str, format: &str) -> Result<(String, String, Vec<u8>)> {
     let report = get_report(store, id)?;
-    let safe_id: String = report
-        .id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
+    let safe_id = report.id.replace(
+        |c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'),
+        "_",
+    );
     match format.to_ascii_lowercase().as_str() {
+        "charts" => {
+            let data = read_measurements(store, &report)?;
+            let bytes = serde_json::to_vec(&ChartRun::new(&report, &data))
+                .map_err(|err| invalid(format!("Cannot export chart data: {err}")))?;
+            Ok((
+                format!("fixtester-load-{safe_id}-charts.json"),
+                "application/json; charset=utf-8".into(),
+                bytes,
+            ))
+        }
         "raw" | "advanced" => {
             let measurements = read_measurements(store, &report)?;
             if format.eq_ignore_ascii_case("raw") {
-                #[derive(serde::Serialize)]
-                struct Archive {
-                    report: BenchmarkReport,
-                    measurements: Measurements,
-                }
                 let bytes = serde_json::to_vec(&Archive {
                     report,
                     measurements,
@@ -93,7 +99,7 @@ pub fn export_report(store: &Store, id: &str, format: &str) -> Result<(String, S
                     bytes,
                 ))
             } else {
-                let html = render_html(&report, Some(&measurements));
+                let html = render_html(&report, Some(&measurements), true, None);
                 Ok((
                     format!("fixtester-load-{safe_id}-advanced.html"),
                     "text/html; charset=utf-8".into(),
@@ -115,11 +121,17 @@ pub fn export_report(store: &Store, id: &str, format: &str) -> Result<(String, S
             "text/csv; charset=utf-8".into(),
             render_csv_report(&report).into_bytes(),
         )),
-        "html" | "" => Ok((
-            format!("fixtester-load-{safe_id}.html"),
-            "text/html; charset=utf-8".into(),
-            render_html_report(&report).into_bytes(),
-        )),
+        "html" | "" => {
+            let data = report
+                .has_intervals()
+                .then(|| read_measurements(store, &report))
+                .and_then(Result::ok);
+            Ok((
+                format!("fixtester-load-{safe_id}.html"),
+                "text/html; charset=utf-8".into(),
+                render_html(&report, data.as_ref(), false, None).into_bytes(),
+            ))
+        }
         other => Err(invalid(format!(
             "Unsupported report export format '{other}'. Use html, json, csv, advanced, or raw."
         ))),
@@ -394,11 +406,39 @@ fn csv_esc(s: &str) -> String {
 
 /// Generates a self-contained offline HTML report with inline SVG histograms & tail curves.
 pub fn render_html_report(r: &BenchmarkReport) -> String {
-    render_html(r, None)
+    render_html(r, None, false, None)
 }
 
-fn render_html(r: &BenchmarkReport, data: Option<&Measurements>) -> String {
-    let title = if data.is_some() {
+pub fn comparison_html(store: &Store, id: &str, baseline: Option<&str>) -> Result<String> {
+    let report = get_report(store, id)?;
+    let data = read_measurements(store, &report)?;
+    let base = baseline.map(|key| get_report(store, key)).transpose()?;
+    if base
+        .as_ref()
+        .is_some_and(|r| !r.same_workload(&report) || r.id == report.id)
+    {
+        return Err(invalid(
+            "Select a different baseline with the same schedule and DMA mode.",
+        ));
+    }
+    let measurements = base
+        .as_ref()
+        .map(|r| read_measurements(store, r))
+        .transpose()?;
+    let other = base
+        .as_ref()
+        .zip(measurements.as_ref())
+        .map(|(r, d)| ChartRun::new(r, d));
+    Ok(render_html(&report, Some(&data), true, other))
+}
+
+fn render_html<'a>(
+    r: &'a BenchmarkReport,
+    data: Option<&'a Measurements>,
+    advanced: bool,
+    baseline: Option<ChartRun<'a>>,
+) -> String {
+    let title = if advanced {
         "Advanced benchmark report"
     } else {
         "Benchmark Report"
@@ -414,7 +454,7 @@ fn render_html(r: &BenchmarkReport, data: Option<&Measurements>) -> String {
     let _ = write!(
         h,
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-        <title>FIXTester {title} — {}</title>\
+        <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>FIXTester {title} — {}</title>\
         <style>\
         body{{margin:0;padding:24px;background:#0b0d0e;color:#e4ece8;font:13px/1.5 system-ui,sans-serif}}\
         .wrap{{max-width:1180px;margin:0 auto}}\
@@ -448,11 +488,16 @@ fn render_html(r: &BenchmarkReport, data: Option<&Measurements>) -> String {
     append_kpis(&mut h, r);
     append_warnings(&mut h, r);
     append_sla_table(&mut h, r);
+    if let Some(d) = data.filter(|d| d.version >= 2 && r.has_intervals()) {
+        let mut runs = vec![ChartRun::new(r, d)];
+        runs.extend(baseline);
+        super::charts::append(&mut h, &runs);
+    }
     append_capacity_table(&mut h, r);
     if r.dma.is_some() {
         append_quantile_table(&mut h, r);
     }
-    if let Some(data) = data {
+    if advanced && let Some(data) = data {
         super::advanced::append_analysis(&mut h, r, data);
     }
     if r.dma.is_none() {

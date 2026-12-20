@@ -2459,6 +2459,7 @@ fn run_history_regenerates_a_multi_session_report_after_reopen() {
     let mut reopened = Driver::new(&path);
     reopened.workspace.view = super::WorkspaceView::Load;
     reopened.wait_for(accesskit::Role::Button, "Raw JSON");
+    reopened.wait_for(accesskit::Role::Button, "Explore charts");
     assert_eq!(
         reopened.workspace.load_panel.selected_report_id.as_ref(),
         Some(&id)

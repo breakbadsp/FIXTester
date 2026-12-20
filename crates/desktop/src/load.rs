@@ -3,11 +3,13 @@
 mod advanced;
 pub mod broker;
 pub mod capacity;
+pub(crate) mod charts;
 pub mod config;
 mod dma;
 mod dma_chart;
 pub mod globals;
 pub mod initiator;
+mod interval;
 mod ladder;
 mod measurements;
 pub mod metrics;
@@ -2013,9 +2015,10 @@ fn finalize_benchmark_report(
     live: &Arc<LiveCounters>,
     aborted: bool,
 ) -> Result<BenchmarkReport> {
+    let mut dma_intervals_ns = Some(BTreeMap::new());
     let mut dma_us = None;
     let timing = live.dma.as_ref().map(|dma| {
-        let tracker = dma
+        let mut tracker = dma
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut timing = tracker.report();
@@ -2025,9 +2028,10 @@ fn finalize_benchmark_report(
             timing.injection_secs = init.injection_secs;
         }
         dma_us = Some(tracker.measurements());
+        dma_intervals_ns = tracker.take_intervals();
         timing
     });
-    let report = assemble_report(
+    let mut report = assemble_report(
         run,
         duration_secs,
         config,
@@ -2037,13 +2041,39 @@ fn finalize_benchmark_report(
         aborted,
     )?;
 
+    let complete =
+        dma_intervals_ns.is_some() && init_outcomes.iter().all(|o| o.intervals_ns.is_some());
+    if complete {
+        report.series_origin_ms = live.origin.get().map(|(_, ms)| *ms);
+    } else {
+        report.measurement_version = Some(1);
+        report.warnings.push(BenchmarkWarning {
+            severity: WarningSeverity::Info,
+            code: "interval_archive_unavailable".into(),
+            title: "Interval histograms unavailable".into(),
+            detail: "The interval recorder reached its memory or processing limit. The run summary and whole-run measurements are available.".into(),
+        });
+    }
     // Checkpoint final sequence numbers & persist benchmark report in SQLite.
     let store = open_store()?;
     checkpoint_outcomes(&store, &init_outcomes, broker_outcomes);
     let measurements = measurements::Measurements {
-        version: measurements::VERSION,
+        version: if complete { measurements::VERSION } else { 1 },
+        dma_intervals_ns: if complete {
+            dma_intervals_ns.unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        },
         run_id: report.id.clone(),
-        initiators: init_outcomes.into_iter().map(Into::into).collect(),
+        initiators: init_outcomes
+            .into_iter()
+            .map(|mut o| {
+                if !complete {
+                    o.intervals_ns = None;
+                }
+                o.into()
+            })
+            .collect(),
         dma_us,
     };
     report::save_report(&store, &report, &measurements)?;
@@ -2130,6 +2160,9 @@ fn assemble_report(
         sessions.push(b.stats.clone());
     }
 
+    if inits.len() > 1 && inits.iter().all(|o| o.intervals_ns.is_some()) {
+        interval::pool_acks(inits, series_map.values_mut())?;
+    }
     let time_series: Vec<TimeSeriesPoint> = series_map.into_values().collect();
     let peak_orders_per_sec = time_series.iter().map(|p| p.tx_orders).max().unwrap_or(0);
     let rate_secs = if config.dma {
@@ -2209,6 +2242,8 @@ fn assemble_report(
     };
 
     Ok(BenchmarkReport {
+        series_origin_ms: None,
+        series_secs: inits.iter().map(|o| o.series_secs).fold(0.0, f64::max),
         measurement_version: Some(measurements::VERSION),
         id: run.report_id(),
         name: if config.name.trim().is_empty() {
@@ -2363,6 +2398,45 @@ mod tests {
     }
 
     #[test]
+    fn version_one_measurements_keep_raw_and_advanced_exports() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("archive.db")).unwrap();
+        let mut old = assemble_report(
+            &RunIdentity::new(1, 1),
+            1.0,
+            &LoadConfig::default(),
+            &[verdict_outcome(true, Steps::None)],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        old.measurement_version = Some(1);
+        let old_data = serde_json::json!({
+            "run_id": old.id, "version": 1, "dma_us": null,
+            "initiators": [{
+                "profile_id":0, "warmup_orders":0, "steady_secs":1.0,
+                "replaces_acked":0, "cancels_acked":0,"reject_reasons":{},
+                "time_series":[], "steps":[],"step_ack_us":[], "latency_us":null
+            }]
+        });
+        store
+            .save_benchmark(
+                &old.id,
+                &serde_json::to_string(&old).unwrap(),
+                &old_data.to_string(),
+            )
+            .unwrap();
+        let (_, _, raw) = report::export_report(&store, &old.id, "raw").unwrap();
+        let archive: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(archive["measurements"], old_data);
+        let (_, _, html) = report::export_report(&store, &old.id, "advanced").unwrap();
+        let page = String::from_utf8(html).unwrap();
+        assert!(page.contains("Advanced benchmark report"));
+        assert!(!page.contains("benchmark-charts"));
+    }
+
+    #[test]
     fn quick_smoke_completes_without_rejects_and_keeps_seconds_separate() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("smoke.sqlite3")).unwrap();
@@ -2388,6 +2462,25 @@ mod tests {
             1000
         );
         assert!(report.peak_orders_per_sec < 1000);
+        let (_, _, raw) = report::export_report(&store, &report.id, "raw").unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let data = &saved["measurements"];
+        assert_eq!(data["version"], 2);
+        let series = &data["initiators"][0]["intervals_ns"]["ack_service"];
+        for point in &report.time_series {
+            let bins = &series[point.second.to_string()];
+            let count = bins
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|bin| bin[1].as_u64().unwrap())
+                .sum::<u64>();
+            assert_eq!(count, point.timed_acks);
+        }
+        assert_eq!(
+            report.time_series.iter().map(|p| p.timed_acks).sum::<u64>(),
+            report.ack_service.count
+        );
     }
 
     #[test]
@@ -2697,6 +2790,8 @@ mod tests {
             final_seq: fix_session::SequenceNumbers::default(),
             histograms: None,
             time_series: Vec::new(),
+            intervals_ns: Some(BTreeMap::new()),
+            series_secs: 1.0,
             step_summaries: vec![
                 StepSummary {
                     step_index: 1,
@@ -3014,6 +3109,7 @@ mod tests {
             let rep = coord.status().latest_report.unwrap();
             assert_eq!(rep.funnel.acked, 30);
             assert_eq!(rep.funnel.full_fills, 30);
+            assert_dma_chart_counts(&store, &rep.id);
             assert_dma_exports(&rep);
             let (_, _, bytes) = report::export_report(&store, &rep.id, "advanced").unwrap();
             assert!(
@@ -3023,6 +3119,28 @@ mod tests {
             );
             let saved = report::list_reports(&store).unwrap();
             assert_eq!(saved[0].dma.as_ref().unwrap().fill_return.count, 90);
+        }
+    }
+
+    fn assert_dma_chart_counts(store: &Store, id: &str) {
+        let (_, _, chart) = report::export_report(store, id, "charts").unwrap();
+        let chart: serde_json::Value = serde_json::from_slice(&chart).unwrap();
+        for (key, expected) in [
+            ("ack_return", 30),
+            ("combined_ack", 30),
+            ("fill_return", 90),
+            ("partial_fill_return", 60),
+            ("full_fill_return", 30),
+            ("broker_ack", 30),
+        ] {
+            let n = chart["dma"][key]
+                .as_object()
+                .unwrap()
+                .values()
+                .flat_map(|bins| bins.as_array().unwrap())
+                .map(|bin| bin[1].as_u64().unwrap())
+                .sum::<u64>();
+            assert_eq!(n, expected, "{key}");
         }
     }
 
@@ -4870,6 +4988,8 @@ mod tests {
             final_seq: fix_session::SequenceNumbers::default(),
             histograms: Some(histograms),
             time_series: Vec::new(),
+            intervals_ns: Some(BTreeMap::new()),
+            series_secs: 1.0,
             step_summaries: match steps {
                 Steps::Pass => vec![step(1, 100), step(2, 100)],
                 Steps::Fail => vec![step(1, 100), step(2, 5_000)],
@@ -4888,6 +5008,39 @@ mod tests {
             open_acked: 0,
             smoke_traces: Vec::new(),
         }
+    }
+
+    #[test]
+    fn second_percentiles_pool_samples_even_with_unequal_initiator_volume() {
+        let worker = |us, count| {
+            let mut outcome = verdict_outcome(false, Steps::None);
+            outcome.time_series.push(TimeSeriesPoint {
+                second: 0,
+                timed_acks: count,
+                p99_us: us,
+                ..TimeSeriesPoint::default()
+            });
+            outcome.intervals_ns.as_mut().unwrap().insert(
+                "ack_service".into(),
+                BTreeMap::from([(0, measurements::Bins(vec![(us * 1000, count)]))]),
+            );
+            outcome
+        };
+        let report = assemble_report(
+            &RunIdentity::new(1, 1),
+            1.0,
+            &LoadConfig::default(),
+            &[worker(420, 50000), worker(2400, 3)],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        let p = &report.time_series[0];
+        assert_eq!(
+            (p.timed_acks, p.p50_us, p.p99_us, p.p99_9_us),
+            (50003, 420, 420, 420)
+        );
     }
 
     /// Every combination of SLA limit, samples, ladder step verdicts and abort follows one rule:

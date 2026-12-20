@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::Instant;
 
-use hdrhistogram::Histogram;
 use serde::{Deserialize, Serialize};
 
 use super::dma_chart::{DmaChart, PathTiming};
-use super::metrics::{Quantiles, extract_quantiles, new_hist, record_us};
+use super::metrics::{Quantiles, extract_quantiles};
 
 pub(super) const DMA_CAPACITY: usize = 65_536;
 const ID_BYTES_MAX: usize = 128;
@@ -282,16 +283,17 @@ pub(super) struct DmaTracker {
     response_count: usize,
     record_per_order: bool,
     per_order: HashMap<String, DmaOrderSummary>,
+    collector: super::interval::Collector,
     forward: PathTiming,
     ack: PathTiming,
     fill: PathTiming,
     partial: PathTiming,
     full: PathTiming,
     combined: PathTiming,
-    broker_ack: Histogram<u64>,
-    broker_first: Histogram<u64>,
-    broker_full: Histogram<u64>,
-    pending: Option<Histogram<u64>>,
+    broker_ack: PathTiming,
+    broker_first: PathTiming,
+    broker_full: PathTiming,
+    pending: Option<PathTiming>,
     start: Instant,
     submitted: u64,
     matched: u64,
@@ -301,6 +303,7 @@ pub(super) struct DmaTracker {
 impl DmaTracker {
     pub fn new(capacity: usize) -> crate::Result<Self> {
         assert!(capacity > 0);
+        let collector = super::interval::Collector::new(super::interval::BUDGET / 2)?;
         Ok(Self {
             capacity,
             orders: HashMap::new(),
@@ -315,15 +318,16 @@ impl DmaTracker {
             response_count: 0,
             record_per_order: false,
             per_order: HashMap::new(),
-            forward: PathTiming::new()?,
-            ack: PathTiming::new()?,
-            fill: PathTiming::new()?,
-            partial: PathTiming::new()?,
-            full: PathTiming::new()?,
-            combined: PathTiming::new()?,
-            broker_ack: new_hist()?,
-            broker_first: new_hist()?,
-            broker_full: new_hist()?,
+            forward: PathTiming::new(&collector, true)?,
+            ack: PathTiming::new(&collector, true)?,
+            fill: PathTiming::new(&collector, true)?,
+            partial: PathTiming::new(&collector, true)?,
+            full: PathTiming::new(&collector, true)?,
+            combined: PathTiming::new(&collector, true)?,
+            broker_ack: PathTiming::new(&collector, false)?,
+            broker_first: PathTiming::new(&collector, false)?,
+            broker_full: PathTiming::new(&collector, false)?,
+            collector,
             pending: None,
             start: Instant::now(),
             submitted: 0,
@@ -334,7 +338,9 @@ impl DmaTracker {
 
     pub fn start(&mut self, start: Instant, pending: bool) -> crate::Result<()> {
         self.start = start;
-        self.pending = pending.then(new_hist).transpose()?;
+        self.pending = pending
+            .then(|| PathTiming::new(&self.collector, false))
+            .transpose()?;
         Ok(())
     }
 
@@ -376,7 +382,7 @@ impl DmaTracker {
             && let Some(start) = order.pending_start.take()
             && let Some(elapsed) = at.checked_duration_since(start)
         {
-            record(hist, elapsed);
+            hist.record(elapsed, at, self.start, None);
         }
     }
 
@@ -613,14 +619,14 @@ impl DmaTracker {
             {
                 if let Some(elapsed) = at.checked_duration_since(received) {
                     if kind == ReplyKind::Ack {
-                        record(&mut self.broker_ack, elapsed);
+                        self.broker_ack.record(elapsed, at, self.start, None);
                     } else {
                         if !order.first_fill_sent {
-                            record(&mut self.broker_first, elapsed);
+                            self.broker_first.record(elapsed, at, self.start, None);
                             order.first_fill_sent = true;
                         }
                         if kind == ReplyKind::FullFill {
-                            record(&mut self.broker_full, elapsed);
+                            self.broker_full.record(elapsed, at, self.start, None);
                         }
                     }
                 } else {
@@ -848,6 +854,29 @@ impl DmaTracker {
         }
     }
 
+    pub(super) fn take_intervals(&mut self) -> Option<super::interval::Series> {
+        let mut series = super::interval::Series::new();
+        for (name, path) in [
+            ("order_forward", &mut self.forward),
+            ("ack_return", &mut self.ack),
+            ("fill_return", &mut self.fill),
+            ("partial_fill_return", &mut self.partial),
+            ("full_fill_return", &mut self.full),
+            ("combined_ack", &mut self.combined),
+            ("broker_ack", &mut self.broker_ack),
+            ("broker_first_fill", &mut self.broker_first),
+            ("broker_full_fill", &mut self.broker_full),
+        ] {
+            if !path.total.is_empty() {
+                series.insert(name.into(), path.take_intervals()?);
+            }
+        }
+        if let Some(path) = &mut self.pending {
+            series.insert("pending_new".into(), path.take_intervals()?);
+        }
+        Some(series)
+    }
+
     pub(super) fn measurements(&self) -> super::measurements::DmaData {
         super::measurements::DmaData {
             order_forward: (&self.forward.total).into(),
@@ -856,10 +885,10 @@ impl DmaTracker {
             partial_fill_return: (&self.partial.total).into(),
             full_fill_return: (&self.full.total).into(),
             combined_ack: (&self.combined.total).into(),
-            broker_ack: (&self.broker_ack).into(),
-            broker_first_fill: (&self.broker_first).into(),
-            broker_full_fill: (&self.broker_full).into(),
-            pending_new: self.pending.as_ref().map(Into::into),
+            broker_ack: (&self.broker_ack.total).into(),
+            broker_first_fill: (&self.broker_first.total).into(),
+            broker_full_fill: (&self.broker_full.total).into(),
+            pending_new: self.pending.as_ref().map(|p| (&p.total).into()),
         }
     }
 
@@ -882,10 +911,10 @@ impl DmaTracker {
             partial_fill_return: extract_quantiles(&self.partial.total),
             full_fill_return: extract_quantiles(&self.full.total),
             combined_ack: extract_quantiles(&self.combined.total),
-            broker_ack: extract_quantiles(&self.broker_ack),
-            broker_first_fill: extract_quantiles(&self.broker_first),
-            broker_full_fill: extract_quantiles(&self.broker_full),
-            pending_new: self.pending.as_ref().map(extract_quantiles),
+            broker_ack: extract_quantiles(&self.broker_ack.total),
+            broker_first_fill: extract_quantiles(&self.broker_first.total),
+            broker_full_fill: extract_quantiles(&self.broker_full.total),
+            pending_new: self.pending.as_ref().map(|p| extract_quantiles(&p.total)),
             charts: vec![
                 self.forward.chart(FORWARD_CHART),
                 self.ack.chart(ACK_CHART),
@@ -900,13 +929,6 @@ impl DmaTracker {
             ..DmaReport::default()
         }
     }
-}
-
-fn record(histogram: &mut Histogram<u64>, elapsed: Duration) {
-    record_us(
-        histogram,
-        u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
-    );
 }
 
 #[cfg(test)]

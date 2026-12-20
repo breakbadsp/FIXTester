@@ -24,20 +24,22 @@ pub struct DmaChart {
 #[derive(Debug)]
 pub(super) struct PathTiming {
     pub total: Histogram<u64>,
-    current: Histogram<u64>,
+    current: super::interval::Interval,
     second: u64,
     seconds: Vec<DmaPoint>,
+    plot_seconds: bool,
     // Replies can arrive several steps late. Keep only populated bins for each send step.
     steps: BTreeMap<u64, BTreeMap<u64, u64>>,
 }
 
 impl PathTiming {
-    pub fn new() -> crate::Result<Self> {
+    pub fn new(collector: &super::interval::Collector, plot_seconds: bool) -> crate::Result<Self> {
         Ok(Self {
             total: new_hist()?,
-            current: new_hist()?,
+            current: super::interval::Interval::new(collector)?,
             second: 0,
             seconds: Vec::new(),
+            plot_seconds,
             steps: BTreeMap::new(),
         })
     }
@@ -45,27 +47,29 @@ impl PathTiming {
     fn point(&self) -> DmaPoint {
         DmaPoint {
             index: self.second,
-            count: self.current.len(),
-            p99_us: self.current.value_at_quantile(0.99),
+            count: self.current.us().len(),
+            p99_us: self.current.us().value_at_quantile(0.99),
         }
     }
 
     pub fn record(&mut self, elapsed: Duration, at: Instant, start: Instant, step: Option<u64>) {
         let second = at.saturating_duration_since(start).as_secs();
         if second != self.second {
-            if !self.current.is_empty() {
-                self.seconds.push(self.point());
-                self.current.reset();
+            if !self.current.us().is_empty() {
+                if self.plot_seconds {
+                    self.seconds.push(self.point());
+                }
+                self.current.flush(self.second);
             }
             self.second = second;
         }
         let us = u64::try_from(elapsed.as_micros())
             .unwrap_or(u64::MAX)
-            .clamp(1, MAX_HIST_US);
+            .min(MAX_HIST_US);
         record_us(&mut self.total, us);
-        record_us(&mut self.current, us);
+        self.current.record(elapsed, us);
         if let Some(step) = step {
-            let upper = self.total.highest_equivalent(us);
+            let upper = self.total.highest_equivalent(us.max(1));
             *self
                 .steps
                 .entry(step)
@@ -80,9 +84,15 @@ impl PathTiming {
         self.steps.get(&step).map(bins_p99)
     }
 
+    pub fn take_intervals(&mut self) -> Option<super::interval::Seconds> {
+        self.current.collect(true);
+        self.current.flush(self.second);
+        self.current.take()
+    }
+
     pub fn chart(&self, name: &str) -> DmaChart {
         let mut seconds = self.seconds.clone();
-        if !self.current.is_empty() {
+        if !self.current.us().is_empty() {
             seconds.push(self.point());
         }
         let steps = self
@@ -242,7 +252,7 @@ mod tests {
 
     #[test]
     fn step_p99_drops_the_slowest_one_percent_of_the_step() -> crate::Result<()> {
-        let mut path = PathTiming::new()?;
+        let mut path = PathTiming::new(&super::super::interval::Collector::new(1024)?, true)?;
         let start = Instant::now();
         for us in 1..=200 {
             path.record(Duration::from_micros(us), start, start, Some(1));

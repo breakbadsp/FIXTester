@@ -157,9 +157,14 @@ Each histogram bar counts service samples in a time range. The ranges get wider 
 Gil Tene Tail Latency Curve (Service vs Corrected)
 The tail curve plots Service and Corrected times from p50 to Max. A steep rise near the right edge means a small share of replies took much longer. Look for the same delays in the time series.
 
-1-Second Throughput & p99 Latency Time-Series
-On the desktop 1-Second Time-Series chart, blue shows orders/s and red shows p99 Ack latency. Read each line against its own axis. A drop in sends and a rise in latency in the same second can help you locate a stall. Check the session counters and compare that interval with peer logs.
-With multiple initiators, the chart adds order counts and shows the highest initiator p99 each second. The overall p99 uses all recorded Ack samples together.
+Latency analysis and 1-Second Throughput & p99 Latency Time-Series
+Select a saved run and an optional Baseline. On the desktop, drag across Ack p99 to zoom, or select Explore charts to open the full report in your browser. FIXTester removes this temporary file when you close the desktop app. Use Save view as HTML to keep a copy. The web report and exported HTML include the same controls.
+Start with Timeline. Hover to highlight a run. Click to pin a bucket or use the arrow keys. Drag to zoom. Reset zoom restores the full range. Select a run name to hide or show its line. Expand opens the chart in full screen.
+Compare the UTC start of each bucket with peer logs. Runs align by elapsed time. Sent counts new orders, including warmup. Timed counts samples of the selected metric after warmup. Errors count FIX rejects, including session, business and cancel rejects. Open is the last inflight count. Check session telemetry for gaps and disconnects.
+Bucket combines complete one-second histograms. For long ranges, the chart increases the bucket width to limit the display to 600 points. The range total and each point use all sample counts from all initiators. An empty interval has no latency value. A hollow point warns that too few samples can make a percentile equal the slowest observation.
+Use Heatmap to inspect the distribution. Latency vs rate shows when higher order rates coincide with slower replies. Percentile curve shows p50 through Max for the zoom range. Regression compares matching intervals. Positive values mean slower replies. The Capacity ladder chart pools Ack samples by send step for the full run. The capacity decision still checks the worst initiator.
+Pool nodes combines two or more full Raw JSON exports from independent generators. Use matching schedules, DMA mode and warmup. Select each run once. The browser creates an offline HTML file and aligns buckets by elapsed second from each node’s start. Check each UTC start before comparing simultaneous events. Pooling does not synchronize clocks or recalculate capacity decisions.
+Copy link saves the selected runs, range and visible series in the web URL. Recipients need access to both saved runs. Save view as HTML includes chart data for both runs, even hidden series. Use SVG or PNG for the visible plot. Chart CSV contains the plotted values. Raw histogram JSON contains the source bins for the selected metric and range.
 
 Capacity Ladder — Hockey-Stick Curve (Rate vs p50 / p99)
 The web chart shows p50 and p99 Ack time at each Step Ladder target rate. If p99 rises sharply between 5,000 and 6,000 orders/s, repeat with smaller steps in that range.
@@ -196,11 +201,12 @@ Run history and advanced reports
 Use Filter runs by session to list runs that included a profile. Choose All sessions to clear the filter. Select a Saved run by its UTC start time. Each report covers the full run. Use the session sections to check individual connections.
 Select Advanced report to generate an offline HTML file from saved measurements. On the desktop, check the displayed file path. In the web app, check your downloads. You can repeat this step after you restart FIXTester.
 Check the slowest seconds for an increase in open orders or rejects. Compare the number of replies above 100 µs, 1 ms and 10 ms. These counts overlap. A reply above 10 ms also exceeds both lower limits.
-Raw JSON includes the report, settings, per-initiator one-second readings, ladder steps, reject counts and latency histograms. Version 1 stores each nonempty bin as [upper bound in microseconds, sample count]. The recorder limits times to 1 µs through 60 seconds and uses three significant digits. It discards individual order IDs and event times.
+Raw JSON includes the report, settings, per-initiator one-second readings, ladder steps, reject counts and latency histograms. Each nonempty bin stores [upper bound, sample count]. Whole-run and ladder bins use microseconds with three significant digits. The recorder clamps these measurements to 1 µs through 600 seconds. Version 2 adds intervals_ns and dma_intervals_ns, indexed by elapsed second from series_origin_ms. These use nanoseconds for values below 1 µs and the original microsecond bins converted to nanoseconds above that threshold. Individual order IDs and event times are not stored.
+Version 1 runs have no interval histograms. Their time series shows the highest initiator p99 for each second. If a run exceeds the interval archive budget or the collector cannot keep up, FIXTester warns you and retains the original report and whole-run measurements without interactive charts.
 FIXTester keeps the latest 30 runs. Deletion and automatic removal erase the measurements with the run. Export Raw JSON before removal for analysis outside FIXTester. Older runs with only a summary still support the standard exports.
 
 Baseline comparison and exports
-In Baseline, select a saved run with the same sessions, schedule, warmup and transport settings. Choose None to hide the comparison. The percentage next to “vs base” is the change divided by the baseline value. A p99 change from 5 ms to 4 ms shows −20%. Lower latency and higher throughput are usually better.
+In Baseline, choose a run with the same schedule and DMA mode. Check that sessions, warmup and transport settings match before you compare results. Choose None to hide the comparison. The percentage next to “vs base” is the change divided by the baseline value. A p99 change from 5 ms to 4 ms shows −20%. Lower latency and higher throughput are usually better.
 Export HTML for charts, CSV for latency and one-second data, or JSON for the full report and run settings.
 
 DMA timing (one sender and one acceptor; preserve ClOrdID and ExecID)
