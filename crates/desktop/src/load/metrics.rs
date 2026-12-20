@@ -63,6 +63,8 @@ pub struct TimeSeriesPoint {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StepSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_sent_ms: Option<u64>,
     pub step_index: usize,
     pub target_rate: u64,
     pub achieved_rate: f64,
@@ -90,6 +92,11 @@ pub struct StepSummary {
 impl StepSummary {
     /// Adds the same step from another initiator. Rates and counts add; latencies keep the worst.
     pub(super) fn absorb(&mut self, other: &Self) {
+        self.first_sent_ms = self
+            .first_sent_ms
+            .into_iter()
+            .chain(other.first_sent_ms)
+            .min();
         self.target_rate = self.target_rate.saturating_add(other.target_rate);
         self.achieved_rate += other.achieved_rate;
         self.orders_sent = self.orders_sent.saturating_add(other.orders_sent);
@@ -203,6 +210,10 @@ pub struct SlaCheck {
 pub struct BenchmarkReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measurement_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_origin_ms: Option<u64>,
+    #[serde(default)]
+    pub series_secs: f64,
     pub id: String,
     pub name: String,
     pub started_ms: u64,
@@ -258,9 +269,14 @@ impl BenchmarkReport {
         key
     }
 
-    /// Key identifying the benchmark workload (DMA mode + schedule).
-    pub fn workload_key(&self) -> String {
-        format!("{}|{}", self.config.dma, self.config.schedule.label())
+    pub fn same_workload(&self, other: &Self) -> bool {
+        self.config.dma == other.config.dma && self.config.schedule == other.config.schedule
+    }
+
+    pub fn has_intervals(&self) -> bool {
+        self.measurement_version == Some(super::measurements::VERSION)
+            && self.series_origin_ms.is_some()
+            && !self.time_series.is_empty()
     }
 
     /// Human-readable label for the test system's sessions.

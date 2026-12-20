@@ -165,6 +165,20 @@ def check_workstation(page):
         page.locator("#lt-" + field).fill(str(value))
     start.click()
     expect(abort).to_be_visible()
+    analysis = page.locator("#benchmark-charts")
+    expect(analysis.locator("#plot")).to_be_visible(timeout=15000)
+    analysis.get_by_role("button", name="Capacity ladder").click()
+    expect(analysis.locator("#detail")).to_contain_text("Step 1")
+    analysis.get_by_role("button", name="Timeline", exact=True).click()
+    box = analysis.locator("#plot").bounding_box()
+    page.mouse.move(box["x"] + box["width"] * 0.25, box["y"] + 75)
+    expect(analysis.locator("#series0")).to_have_attribute("stroke-width", "3.3")
+    page.mouse.down()
+    page.mouse.move(box["x"] + box["width"] * 0.65, box["y"] + 100)
+    page.mouse.up()
+    expect(analysis.locator("#reset")).to_be_enabled()
+    analysis.locator("#reset").click()
+    page.get_by_text("Whole-run distributions and static charts").click()
     charts = page.locator("#lt-report-body .chart-box svg")
     expect(charts).to_have_count(4, timeout=15000)
     for chart, units in zip(charts.all(), [["Samples"], ["µs"], ["ord/s", "µs"], ["µs"]]):
@@ -1175,6 +1189,93 @@ def load_run(page, name, fields):
 
 
 @journey
+def check_chart_comparison(page):
+    """Inspect a warmup-only run beside a measured run, share it, and reopen the export."""
+    chart = page.locator("#benchmark-charts")
+    expect(chart.locator("#detail")).to_contain_text("Baseline")
+    for view in ["Heatmap", "Latency vs rate", "Percentile curve", "Regression", "Timeline"]:
+        chart.get_by_role("button", name=view, exact=True).click()
+        expect(chart.locator("#plot")).to_have_attribute("aria-label", re.compile("^" + view))
+    chart.locator("#quantile").select_option("99.9")
+    chart.locator("#bucket").select_option("5")
+    chart.locator("#runs button").first.click()
+    expect(chart.locator("#detail tbody tr")).to_have_count(1)
+    assert "show=2" in page.url
+    reopened = page.context.browser.new_page()
+    reopened.goto(page.url)
+    other = reopened.locator("#benchmark-charts")
+    expect(other.locator("#quantile")).to_have_value("99.9")
+    expect(other.locator("#bucket")).to_have_value("5")
+    expect(other.locator("#detail tbody tr")).to_have_count(1)
+    expect(other.locator("#detail")).to_contain_text("Baseline")
+    for button in ["svg", "png", "csv", "raw", "save"]:
+        with page.expect_download() as download:
+            chart.locator("#" + button).click()
+        path = download.value.path()
+        data = path.read_bytes()
+        if button == "svg":
+            assert b"<svg" in data and b"var(--" not in data
+        elif button == "png":
+            assert data.startswith(b"\x89PNG")
+        elif button == "csv":
+            assert b"latency_ns" in data and b",20,20,0," in data
+        elif button == "raw":
+            rows = json.loads(data)["runs"][0]["workers"][0]["intervals_ns"]
+            assert sum(n for bins in rows.values() for _, n in bins) == 20
+        else:
+            with tempfile.TemporaryDirectory() as folder:
+                html = Path(folder, "offline.html")
+                html.write_bytes(data)
+                reopened.goto(html.as_uri())
+                expect(reopened.locator("#quantile")).to_have_value("99.9")
+                expect(reopened.locator("#detail tbody tr")).to_have_count(1)
+                expect(reopened.locator("#detail")).to_contain_text("Baseline")
+    check_pooled_nodes(page, reopened)
+    reopened.close()
+
+
+def check_pooled_nodes(page, reopened):
+    """Combine unequal generator volumes and verify the rank across time and workers."""
+    def node(key, bins):
+        report = {
+            "id": f"run-123-{key}", "series_origin_ms": 123, "series_secs": 2,
+            "config": {"dma": False, "warmup_secs": 0, "schedule": {"type": "max_burst"}},
+            "time_series": [{"second": t, "tx_orders": counts[0][1], "rx_rejects": 0,
+                             "inflight": 0} for t, counts in enumerate(bins)],
+        }
+        data = {"version": 2, "run_id": report["id"], "initiators": [{
+            "profile_id": key, "intervals_ns": {"ack_service": dict(enumerate(bins))},
+        }]}
+        return {"name": f"node-{key}.json", "mimeType": "application/json",
+                "buffer": json.dumps({"report": report, "measurements": data}).encode()}
+
+    fast = node(1, [[[420, 50000]], [[2400000, 3]]])
+    slow = node(2, [[[2400000, 3]], [[2400000, 3]]])
+    files = page.locator("#benchmark-charts #files")
+    files.set_input_files([fast, fast])
+    expect(page.locator("#benchmark-charts #status")).to_contain_text("Duplicate")
+    with page.expect_download() as download:
+        files.set_input_files([fast, slow])
+    with tempfile.TemporaryDirectory() as folder:
+        html = Path(folder, "pooled.html")
+        html.write_bytes(download.value.path().read_bytes())
+        reopened.goto(html.as_uri())
+        expect(reopened.locator("#detail")).to_contain_text("50,003")
+        reopened.locator("#plot").press("ArrowRight")
+        expect(reopened.locator("#detail")).to_contain_text("2.4000 ms")
+        expect(reopened.locator("#detail")).to_contain_text("Low sample count")
+        reopened.locator("#bucket").select_option("2")
+        expect(reopened.locator("#detail")).to_contain_text("50,009")
+        expect(reopened.locator("#detail")).to_contain_text("420 ns")
+        reopened.get_by_role("button", name="Heatmap").click()
+        with reopened.expect_download() as download:
+            reopened.locator("#csv").click()
+        cells = download.value.path().read_text().splitlines()
+        assert cells[0].endswith("upper_exclusive_ns,samples")
+        assert sum(int(row.split(",")[-1]) for row in cells[1:]) == 50009
+
+
+@journey
 def check_load_studio(page):
     """Presets, the one validation rule, the SLA verdict, baselines, downloads, Stop and Abort."""
     page.locator("#nav-load").click()
@@ -1226,6 +1327,7 @@ def check_load_studio(page):
     base.select_option(value=run_a.get_attribute("value"))
     expect(page.locator("#lt-report-body")).to_contain_text("vs base")
     expect(page.locator("#lt-report-body")).to_contain_text("Same Test System and Workload")
+    check_chart_comparison(page)
     # Another schedule is a different workload: no baseline choice and no progress card.
     load_run(page, "Journey C", {"count": 40})
     expect(base.locator("option")).to_have_count(1)

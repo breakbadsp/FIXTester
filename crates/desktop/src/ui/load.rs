@@ -35,6 +35,7 @@ pub(super) struct LoadPanelState {
     smoke_dismissed_at: Option<u64>,
     guide_search: Option<String>,
     history_profile: Option<i64>,
+    chart_dir: Option<tempfile::TempDir>,
     export: Option<std::thread::JoinHandle<fixtester_desktop::Result<PathBuf>>>,
     pub(super) sla_p99_text: String,
     pub(super) sla_rate_text: String,
@@ -78,6 +79,7 @@ impl Default for LoadPanelState {
             smoke_dismissed_at: None,
             guide_search: None,
             history_profile: None,
+            chart_dir: None,
             export: None,
         }
     }
@@ -1156,9 +1158,8 @@ impl LoadPanelState {
                     }
                 });
             // Times and rates of runs with other schedules differ by design, so only like runs are compared.
-            let comparable = |r: &BenchmarkReport| {
-                selected.is_some_and(|s| s.id != r.id && s.workload_key() == r.workload_key())
-            };
+            let comparable =
+                |r: &BenchmarkReport| selected.is_some_and(|s| s.id != r.id && s.same_workload(r));
             let base = runs
                 .iter()
                 .find(|r| Some(&r.id) == self.baseline_report_id.as_ref() && comparable(r));
@@ -1193,6 +1194,7 @@ impl LoadPanelState {
         };
         let id = report.id.clone();
         let has_data = report.measurement_version.is_some();
+        let interactive = report.has_intervals();
         if let Some(s) = report
             .sessions
             .iter()
@@ -1208,6 +1210,11 @@ impl LoadPanelState {
                 ui.spinner();
                 ui.label("Generating report…");
                 return;
+            }
+            if interactive && ui.button("Explore charts").on_hover_text(
+                "Open an offline report in your browser. Select a baseline to compare runs."
+            ).clicked() {
+                self.export_to_disk(store, id.clone(), "explore");
             }
             for (label, format) in [
                 ("Advanced report", "advanced"),
@@ -1257,9 +1264,53 @@ impl LoadPanelState {
 
     fn export_to_disk(&mut self, store: &Store, id: String, format: &'static str) {
         let connect = store.connector();
+        if format == "explore" && self.chart_dir.is_none() {
+            match tempfile::tempdir() {
+                Ok(dir) => self.chart_dir = Some(dir),
+                Err(err) => {
+                    self.set_err(err.to_string());
+                    return;
+                }
+            }
+        }
+        let chart_dir = self.chart_dir.as_ref().map(|dir| dir.path().to_owned());
+        let baseline = self
+            .reports
+            .iter()
+            .find(|r| r.has_intervals() && Some(&r.id) == self.baseline_report_id.as_ref())
+            .map(|r| r.id.clone());
         let task = std::thread::Builder::new()
             .name("benchmark-export".into())
             .spawn(move || {
+                if format == "explore"
+                    && let Some(dir) = chart_dir
+                {
+                    let html = load_report::comparison_html(&connect()?, &id, baseline.as_deref())?;
+                    let (mut file, path) = tempfile::Builder::new()
+                        .prefix("fixtester-charts-")
+                        .suffix(".html")
+                        .tempfile_in(dir)?
+                        .keep()
+                        .map_err(|e| e.error)?;
+                    std::io::Write::write_all(&mut file, html.as_bytes())?;
+                    drop(file);
+                    let opener = if cfg!(target_os = "macos") {
+                        "open"
+                    } else {
+                        "xdg-open"
+                    };
+                    if !std::process::Command::new(opener)
+                        .arg(&path)
+                        .status()
+                        .is_ok_and(|s| s.success())
+                    {
+                        return Err(fixtester_desktop::invalid(format!(
+                            "Open {} in a browser.",
+                            path.display()
+                        )));
+                    }
+                    return Ok(path);
+                }
                 let (filename, _, bytes) = load_report::export_report(&connect()?, &id, format)?;
                 let path = std::env::current_dir()?.join(filename);
                 std::fs::write(&path, bytes)?;
@@ -1839,6 +1890,10 @@ fn draw_report_body(
         });
     }
 
+    if !report.time_series.is_empty() {
+        paint_timeseries_chart(ui, report, baseline, p);
+    }
+
     draw_capacity_ladder(
         ui,
         &report.capacity_ladder,
@@ -1881,9 +1936,6 @@ fn draw_report_body(
             p,
         );
         paint_tail_chart(ui, report, p);
-        if !report.time_series.is_empty() {
-            paint_timeseries_chart(ui, report, p);
-        }
     }
 
     // 6. Per-Session Table
@@ -1931,11 +1983,11 @@ fn draw_progress_section(
     p: &Palette,
 ) -> ProgressAction {
     let mut action = ProgressAction::default();
-    let (sys_key, w_key) = (report.system_key(), report.workload_key());
+    let sys_key = report.system_key();
     let mut series: Vec<&BenchmarkReport> = reports
         .iter()
         .filter(|r| {
-            r.system_key() == sys_key && r.workload_key() == w_key && r.total_test_secs().is_some()
+            r.system_key() == sys_key && r.same_workload(report) && r.total_test_secs().is_some()
         })
         .collect();
     if series.len() < 2 {
@@ -2569,66 +2621,171 @@ fn paint_tail_chart(ui: &mut egui::Ui, report: &BenchmarkReport, p: &Palette) {
     );
 }
 
-#[allow(clippy::cast_precision_loss)]
-fn paint_timeseries_chart(ui: &mut egui::Ui, report: &BenchmarkReport, p: &Palette) {
-    ui.label(
-        RichText::new("1-Second Time-Series (Blue = TX ord/s, Red = p99 Ack µs)")
-            .strong()
-            .small()
-            .color(p.accent),
-    );
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::too_many_lines
+)]
+fn paint_timeseries_chart(
+    ui: &mut egui::Ui,
+    report: &BenchmarkReport,
+    baseline: Option<&BenchmarkReport>,
+    p: &Palette,
+) {
+    let runs = [(report, p.rx), (baseline.unwrap_or(report), p.buy)];
+    let runs = &runs[..if baseline.is_some() { 2 } else { 1 }];
+    let full = runs
+        .iter()
+        .filter_map(|(r, _)| r.time_series.last().map(|b| b.second + 1))
+        .max()
+        .unwrap_or(1);
+    let id = ui.make_persistent_id(("ack-range", &report.id, baseline.map(|r| &r.id)));
+    let (lo, hi) = ui
+        .data(|d| d.get_temp::<(u64, u64)>(id))
+        .unwrap_or((0, full));
+    ui.horizontal_wrapped(|ui| {
+        ui.strong("Ack p99");
+        ui.colored_label(p.rx, "Current");
+        if baseline.is_some() {
+            ui.colored_label(p.buy, "Baseline");
+        }
+        ui.small(format!("{lo}–{hi} s · Drag to zoom"));
+        if (lo, hi) != (0, full) && ui.button("Reset zoom").clicked() {
+            ui.data_mut(|d| d.remove::<(u64, u64)>(id));
+        }
+    });
     let desired = Vec2::new(ui.available_width().max(field::XL), panel::SM);
-    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click_and_drag());
     let painter = ui.painter();
     painter.rect_filled(rect, radius::MD, p.surface_recessed);
-    painter.rect_stroke(
-        rect,
-        radius::MD,
-        Stroke::new(stroke::THIN, p.border),
-        egui::StrokeKind::Inside,
-    );
-    if report.time_series.len() < 2 {
-        return;
-    }
-    let max_tx_u64 = report
-        .time_series
-        .iter()
-        .map(|pt| pt.tx_orders)
-        .max()
-        .unwrap_or(1)
-        .max(1);
-    let max_p99_u64 = report
-        .time_series
-        .iter()
-        .map(|pt| pt.p99_us)
-        .max()
-        .unwrap_or(1)
-        .max(1);
-    let max_tx = max_tx_u64 as f32;
-    let max_p99 = max_p99_u64 as f32;
     let plot = rect.shrink2(Vec2::new(field::XS, space::XL));
-    paint_y_axis(painter, plot, max_tx, "ord/s", p.rx, false);
-    paint_y_axis(painter, plot, max_p99, "µs", p.sell_bright, true);
-    let n = (report.time_series.len() - 1) as f32;
-    let mut tx_pts = Vec::with_capacity(report.time_series.len());
-    let mut p99_pts = Vec::with_capacity(report.time_series.len());
-    for (idx, pt) in report.time_series.iter().enumerate() {
-        let x = plot.left() + (idx as f32 / n) * plot.width();
-        let yt = plot.bottom() - (pt.tx_orders as f32 / max_tx) * plot.height();
-        let yp = plot.bottom() - (pt.p99_us as f32 / max_p99) * plot.height();
-        tx_pts.push(Pos2::new(x, yt));
-        p99_pts.push(Pos2::new(x, yp));
+    let range = |t: u64| t >= lo && t < hi;
+    let max = runs
+        .iter()
+        .flat_map(|(r, _)| &r.time_series)
+        .filter(|b| range(b.second))
+        .map(|b| b.p99_us)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let (scale, unit) = match max {
+        1_000_000..=u64::MAX => (1_000_000.0, "s"),
+        1000..=999_999 => (1000.0, "ms"),
+        _ => (1.0, "µs"),
+    };
+    paint_y_axis(painter, plot, max as f32 / scale, unit, p.muted, false);
+    let x = |t: u64| plot.left() + ((t - lo) as f32 + 0.5) / (hi - lo) as f32 * plot.width();
+    let y = |v: u64| plot.bottom() - v as f32 / max as f32 * plot.height();
+    let second = |pos: Pos2| {
+        lo + (((pos.x - plot.left()) / plot.width() * (hi - lo) as f32) as u64).min(hi - lo - 1)
+    };
+    let cursor = response
+        .hover_pos()
+        .or_else(|| response.interact_pointer_pos());
+    let at = cursor.map(second);
+    let nearest = cursor.and_then(|pos| {
+        runs.iter()
+            .enumerate()
+            .filter_map(|(i, (r, _))| {
+                let row = r
+                    .time_series
+                    .binary_search_by_key(&second(pos), |b| b.second)
+                    .ok()?;
+                let v = r.time_series[row].p99_us;
+                (v > 0).then_some((i, (y(v) - pos.y).abs()))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|v| v.0)
+    });
+    for (i, (run, color)) in runs
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| nearest != Some(*i))
+        .chain(runs.iter().enumerate().filter(|(i, _)| nearest == Some(*i)))
+    {
+        let line = match nearest {
+            Some(j) if i == j => Stroke::new(stroke::THICK + stroke::THIN, *color),
+            Some(_) => Stroke::new(stroke::THIN, color.gamma_multiply(0.4)),
+            None => Stroke::new(stroke::THICK, *color),
+        };
+        let mut prev = None;
+        for b in run
+            .time_series
+            .iter()
+            .filter(|b| range(b.second) && b.p99_us > 0)
+        {
+            let point = Pos2::new(x(b.second), y(b.p99_us));
+            if let Some((t, last)) = prev
+                && t + 1 == b.second
+            {
+                painter.line_segment([last, point], line);
+            } else {
+                painter.circle_filled(point, radius::SM, line.color);
+            }
+            if at == Some(b.second) {
+                painter.circle_filled(point, radius::MD, line.color);
+            }
+            prev = Some((b.second, point));
+        }
     }
-    painter.add(egui::Shape::line(tx_pts, Stroke::new(stroke::THICK, p.rx)));
-    painter.add(egui::Shape::line(
-        p99_pts,
-        Stroke::new(stroke::THICK, p.sell_bright),
-    ));
-    painter.text(
-        Pos2::new(rect.left() + space::MD, rect.top() + space::XL * 0.5),
-        egui::Align2::LEFT_CENTER,
-        format!("Peak TX {max_tx_u64}/s · Peak p99 {}", fmt_us(max_p99_u64)),
-        egui::FontId::monospace(font::CAPTION),
-        p.muted,
-    );
+    if let Some(t) = at {
+        painter.vline(x(t), plot.y_range(), Stroke::new(stroke::THIN, p.muted));
+        let anchor = id.with("drag");
+        if response.drag_started()
+            && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+        {
+            ui.data_mut(|d| d.insert_temp(anchor, second(origin)));
+        }
+        if let Some(start) = ui.data(|d| d.get_temp::<u64>(anchor))
+            && range(start)
+        {
+            if response.dragged() {
+                painter.rect_filled(
+                    Rect::from_two_pos(
+                        Pos2::new(x(start), plot.top()),
+                        Pos2::new(x(t), plot.bottom()),
+                    ),
+                    radius::SM,
+                    p.rx.gamma_multiply(0.16),
+                );
+            }
+            if response.drag_stopped() && start != t {
+                ui.data_mut(|d| d.insert_temp(id, (start.min(t), start.max(t) + 1)));
+            }
+        }
+        response.on_hover_ui(|ui| {
+            for (r, color) in runs {
+                let Some(row) = r.time_series.iter().find(|b| b.second == t) else {
+                    continue;
+                };
+                let mut buf = [0; 21];
+                let time = r.series_origin_ms.map_or_else(
+                    || format!("+{t} s"),
+                    |ms| {
+                        let stamp = fix_codec::write_utc_timestamp(
+                            fix_codec::UtcMillis(ms + t * 1000),
+                            &mut buf,
+                        );
+                        format!("{} UTC", String::from_utf8_lossy(stamp))
+                    },
+                );
+                ui.colored_label(*color, format!("{} · {time}", r.name));
+                let value = if row.p99_us == 0 {
+                    "—".into()
+                } else {
+                    format!("{:.2} {unit}", row.p99_us as f32 / scale)
+                };
+                ui.label(format!(
+                    "p99 {value} · {} sent · {} timed · {} rejects · {} open",
+                    row.tx_orders, row.timed_acks, row.rx_rejects, row.inflight
+                ));
+            }
+        });
+    }
+    if report.has_intervals() {
+        ui.small("Use Explore charts for linked order rates, distributions and exports.");
+    } else {
+        ui.small("No interval histograms. Legacy runs show the highest initiator p99 per second.");
+    }
 }

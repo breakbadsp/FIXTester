@@ -40,6 +40,7 @@ pub(super) const STAGE_DRAINING: u8 = 4;
 /// Lock-free live counters updated by workers for real-time UI dashboards.
 #[derive(Debug, Default)]
 pub struct LiveCounters {
+    pub(super) origin: std::sync::OnceLock<(Instant, u64)>,
     pub(super) dma: Option<std::sync::Mutex<DmaTracker>>,
     pub(super) ladder: super::ladder::LadderGate,
     pub stage: AtomicU8,
@@ -85,12 +86,14 @@ pub struct InitiatorOutcome {
     pub final_seq: SequenceNumbers,
     pub histograms: Option<WorkerHistograms>,
     pub time_series: Vec<TimeSeriesPoint>,
+    pub(super) intervals_ns: Option<super::interval::Series>,
     pub step_summaries: Vec<StepSummary>,
     pub(super) step_ack_us: Vec<super::measurements::Bins>,
     pub reject_reasons: BTreeMap<String, u64>,
     pub warmup_orders: u64,
     pub replaces_acked: u64,
     pub cancels_acked: u64,
+    pub series_secs: f64,
     pub steady_secs: f64,
     pub injection_secs: f64,
     pub first_sent_at: Option<Instant>,
@@ -184,6 +187,7 @@ enum StepPhase {
 }
 
 struct RateStep {
+    first_sent_ms: Option<u64>,
     rate_per_sec: u64,
     target_orders: u64,
     step_secs: f64,
@@ -206,6 +210,7 @@ impl RateStep {
             rate_per_sec,
             target_orders,
             step_secs,
+            first_sent_ms: None,
             actual_elapsed_secs: 0.0,
             hist: new_hist()?,
             actual_sent: 0,
@@ -424,6 +429,7 @@ impl SchedulePlan {
     fn record_sent(&mut self, step_idx: usize) {
         self.sent_in_step += 1;
         if let Some(step) = self.steps.get_mut(step_idx) {
+            step.first_sent_ms.get_or_insert_with(|| now().0);
             step.actual_sent += 1;
             self.finished = self.sent_in_step == step.target_orders && self.steps.len() == 1;
         }
@@ -444,7 +450,8 @@ struct InitiatorState {
     orig_to_root: HashMap<String, String>,
     delayed: BinaryHeap<Reverse<(Instant, ScheduledAction)>>,
     hists: WorkerHistograms,
-    sec_hist: hdrhistogram::Histogram<u64>,
+    intervals: super::interval::Lifecycle,
+    origin: Instant,
     time_series: Vec<TimeSeriesPoint>,
     cur_sec_point: TimeSeriesPoint,
     run_start: Instant,
@@ -474,6 +481,7 @@ fn error_outcome(saved: &SavedProfile, seq: SequenceNumbers, msg: String) -> Ini
         },
         final_seq: seq,
         histograms: None,
+        intervals_ns: Some(BTreeMap::new()),
         time_series: Vec::new(),
         step_summaries: Vec::new(),
         step_ack_us: Vec::new(),
@@ -481,6 +489,7 @@ fn error_outcome(saved: &SavedProfile, seq: SequenceNumbers, msg: String) -> Ini
         warmup_orders: 0,
         replaces_acked: 0,
         cancels_acked: 0,
+        series_secs: 0.0,
         steady_secs: 0.0,
         injection_secs: 0.0,
         first_sent_at: None,
@@ -661,9 +670,11 @@ fn run_initiator_on_link(
     let orders = HashMap::with_capacity(if smoke_mode { 64 } else { 16_384 });
     let orig_to_root = HashMap::with_capacity(if smoke_mode { 16 } else { 8_192 });
     let hists = WorkerHistograms::new()?;
-    let sec_hist = new_hist()?;
+    let intervals =
+        super::interval::Lifecycle::new(config.initiator_profile_ids.len(), config.dma)?;
     let mut plan = SchedulePlan::from_kind(&config.schedule, Instant::now())?;
     let run_start = Instant::now();
+    let origin = live.origin.get_or_init(|| (run_start, now().0)).0;
     live.last_activity_ms.store(now().0, Ordering::Relaxed);
     live.stage.store(
         if config.warmup_secs > 0.0 && !smoke_mode {
@@ -677,7 +688,7 @@ fn run_initiator_on_link(
         let mut tracker = dma
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tracker.start(run_start, config.dma_pending_new)?;
+        tracker.start(origin, config.dma_pending_new)?;
         if smoke_mode {
             tracker.enable_per_order();
         }
@@ -708,7 +719,8 @@ fn run_initiator_on_link(
         orig_to_root,
         delayed: BinaryHeap::new(),
         hists,
-        sec_hist,
+        intervals,
+        origin,
         time_series: Vec::new(),
         cur_sec_point: TimeSeriesPoint::default(),
         run_start,
@@ -730,10 +742,16 @@ fn run_initiator_on_link(
     };
 
     let run_res = run_active_and_drain(receiver, link, &mut st, &mut plan, stop, abort);
+    let series_secs = origin.elapsed().as_secs_f64();
     plan.finalize_current_step(Instant::now());
     let _ = link.flush_tx();
     let final_seq = link.session.sequence_numbers();
     st.stats.error = run_res.err().map(|err| err.to_string());
+    let steady_secs = st.steady_start.map_or(0.0, |s| s.elapsed().as_secs_f64());
+    let injection_secs = st
+        .injection_secs
+        .unwrap_or_else(|| run_start.elapsed().as_secs_f64());
+    st.intervals.settle();
     st.flush_second_bucket(plan.current_target_rate());
     st.stats.tx_msgs = link.tx_msgs;
     st.stats.rx_msgs = link.rx_msgs;
@@ -743,13 +761,13 @@ fn run_initiator_on_link(
     st.stats.unacked = st.open_count;
 
     let step_summaries = build_step_summaries(&plan);
-    let steady_secs = st.steady_start.map_or(0.0, |s| s.elapsed().as_secs_f64());
 
     Ok(InitiatorOutcome {
         stats: st.stats,
         final_seq,
         histograms: Some(st.hists),
         time_series: st.time_series,
+        intervals_ns: st.intervals.finish(),
         step_ack_us: plan
             .steps
             .iter()
@@ -761,10 +779,9 @@ fn run_initiator_on_link(
         warmup_orders: st.warmup_orders,
         replaces_acked: st.replaces_acked,
         cancels_acked: st.cancels_acked,
+        series_secs,
         steady_secs,
-        injection_secs: st
-            .injection_secs
-            .unwrap_or_else(|| run_start.elapsed().as_secs_f64()),
+        injection_secs,
         first_sent_at: st.first_sent_at,
         last_response_at: st.last_response_at,
         open_acked: st.orders.values().filter(|o| o.acked).count() as u64,
@@ -1003,11 +1020,7 @@ fn run_active_and_drain(
         {
             st.live.stage.store(STAGE_SENDING, Ordering::Relaxed);
         }
-        let second = st.run_start.elapsed().as_secs();
-        if second != st.cur_sec_point.second {
-            st.flush_second_bucket(plan.current_target_rate());
-            st.cur_sec_point.second = second;
-        }
+        st.advance_interval(now_inst, plan.current_target_rate());
         let closed = receiver.read_and_process(link, |msg_type, fields, link_ref| {
             st.on_inbound(msg_type, fields, link_ref, plan)
         })?;
@@ -1340,6 +1353,7 @@ impl InitiatorState {
             self.warmup_orders += 1;
             self.live.warmup_orders.fetch_add(1, Ordering::Relaxed);
         }
+        self.advance_interval(sent_at, self.cur_sec_point.target_rate);
         self.cur_sec_point.tx_orders += 1;
         self.open_count += 1;
         self.live.orders_sent.fetch_add(1, Ordering::Relaxed);
@@ -1383,7 +1397,8 @@ impl InitiatorState {
         order.qty = new_qty;
         order.price_cents = new_px;
         order.replace_sent = true;
-        order.replace_sent_at = Some(Instant::now());
+        let sent_at = Instant::now();
+        order.replace_sent_at = Some(sent_at);
 
         let rep_id = self.next_cl_ord_id("R");
         if let Some(o) = self.orders.get_mut(root_id) {
@@ -1405,6 +1420,7 @@ impl InitiatorState {
             );
         })?;
         self.stats.replaces += 1;
+        self.advance_interval(sent_at, self.cur_sec_point.target_rate);
         self.cur_sec_point.tx_replaces += 1;
         self.live.replaces_sent.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -1422,7 +1438,8 @@ impl InitiatorState {
         let side = order.side;
         let qty = order.qty;
         order.cancel_sent = true;
-        order.cancel_sent_at = Some(Instant::now());
+        let sent_at = Instant::now();
+        order.cancel_sent_at = Some(sent_at);
 
         let cxl_id = self.next_cl_ord_id("C");
         if let Some(o) = self.orders.get_mut(root_id) {
@@ -1434,6 +1451,7 @@ impl InitiatorState {
             encode_cancel_body(body, &cxl_id, &orig_cl_id, &symbol, side, qty, ts);
         })?;
         self.stats.cancels += 1;
+        self.advance_interval(sent_at, self.cur_sec_point.target_rate);
         self.cur_sec_point.tx_cancels += 1;
         self.live.cancels_sent.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -1447,6 +1465,7 @@ impl InitiatorState {
         plan: &mut SchedulePlan,
     ) -> Result<()> {
         let recv_at = Instant::now();
+        self.advance_interval(recv_at, plan.current_target_rate());
         self.last_inbound_activity = recv_at;
         self.live.last_activity_ms.store(now().0, Ordering::Relaxed);
         if msg_type == b"8" {
@@ -1537,15 +1556,8 @@ impl InitiatorState {
 
         if let Some(order) = self.orders.get_mut(root_key.as_ref()) {
             self.last_response_at = Some(recv_at);
-            let svc_us =
-                u64::try_from(recv_at.saturating_duration_since(order.sent_at).as_micros())
-                    .unwrap_or(u64::MAX);
-            let corr_us = u64::try_from(
-                recv_at
-                    .saturating_duration_since(order.scheduled_at)
-                    .as_micros(),
-            )
-            .unwrap_or(u64::MAX);
+            let service = recv_at.saturating_duration_since(order.sent_at);
+            let svc_us = u64::try_from(service.as_micros()).unwrap_or(u64::MAX);
 
             if (exec_type == b"0" || ord_status == b"0") && !order.acked {
                 order.acked = true;
@@ -1560,8 +1572,11 @@ impl InitiatorState {
                 }
                 if !order.warmup {
                     record_us(&mut self.hists.ack_service, svc_us);
+                    let corrected = recv_at.saturating_duration_since(order.scheduled_at);
+                    let corr_us = u64::try_from(corrected.as_micros()).unwrap_or(u64::MAX);
                     record_us(&mut self.hists.ack_corrected, corr_us);
-                    record_us(&mut self.sec_hist, svc_us);
+                    self.intervals.ack_service.record(service, svc_us);
+                    self.intervals.ack_corrected.record(corrected, corr_us);
                     if let Some(step) = plan.steps.get_mut(order.step_idx) {
                         record_us(&mut step.hist, svc_us);
                     }
@@ -1583,9 +1598,10 @@ impl InitiatorState {
                 if let Some(rep_t) = order.replace_sent_at
                     && !order.warmup
                 {
-                    let us = u64::try_from(recv_at.saturating_duration_since(rep_t).as_micros())
-                        .unwrap_or(u64::MAX);
+                    let elapsed = recv_at.saturating_duration_since(rep_t);
+                    let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
                     record_us(&mut self.hists.replace_ack, us);
+                    self.intervals.replace_ack.record(elapsed, us);
                 }
                 if ord_status == b"2" {
                     self.stats.full_fills += 1;
@@ -1604,9 +1620,10 @@ impl InitiatorState {
                 if let Some(cxl_t) = order.cancel_sent_at
                     && !order.warmup
                 {
-                    let us = u64::try_from(recv_at.saturating_duration_since(cxl_t).as_micros())
-                        .unwrap_or(u64::MAX);
+                    let elapsed = recv_at.saturating_duration_since(cxl_t);
+                    let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
                     record_us(&mut self.hists.cancel_ack, us);
+                    self.intervals.cancel_ack.record(elapsed, us);
                 }
                 mark_terminal(order, &mut self.open_count, &self.live);
                 became_terminal = true;
@@ -1635,6 +1652,7 @@ impl InitiatorState {
                     order.first_fill_seen = true;
                     if !order.warmup {
                         record_us(&mut self.hists.first_fill, svc_us);
+                        self.intervals.first_fill.record(service, svc_us);
                     }
                     if order.want_cancel
                         && self.config.orders.cancel_trigger == LifecycleTrigger::AfterFirstPartial
@@ -1656,6 +1674,7 @@ impl InitiatorState {
                     }
                     if !order.warmup {
                         record_us(&mut self.hists.full_fill, svc_us);
+                        self.intervals.full_fill.record(service, svc_us);
                     }
                     mark_terminal(order, &mut self.open_count, &self.live);
                     became_terminal = true;
@@ -1703,22 +1722,31 @@ impl InitiatorState {
         Ok(())
     }
 
+    fn advance_interval(&mut self, at: Instant, target: u64) {
+        let second = at.saturating_duration_since(self.origin).as_secs();
+        if second > self.cur_sec_point.second {
+            self.flush_second_bucket(target);
+            self.cur_sec_point.second = second;
+        }
+        self.cur_sec_point.target_rate = target;
+    }
+
     fn flush_second_bucket(&mut self, target_rate: u64) {
         let mut pt = std::mem::take(&mut self.cur_sec_point);
         pt.inflight = self.open_count;
         pt.target_rate = target_rate;
-        if !self.sec_hist.is_empty() {
-            pt.timed_acks = self.sec_hist.len();
-            pt.p50_us = self.sec_hist.value_at_quantile(0.50);
-            pt.p99_us = self.sec_hist.value_at_quantile(0.99);
-            pt.p99_9_us = self.sec_hist.value_at_quantile(0.999);
+        if !self.intervals.ack_service.us().is_empty() {
+            pt.timed_acks = self.intervals.ack_service.us().len();
+            pt.p50_us = self.intervals.ack_service.us().value_at_quantile(0.50);
+            pt.p99_us = self.intervals.ack_service.us().value_at_quantile(0.99);
+            pt.p99_9_us = self.intervals.ack_service.us().value_at_quantile(0.999);
             self.live.latest_p50_us.store(pt.p50_us, Ordering::Relaxed);
             self.live.latest_p99_us.store(pt.p99_us, Ordering::Relaxed);
             self.live
                 .latest_p99_9_us
                 .store(pt.p99_9_us, Ordering::Relaxed);
-            self.sec_hist.reset();
         }
+        self.intervals.flush(pt.second);
         self.time_series.push(pt);
     }
 }
@@ -1783,6 +1811,7 @@ fn build_step_summaries(plan: &SchedulePlan) -> Vec<StepSummary> {
             };
             StepSummary {
                 step_index: i + 1,
+                first_sent_ms: s.first_sent_ms,
                 target_rate: s.rate_per_sec,
                 achieved_rate: achieved,
                 orders_sent: s.actual_sent,

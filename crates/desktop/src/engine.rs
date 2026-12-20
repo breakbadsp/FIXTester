@@ -598,6 +598,12 @@ impl Engine {
     /// referencing an incoming order history entry.
     pub fn send_quick_execution(&self, id: i64, req: &QuickExecutionRequest) -> Result<()> {
         let action = req.parse_action()?;
+        let session = self.lock().sessions.handle(id)?;
+        // Serialize the history read through the Sent update, without blocking other sessions.
+        let _execution = session
+            .quick_execution
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (report, symbol, mut defaults) = {
             let guard = self.lock();
             let saved = find_profile(&guard.store, id)?;
@@ -608,11 +614,9 @@ impl Engine {
                 build_quick_report(saved.profile.version, &row, &recent, action, req, &defaults)?;
             (report, symbol, defaults)
         };
+        session.send_confirmed(WireSend::Execution(report.clone()), Duration::from_secs(4))?;
         {
             let guard = self.lock();
-            guard
-                .sessions
-                .send(id, WireSend::Execution(report.clone()))?;
             defaults.record_sent(&report, "", &symbol);
             let _ = guard.store.save_execution_defaults(id, &defaults);
         }

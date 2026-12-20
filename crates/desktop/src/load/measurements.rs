@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{StepSummary, TimeSeriesPoint, initiator::InitiatorOutcome, metrics::WorkerHistograms};
 
-pub(super) const VERSION: u32 = 1;
+pub(super) const VERSION: u32 = 2;
 
-// HdrHistogram's inclusive upper bound (µs) and count, in ascending order.
+// Inclusive upper bound and count. The enclosing field names the unit.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(super) struct Bins(pub Vec<(u64, u64)>);
 
@@ -56,6 +56,8 @@ pub(super) struct InitiatorData {
     pub cancels_acked: u64,
     pub reject_reasons: BTreeMap<String, u64>,
     pub time_series: Vec<TimeSeriesPoint>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub intervals_ns: super::interval::Series,
     pub steps: Vec<StepSummary>,
     pub step_ack_us: Vec<Bins>,
     pub latency_us: Option<Latencies>,
@@ -71,6 +73,7 @@ impl From<InitiatorOutcome> for InitiatorData {
             cancels_acked: o.cancels_acked,
             reject_reasons: o.reject_reasons,
             time_series: o.time_series,
+            intervals_ns: o.intervals_ns.unwrap_or_default(),
             steps: o.step_summaries,
             step_ack_us: o.step_ack_us,
             latency_us: o.histograms.as_ref().map(Into::into),
@@ -97,6 +100,8 @@ pub(super) struct DmaData {
 pub(super) struct Measurements {
     pub version: u32,
     pub run_id: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dma_intervals_ns: super::interval::Series,
     pub initiators: Vec<InitiatorData>,
     pub dma_us: Option<DmaData>,
 }

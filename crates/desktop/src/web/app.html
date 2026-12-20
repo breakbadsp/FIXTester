@@ -3329,6 +3329,7 @@ $('auth-submit').onclick = async () => {
     document.body.classList.remove('locked');
     connectSSE();
     refresh();
+    openChartLink();
   } catch (e) {
     $('auth-err').textContent = e.message;
     $('auth-err').style.display = 'block';
@@ -3451,8 +3452,41 @@ $('lt-guide-open').onclick = () => {
 };
 $('lt-guide-close').onclick = () => $('lt-guide').close();
 
+/*BENCHMARK_CHARTS*/
+let chartRequest, disposeCharts, linkedRuns;
+function openChartLink() {
+  const runs = new URLSearchParams(location.hash.slice(1)).get('runs');
+  if (!runs) return;
+  linkedRuns = runs.split(',');
+  setView('load');
+}
+window.addEventListener('hashchange',openChartLink);
+function clearCharts() {
+  chartRequest?.abort();
+  disposeCharts?.();
+  disposeCharts = null;
+}
+async function showCharts(host, current, base) {
+  const control = new AbortController();
+  chartRequest = control;
+  try {
+    const runs = [current, base].filter(r => r?.measurement_version >= 2 && r.time_series.length);
+    const data = await Promise.all(runs.map(r =>
+      api('/api/load/reports/'+encodeURIComponent(r.id)+'/export?format=charts',{signal:control.signal})));
+    if (!host.isConnected || control.signal.aborted) return;
+    host.textContent = '';
+    disposeCharts = benchmarkCharts(host, data, '', true);
+  } catch(e) {
+    if (!control.signal.aborted) host.textContent = 'Chart data unavailable. '+e.message;
+  }
+}
+
 /*TESTS*/
 function setView(v) {
+  if (v !== 'load') {
+    clearCharts();
+    if (location.hash.startsWith('#runs=')) history.replaceState(null,'',location.pathname);
+  }
   $('tests-view').style.display = v === 'tests' ? '' : 'none';
   $('lt-guide-open').hidden = v !== 'load';
   S.view = v;
@@ -3897,7 +3931,21 @@ async function refreshLoadReports(selectId = null) {
     }
     filter.replaceChildren(new Option('All sessions', ''), ...Array.from(labels, ([id, label]) => new Option(label, id)));
     filter.value = labels.has(key) ? key : '';
+    const linked = linkedRuns;
+    linkedRuns = null;
+    if (linked) {
+      filter.value = '';
+      const [id,base] = linked.map(key => S.loadReports.find(r=>r.id===key));
+      if (!id || (linked.length > 1 && (!base || !comparable(id,base)))) {
+        toast('A linked run is unavailable or incompatible. Check run history.',true);
+        history.replaceState(null,'',location.pathname);
+      } else {
+        selectId = id.id;
+        S.baselineReportId = base?.id || '';
+      }
+    }
     renderRunHistory(selectId || S.selectedReportId);
+    if (linked && selectId) $('benchmark-charts')?.scrollIntoView({block:'nearest'});
   } catch (e) { toast(e.message, true); }
 }
 
@@ -4359,8 +4407,11 @@ function renderProgressCard(r, base) {
 }
 
 function renderLoadReport() {
+  clearCharts();
   const el = $('lt-report-body');
   const r = S.loadReports.find((x) => x.id === S.selectedReportId);
+  const interactive = r?.measurement_version >= 2 && r.time_series.length > 0;
+  if (!interactive && location.hash.startsWith('#runs=')) history.replaceState(null,'',location.pathname);
   if (!r) {
     el.innerHTML = '<div class="card muted">No benchmark report selected yet. Run a load test to inspect HdrHistogram quantiles, latency distributions, tail curves, warnings, and SLA checks.</div>';
     return;
@@ -4437,6 +4488,9 @@ function renderLoadReport() {
     </div>
     ${renderProgressCard(r, base)}
     ${slaHtml}
+    ${interactive ? '<div id="benchmark-charts" style="margin:var(--space-md) 0">Loading chart data…</div>' : ''}
+    ${interactive && base && !(base.measurement_version >= 2 && base.time_series.length) ?
+      '<div class="muted">Baseline has no interval histograms. Summary comparison only.</div>' : ''}
     ${capacityLadderCard(r)}
     ${r.dma ? `<div class="card"><strong>DMA correlation: ${dmaDiagHasErrors(r.dma.diagnostics) ? 'incomplete' : 'complete'}</strong><details><summary>Correlation counters</summary>${Object.entries(r.dma.diagnostics).map(([key, value]) => `<div>${esc(key.replaceAll('_', ' '))}: ${esc(value)}</div>`).join('')}</details></div>` : ''}
     ${d ? `<div class="card">
@@ -4448,12 +4502,14 @@ function renderLoadReport() {
         ['Ack', d.broker_ack], ['First fill', d.broker_first_fill], ['Full fill', d.broker_full_fill]]) : ''}` : ''}
     ${timingTable(d ? 'End-to-end latency · initiator' : 'HdrHistogram Latency Quantiles (3 sig-figs)', lifecycle)}
     ${d ? '' : `
+    ${interactive ? '<details><summary>Whole-run distributions and static charts</summary>' : ''}
     <div class="chart-grid">
       <div class="chart-box"><h4>Ack Latency Distribution (Log Buckets)</h4>${svgHistChart(r.ack_histogram)}</div>
       <div class="chart-box"><h4>Gil Tene Tail Latency Curve (Service vs Corrected)</h4>${svgTailChart(r.tail_curve)}</div>
       <div class="chart-box"><h4>1-Second Throughput &amp; p99 Latency Time-Series</h4>${svgTimeSeriesChart(r.time_series)}</div>
       ${svgLadderChart(r.capacity_ladder)}
     </div>
+    ${interactive ? '</details>' : ''}
     `}
     <div class="card">
       <strong style="color:var(--accent-bright)">Order Lifecycle Funnel &amp; Per-Session Telemetry</strong>
@@ -4484,6 +4540,7 @@ function renderLoadReport() {
     </div>
     ${rejHtml}
   `;
+  if (interactive) showCharts($('benchmark-charts'),r,base);
   el.querySelectorAll('[data-prog-select]').forEach((node) => {
     node.onclick = (e) => {
       e.preventDefault();
@@ -4651,6 +4708,7 @@ setInterval(() => { if (S.view === 'load' || S.loadWasRunning || (S.loadStatus?.
   } else {
     connectSSE();
     refresh();
+    openChartLink();
   }
 })();
 </script>
