@@ -95,6 +95,7 @@ enum Command {
 
 #[derive(Debug)]
 struct Worker {
+    quick_execution: Arc<Mutex<()>>,
     stop: Arc<AtomicBool>,
     force_stop: Arc<AtomicBool>,
     status: Arc<Mutex<Status>>,
@@ -134,6 +135,7 @@ fn offer(
 /// Sends application messages on one running session from another thread.
 #[derive(Debug, Clone)]
 pub struct Handle {
+    pub(crate) quick_execution: Arc<Mutex<()>>,
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<Status>>,
     send: SyncSender<Command>,
@@ -242,6 +244,7 @@ impl Sessions {
             .filter(|worker| !worker.thread.is_finished())
             .ok_or_else(|| invalid("Start the session in Workstation first."))?;
         Ok(Handle {
+            quick_execution: Arc::clone(&worker.quick_execution),
             stop: Arc::clone(&worker.stop),
             status: Arc::clone(&worker.status),
             send: worker.send.clone(),
@@ -377,6 +380,7 @@ impl Sessions {
         self.workers.insert(
             id,
             Worker {
+                quick_execution: Arc::default(),
                 stop,
                 force_stop,
                 status,

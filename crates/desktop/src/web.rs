@@ -2439,16 +2439,20 @@ mod tests {
         )
         .await;
         let (aapl, _) = wait_message(&app, acc, "D", "Received", 0, "|55=AAPL|").await;
-        let mut last = 0;
-        for (action, quantity, expected) in [
+        let actions = [
             ("ack", None, ["|39=0|", "|14=0|", "|151=100|"]),
             ("partial", Some("30"), ["|39=1|", "|14=30|", "|151=70|"]),
             ("ack", None, ["|150=0|", "|14=30|", "|151=70|"]),
             ("fill", None, ["|39=2|", "|14=100|", "|151=0|"]),
-        ] {
+        ];
+        // A successful response must let the next action use the previous fill immediately.
+        for (action, quantity, _) in actions {
             let body = serde_json::json!({"entry_id": aapl, "action": action,
                 "quantity": quantity, "price": "190.00"});
             post_ok(&app, &execute, Some(body)).await;
+        }
+        let mut last = 0;
+        for (action, _, expected) in actions {
             let (entry, pipe) = wait_message(&app, init, "8", "Received", last, "|35=8|").await;
             for needle in expected {
                 assert!(pipe.contains(needle), "{action}: no {needle} in {pipe}");
