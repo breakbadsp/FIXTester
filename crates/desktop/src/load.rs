@@ -17,7 +17,7 @@ pub mod wire;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, Ordering},
     mpsc,
 };
 use std::thread::{self, JoinHandle};
@@ -53,8 +53,8 @@ use initiator::{
     run_persistent_initiator_loop,
 };
 use metrics::{
-    WorkerHistograms, build_log_buckets, build_tail_curve, detect_warnings, evaluate_sla,
-    extract_quantiles,
+    SlaInputs, WorkerHistograms, build_log_buckets, build_tail_curve, detect_warnings,
+    evaluate_sla, extract_quantiles, run_status,
 };
 
 /// Live connection state of a persistent Load Studio FIX session.
@@ -121,8 +121,7 @@ pub struct SmokeTestReport {
 /// FIX `State::Active` before sending any orders.
 #[derive(Debug)]
 pub struct BrokerReadiness {
-    expected: usize,
-    active_count: AtomicUsize,
+    started: AtomicBool,
     states: Mutex<Vec<(i64, String, String, bool)>>,
 }
 
@@ -140,8 +139,7 @@ impl BrokerReadiness {
             })
             .collect();
         Self {
-            expected: acceptors.len(),
-            active_count: AtomicUsize::new(0),
+            started: AtomicBool::new(acceptors.is_empty()),
             states: Mutex::new(states),
         }
     }
@@ -160,11 +158,14 @@ impl BrokerReadiness {
                 count += 1;
             }
         }
-        self.active_count.store(count, Ordering::Release);
+        // A short burst can finish before another initiator observes the start.
+        if count == guard.len() {
+            self.started.store(true, Ordering::Release);
+        }
     }
 
-    pub fn all_active(&self) -> bool {
-        self.active_count.load(Ordering::Acquire) >= self.expected
+    pub fn startup_complete(&self) -> bool {
+        self.started.load(Ordering::Acquire)
     }
 
     pub fn inactive_error(&self) -> String {
@@ -1220,7 +1221,13 @@ impl LoadCoordinator {
         };
 
         let phase = if !running {
-            if !sessions.is_empty() && sessions.iter().all(|s| s.active) {
+            if shared
+                .0
+                .as_ref()
+                .is_some_and(|r| r.status == metrics::ABORTED)
+            {
+                metrics::ABORTED.into()
+            } else if !sessions.is_empty() && sessions.iter().all(|s| s.active) {
                 "Connected".into()
             } else {
                 "Complete".into()
@@ -1615,6 +1622,7 @@ fn execute_coordinated_run(
         init_outcomes,
         &broker_outcomes,
         live,
+        abort.load(Ordering::Relaxed),
     )
 }
 
@@ -1775,6 +1783,7 @@ fn execute_persistent_run(
         init_outcomes,
         &broker_outcomes,
         live,
+        abort.load(Ordering::Relaxed),
     )
 }
 
@@ -1993,6 +2002,7 @@ fn checkpoint_outcomes(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_benchmark_report(
     open_store: impl FnOnce() -> Result<Store>,
     run: &RunIdentity,
@@ -2001,6 +2011,7 @@ fn finalize_benchmark_report(
     init_outcomes: Vec<InitiatorOutcome>,
     broker_outcomes: &[BrokerOutcome],
     live: &Arc<LiveCounters>,
+    aborted: bool,
 ) -> Result<BenchmarkReport> {
     let mut dma_us = None;
     let timing = live.dma.as_ref().map(|dma| {
@@ -2016,40 +2027,15 @@ fn finalize_benchmark_report(
         dma_us = Some(tracker.measurements());
         timing
     });
-    let mut report = assemble_report(
+    let report = assemble_report(
         run,
         duration_secs,
         config,
         &init_outcomes,
         broker_outcomes,
         timing,
+        aborted,
     )?;
-    if let Some(timing) = &report.dma {
-        if timing.diagnostics.has_translations() {
-            report.warnings.push(BenchmarkWarning {
-                severity: WarningSeverity::Info,
-                code: "dma_id_translated".into(),
-                title: "OMS translated FIX IDs (ClOrdID / ExecID)".into(),
-                detail: format!(
-                    "Correlated {} street order(s) and {} execution report(s) using OMS secondary tags / order attributes because the OMS rewrote ClOrdID (11) or ExecID (17).",
-                    timing.diagnostics.translated_order_matches,
-                    timing.diagnostics.translated_response_matches
-                ),
-            });
-        }
-        if timing.diagnostics.has_errors() {
-            report.warnings.push(BenchmarkWarning {
-                severity: WarningSeverity::Critical,
-                code: "dma_correlation".into(),
-                title: "DMA correlation is incomplete".into(),
-                detail: format!(
-                    "{} Only matched events contribute to DMA latency.",
-                    timing.diagnostics.summary()
-                ),
-            });
-            report.status = "Failed".into();
-        }
-    }
 
     // Checkpoint final sequence numbers & persist benchmark report in SQLite.
     let store = open_store()?;
@@ -2073,6 +2059,7 @@ fn assemble_report(
     inits: &[InitiatorOutcome],
     brokers: &[BrokerOutcome],
     dma: Option<DmaReport>,
+    aborted: bool,
 ) -> Result<BenchmarkReport> {
     let mut merged = WorkerHistograms::new()?;
     let mut funnel = OrderFunnel::default();
@@ -2178,14 +2165,17 @@ fn assemble_report(
     );
     let target_rate = planned_target_rate(config, inits.len());
     let (sla_passed, sla_checks) = evaluate_sla(
-        &config.sla,
-        target_rate,
-        sustained_orders_per_sec,
-        &funnel,
-        &ack_service,
-        dma.as_ref(),
+        config,
+        &SlaInputs {
+            target_rate,
+            sustained_rate: sustained_orders_per_sec,
+            funnel: &funnel,
+            ack_service: &ack_service,
+            dma: dma.as_ref(),
+            steps: &step_summaries,
+        },
     );
-    let warnings = detect_warnings(
+    let mut warnings = detect_warnings(
         config,
         &funnel,
         &ack_service,
@@ -2193,15 +2183,14 @@ fn assemble_report(
         &sessions,
         &time_series,
     );
-    let status = if sessions.iter().any(|s| s.error.is_some()) {
-        "Failed".into()
-    } else if !sla_passed {
-        "SLA Failed".into()
-    } else if !warnings.is_empty() {
-        "Completed with Warnings".into()
-    } else {
-        "Passed".into()
-    };
+    // A DMA correlation error fails the run through `failed`, so its warnings do not count here.
+    let warned = !warnings.is_empty();
+    if let Some(dma) = &dma {
+        dma_warnings(&dma.diagnostics, &mut warnings);
+    }
+    let failed = sessions.iter().any(|s| s.error.is_some())
+        || dma.as_ref().is_some_and(|d| d.diagnostics.has_errors());
+    let status = run_status(aborted, failed, sla_passed, warned).into();
 
     let completion_secs = if inits.is_empty() {
         brokers
@@ -2262,6 +2251,31 @@ fn assemble_report(
     })
 }
 
+fn dma_warnings(diagnostics: &DmaDiagnostics, warnings: &mut Vec<BenchmarkWarning>) {
+    if diagnostics.has_translations() {
+        warnings.push(BenchmarkWarning {
+            severity: WarningSeverity::Info,
+            code: "dma_id_translated".into(),
+            title: "OMS translated FIX IDs (ClOrdID / ExecID)".into(),
+            detail: format!(
+                "Correlated {} street order(s) and {} execution report(s) using OMS secondary tags / order attributes because the OMS rewrote ClOrdID (11) or ExecID (17).",
+                diagnostics.translated_order_matches, diagnostics.translated_response_matches
+            ),
+        });
+    }
+    if diagnostics.has_errors() {
+        warnings.push(BenchmarkWarning {
+            severity: WarningSeverity::Critical,
+            code: "dma_correlation".into(),
+            title: "DMA correlation is incomplete".into(),
+            detail: format!(
+                "{} Only matched events contribute to DMA latency.",
+                diagnostics.summary()
+            ),
+        });
+    }
+}
+
 #[allow(clippy::cast_precision_loss)]
 fn planned_target_rate(config: &LoadConfig, num_inits: usize) -> Option<f64> {
     if num_inits == 0 {
@@ -2287,6 +2301,37 @@ mod tests {
     use crate::model::Profile;
     use fix_dict::Version;
     use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn a_fast_logout_cannot_strand_a_late_initiator_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("startup.db")).unwrap();
+        let a = store.create_loopback_pair().unwrap().acceptor_id;
+        let b = store.create_loopback_pair().unwrap().acceptor_id;
+        let brokers: Vec<_> = store
+            .profiles()
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.id == a || p.id == b)
+            .collect();
+        let start = BrokerReadiness::new(&brokers);
+        start.set_active(a, true);
+        start.set_active(a, false);
+        start.set_active(b, true);
+        assert!(
+            !start.startup_complete(),
+            "the brokers were never active together"
+        );
+        start.set_active(a, true);
+        assert!(start.startup_complete());
+        // One initiator completes its burst before the other polls again.
+        start.set_active(a, false);
+        assert!(
+            start.startup_complete(),
+            "the second initiator missed the start"
+        );
+    }
 
     #[test]
     fn legacy_run_keeps_standard_exports_without_inventing_samples() {
@@ -2299,6 +2344,7 @@ mod tests {
             &[],
             &[],
             None,
+            false,
         )
         .unwrap();
         old.measurement_version = None;
@@ -2402,11 +2448,13 @@ mod tests {
         assert_eq!((cap.max_rate_per_sec, cap.limit_found), (Some(5), true));
         let html = report::render_html_report(&report);
         assert!(html.contains("<h2>Capacity Ladder</h2>"));
-        assert!(html.contains("Max sustained rate: 5 ord/s (Ack p99 ≤ 25.00 ms). Step 2 (10 ord/s) failed: Rate 0.0% of target &lt; 90.0%."));
+        assert!(html.contains("Max sustained rate: 5 ord/s (Ack p99 ≤ 25.00 ms). Step 2 (10 ord/s) failed: Ack p99 has no samples; Rate 0.0% of target &lt; 90.0%."));
         let csv = report::render_csv_report(&report);
         assert!(csv.contains("\n# Capacity Ladder\n# Max sustained rate: 5 ord/s"));
         assert!(
-            csv.contains("\n2,10,0.0,0,0,0,,,,,0,0,0,0,,,FAIL,Rate 0.0% of target < 90.0%\n"),
+            csv.contains(
+                "\n2,10,0.0,0,0,0,,,,,0,0,0,0,,,FAIL,Ack p99 has no samples; Rate 0.0% of target < 90.0%\n"
+            ),
             "{csv}"
         );
     }
@@ -2688,6 +2736,7 @@ mod tests {
             &[outcome(100, 3, 9_000, 0), outcome(150, 1, 2_000, 4)],
             &[],
             None,
+            false,
         )
         .unwrap();
         let step = &report.capacity_ladder[0];
@@ -2888,13 +2937,22 @@ mod tests {
             dma_combined_p99_us: Some(20),
             ..SlaTargets::default()
         };
+        let config = LoadConfig {
+            dma: true,
+            initiator_profile_ids: vec![1],
+            sla,
+            ..LoadConfig::default()
+        };
         let (pass, checks) = evaluate_sla(
-            &sla,
-            None,
-            0.0,
-            &OrderFunnel::default(),
-            &dma.ack_return,
-            Some(&dma),
+            &config,
+            &SlaInputs {
+                target_rate: None,
+                sustained_rate: 0.0,
+                funnel: &OrderFunnel::default(),
+                ack_service: &dma.ack_return,
+                dma: Some(&dma),
+                steps: &[],
+            },
         );
         assert!(!pass);
         assert_eq!(
@@ -4774,5 +4832,116 @@ mod tests {
             csv.contains("# TotalTestTimeSecs,"),
             "CSV missing TotalTestTimeSecs header"
         );
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Steps {
+        Pass,
+        Fail,
+        NoSamples,
+        None,
+    }
+
+    /// One initiator that sent 10 orders, each acked and filled, with the given samples and steps.
+    fn verdict_outcome(samples: bool, steps: Steps) -> InitiatorOutcome {
+        let mut histograms = WorkerHistograms::new().unwrap();
+        if samples {
+            for _ in 0..10 {
+                metrics::record_us(&mut histograms.ack_service, 100);
+            }
+        }
+        let step = |index: usize, p99_us: u64| StepSummary {
+            step_index: index,
+            target_rate: 5,
+            achieved_rate: 5.0,
+            orders_sent: 5,
+            p50_us: p99_us,
+            p99_us,
+            p99_9_us: p99_us,
+            ..StepSummary::default()
+        };
+        InitiatorOutcome {
+            stats: SessionStats {
+                orders_sent: 10,
+                acks: 10,
+                full_fills: 10,
+                ..SessionStats::default()
+            },
+            final_seq: fix_session::SequenceNumbers::default(),
+            histograms: Some(histograms),
+            time_series: Vec::new(),
+            step_summaries: match steps {
+                Steps::Pass => vec![step(1, 100), step(2, 100)],
+                Steps::Fail => vec![step(1, 100), step(2, 5_000)],
+                Steps::NoSamples => vec![step(1, 100), step(2, 0)],
+                Steps::None => Vec::new(),
+            },
+            step_ack_us: Vec::new(),
+            reject_reasons: BTreeMap::new(),
+            warmup_orders: 0,
+            replaces_acked: 0,
+            cancels_acked: 0,
+            steady_secs: 1.0,
+            injection_secs: 1.0,
+            first_sent_at: None,
+            last_response_at: None,
+            open_acked: 0,
+            smoke_traces: Vec::new(),
+        }
+    }
+
+    /// Every combination of SLA limit, samples, ladder step verdicts and abort follows one rule:
+    /// the run passes, and the CLI exits 0, only if it was not aborted and each set limit had data
+    /// and passed at run level and at every step.
+    #[test]
+    fn a_run_passes_only_when_not_aborted_and_every_set_limit_was_checked_and_passed_at_every_step()
+    {
+        let ladder = ScheduleKind::StepLadder {
+            start_rate: 5,
+            end_rate: 10,
+            step_rate: 5,
+            step_secs: 1.0,
+            drain_secs: 0.0,
+            stop_at_first_fail: false,
+        };
+        for limits in [false, true] {
+            for samples in [false, true] {
+                for steps in [Steps::Pass, Steps::Fail, Steps::NoSamples, Steps::None] {
+                    for aborted in [false, true] {
+                        let config = LoadConfig {
+                            initiator_profile_ids: vec![1],
+                            schedule: ladder.clone(),
+                            sla: SlaTargets {
+                                max_p99_ack_us: limits.then_some(1_000),
+                                ..SlaTargets::default()
+                            },
+                            ..LoadConfig::default()
+                        };
+                        let report = assemble_report(
+                            &RunIdentity::new(1, 1),
+                            1.0,
+                            &config,
+                            &[verdict_outcome(samples, steps)],
+                            &[],
+                            None,
+                            aborted,
+                        )
+                        .unwrap();
+                        let case = format!(
+                            "limits={limits} samples={samples} steps={steps:?} aborted={aborted}"
+                        );
+                        let sla_ok = !limits || (samples && matches!(steps, Steps::Pass));
+                        assert_eq!(report.sla_passed, sla_ok, "{case}: {:?}", report.sla_checks);
+                        assert_eq!(report.succeeded(), sla_ok && !aborted, "{case}");
+                        let expected = match (aborted, sla_ok) {
+                            (true, _) => "Aborted",
+                            (false, true) => "Passed",
+                            (false, false) => "SLA Failed",
+                        };
+                        assert_eq!(report.status, expected, "{case}: {:?}", report.warnings);
+                    }
+                }
+            }
+        }
     }
 }

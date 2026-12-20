@@ -43,7 +43,7 @@ Drain Timeout (s) or Drain(s)
 Set the inactivity timeout in seconds that each initiator waits for open orders to close after the schedule ends or you choose Stop (Drain). The initiator stops sending new orders and continues to process replies; the inactivity timer resets whenever new replies or broker events arrive so slow systems can finish cleanly.
 The wait ends as soon as all orders close (or reach Ack on an Ack-only Fast-Broker). During Drain, the Live Benchmark Engine bar displays exactly what FIXTester is waiting for (OMS forwarding to Broker, Acks, or Fills/Closures) along with elapsed drain and idle times.
 At timeout, the report counts remaining open orders as Unacked (Orphan), even if they received an Ack, and still displays all recorded latency samples. The timeout does not cancel orders at the peer.
-Set the timeout to 0 to skip the wait. Abort ends the run immediately and still produces a report with all results collected so far. Outside DMA mode, time spent waiting reduces Sustained Rate.
+Set the timeout to 0 to skip the wait. Abort ends the run immediately and still produces a report with all results collected so far. The run status is Aborted, and the run does not pass. Stop (Drain) ends the schedule early, waits for open orders, and judges the run on the orders that it sent. Outside DMA mode, time spent waiting reduces Sustained Rate.
 
 3. Batching & Transport
 Batch Size (frames) sets how many FIX messages trigger a write. Flush Interval (µs) sets how long a smaller batch can wait. On desktop, use Flush µs. Set it to 0 to flush at the next opportunity. 1,000 µs equals 1 ms.
@@ -115,13 +115,13 @@ Run identifies the saved report. Duration shows total elapsed time, including st
 Search for a report label to jump to its explanation. Available sections vary by interface, schedule and export format.
 
 Run status and warnings
-Failed means a session error or incomplete DMA correlation. Check the session error or correlation counters first. SLA Failed means at least one measured result missed its target.
+Aborted means that you ended the run with Abort. Failed means a session error or incomplete DMA correlation. Check the session error or correlation counters first. SLA Failed means that a limit missed its target, had no samples to check, or that a Capacity Ladder step did not pass.
 Completed with Warnings means the run finished with a possible problem. Use the warning to decide what to check. For example, a latency spike alone cannot identify its cause.
 Passed means all evaluated checks passed and no warnings appeared. Verify that the report contains the checks and samples you expected.
 
 SLA Verification and SLA Verdict
 Check names the measurement. Compare Actual with Target. Result shows PASS or FAIL. The p99 Ack limit uses service latency. Reject Rate equals rejects divided by new orders sent, as a percentage. Max Open limits orders still open at the end.
-Minimum Rate compares Sustained Rate with the combined target for Count in Duration or Target Rate. A missing row means the test did not evaluate that check. Outside DMA mode, the report skips the Ack check if it has no samples.
+Minimum Rate compares Sustained Rate with the combined target for Count in Duration or Target Rate. Each limit that applies to the run has a row, and a row with no samples or no orders sent fails. A missing row means that the limit does not apply: limits on sent orders need an initiator, DMA limits need DMA timing, and Max Burst has no target rate. A Step Ladder checks Minimum Rate in each step. A Step Ladder with a per-step limit or a drain adds the row Every Capacity Ladder step.
 
 Sustained Rate and Peak 1s Rate
 Outside DMA mode, Sustained Rate divides new orders sent by the full run duration, including startup, warmup and drain. For example, 10,000 orders in 11 seconds give about 909 orders/s. A long drain can lower this rate.
@@ -167,7 +167,7 @@ A target on the chart does not prove the system sustained that rate. Use the Cap
 
 Capacity Ladder
 The table shows one row for each Step Ladder step. Target/s and Achieved/s add all initiators. Ack p50 and Ack p99 are end-to-end times and include broker processing. In DMA mode, Fwd p99, Ack ret p99, Fwd+Ack p99 and Fill ret p99 show the DMA p99 of the orders sent in that step. A dash means no samples.
-Each step uses the SLA latency limits, Max Reject Rate and Min Rate Achieved. Max Open Orders applies only to the whole run. A latency limit with no samples fails the step. Steps do not change the run status.
+Each step uses the SLA latency limits, Max Reject Rate and Min Rate Achieved. Max Open Orders applies only to the whole run. A latency limit with no samples fails the step. A step that does not pass fails the Every Capacity Ladder step check, so the run status is SLA Failed.
 Verdict shows PASS, FAIL or GENERATOR. GENERATOR means that an open-loop step missed Min Rate Achieved with no TCP backpressure. The socket accepted every write, so FIXTester could not send fast enough. That step does not measure the OMS. With TCP backpressure, or in Closed-Loop mode, a missed rate is a FAIL. Reason lists each failed limit.
 Slips and Max drift count new orders sent more than 1 ms late in that step. Late sends alone do not fail a step.
 Drain shows how long the step took to drain. Drain time that grows from step to step shows the OMS queue growing.

@@ -161,6 +161,7 @@ pub fn render_csv_report(report: &BenchmarkReport) -> String {
     let mut out = String::with_capacity(4096);
     out.push_str("# FIXTester Benchmark Report\n");
     let _ = writeln!(out, "# Name,{}", csv_esc(&report.name));
+    let _ = writeln!(out, "# Status,{}", csv_esc(&report.status));
     let _ = writeln!(
         out,
         "# Schedule,{}",
@@ -194,6 +195,17 @@ pub fn render_csv_report(report: &BenchmarkReport) -> String {
     append_csv_capacity(&mut out, report);
     if let Some(dma) = &report.dma {
         append_csv_dma(&mut out, report, dma);
+    }
+    out.push_str("# SLA checks\ncheck,target,actual,passed\n");
+    for c in &report.sla_checks {
+        let _ = writeln!(
+            out,
+            "{},{},{},{}",
+            csv_esc(&c.name),
+            csv_esc(&c.target),
+            csv_esc(&c.actual),
+            c.passed
+        );
     }
     out.push_str("\n# Time Series (1-second buckets)\n");
     out.push_str("second,tx_orders,tx_replaces,tx_cancels,rx_acks,rx_fills,rx_rejects,inflight,p50_us,p99_us,p99_9_us,target_rate\n");
@@ -314,17 +326,6 @@ fn append_csv_dma(out: &mut String, report: &BenchmarkReport, dma: &super::DmaRe
                 b.count
             );
         }
-    }
-    out.push_str("# SLA checks\ncheck,target,actual,passed\n");
-    for c in &report.sla_checks {
-        let _ = writeln!(
-            out,
-            "{},{},{},{}",
-            csv_esc(&c.name),
-            csv_esc(&c.target),
-            csv_esc(&c.actual),
-            c.passed
-        );
     }
 }
 

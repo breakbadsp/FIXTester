@@ -35,7 +35,6 @@ pub(super) struct LoadPanelState {
     smoke_dismissed_at: Option<u64>,
     guide_search: Option<String>,
     history_profile: Option<i64>,
-    progress_same_workload: Option<bool>,
     export: Option<std::thread::JoinHandle<fixtester_desktop::Result<PathBuf>>>,
     pub(super) sla_p99_text: String,
     pub(super) sla_rate_text: String,
@@ -79,7 +78,6 @@ impl Default for LoadPanelState {
             smoke_dismissed_at: None,
             guide_search: None,
             history_profile: None,
-            progress_same_workload: None,
             export: None,
         }
     }
@@ -1087,14 +1085,7 @@ impl LoadPanelState {
             .id_salt(("load_report_scroll", &self.selected_report_id))
             .show(ui, |ui| {
                 if let Some(report) = selected {
-                    action = draw_report_body(
-                        ui,
-                        report,
-                        baseline,
-                        &self.reports,
-                        &mut self.progress_same_workload,
-                        p,
-                    );
+                    action = draw_report_body(ui, report, baseline, &self.reports, p);
                 } else {
                     ui.label(RichText::new("Run a load test to see saved reports.").color(p.muted));
                 }
@@ -1164,10 +1155,13 @@ impl LoadPanelState {
                         );
                     }
                 });
-            let base = runs.iter().find(|r| {
-                Some(&r.id) == self.baseline_report_id.as_ref()
-                    && Some(&r.id) != self.selected_report_id.as_ref()
-            });
+            // Times and rates of runs with other schedules differ by design, so only like runs are compared.
+            let comparable = |r: &BenchmarkReport| {
+                selected.is_some_and(|s| s.id != r.id && s.workload_key() == r.workload_key())
+            };
+            let base = runs
+                .iter()
+                .find(|r| Some(&r.id) == self.baseline_report_id.as_ref() && comparable(r));
             self.baseline_report_id = base.map(|r| r.id.clone());
             ui.label("Baseline");
             egui::ComboBox::from_id_salt("lt_base_sel_cb")
@@ -1176,8 +1170,8 @@ impl LoadPanelState {
                 .truncate()
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.baseline_report_id, None, "None");
-                    for r in runs {
-                        if Some(&r.id) != self.selected_report_id.as_ref() {
+                    for r in &runs {
+                        if comparable(r) {
                             ui.selectable_value(
                                 &mut self.baseline_report_id,
                                 Some(r.id.clone()),
@@ -1705,7 +1699,6 @@ fn draw_report_body(
     report: &BenchmarkReport,
     baseline: Option<&BenchmarkReport>,
     reports: &[BenchmarkReport],
-    progress_same_workload: &mut Option<bool>,
     p: &Palette,
 ) -> ProgressAction {
     // 1. Warnings
@@ -1824,8 +1817,7 @@ fn draw_report_body(
     });
 
     // 2b. Benchmark Progress across runs on the same test system
-    let progress_action =
-        draw_progress_section(ui, report, baseline, reports, progress_same_workload, p);
+    let progress_action = draw_progress_section(ui, report, baseline, reports, p);
 
     // 3. SLA Checks
     if !report.sla_checks.is_empty() {
@@ -1936,31 +1928,19 @@ fn draw_progress_section(
     report: &BenchmarkReport,
     baseline: Option<&BenchmarkReport>,
     reports: &[BenchmarkReport],
-    same_workload_pref: &mut Option<bool>,
     p: &Palette,
 ) -> ProgressAction {
     let mut action = ProgressAction::default();
-    let sys_key = report.system_key();
-    let same_system: Vec<&BenchmarkReport> = reports
+    let (sys_key, w_key) = (report.system_key(), report.workload_key());
+    let mut series: Vec<&BenchmarkReport> = reports
         .iter()
-        .filter(|r| r.system_key() == sys_key && r.total_test_secs().is_some())
+        .filter(|r| {
+            r.system_key() == sys_key && r.workload_key() == w_key && r.total_test_secs().is_some()
+        })
         .collect();
-    if same_system.len() < 2 {
+    if series.len() < 2 {
         return action;
     }
-    let w_key = report.workload_key();
-    let same_workload: Vec<&BenchmarkReport> = same_system
-        .iter()
-        .copied()
-        .filter(|r| r.workload_key() == w_key)
-        .collect();
-    let has_mixed = same_workload.len() < same_system.len();
-    let mut use_same = same_workload_pref.unwrap_or(same_workload.len() >= 2);
-    let mut series = if use_same && same_workload.len() >= 2 {
-        same_workload.clone()
-    } else {
-        same_system.clone()
-    };
     series.sort_by_key(|r| r.started_ms);
 
     let ref_run = baseline
@@ -1973,7 +1953,7 @@ fn draw_progress_section(
         ui,
         p,
         &format!(
-            "Benchmark Progress · Same System ({}, {} runs)",
+            "Benchmark Progress · Same System and Workload ({}, {} runs)",
             report.system_label(),
             series.len()
         ),
@@ -1995,16 +1975,6 @@ fn draw_progress_section(
                                 .strong()
                                 .color(if improved { p.buy } else { p.sell_bright }),
                         );
-                    }
-                }
-                if has_mixed && same_workload.len() >= 2 {
-                    let lbl = format!(
-                        "Same workload only ({}/{})",
-                        same_workload.len(),
-                        same_system.len()
-                    );
-                    if ui.checkbox(&mut use_same, lbl).changed() {
-                        *same_workload_pref = Some(use_same);
                     }
                 }
             });

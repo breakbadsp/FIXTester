@@ -401,7 +401,7 @@ fn run_headless_load(database: &Path, cli: &CliArgs) -> Result<()> {
         println!("  Report written to {}", out_path.display());
     }
     engine.shutdown();
-    if !report.sla_passed || report.status == "Failed" {
+    if !report.succeeded() {
         return Err(invalid(format!("Benchmark status: {}", report.status)));
     }
     Ok(())
@@ -410,15 +410,15 @@ fn run_headless_load(database: &Path, cli: &CliArgs) -> Result<()> {
 fn print_latency_summary(report: &fixtester_desktop::load::BenchmarkReport) {
     if let Some(dma) = &report.dma {
         print_dma_summary(dma);
-        for check in &report.sla_checks {
-            println!(
-                "  {} {} · {} (target {})",
-                if check.passed { "PASS" } else { "FAIL" },
-                check.name,
-                check.actual,
-                check.target
-            );
-        }
+    }
+    for check in &report.sla_checks {
+        println!(
+            "  {} {} · {} (target {})",
+            if check.passed { "PASS" } else { "FAIL" },
+            check.name,
+            check.actual,
+            check.target
+        );
     }
     let q = &report.ack_service;
     println!(

@@ -339,6 +339,7 @@ impl Engine {
         let additional = req.additional.trim().to_owned();
         {
             let guard = self.lock();
+            check_additional_tags(&guard.store, id, &order, &additional)?;
             guard
                 .sessions
                 .send_with_additional_tags(id, WireSend::Order(order), &additional)?;
@@ -407,11 +408,11 @@ impl Engine {
         };
         {
             let guard = self.lock();
-            guard.sessions.send_with_additional_tags(
-                id,
-                WireSend::Order(order),
-                overrides.additional.trim(),
-            )?;
+            let additional = overrides.additional.trim();
+            check_additional_tags(&guard.store, id, &order, additional)?;
+            guard
+                .sessions
+                .send_with_additional_tags(id, WireSend::Order(order), additional)?;
             if let Some(keep_open) = overrides.keep_open {
                 let _ = guard.store.save_replace_keep_open(id, keep_open);
             }
@@ -453,11 +454,12 @@ impl Engine {
             order.validate()?;
             order
         };
-        self.lock().sessions.send_with_additional_tags(
-            id,
-            WireSend::Order(order),
-            additional.trim(),
-        )?;
+        let guard = self.lock();
+        check_additional_tags(&guard.store, id, &order, additional.trim())?;
+        guard
+            .sessions
+            .send_with_additional_tags(id, WireSend::Order(order), additional.trim())?;
+        drop(guard);
         self.bump();
         Ok(())
     }
@@ -1116,6 +1118,19 @@ fn disarm_finished_sessions(guard: &mut EngineState) {
     }
 }
 
+/// Rejects additional tags that the session would reject, so a send that cannot happen
+/// fails here and not later in the session worker. The worker applies the same rule.
+fn check_additional_tags(store: &Store, id: i64, order: &Order, additional: &str) -> Result<()> {
+    if additional.is_empty() {
+        return Ok(());
+    }
+    let version = find_profile(store, id)?.profile.version;
+    order
+        .application(version, "CHECK".into(), now())?
+        .with_additional_tags(additional)
+        .map(drop)
+}
+
 fn find_profile(store: &Store, id: i64) -> Result<SavedProfile> {
     store
         .profiles()?
@@ -1407,7 +1422,7 @@ mod tests {
         });
     }
 
-    /// Sends `count` limit orders from `init` and returns their root ClOrdIDs once stored.
+    /// Sends `count` limit orders from `init` and returns their root ClOrdIDs once sent.
     fn sent_roots(engine: &Engine, init: i64, count: usize) -> Vec<String> {
         for n in 0..count {
             let request = OrderRequest {
@@ -1434,10 +1449,16 @@ mod tests {
                 .filter(|o| !o.incoming)
                 .map(|o| o.root_cl_ord_id.clone())
                 .collect();
-            if roots.len() == count {
+            // The blotter includes reservations. Export includes only transferred bytes.
+            let sent = snap
+                .entries
+                .iter()
+                .filter(|e| e.kind == "D" && e.status == "Sent")
+                .count();
+            if roots.len() == count && sent == count {
                 return roots;
             }
-            assert!(Instant::now() < deadline, "orders not stored");
+            assert!(Instant::now() < deadline, "orders not sent");
             std::thread::sleep(Duration::from_millis(15));
         }
     }

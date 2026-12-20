@@ -597,7 +597,7 @@ fn run_initiator_inner(
     if let Some(readiness) = broker_readiness {
         live.stage.store(STAGE_WAITING_BROKER, Ordering::Relaxed);
         let ready_deadline = Instant::now() + Duration::from_secs(5);
-        while !readiness.all_active()
+        while !readiness.startup_complete()
             && !stop.load(Ordering::Relaxed)
             && !abort.load(Ordering::Relaxed)
             && !link.is_disconnected()
@@ -616,7 +616,7 @@ fn run_initiator_inner(
             link.flush_tx()?;
             link.poll_once(Duration::from_millis(10))?;
         }
-        if !readiness.all_active() {
+        if !readiness.startup_complete() {
             link.logout_and_wait(&mut receiver, abort);
             *seq = link.session.sequence_numbers();
             return Err(invalid(readiness.inactive_error()));

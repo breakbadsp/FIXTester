@@ -1115,6 +1115,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn web_api_rejects_a_bad_load_config_with_the_field_or_the_validation_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("bad_load.sqlite3")).unwrap();
+        let app = build_router(WebState::new(engine.clone(), None, false, false));
+        let pair = engine.create_loopback_pair().unwrap();
+        let config = serde_json::to_value(crate::load::LoadConfig {
+            initiator_profile_ids: vec![pair.initiator_id],
+            acceptor_profile_ids: vec![pair.acceptor_id],
+            ..crate::load::LoadConfig::default()
+        })
+        .unwrap();
+        // A smoke test sets its own schedule and order mix, so it checks only the JSON shape.
+        for (path, value, message, smoke) in [
+            (
+                "/sla/max_p99_ack_us",
+                serde_json::json!(0.001),
+                "sla.max_p99_ack_us",
+                true,
+            ),
+            (
+                "/orders/replace_pct",
+                serde_json::json!(-5),
+                "orders.replace_pct",
+                true,
+            ),
+            (
+                "/orders/replace_pct",
+                serde_json::json!(150),
+                "Replace % and Cancel % must be between 0 and 100.",
+                false,
+            ),
+            (
+                "/schedule/count",
+                serde_json::json!(0),
+                "Order count must be > 0",
+                false,
+            ),
+        ] {
+            let mut body = config.clone();
+            *body.pointer_mut(path).unwrap() = value;
+            for uri in ["/api/load/start", "/api/load/smoke"] {
+                if uri.ends_with("smoke") && !smoke {
+                    continue;
+                }
+                let (status, error) = call(&app, "POST", uri, Some(body.clone())).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {path}");
+                let text = error["error"].as_str().unwrap();
+                assert!(text.contains(message), "{uri} {path}: {text}");
+            }
+        }
+        assert!(!engine.load_status().running);
+        engine.shutdown();
+    }
+
+    #[tokio::test]
     async fn web_api_lists_oms_scenarios_and_accepts_the_suite_command_shape() {
         use axum::body::to_bytes;
 
@@ -2171,6 +2226,37 @@ mod tests {
     async fn stop(app: &Router, id: i64) {
         post_ok(app, &format!("/api/sessions/{id}/stop"), None).await;
         wait_profile(app, id, "still running", |p| p["running"] == false).await;
+    }
+
+    #[tokio::test]
+    async fn invalid_order_tags_return_an_error_and_do_not_reach_the_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("tags.sqlite3")).unwrap();
+        let pair = engine.create_loopback_pair().unwrap();
+        let app = build_router(WebState::new(engine.clone(), None, false, false));
+        let (acc, init) = (pair.acceptor_id, pair.initiator_id);
+        start_pair(&app, acc, init, None).await;
+        let uri = format!("/api/sessions/{init}/order");
+        let order = |additional: &str| {
+            Some(serde_json::json!({
+                "kind": "new", "symbol": "AAPL", "side": "1", "order_type": "2",
+                "quantity": "100", "price": "10.00", "additional": additional,
+            }))
+        };
+        for bad in ["foo", "35=Z", "55=XX", "9001=a;;", "0=1", "abc=def"] {
+            let (status, reply) = call(&app, "POST", &uri, order(bad)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {reply}");
+            assert!(
+                reply["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Additional FIX tags")
+            );
+        }
+        post_ok(&app, &uri, order("9001=ok")).await;
+        wait_message(&app, acc, "D", "Received", 0, "|9001=ok|").await;
+        assert_eq!(messages(&app, acc, "D", "Received").await.len(), 1);
+        engine.shutdown();
     }
 
     /// A Stop never leaves an acceptor unable to arm automation, and Stop still disarms it.

@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::config::SlaTargets;
+use super::config::{LoadConfig, ScheduleKind, SlaTargets};
 use super::metrics::{StepSummary, fmt_us};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -52,13 +52,25 @@ pub struct Capacity {
     pub summary: String,
 }
 
+/// True when a ladder run gives each step a verdict: a per-step limit is set, or each step drains.
+pub fn judges_steps(config: &LoadConfig) -> bool {
+    let drains =
+        matches!(config.schedule, ScheduleKind::StepLadder { drain_secs, .. } if drain_secs > 0.0);
+    judges(&config.sla, drains)
+}
+
+fn judges(sla: &SlaTargets, drains: bool) -> bool {
+    !latency_limits(sla).is_empty()
+        || sla.max_reject_pct.is_some()
+        || sla.min_sustained_rate_pct.is_some()
+        || drains
+}
+
 /// Sets `verdict` and `failures` on each step and finds the highest rate that every
 /// step up to it sustained. Returns `None` when no per-step limit is configured.
 pub fn evaluate(sla: &SlaTargets, steps: &mut [StepSummary], open_loop: bool) -> Option<Capacity> {
     let limits = latency_limits(sla);
-    let checks_rate = sla.max_reject_pct.is_some() || sla.min_sustained_rate_pct.is_some();
-    let drains = steps.iter().any(|s| s.drain.is_some());
-    if limits.is_empty() && !checks_rate && !drains {
+    if !judges(sla, steps.iter().any(|s| s.drain.is_some())) {
         return None;
     }
     for step in steps.iter_mut() {
@@ -159,10 +171,7 @@ fn failures(sla: &SlaTargets, step: &StepSummary) -> Vec<String> {
         }
         Some(_) => {}
     };
-    // Like the run-level check: without DMA, a run with no Acks skips the Ack limit.
-    if let Some(limit) = sla.max_p99_ack_us
-        && (step.p99_us > 0 || step.dma.is_some())
-    {
+    if let Some(limit) = sla.max_p99_ack_us {
         check("Ack", (step.p99_us > 0).then_some(step.p99_us), limit);
     }
     if let Some(dma) = &step.dma {
@@ -483,14 +492,15 @@ mod tests {
     }
 
     #[test]
-    fn ack_limit_without_acks_is_skipped_unless_dma_measures_the_step() {
+    fn ack_limit_without_acks_fails_the_step_with_or_without_dma() {
         let sla = SlaTargets {
             max_p99_ack_us: Some(1_000),
             ..SlaTargets::default()
         };
         let mut plain = vec![step(1, 100, 0)];
         evaluate(&sla, &mut plain, true).unwrap();
-        assert_eq!(plain[0].failures, Vec::<String>::new());
+        assert_eq!(plain[0].failures, ["Ack p99 has no samples"]);
+        assert_eq!(plain[0].verdict, Some(StepVerdict::Fail));
         let mut dma = vec![step(1, 100, 0)];
         dma[0].dma = Some(StepDma::default());
         evaluate(&sla, &mut dma, true).unwrap();
