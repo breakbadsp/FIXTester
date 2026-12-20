@@ -304,6 +304,16 @@ def check_basic_trading_journey(page):
     expect(page.locator("#toast")).to_contain_text("Order sent")
     expect(page.locator("#modal-bg")).to_have_class("modal-bg open")
 
+    # A send that cannot happen shows its reason over the open ticket and claims no success.
+    page.locator("#o-add").fill("35=Z")
+    with page.expect_response(lambda r: r.url.endswith("/order") and r.status == 400):
+        page.locator("#o-send-btn").click()
+    expect(page.locator("#toast")).to_have_class("toast show err")
+    expect(page.locator("#toast")).to_contain_text("Additional FIX tags")
+    expect(page.locator("#toast")).not_to_contain_text("Order sent")
+    expect(page.locator("#modal-bg")).to_have_class("modal-bg open")
+    page.locator("#o-add").fill("9001=WebQA")
+
     # Mutate to CARE (21=3) & qty 250, close without sending, reload, verify persistence as-is.
     page.locator('#o-handl-grp [data-val="3"]').click()
     page.locator("#o-qty").fill("250")
@@ -447,6 +457,22 @@ def check_basic_trading_journey(page):
     expect(page.locator("#toast")).to_contain_text("Execution message sent")
     expect(page.locator("#modal-bg")).to_be_hidden()
 
+    # The Templates rail applies a saved template to a new ticket and deletes it.
+    page.locator(f'#profile-list .profile-card[data-pid="{pair["initiator_id"]}"]').click()
+    page.locator('[data-rail="templates"]').click()
+    card = page.locator("#template-list .profile-card").filter(has_text="AAPL DMA ISIN")
+    card.locator("[data-tpl-use]").click()
+    expect(page.locator("#o-tpl-sel")).to_have_value("AAPL DMA ISIN")
+    expect(page.locator("#o-qty")).to_have_value("100")
+    expect(page.locator("#o-tag-48")).to_have_value("US0378331005")
+    page.keyboard.press("Escape")
+    card.locator("[data-tpl-del]").click()
+    expect(page.locator("#toast")).to_contain_text("Template deleted.")
+    expect(card).to_have_count(0)
+    templates = snapshot(page, pair["initiator_id"])["templates"]
+    assert all(t["name"] != "AAPL DMA ISIN" for t in templates), templates
+    page.locator('[data-rail="sessions"]').click()
+
     for pid in [pair["initiator_id"], pair["acceptor_id"]]:
         page.request.post(f"{url}/api/sessions/{pid}/stop")
 
@@ -468,6 +494,11 @@ def check_main_flow_clicks(page):
         expect(page.locator("#conn-label")).to_have_text("Live SSE")
         page.locator("#nav-workstation").click()
         page.locator(f'#profile-list .profile-card[data-pid="{pid}"]').click()
+        # A shortcut follows its button: on a stopped session Ctrl+N and Ctrl+T open nothing.
+        expect(page.locator("#sb-new-order")).to_be_disabled()
+        for key in ["Control+n", "Control+t"]:
+            page.keyboard.press(key)
+            expect(page.locator("#modal-bg")).to_be_hidden()
         page.evaluate("""window.ftClicks = 0;
             document.addEventListener('click', (e) => { if (e.detail > 0) window.ftClicks++; }, true);""")
         page.get_by_role("button", name="Connect", exact=True).click()
@@ -507,6 +538,14 @@ def check_main_flow_clicks(page):
             page.keyboard.press("Escape")
             expect(page.locator("#modal-bg")).to_be_hidden()
 
+            # On an active session the shortcuts open the ticket and the raw editor.
+            for key, title in [("Control+n", "New Order Single (35=D)"),
+                               ("Control+t", "Send Raw FIX Message")]:
+                page.keyboard.press(key)
+                expect(page.locator("#modal-title")).to_have_text(title)
+                page.keyboard.press("Escape")
+                expect(page.locator("#modal-bg")).to_be_hidden()
+
             # Enter sends only from a ticket field. Enter in a field behind the ticket or on
             # Keep open sends nothing; Enter on Close closes the ticket.
             page.get_by_role("button", name="+ New Order").click()
@@ -525,6 +564,18 @@ def check_main_flow_clicks(page):
             except TimeoutError:
                 pass
         page.request.post(f"{url}/api/sessions/{pid}/stop")
+
+    # Edit saves new values on the stopped profile.
+    edit = page.locator("#session-bar").get_by_role("button", name="Edit", exact=True)
+    expect(edit).to_be_enabled()
+    edit.click()
+    page.locator("#p-name").fill("Click count edited")
+    page.get_by_role("button", name="Save Profile").click()
+    expect(page.locator("#toast")).to_contain_text("Profile saved.")
+    expect(page.locator(f'#profile-list .profile-card[data-pid="{pid}"]')).to_contain_text(
+        "Click count edited")
+    profile = next(p for p in snapshot(page, pid)["profiles"] if p["id"] == pid)
+    assert profile["name"] == "Click count edited", profile
 
 
 def post_retry(page, path, body):
@@ -947,6 +998,26 @@ def check_timeline_filters(page):
     expect(page.locator("#modal-bg")).to_be_hidden()
     expect(chip).to_be_hidden()
 
+    # Sent shows only sent messages, Received only received ones, All every one; Export…
+    # writes the shown messages.
+    direction = page.locator("#timeline-body tr td:nth-child(2)")
+    total = timeline.count()
+    sender = next(p for p in snapshot(page, init)["profiles"] if p["id"] == init)["sender"]
+    for name, shown_dir in [("Sent", "TX"), ("Received", "RX")]:
+        page.locator("#f-dir").get_by_role("button", name=name, exact=True).click()
+        expect(direction.filter(has_not_text=shown_dir)).to_have_count(0)
+        rows = direction.count()
+        assert 0 < rows < total, (name, rows, total)
+        page.locator("#f-more").click()
+        with page.expect_download() as download:
+            page.locator("#f-more-body").get_by_role("button", name="Export…").click()
+        frames = download.value.path().read_bytes().split(b"8=FIX")[1:]
+        assert len(frames) == rows, (name, len(frames), rows)
+        own = [f"\x0149={sender}\x01".encode() in frame for frame in frames]
+        assert all(own) if shown_dir == "TX" else not any(own), (name, frames)
+    page.locator("#f-dir").get_by_role("button", name="All", exact=True).click()
+    expect(timeline).to_have_count(total)
+
     # A session switch and a stop clear the order chain.
     click_tla()
     expect(chip).to_be_visible()
@@ -969,6 +1040,96 @@ def check_timeline_filters(page):
     heartbeat.click()
     expect(heartbeat).to_have_attribute("aria-pressed", "false")
     page.request.post(f"{url}/api/sessions/{acc}/stop")
+
+
+@journey
+def check_ticket_codes(page):
+    """Each ticket Side, Order Type, and TIF button puts its own FIX code on the wire."""
+    sides = [("Buy (1)", "1"), ("Sell (2)", "2"), ("Short (5)", "5"), ("ShortEx (6)", "6")]
+    types = [("Limit (2)", "2"), ("Market (1)", "1"), ("Stop (3)", "3"),
+             ("Stop-Lim (4)", "4"), ("Pegged (P)", "P")]
+    tifs = [("Auto", ""), ("DAY (0)", "0"), ("IOC (3)", "3"), ("GTC (1)", "1"),
+            ("FOK (4)", "4"), ("OPG (2)", "2"), ("CLS (7)", "7"), ("GTD (6)", "6")]
+    pair = page.request.post(url + "/api/load/loopback").json()
+    init, acc = pair["initiator_id"], pair["acceptor_id"]
+    page.locator("#nav-workstation").click()
+    for pid, action in [(acc, "Listen"), (init, "Connect")]:
+        page.locator(f'#profile-list .profile-card[data-pid="{pid}"]').click()
+        page.get_by_role("button", name=action, exact=True).click()
+    expect(page.locator("#session-bar")).to_contain_text("Active")
+    for n, (tif_label, tif) in enumerate(tifs):
+        side_label, side = sides[n % len(sides)]
+        type_label, order_type = types[n % len(types)]
+        page.get_by_role("button", name="+ New Order").click()
+        for group, label in [("#o-side-grp", side_label), ("#o-type-grp", type_label),
+                             ("#o-tif-grp", tif_label)]:
+            page.locator(group).get_by_role("button", name=label, exact=True).click()
+        symbol = f"CODE{n}"
+        page.locator("#o-sym").fill(symbol)
+        page.locator("#o-qty").fill("10")
+        if order_type in ("2", "4", "P"):
+            page.locator("#o-px").fill("5.00")
+        if order_type in ("3", "4"):
+            page.locator("#o-stop").fill("4.50")
+        if tif == "6":
+            page.locator("#o-exp").fill("20991231")
+        with page.expect_response(lambda r: r.url.endswith("/order") and r.status == 200):
+            page.locator("#o-send-btn").click()
+        case = f"{side_label} / {type_label} / {tif_label}"
+        def pipes():
+            return messages(page, acc, "D", "Received")
+        wait_until(lambda: any(f"|55={symbol}|" in p for p in pipes()))
+        pipe = next(p for p in pipes() if f"|55={symbol}|" in p)
+        assert f"|54={side}|" in pipe and f"|40={order_type}|" in pipe, (case, pipe)
+        assert (f"|59={tif}|" in pipe) if tif else ("|59=" not in pipe), (case, pipe)
+    for pid in [init, acc]:
+        page.request.post(f"{url}/api/sessions/{pid}/stop")
+
+
+@journey
+def check_token_login(directory):
+    """A non-loopback bind asks for its token; a wrong token shows the server's reason; Lock
+    hides the session data and the live link."""
+    app = subprocess.Popen([binary, "--web", "--listen", "0.0.0.0:18444", "--data-dir", directory],
+                           env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        banner = [app.stdout.readline() for _ in range(3)]
+        token = next(line.split(": ")[1].strip() for line in banner
+                     if line.startswith("Generated access token"))
+        with urllib.request.urlopen(url + "/api/auth/status", timeout=3) as response:
+            assert json.load(response)["auth_required"]
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                executable_path=shutil.which("google-chrome") or shutil.which("chromium")
+            )
+            page = browser.new_page()
+            page.set_default_timeout(8000)
+            page.goto(url)
+            locked = lambda: (expect(page.locator("#auth-modal")).to_be_visible(),
+                              expect(page.locator("#conn-label")).to_have_text("Locked"),
+                              expect(page.locator("#sse-dot")).to_have_class("dot"),
+                              expect(page.locator("#profile-list")).to_be_hidden())
+            locked()
+            page.locator("#auth-token-input").fill("wrong-token")
+            page.locator("#auth-submit").click()
+            expect(page.locator("#auth-err")).to_have_text("Invalid access token.")
+            page.locator("#auth-token-input").fill(token)
+            page.locator("#auth-submit").click()
+            expect(page.locator("#auth-modal")).to_be_hidden()
+            expect(page.locator("#conn-label")).to_have_text("Live SSE")
+            assert page.request.post(url + "/api/profiles", data={
+                "name": "Remote desk", "version": "FIX.4.4", "sender": "R1", "target": "B1",
+                "role": "initiator", "heartbeat": 30, "address": "127.0.0.1:9876",
+            }).ok
+            page.evaluate("refresh()")
+            expect(page.locator("#profile-list")).to_contain_text("Remote desk")
+            page.get_by_role("button", name="Lock", exact=True).click()
+            locked()
+            assert page.request.get(url + "/api/snapshot").status == 401
+            browser.close()
+    finally:
+        app.terminate()
+        app.wait(timeout=5)
 
 
 @journey
@@ -1219,6 +1380,7 @@ def check_web(directory):
             check_session_controls(page)
             check_blotter_bulk(page)
             check_timeline_filters(page)
+            check_ticket_codes(page)
             check_theme(page)
             assert not errors, errors
             with urllib.request.urlopen(url + "/api/events", timeout=3):
@@ -1296,6 +1458,9 @@ with tempfile.TemporaryDirectory() as directory:
     check_web(directory)
     print("Verified web controls, charts, blotter bulk actions, themes, session ownership, logs, "
           "and SSE shutdown.")
+with tempfile.TemporaryDirectory() as directory:
+    check_token_login(directory)
+    print("Verified token login, logout, and a non-loopback bind.")
 with tempfile.TemporaryDirectory() as directory:
     check_package(Path(directory))
     print("Verified Linux launch, authentication, normal shutdown, and forced exit.")

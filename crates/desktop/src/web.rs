@@ -2228,6 +2228,37 @@ mod tests {
         wait_profile(app, id, "still running", |p| p["running"] == false).await;
     }
 
+    #[tokio::test]
+    async fn invalid_order_tags_return_an_error_and_do_not_reach_the_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("tags.sqlite3")).unwrap();
+        let pair = engine.create_loopback_pair().unwrap();
+        let app = build_router(WebState::new(engine.clone(), None, false, false));
+        let (acc, init) = (pair.acceptor_id, pair.initiator_id);
+        start_pair(&app, acc, init, None).await;
+        let uri = format!("/api/sessions/{init}/order");
+        let order = |additional: &str| {
+            Some(serde_json::json!({
+                "kind": "new", "symbol": "AAPL", "side": "1", "order_type": "2",
+                "quantity": "100", "price": "10.00", "additional": additional,
+            }))
+        };
+        for bad in ["foo", "35=Z", "55=XX", "9001=a;;", "0=1", "abc=def"] {
+            let (status, reply) = call(&app, "POST", &uri, order(bad)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {reply}");
+            assert!(
+                reply["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Additional FIX tags")
+            );
+        }
+        post_ok(&app, &uri, order("9001=ok")).await;
+        wait_message(&app, acc, "D", "Received", 0, "|9001=ok|").await;
+        assert_eq!(messages(&app, acc, "D", "Received").await.len(), 1);
+        engine.shutdown();
+    }
+
     /// A Stop never leaves an acceptor unable to arm automation, and Stop still disarms it.
     #[tokio::test]
     async fn web_acceptor_automation_arms_after_a_stop_and_answers_orders() {

@@ -94,6 +94,8 @@ pub(crate) struct TuiApp {
     pub(crate) load_report: Option<BenchmarkReport>,
     pub(crate) load_scroll: u16,
     pub(crate) load_chart: usize,
+    /// Where `w` writes a report; the working directory when empty.
+    pub(crate) export_dir: std::path::PathBuf,
     last_fp: u64,
     preset_idx: usize,
     global_idx: usize,
@@ -141,6 +143,7 @@ impl TuiApp {
             load_report,
             load_scroll: 0,
             load_chart: 0,
+            export_dir: std::path::PathBuf::new(),
             last_fp,
             preset_idx: 0,
             global_idx: 0,
@@ -757,10 +760,13 @@ impl TuiApp {
             KeyCode::Char('w') => {
                 if let Some(rep) = &self.load_report {
                     match self.engine.export_load_report(&rep.id, "html") {
-                        Ok((filename, _, bytes)) => match std::fs::write(&filename, bytes) {
-                            Ok(()) => self.set_ok(format!("Exported {filename}")),
-                            Err(err) => self.set_err(err.to_string()),
-                        },
+                        Ok((filename, _, bytes)) => {
+                            let path = self.export_dir.join(filename);
+                            match std::fs::write(&path, bytes) {
+                                Ok(()) => self.set_ok(format!("Exported {}", path.display())),
+                                Err(err) => self.set_err(err.to_string()),
+                            }
+                        }
                         Err(err) => self.set_err(err.to_string()),
                     }
                 } else {
@@ -1352,6 +1358,202 @@ mod tests {
                 .iter()
                 .any(|e| e.kind == "F" && e.direction == "RX")
         });
+        engine.shutdown();
+    }
+
+    fn render(app: &TuiApp, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| render::draw(f, app)).unwrap();
+        buffer_to_string(terminal.backend().buffer())
+    }
+
+    fn type_text(app: &mut TuiApp, text: &str) {
+        for ch in text.chars() {
+            press(app, KeyCode::Char(ch));
+        }
+    }
+
+    /// Empties the active field of the open modal.
+    fn clear_field(app: &mut TuiApp) {
+        let active = app.modal.as_ref().unwrap().active;
+        for _ in 0..app.modal.as_ref().unwrap().fields[active].1.len() {
+            press(app, KeyCode::Backspace);
+        }
+    }
+
+    /// Moves the open modal to field `index`.
+    fn to_field(app: &mut TuiApp, index: usize) {
+        for _ in 0..app.modal.as_ref().unwrap().fields.len() {
+            if app.modal.as_ref().unwrap().active == index {
+                return;
+            }
+            press(app, KeyCode::Tab);
+        }
+        assert_eq!(app.modal.as_ref().unwrap().active, index);
+    }
+
+    /// Starts the loopback acceptor, then the initiator once the acceptor listens.
+    fn connect_pair(app: &mut TuiApp, pair: &crate::store::LoopbackPair) {
+        select_profile(app, pair.acceptor_id);
+        press(app, KeyCode::Char('s'));
+        wait_until(app, |app| {
+            app.current_profile()
+                .is_some_and(|p| p.state == crate::status::SessionState::Listening)
+        });
+        select_profile(app, pair.initiator_id);
+        press(app, KeyCode::Char('s'));
+        wait_until(app, |app| app.current_profile().is_some_and(|p| p.active));
+    }
+
+    /// Pipe text of each timeline entry that the app shows for the selected profile.
+    fn shown_pipes(app: &TuiApp, engine: &Engine) -> Vec<String> {
+        let pid = app.selected_profile.unwrap();
+        app.snap
+            .entries
+            .iter()
+            .map(|e| engine.inspect_entry(pid, e.id).unwrap().pipe_text)
+            .collect()
+    }
+
+    /// `p` saves a profile from its dialog; a bad address saves nothing and says why.
+    #[test]
+    fn tui_profile_dialog_adds_a_profile_and_reports_a_bad_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("add.sqlite3")).unwrap();
+        let mut app = TuiApp::new(engine.clone()).unwrap();
+        press(&mut app, KeyCode::Char('p'));
+        assert!(render(&app, 120, 36).contains("Add FIX Profile"));
+        clear_field(&mut app);
+        type_text(&mut app, "Desk A");
+        to_field(&mut app, 5);
+        clear_field(&mut app);
+        type_text(&mut app, "127.0.0.1:9911");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.modal.is_none());
+        assert_eq!(app.notice, "Profile saved.");
+        let profiles = engine.profiles().unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].name, "Desk A");
+        assert_eq!(profiles[0].address, "127.0.0.1:9911");
+        assert_eq!(app.selected_profile, Some(profiles[0].id));
+
+        press(&mut app, KeyCode::Char('p'));
+        to_field(&mut app, 2);
+        type_text(&mut app, "2");
+        to_field(&mut app, 5);
+        clear_field(&mut app);
+        type_text(&mut app, "nowhere");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.notice_error);
+        assert!(app.notice.contains("IP:port"), "{}", app.notice);
+        assert_eq!(engine.profiles().unwrap().len(), 1);
+        engine.shutdown();
+    }
+
+    /// `/` keeps only the timeline entries with the search text, and `e` only the errors.
+    #[test]
+    fn tui_timeline_search_and_errors_only_filter_the_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("filter.sqlite3")).unwrap();
+        let pair = engine.create_loopback_pair().unwrap();
+        let mut app = TuiApp::new(engine.clone()).unwrap();
+        connect_pair(&mut app, &pair);
+        for (sent, symbol) in ["TLA", "TLB"].into_iter().enumerate() {
+            press(&mut app, KeyCode::Char('n'));
+            clear_field(&mut app);
+            type_text(&mut app, symbol);
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.notice, "Order sent.");
+            wait_until(&mut app, |app| app.visible_blotter().len() > sent);
+        }
+        select_profile(&mut app, pair.acceptor_id);
+        wait_until(&mut app, |app| app.visible_blotter().len() == 2);
+        press(&mut app, KeyCode::Tab);
+        let tlb = app
+            .visible_blotter()
+            .iter()
+            .position(|o| o.symbol == "TLB")
+            .unwrap();
+        while app.blotter_idx != tlb {
+            press(&mut app, KeyCode::Down);
+        }
+        press(&mut app, KeyCode::Char('x'));
+        assert!(!app.notice_error, "{}", app.notice);
+        press(&mut app, KeyCode::BackTab);
+        select_profile(&mut app, pair.initiator_id);
+        wait_until(&mut app, |app| {
+            app.visible_blotter().iter().any(|o| o.ord_status == "8")
+        });
+
+        let all = app.snap.entries.len();
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "TLB");
+        press(&mut app, KeyCode::Enter);
+        let found = shown_pipes(&app, &engine);
+        assert!(!found.is_empty() && found.len() < all, "{found:?}");
+        assert!(found.iter().all(|pipe| pipe.contains("TLB")), "{found:?}");
+
+        press(&mut app, KeyCode::Char('/'));
+        clear_field(&mut app);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('e'));
+        let errors = shown_pipes(&app, &engine);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("|35=8|") && errors[0].contains("|39=8|"),
+            "{errors:?}"
+        );
+        press(&mut app, KeyCode::Char('e'));
+        assert_eq!(app.snap.entries.len(), all);
+        engine.shutdown();
+    }
+
+    /// The Load Studio opens with `L`, runs with `s`, and `w` writes the HTML report.
+    #[test]
+    fn tui_load_studio_runs_and_exports_the_html_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("studio.sqlite3")).unwrap();
+        let pair = engine.create_loopback_pair().unwrap();
+        let mut app = TuiApp::new(engine.clone()).unwrap();
+        app.export_dir = dir.path().to_owned();
+        press(&mut app, KeyCode::Char('L'));
+        assert!(app.load_mode);
+        press(&mut app, KeyCode::Char('w'));
+        assert!(app.notice_error);
+        assert_eq!(app.notice, "No benchmark report to export yet.");
+
+        app.load_config.name = "TUI studio run".into();
+        app.load_config.initiator_profile_ids = vec![pair.initiator_id];
+        app.load_config.acceptor_profile_ids = vec![pair.acceptor_id];
+        app.load_config.schedule = ScheduleKind::MaxBurst { count: 20 };
+        app.load_config.warmup_secs = 0.0;
+        app.load_config.drain_timeout_secs = 3.0;
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.notice, "Load benchmark started!");
+        let since = Instant::now();
+        while app.load_status.running
+            || app
+                .load_report
+                .as_ref()
+                .is_none_or(|r| r.name != "TUI studio run")
+        {
+            assert!(since.elapsed() < Duration::from_secs(20), "{}", app.notice);
+            std::thread::sleep(Duration::from_millis(20));
+            app.poll();
+        }
+        press(&mut app, KeyCode::Char('w'));
+        assert!(!app.notice_error, "{}", app.notice);
+        let file = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "html"))
+            .expect("an exported HTML report");
+        assert!(
+            app.notice
+                .ends_with(&*file.file_name().unwrap().to_string_lossy())
+        );
+        let html = std::fs::read_to_string(&file).unwrap();
+        assert!(html.contains("<html") && html.contains("TUI studio run"));
         engine.shutdown();
     }
 

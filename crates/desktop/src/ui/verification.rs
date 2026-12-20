@@ -116,6 +116,33 @@ impl Driver {
         );
     }
 
+    fn node(&self, id: accesskit::NodeId) -> &accesskit::Node {
+        &self.nodes.iter().find(|(node, _)| *node == id).unwrap().1
+    }
+
+    /// Picks the option of the dropdown `label` whose hover text is `hover`. A label alone can
+    /// match another button, such as Stop.
+    fn choose(&mut self, label: &str, hover: &str) {
+        let dropdown = self.wait_for(accesskit::Role::ComboBox, label);
+        self.action(dropdown, accesskit::Action::Click);
+        let since = Instant::now();
+        let option = loop {
+            self.frame(Vec::new(), Modifiers::NONE);
+            if let Some((id, _)) = self
+                .nodes
+                .iter()
+                .find(|(_, node)| node.description() == Some(hover))
+            {
+                break *id;
+            }
+            assert!(
+                since.elapsed() < Duration::from_secs(4),
+                "No option {hover:?} in {label}"
+            );
+        };
+        self.action(option, accesskit::Action::Click);
+    }
+
     fn click(&mut self, text: &str) {
         let id = self.wait_for(accesskit::Role::Button, text);
         self.action(id, accesskit::Action::Click);
@@ -3022,4 +3049,153 @@ fn main_flow_connect_order_ack_and_raw_takes_at_most_four_clicks() {
     assert_eq!(value, Some("CLK"));
     ui.key(Key::Escape, Modifiers::NONE);
     ui.wait_for_workspace();
+}
+
+/// The Templates tab loads a template into the ticket, exports and imports JSON, and deletes the template.
+#[test]
+fn order_templates_load_export_import_and_delete_from_the_sidebar() {
+    use fixtester_desktop::model::templates::OrderTemplate;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ui, mut peer) = connected_workspace(&dir.path().join("templates.db"));
+    let template = OrderTemplate {
+        id: None,
+        name: "Desk MSFT".into(),
+        values: OrderValues {
+            symbol: "MSFT".into(),
+            side: "2".into(),
+            order_type: "2".into(),
+            quantity: "7".into(),
+            price: "410.25".into(),
+            ..OrderValues::default()
+        },
+        additional: "58=Desk".into(),
+    };
+    ui.workspace.store.save_order_template(&template).unwrap();
+    ui.workspace.reload_templates();
+    ui.click("Templates");
+    ui.click("Load");
+    ui.click("Send");
+    let raw = peer.receive(b"D", 2);
+    ui.wait_for_workspace();
+    for (tag, value) in [
+        (55, "MSFT"),
+        (54, "2"),
+        (38, "7"),
+        (44, "410.25"),
+        (58, "Desk"),
+    ] {
+        assert_eq!(field(&raw, tag), value.as_bytes(), "tag {tag}");
+    }
+
+    let file = dir.path().join("templates.json");
+    ui.click("Export");
+    ui.enter("Path to templates.json", file.to_str().unwrap());
+    ui.click("Export JSON");
+    ui.wait_for_workspace();
+    assert!(
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("Desk MSFT")
+    );
+
+    let delete = ui.wait_for(accesskit::Role::Button, "×");
+    assert_eq!(ui.node(delete).description(), Some("Delete template"));
+    ui.action(delete, accesskit::Action::Click);
+    ui.wait_for(accesskit::Role::Label, "No saved templates yet");
+    assert_eq!(
+        ui.workspace.store.order_templates().unwrap(),
+        Vec::<OrderTemplate>::new()
+    );
+
+    ui.click("Import");
+    ui.enter("Path to templates.json", file.to_str().unwrap());
+    ui.click("Import JSON");
+    ui.wait_for_workspace();
+    let imported = ui.workspace.store.order_templates().unwrap();
+    assert_eq!(imported.len(), 1);
+    assert_eq!(imported[0].values, template.values);
+}
+
+/// Edit profile saves new values on a stopped session, and Delete removes the session.
+#[test]
+fn profile_edit_saves_changes_and_delete_removes_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ui, _listener, _profile) =
+        saved_initiator(&dir.path().join("edit.db"), Version::Fix44);
+    ui.click("Edit profile");
+    ui.enter("Name", "Renamed venue");
+    ui.enter("Heartbeat (s)", "45");
+    ui.click("Save profile");
+    ui.wait_for_workspace();
+    let saved = ui.workspace.store.profiles().unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].profile.name, "Renamed venue");
+    assert_eq!(saved[0].profile.heartbeat, 45);
+
+    ui.click("Delete session…");
+    ui.click("Delete permanently");
+    ui.wait_for(accesskit::Role::Label, "Set up a FIX session");
+    assert!(ui.workspace.store.profiles().unwrap().is_empty());
+}
+
+/// Each ticket Side, OrdType, and TimeInForce choice puts its own FIX code on the wire.
+#[test]
+fn ticket_side_order_type_and_time_in_force_choices_put_their_codes_on_the_wire() {
+    use fixtester_desktop::model::templates::{ORDER_TYPE_OPTIONS, TIF_OPTIONS};
+
+    const SIDES: [(&str, &str); 4] = [
+        ("Buy", "1"),
+        ("Sell", "2"),
+        ("Sell short", "5"),
+        ("Sell short exempt", "6"),
+    ];
+    const TYPES: [(&str, &str); 5] = [
+        ("Limit", "2"),
+        ("Market", "1"),
+        ("Stop", "3"),
+        ("Stop-Lim", "4"),
+        ("Pegged", "P"),
+    ];
+    const TIFS: [(&str, &str); 8] = [
+        ("Auto", ""),
+        ("DAY", "0"),
+        ("IOC", "3"),
+        ("GTC", "1"),
+        ("FOK", "4"),
+        ("OPG", "2"),
+        ("CLS", "7"),
+        ("GTD", "6"),
+    ];
+    let hover = |options: &[(&'static str, &'static str, &'static str)], label: &str| {
+        options.iter().find(|option| option.1 == label).unwrap().2
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ui, mut peer) = connected_workspace(&dir.path().join("codes.db"));
+    for (n, (tif_label, tif)) in TIFS.into_iter().enumerate() {
+        let (side_label, side) = SIDES[n % SIDES.len()];
+        let (type_label, order_type) = TYPES[n % TYPES.len()];
+        ui.click("New limit");
+        ui.click(side_label);
+        ui.choose("Type", hover(ORDER_TYPE_OPTIONS, type_label));
+        ui.choose("Time in force", hover(TIF_OPTIONS, tif_label));
+        ui.enter("Symbol", "CODES");
+        ui.enter("Quantity", "10");
+        if matches!(order_type, "2" | "4" | "P") {
+            ui.enter("Limit price", "5.00");
+        }
+        if matches!(order_type, "3" | "4") {
+            ui.enter("Stop price", "4.50");
+        }
+        if tif == "6" {
+            ui.enter("ExpireDate (432)", "20991231");
+        }
+        ui.click("Send");
+        let raw = peer.receive(b"D", 2 + n as u64);
+        ui.wait_for_workspace();
+        let case = format!("{side_label} / {type_label} / {tif_label}");
+        assert_eq!(field(&raw, 54), side.as_bytes(), "{case}");
+        assert_eq!(field(&raw, 40), order_type.as_bytes(), "{case}");
+        assert_eq!(field(&raw, 59), tif.as_bytes(), "{case}");
+    }
 }

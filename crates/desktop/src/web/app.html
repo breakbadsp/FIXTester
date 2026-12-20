@@ -15,6 +15,7 @@ button:hover:not(:disabled){border-color:var(--accent);background:var(--accent-f
 button:disabled{opacity:.45;cursor:not-allowed}
 button.primary{background:var(--accent-fill);border-color:var(--accent);color:var(--accent-bright);font-weight:600}
 button.danger{background:var(--sell-fill);border-color:var(--sell);color:var(--sell-bright);font-weight:600}
+body.locked .main{visibility:hidden}
 button.sm{padding:var(--space-xs) var(--space-md);font-size:var(--font-mono)}
 input:focus,select:focus,textarea:focus{outline:var(--stroke-thin) solid var(--accent);border-color:var(--accent)}
 .mono{font-family:var(--family-mono)}
@@ -665,14 +666,28 @@ async function api(path, opts = {}) {
     ...opts,
   });
   if (res.status === 401) {
-    showAuthModal();
-    throw new Error('Authentication required');
+    const data = await res.json().catch(() => null);
+    if (path !== '/api/auth/login') lockPage();
+    throw new Error((data && data.error) || AUTH_REQUIRED);
   }
   const text = await res.text();
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = { error: text }; }
   if (!res.ok) throw new Error((data && data.error) || `HTTP ${res.status}`);
   return data;
+}
+
+const AUTH_REQUIRED = 'Authentication required.';
+
+/** Without a valid token the page shows no session data and no live link. */
+function lockPage() {
+  if (S.sse) S.sse.close();
+  S.sse = null;
+  closeModal(false);
+  $('sse-dot').className = 'dot';
+  $('conn-label').textContent = 'Locked';
+  document.body.classList.add('locked');
+  showAuthModal();
 }
 
 function showAuthModal() {
@@ -781,7 +796,7 @@ async function refresh() {
       loadInspection(S.selectedEntry, true);
     }
   } catch (e) {
-    if (e.message !== 'Authentication required') toast(e.message, true);
+    if (e.message !== AUTH_REQUIRED) toast(e.message, true);
   }
 }
 
@@ -976,11 +991,11 @@ function renderSessionBar(p) {
     </div>
     <div class="row">
       <button class="${startCls} sm" onclick="toggleSession(${p.id}, ${p.running})">${startLabel}</button>
-      <button class="sm primary" ${p.active ? '' : 'disabled'} onclick="openOrderModal()">+ New Order</button>
+      <button id="sb-new-order" class="sm primary" ${p.active ? '' : 'disabled'} onclick="openOrderModal()">+ New Order</button>
       <button class="sm" ${p.active ? '' : 'disabled'} onclick="openManualReplaceModal()">Replace (35=G)</button>
       <button class="sm" ${p.active && p.version !== 'FIX.4.2' ? '' : 'disabled'} onclick="openMultilegModal('options', 'new')" title="${p.version === 'FIX.4.2' ? 'Multileg orders require FIX 4.3 or 4.4' : 'Send Options Multileg order (35=AB / 35=AC / 35=F)'}">MLEG Options</button>
       <button class="sm" ${p.active && p.version !== 'FIX.4.2' ? '' : 'disabled'} onclick="openMultilegModal('futures', 'new')" title="${p.version === 'FIX.4.2' ? 'Multileg orders require FIX 4.3 or 4.4' : 'Send Futures Multileg spread (35=AB / 35=AC / 35=F)'}">MLEG Futures</button>
-      <button class="sm" ${p.active ? '' : 'disabled'} onclick="openTagsModal()" title="Send raw delimited FIX message (Ctrl+T)">Raw FIX</button>
+      <button id="sb-raw" class="sm" ${p.active ? '' : 'disabled'} onclick="openTagsModal()" title="Send raw delimited FIX message (Ctrl+T)">Raw FIX</button>
       <button class="sm primary" onclick="sessionPost(${p.id}, 'clean-start')">Clean Start</button>
       <button class="sm" ${p.running ? 'disabled' : ''} onclick="sessionPost(${p.id}, 'start', {auto_match_once:true})">Match Peer</button>
       <label style="font-size:var(--font-mono)"><input type="checkbox" ${p.auto_match ? 'checked' : ''} onchange="sessionPost(${p.id}, 'auto-match', {enabled:this.checked})"> Auto-Match</label>
@@ -1600,7 +1615,7 @@ function toggleSession(id, running) {
 async function exportFix(id) {
   try {
     const res = await fetch(`/api/sessions/${id}/export?` + filterParams(), { credentials: 'same-origin' });
-    if (res.status === 401) { showAuthModal(); return; }
+    if (res.status === 401) { lockPage(); return; }
     if (!res.ok) {
       const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
       throw new Error(err.error || `HTTP ${res.status}`);
@@ -3311,6 +3326,7 @@ $('auth-submit').onclick = async () => {
     $('auth-modal').classList.remove('open');
     $('auth-token-input').value = '';
     $('btn-logout').style.display = '';
+    document.body.classList.remove('locked');
     connectSSE();
     refresh();
   } catch (e) {
@@ -3321,11 +3337,10 @@ $('auth-submit').onclick = async () => {
 $('auth-token-input').onkeydown = (e) => { if (e.key === 'Enter') $('auth-submit').click(); };
 $('btn-logout').onclick = async () => {
   await api('/api/auth/logout', { method: 'POST' });
-  if (S.sse) S.sse.close();
-  showAuthModal();
+  lockPage();
 };
 document.addEventListener('keydown', (e) => {
-  if ($('lt-guide').open) return;
+  if ($('lt-guide').open || document.body.classList.contains('locked')) return;
   if (e.key === 'Escape') {
     const modal = $('modal-bg').classList.contains('open');
     closeModal();
@@ -3341,8 +3356,13 @@ document.addEventListener('keydown', (e) => {
   if (e.key === '/' && document.activeElement.tagName !== 'INPUT' && document.activeElement.tagName !== 'TEXTAREA') {
     e.preventDefault(); $('f-q').focus();
   }
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') { e.preventDefault(); openOrderModal(); }
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 't') { e.preventDefault(); openTagsModal(); }
+  const shortcut = (e.ctrlKey || e.metaKey) && { n: 'sb-new-order', t: 'sb-raw' }[e.key.toLowerCase()];
+  if (shortcut) {
+    e.preventDefault();
+    // A shortcut follows its button: it does nothing while the button is disabled.
+    const button = $(shortcut);
+    if (button && !button.disabled) button.click();
+  }
 });
 
 // ==================== Load & Benchmark Studio ====================
@@ -4627,7 +4647,7 @@ setInterval(() => { if (S.view === 'load' || S.loadWasRunning || (S.loadStatus?.
   S.authRequired = st.auth_required;
   if (st.auth_required) $('btn-logout').style.display = '';
   if (st.auth_required && !st.authenticated) {
-    showAuthModal();
+    lockPage();
   } else {
     connectSSE();
     refresh();
