@@ -1270,7 +1270,6 @@ mod tests {
         let engine = Engine::open(&dir.path().join("web_replace.sqlite3")).unwrap();
         let pair = engine.create_loopback_pair().unwrap();
         engine.start_session(pair.acceptor_id, false).unwrap();
-        tokio::time::sleep(Duration::from_millis(60)).await;
         engine.start_session(pair.initiator_id, false).unwrap();
         for _ in 0..80 {
             if engine.profiles().unwrap().iter().all(|p| p.active) {
@@ -1450,7 +1449,6 @@ mod tests {
         let engine = Engine::open(&dir.path().join("web_execution.sqlite3")).unwrap();
         let pair = engine.create_loopback_pair().unwrap();
         engine.start_session(pair.acceptor_id, false).unwrap();
-        tokio::time::sleep(Duration::from_millis(60)).await;
         engine.start_session(pair.initiator_id, false).unwrap();
         for _ in 0..80 {
             if engine.profiles().unwrap().iter().all(|p| p.active) {
@@ -1599,7 +1597,6 @@ mod tests {
         let engine = Engine::open(&dir.path().join("web_raw_fix.sqlite3")).unwrap();
         let pair = engine.create_loopback_pair().unwrap();
         engine.start_session(pair.acceptor_id, false).unwrap();
-        tokio::time::sleep(Duration::from_millis(60)).await;
         engine.start_session(pair.initiator_id, false).unwrap();
         for _ in 0..80 {
             if engine.profiles().unwrap().iter().all(|p| p.active) {
@@ -1727,7 +1724,6 @@ mod tests {
         let engine = Engine::open(&dir.path().join("web_mleg.sqlite3")).unwrap();
         let pair = engine.create_loopback_pair().unwrap();
         engine.start_session(pair.acceptor_id, false).unwrap();
-        tokio::time::sleep(Duration::from_millis(60)).await;
         engine.start_session(pair.initiator_id, false).unwrap();
         for _ in 0..80 {
             if engine.profiles().unwrap().iter().all(|p| p.active) {
