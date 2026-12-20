@@ -1407,7 +1407,7 @@ mod tests {
         });
     }
 
-    /// Sends `count` limit orders from `init` and returns their root ClOrdIDs once stored.
+    /// Sends `count` limit orders from `init` and returns their root ClOrdIDs once sent.
     fn sent_roots(engine: &Engine, init: i64, count: usize) -> Vec<String> {
         for n in 0..count {
             let request = OrderRequest {
@@ -1434,10 +1434,16 @@ mod tests {
                 .filter(|o| !o.incoming)
                 .map(|o| o.root_cl_ord_id.clone())
                 .collect();
-            if roots.len() == count {
+            // The blotter includes reservations. Export includes only transferred bytes.
+            let sent = snap
+                .entries
+                .iter()
+                .filter(|e| e.kind == "D" && e.status == "Sent")
+                .count();
+            if roots.len() == count && sent == count {
                 return roots;
             }
-            assert!(Instant::now() < deadline, "orders not stored");
+            assert!(Instant::now() < deadline, "orders not sent");
             std::thread::sleep(Duration::from_millis(15));
         }
     }

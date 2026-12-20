@@ -17,7 +17,7 @@ pub mod wire;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, Ordering},
     mpsc,
 };
 use std::thread::{self, JoinHandle};
@@ -121,8 +121,7 @@ pub struct SmokeTestReport {
 /// FIX `State::Active` before sending any orders.
 #[derive(Debug)]
 pub struct BrokerReadiness {
-    expected: usize,
-    active_count: AtomicUsize,
+    started: AtomicBool,
     states: Mutex<Vec<(i64, String, String, bool)>>,
 }
 
@@ -140,8 +139,7 @@ impl BrokerReadiness {
             })
             .collect();
         Self {
-            expected: acceptors.len(),
-            active_count: AtomicUsize::new(0),
+            started: AtomicBool::new(acceptors.is_empty()),
             states: Mutex::new(states),
         }
     }
@@ -160,11 +158,14 @@ impl BrokerReadiness {
                 count += 1;
             }
         }
-        self.active_count.store(count, Ordering::Release);
+        // A short burst can finish before another initiator observes the start.
+        if count == guard.len() {
+            self.started.store(true, Ordering::Release);
+        }
     }
 
-    pub fn all_active(&self) -> bool {
-        self.active_count.load(Ordering::Acquire) >= self.expected
+    pub fn startup_complete(&self) -> bool {
+        self.started.load(Ordering::Acquire)
     }
 
     pub fn inactive_error(&self) -> String {
@@ -2287,6 +2288,37 @@ mod tests {
     use crate::model::Profile;
     use fix_dict::Version;
     use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn a_fast_logout_cannot_strand_a_late_initiator_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("startup.db")).unwrap();
+        let a = store.create_loopback_pair().unwrap().acceptor_id;
+        let b = store.create_loopback_pair().unwrap().acceptor_id;
+        let brokers: Vec<_> = store
+            .profiles()
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.id == a || p.id == b)
+            .collect();
+        let start = BrokerReadiness::new(&brokers);
+        start.set_active(a, true);
+        start.set_active(a, false);
+        start.set_active(b, true);
+        assert!(
+            !start.startup_complete(),
+            "the brokers were never active together"
+        );
+        start.set_active(a, true);
+        assert!(start.startup_complete());
+        // One initiator completes its burst before the other polls again.
+        start.set_active(a, false);
+        assert!(
+            start.startup_complete(),
+            "the second initiator missed the start"
+        );
+    }
 
     #[test]
     fn legacy_run_keeps_standard_exports_without_inventing_samples() {
