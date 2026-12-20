@@ -2,7 +2,7 @@ mod peer;
 pub mod sync;
 
 use std::collections::BTreeMap;
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc::{self, Receiver, SyncSender, sync_channel};
 use std::sync::{
     Arc, Mutex,
@@ -101,6 +101,8 @@ struct Worker {
     send: SyncSender<Command>,
     thread: JoinHandle<()>,
     automated: bool,
+    /// `take_finished` returned this worker once its thread ended.
+    reported: bool,
 }
 
 enum Offer {
@@ -284,11 +286,16 @@ impl Sessions {
         fp
     }
 
-    /// Returns profile IDs whose worker thread has exited.
-    pub fn finished_ids(&self) -> Vec<i64> {
+    /// Returns, once for each run, the profile IDs whose worker thread has exited since the
+    /// last call.
+    pub fn take_finished(&mut self) -> Vec<i64> {
         self.workers
-            .iter()
-            .filter_map(|(&id, worker)| worker.thread.is_finished().then_some(id))
+            .iter_mut()
+            .filter(|(_, worker)| !worker.reported && worker.thread.is_finished())
+            .map(|(&id, worker)| {
+                worker.reported = true;
+                id
+            })
             .collect()
     }
 
@@ -340,6 +347,12 @@ impl Sessions {
                 return Err(invalid(UNCONFIRMED_RESET));
             }
         }
+        // Listen before `start` returns, so a peer started next never finds the port closed.
+        let listener = if saved.profile.role == Role::Acceptor {
+            Some(bind(saved.profile.address)?)
+        } else {
+            None
+        };
         let open = store.connector();
         let id = saved.id;
         let stop = Arc::new(AtomicBool::new(false));
@@ -360,22 +373,7 @@ impl Sessions {
         };
         let thread = thread::Builder::new()
             .name(format!("fix-session-{id}"))
-            .spawn(move || {
-                crate::log_event(format_args!(
-                    "Session {id} starting ({:?})",
-                    saved.profile.role
-                ));
-                let result = open().and_then(|mut store| run(&mut store, &saved, &control));
-                control.update(|status| {
-                    status.phase = Phase::Stopped;
-                    if let Err(error) = result {
-                        crate::log_event(format_args!("Session {id} failed: {error}"));
-                        status.notice = error.to_string();
-                    } else {
-                        crate::log_event(format_args!("Session {id} stopped"));
-                    }
-                });
-            })?;
+            .spawn(move || run_worker(open, &saved, &control, listener.as_ref()))?;
         self.workers.insert(
             id,
             Worker {
@@ -385,6 +383,7 @@ impl Sessions {
                 send,
                 thread,
                 automated,
+                reported: false,
             },
         );
         Ok(())
@@ -553,11 +552,30 @@ impl Control {
     }
 }
 
-fn run(store: &mut Store, saved: &SavedProfile, control: &Control) -> Result<()> {
-    match saved.profile.role {
-        Role::Initiator => run_initiator(store, saved, control),
-        Role::Acceptor => listen(store, saved, control),
-    }
+fn run_worker(
+    open: impl FnOnce() -> Result<Store>,
+    saved: &SavedProfile,
+    control: &Control,
+    listener: Option<&TcpListener>,
+) {
+    let id = saved.id;
+    crate::log_event(format_args!(
+        "Session {id} starting ({:?})",
+        saved.profile.role
+    ));
+    let result = open().and_then(|mut store| match listener {
+        Some(listener) => listen(listener, &mut store, saved, control),
+        None => run_initiator(&mut store, saved, control),
+    });
+    control.update(|status| {
+        status.phase = Phase::Stopped;
+        if let Err(error) = result {
+            crate::log_event(format_args!("Session {id} failed: {error}"));
+            status.notice = error.to_string();
+        } else {
+            crate::log_event(format_args!("Session {id} stopped"));
+        }
+    });
 }
 
 fn run_initiator(store: &mut Store, saved: &SavedProfile, control: &Control) -> Result<()> {
@@ -588,9 +606,19 @@ fn run_initiator(store: &mut Store, saved: &SavedProfile, control: &Control) -> 
     }
 }
 
-fn listen(store: &mut Store, saved: &SavedProfile, control: &Control) -> Result<()> {
-    let listener = TcpListener::bind(saved.profile.address)?;
+fn bind(address: SocketAddr) -> Result<TcpListener> {
+    let listener = TcpListener::bind(address)
+        .map_err(|error| invalid(format!("Cannot listen on {address}: {error}.")))?;
     listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+fn listen(
+    listener: &TcpListener,
+    store: &mut Store,
+    saved: &SavedProfile,
+    control: &Control,
+) -> Result<()> {
     let mut prior_matched_outbound = None;
     while !control.stopping() {
         control.update(|status| status.phase = Phase::Listening);

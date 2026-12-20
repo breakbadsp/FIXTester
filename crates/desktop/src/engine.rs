@@ -291,6 +291,8 @@ impl Engine {
     pub fn set_automation(&self, id: i64, settings: Settings) -> Result<()> {
         {
             let mut guard = self.lock();
+            // A run that ended before this call must not disarm these settings later.
+            disarm_finished_sessions(&mut guard);
             guard.sessions.require_stopped(id)?;
             if settings.enabled {
                 let _ = settings.compile()?;
@@ -1095,11 +1097,15 @@ fn start_locked(guard: &mut EngineState, id: i64, auto_match_once: bool) -> Resu
     sessions.start_with_options(store, saved, &options)
 }
 
+/// Disarms automation once when a run ends, so the operator can arm it again after a Stop.
 fn disarm_finished_sessions(guard: &mut EngineState) {
-    let finished = guard.sessions.finished_ids();
     let EngineState {
-        store, automation, ..
+        store,
+        automation,
+        sessions,
+        ..
     } = guard;
+    let finished = sessions.take_finished();
     for id in finished {
         if let Some(settings) = automation.get_mut(&id)
             && settings.enabled

@@ -801,16 +801,10 @@ fn populate_action_fields(
     };
 
     match report.action {
-        Acknowledge | PendingNew => {
-            let qty_str = report.value(38).to_owned();
-            report.set(14, "0");
-            report.set(151, qty_str);
-            report.set(6, "0");
-        }
         Reject => {
-            report.set(14, "0");
+            report.set(14, &prior_cum_str);
             report.set(151, "0");
-            report.set(6, "0");
+            report.set(6, prior_avg_str);
             if !action_defaults.ord_rej_reason.is_empty() {
                 report.set(103, &action_defaults.ord_rej_reason);
             }
@@ -844,7 +838,8 @@ fn populate_action_fields(
                 report.set(378, &action_defaults.exec_restatement_reason);
             }
         }
-        PendingCancel | PendingReplace | Stopped | Suspended => {
+        // An order that has fills keeps its CumQty and AvgPx: no report lowers them.
+        Acknowledge | PendingNew | PendingCancel | PendingReplace | Stopped | Suspended => {
             report.set(14, &prior_cum_str);
             report.set(151, &prior_leaves_str);
             report.set(6, prior_avg_str);
