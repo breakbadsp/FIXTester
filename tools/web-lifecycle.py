@@ -358,14 +358,15 @@ def check_basic_trading_journey(page):
     page.locator(f'#profile-list .profile-card[data-pid="{pair["acceptor_id"]}"]').click()
     expect(page.locator("#blotter-title")).to_contain_text("Incoming Orders Queue")
     with page.expect_response(lambda r: r.url.endswith("/execute") and r.status == 200):
-        page.locator("#blotter-table tr").filter(has_text="AAPL").first.locator(
-            '[data-blotter-act="ack"]').click()
+        page.locator("#blotter-table tr").filter(has_text="AAPL").first.click(button="right")
+        page.locator('#blotter-menu [data-blotter-act="ack"]').click()
     page.locator(f'#profile-list .profile-card[data-pid="{pair["initiator_id"]}"]').click()
     aapl = page.locator("#blotter-table tr").filter(has_text="AAPL").first
     expect(aapl.locator(".pill").last).to_have_text("New")
 
     # Replace from blotter: pre-populates 21/22/48/common tags, supports Algo (21=2), Keep open, no duplicates.
-    page.locator('#blotter-table [data-blotter-act="replace"]').first.click()
+    aapl.click()
+    page.locator('#blotter-actions [data-blotter-act="replace"]').click()
     expect(page.locator("#modal-title")).to_have_text("Replace Order (35=G)")
     expect(page.locator("#o-idsrc")).to_have_value("4")
     expect(page.locator("#o-tag-48")).to_have_value("US0378331005")
@@ -392,6 +393,21 @@ def check_basic_trading_journey(page):
     for expected in ["35=G", "21=2", "22=4", "48=US0378331005", "111=50", "44=192.25", "528=A"]:
         assert expected in pipe, pipe
     assert pipe.count("|21=") == 1 and pipe.count("|22=") == 1 and pipe.count("|48=") == 1, pipe
+
+    def acknowledge_replace(price):
+        acc = pair["acceptor_id"]
+        def replacements():
+            return [o for o in snapshot(page, acc)["blotter"] if o["price"] == price
+                    and o["latest_cl_ord_id"] != o["root_cl_ord_id"]]
+        wait_until(replacements)
+        post_retry(page, f"/api/sessions/{acc}/execution", {
+            "entry_id": replacements()[0]["latest_order_entry_id"], "action": "replace",
+        })
+
+    expect(page.locator('#blotter-actions [data-blotter-act="cancel"]')).to_be_disabled()
+    acknowledge_replace("192.25")
+    page.locator("#f-chain button").click()
+    expect(page.locator("#f-chain")).to_be_hidden()
 
     # Raw FIX dialog: default pipe delimiter, live validation gating, and sending a pipe-delimited order.
     page.locator("#session-bar").get_by_role("button", name="Raw FIX").click()
@@ -421,7 +437,8 @@ def check_basic_trading_journey(page):
     expect(page.locator("#blotter-table")).to_contain_text("MLEG-OPT")
 
     mleg_row = page.locator("#blotter-table tr").filter(has_text="MLEG-OPT").first
-    mleg_row.locator('[data-blotter-act="replace"]').click()
+    mleg_row.click(button="right")
+    page.locator('#blotter-menu [data-blotter-act="replace"]').click()
     expect(page.locator("#modal-title")).to_have_text("Multileg Options — Replace (35=AC)")
     page.locator("#ml-px").fill("-1.10")
     with page.expect_response(lambda r: r.url.endswith("/multileg") and r.status == 200):
@@ -430,7 +447,9 @@ def check_basic_trading_journey(page):
     expect(page.locator("#blotter-table tr").filter(has_text="MLEG-OPT").first).to_contain_text("-1.10")
 
     mleg_row = page.locator("#blotter-table tr").filter(has_text="MLEG-OPT").first
-    mleg_row.locator('[data-blotter-act="cancel"]').click()
+    acknowledge_replace("-1.10")
+    mleg_row.click()
+    page.locator('#blotter-actions [data-blotter-act="cancel"]').click()
     expect(page.locator("#modal-title")).to_have_text("Multileg Options — Cancel (35=F)")
     with page.expect_response(lambda r: r.url.endswith("/multileg") and r.status == 200):
         page.locator("#ml-send-btn").click()
@@ -450,8 +469,8 @@ def check_basic_trading_journey(page):
     cancels = lambda: [e for e in snapshot(page, init)["entries"] if e["kind"] == "F"]
     before = {e["id"] for e in cancels()}
     with page.expect_response(lambda r: r.url.endswith("/order-action") and r.status == 200):
-        page.locator("#blotter-table tr").filter(has_text="AAPL", has_not_text="MLEG").locator(
-            '[data-blotter-act="cancel"]').click()
+        page.locator("#blotter-table tr").filter(has_text="AAPL", has_not_text="MLEG").click(button="right")
+        page.locator('#blotter-menu [data-blotter-act="cancel"]').click()
     wait_until(lambda: len(cancels()) == len(before) + 1)
     cancel = next(e["id"] for e in cancels() if e["id"] not in before)
     pipe = page.request.get(f"{url}/api/sessions/{init}/entries/{cancel}").json()
@@ -461,9 +480,10 @@ def check_basic_trading_journey(page):
     page.locator(f'#profile-list .profile-card[data-pid="{pair["acceptor_id"]}"]').click()
     expect(page.locator("#blotter-title")).to_contain_text("Incoming Orders Queue")
     order = page.locator("#blotter-table tr").filter(has_text="MLEG-FUT").first
-    order.locator('[data-blotter-act="more"]').click()
+    order.click()
+    page.locator('#blotter-actions [data-blotter-act="more"]').click()
     expect(page.locator("#modal-title")).to_have_text("Execution actions")
-    page.locator("[data-exec-more]").select_option("suspended")
+    page.locator("#modal-content [data-exec-more]").select_option("suspended")
     expect(page.locator("#modal-title")).to_have_text("Suspended")
     expect(page.locator("#ex-f-39")).to_have_value("9")
     with page.expect_response(lambda r: r.url.endswith("/execution") and r.status == 200):
@@ -750,7 +770,9 @@ def check_session_controls(page):
         before = len(messages(page, init, "8", "Received"))
         with page.expect_response(lambda r: r.url.endswith("/execute") and r.status == 200):
             row = page.locator("#blotter-table tr").filter(has_text=symbol).first
-            row.locator(f'[data-blotter-act="{name}"]').click()
+            row.click()
+            expect(row).to_have_class(re.compile("selected"))
+            page.locator(f'#blotter-actions [data-blotter-act="{name}"]').click()
             if name == "part":
                 page.locator("#pf-qty").fill("30")
                 page.locator("#pf-submit").click()
@@ -763,6 +785,7 @@ def check_session_controls(page):
     act("QAPL", "part", ["|39=1|", "|14=30|", "|151=70|"])
     act("QAPL", "ack", ["|150=0|", "|14=30|", "|151=70|"])
     act("QAPL", "fill", ["|39=2|", "|14=100|", "|151=0|"])
+    expect(page.locator('#blotter-actions [data-blotter-act="fill"]')).to_be_disabled()
     act("QMSF", "reject", ["|39=8|", "|55=QMSF|"])
     stop_pair()
 
@@ -803,32 +826,32 @@ def check_blotter_bulk(page):
     # Column picker: hide Time, move Symbol up, show OrderID; the choice survives a reload.
     headers = table.locator("thead th")
     expect(headers).to_have_text(["", "Time", "ClOrdID", "Symbol", "Side", "Qty", "Price",
-                                  "CumQty", "Leaves", "AvgPx", "Status", "Actions"])
-    page.get_by_role("button", name="Columns").click()
+                                  "CumQty", "Leaves", "AvgPx", "Status"])
+    page.get_by_role("button", name="Columns", exact=True).click()
     picker = page.locator("#blotter-cols")
-    expect(picker.get_by_role("checkbox", name="Actions", exact=True)).to_be_disabled()
+    expect(picker.get_by_role("checkbox", name="Actions", exact=True)).to_have_count(0)
     picker.get_by_role("checkbox", name="Time", exact=True).uncheck()
     picker.get_by_role("button", name="Move Symbol up").click()
     picker.get_by_role("checkbox", name="OrderID", exact=True).check()
     chosen = ["", "Symbol", "ClOrdID", "Side", "Qty", "Price", "CumQty", "Leaves", "AvgPx",
-              "Status", "OrderID", "Actions"]
+              "Status", "OrderID"]
     expect(headers).to_have_text(chosen)
     page.reload()
     expect(page.locator("#conn-label")).to_have_text("Live SSE")
     page.locator(f'#profile-list .profile-card[data-pid="{init}"]').click()
     expect(headers).to_have_text(chosen)
-    page.evaluate("localStorage.setItem('ft_blotter_columns', 'old_key,symbol,symbol')")
+    page.evaluate("localStorage.setItem('ft_blotter_columns', 'old_key,actions,symbol,symbol')")
     page.reload()
     page.locator(f'#profile-list .profile-card[data-pid="{init}"]').click()
-    expect(headers).to_have_text(["", "Symbol", "Actions"])
-    page.get_by_role("button", name="Columns").click()
+    expect(headers).to_have_text(["", "Symbol"])
+    page.get_by_role("button", name="Columns", exact=True).click()
     page.locator("#blotter-cols").get_by_role("button", name="Reset to default").click()
     expect(headers).to_have_text(["", "Time", "ClOrdID", "Symbol", "Side", "Qty", "Price",
-                                  "CumQty", "Leaves", "AvgPx", "Status", "Actions"])
-    page.get_by_role("button", name="Columns").click()
+                                  "CumQty", "Leaves", "AvgPx", "Status"])
+    page.get_by_role("button", name="Columns", exact=True).click()
 
     # At 1024 px with every column: no page-level horizontal scroll, the blotter scrolls in its
-    # own box, its Actions column stays visible, and Reset needs no scroll in the menu.
+    # own box, the toolbar stays visible, and Reset needs no scroll in the menu.
     every = ",".join(c["key"] for c in page.evaluate("BLOTTER_COLUMNS"))
     page.evaluate(f"localStorage.setItem('ft_blotter_columns', '{every}')")
     page.set_viewport_size({"width": 1024, "height": 768})
@@ -838,14 +861,14 @@ def check_blotter_bulk(page):
     layout = page.evaluate("""() => {
         const d = document.documentElement, box = document.querySelector('.blotter-box');
         const b = box.getBoundingClientRect();
-        const a = [...document.querySelectorAll('#blotter-table thead th')]
-            .find((th) => th.textContent === 'Actions').getBoundingClientRect();
+        box.scrollLeft = box.scrollWidth;
+        const a = document.querySelector('#blotter-actions').getBoundingClientRect();
         return {page: d.scrollWidth - d.clientWidth, inner: box.scrollWidth - box.clientWidth,
                 actions: a.left >= b.left - 1 && a.right <= b.right + 1};
     }""")
     assert layout["page"] <= 0, layout
     assert layout["inner"] > 0 and layout["actions"], layout
-    page.get_by_role("button", name="Columns").click()
+    page.get_by_role("button", name="Columns", exact=True).click()
     reset_shown = page.evaluate("""() => {
         const m = document.getElementById('blotter-cols').getBoundingClientRect();
         const r = document.getElementById('blotter-cols-reset').getBoundingClientRect();
@@ -854,8 +877,8 @@ def check_blotter_bulk(page):
     assert reset_shown, "Reset to default needs a scroll"
     page.locator("#blotter-cols").get_by_role("button", name="Reset to default").click()
     expect(headers).to_have_text(["", "Time", "ClOrdID", "Symbol", "Side", "Qty", "Price",
-                                  "CumQty", "Leaves", "AvgPx", "Status", "Actions"])
-    page.get_by_role("button", name="Columns").click()
+                                  "CumQty", "Leaves", "AvgPx", "Status"])
+    page.get_by_role("button", name="Columns", exact=True).click()
     page.set_viewport_size({"width": 1280, "height": 720})
 
     # Selection: click row 1, Shift+click row 3, Ctrl+click row 2. Rows show newest first.
@@ -913,14 +936,47 @@ def check_blotter_bulk(page):
     expect(page.locator("#blotter-title")).to_contain_text("Incoming Orders Queue")
     expect(page.locator("#blotter-bulk")).to_be_hidden()
     expect(page.locator("#blotter-all")).to_have_count(0)
-    expect(page.get_by_role("button", name="Columns")).to_be_visible()
+    expect(page.get_by_role("button", name="Columns", exact=True)).to_be_visible()
     for pid in [init, acc]:
         page.request.post(f"{url}/api/sessions/{pid}/stop")
 
 
+def check_column_geometry(page, name):
+    table = page.locator(f"#{name}-table")
+    expect(table.locator("tbody tr").first).to_be_visible()
+    misaligned = table.evaluate("""table => {
+        const headers = [...table.tHead.rows[0].cells];
+        return [...table.tBodies[0].rows].flatMap(row => headers.flatMap((th, i) => {
+            const td = row.cells[i], a = th.getBoundingClientRect(), b = td.getBoundingClientRect();
+            return Math.abs(a.x-b.x) > 1 || Math.abs(a.width-b.width) > 1
+                || getComputedStyle(th).textAlign !== getComputedStyle(td).textAlign
+                ? [th.innerText] : [];
+        }));
+    }""")
+    assert not misaligned, misaligned
+    first = table.locator("th[data-key]").first
+    second = table.locator("th[data-key]").nth(1)
+    label = first.inner_text()
+    first.drag_to(second)
+    expect(second).to_have_text(label)
+    second.drag_to(first)
+    expect(first).to_have_text(label)
+    handle = first.locator(".resize")
+    before = first.bounding_box()["width"]
+    point = handle.bounding_box()
+    x, y = point["x"] + point["width"]/2, point["y"] + point["height"]/2
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x + 65, y, steps=5)
+    page.mouse.up()
+    assert first.bounding_box()["width"] > before + 50
+    handle.dblclick()
+    assert abs(first.bounding_box()["width"] - before) <= 1
+
+
 @journey
 def check_timeline_filters(page):
-    """Five toolbar controls; a blotter row click shows only the messages of its order."""
+    """Columns, filters and the order chain on the FIX timeline."""
     pair = page.request.post(url + "/api/load/loopback").json()
     init, acc = pair["initiator_id"], pair["acceptor_id"]
     page.evaluate("localStorage.removeItem('ft_timeline_categories')")
@@ -943,10 +999,27 @@ def check_timeline_filters(page):
     wait_until(lambda: sum(o["ord_status"] == "0" for o in snapshot(page, init)["blotter"]) == 2)
     tla = next(o for o in snapshot(page, init)["blotter"] if o["symbol"] == "TLA")
 
-    # Five always-visible controls: search, direction, categories, errors only, and More.
+    messages = page.locator("#timeline-table")
+    order = messages.locator("tbody tr").filter(has_text="New order").first
+    expect(order.locator('[data-key="symbol"]')).to_have_text(re.compile("TL[AB]"))
+    expect(order.locator('[data-key="side"]')).to_have_text("1 Buy")
+    expect(order.locator('[data-key="price"]')).to_have_text("10.00")
+    check_column_geometry(page, "blotter")
+    check_column_geometry(page, "timeline")
+    page.locator("#timeline-cols-btn").click()
+    picker = page.locator("#timeline-cols")
+    picker.get_by_role("checkbox", name="Text", exact=True).check()
+    expect(messages.locator("th[data-key=text]")).to_have_count(1)
+    picker.get_by_role("checkbox", name="Symbol", exact=True).uncheck()
+    expect(messages.locator("th[data-key=symbol]")).to_have_count(0)
+    expect(page.locator("#blotter-table th[data-key=symbol]")).to_have_count(1)
+    picker.get_by_role("button", name="Reset to default").click()
+    page.locator("#timeline-cols-btn").click()
+
+    # The timeline column picker is separate from the order picker.
     bar = page.locator("#timeline-bar")
     shown = bar.locator(":scope > :visible")
-    expect(shown).to_have_count(5)
+    expect(shown).to_have_count(6)
     expect(page.locator("#f-q")).to_be_visible()
     expect(page.locator("#f-dir button")).to_have_text(["All", "Sent", "Received"])
     expect(page.locator("#f-cat button")).to_have_text(["Application", "Admin", "Heartbeat"])
@@ -971,7 +1044,7 @@ def check_timeline_filters(page):
         "td", has_text="TLA").click()
     click_tla()
     expect(chip).to_contain_text(f"Order {tla['latest_cl_ord_id']}")
-    expect(shown).to_have_count(6)
+    expect(shown).to_have_count(7)
     expect(timeline).to_have_count(2)
     for row in timeline.all():
         expect(row).to_contain_text(tla["latest_cl_ord_id"])
@@ -1001,16 +1074,28 @@ def check_timeline_filters(page):
     expect(chip).to_be_hidden()
     expect(page.locator("#timeline-body")).to_contain_text("TLB")
 
-    # The row checkbox and the row actions do not limit the timeline.
+    # A right-click targets only its row and keeps the bulk selection.
     tlb = table.locator("tbody tr").filter(has_text="TLB")
     tlb.locator("input[type=checkbox]").click()
     expect(page.locator("#blotter-bulk").get_by_role("button", name="Cancel selected (1)")).to_be_visible()
     expect(chip).to_be_hidden()
-    tlb.locator('[data-blotter-act="replace"]').click()
+    expect(page.locator('#blotter-actions [data-blotter-act="replace"]')).to_be_disabled()
+    table.locator("tbody tr").filter(has_text="TLA").click(button="right")
+    expect(chip).to_contain_text(tla["latest_cl_ord_id"])
+    expect(tlb.locator("input[type=checkbox]")).to_be_checked()
+    expect(page.locator("#blotter-menu [data-bulk]")).to_have_count(0)
+    page.keyboard.press("Escape")
+    expect(page.locator("#blotter-menu")).to_be_hidden()
+    expect(chip).to_be_visible()
+    tlb.click(button="right")
+    page.locator('#blotter-menu [data-blotter-act="replace"]').click()
     expect(page.locator("#modal-title")).to_have_text("Replace Order (35=G)")
     page.keyboard.press("Escape")
     expect(page.locator("#modal-bg")).to_be_hidden()
+    expect(chip).to_be_visible()
+    chip.get_by_role("button").click()
     expect(chip).to_be_hidden()
+    expect(page.locator("#timeline-body")).to_contain_text("TLA")
 
     # Sent shows only sent messages, Received only received ones, All every one; Export…
     # writes the shown messages.
@@ -1237,15 +1322,15 @@ def check_layout(page):
 
     # Escape cancels a drag. The preview shows the place that the drop then gives.
     drag(grip("inspector"), 700, 885, drop=False)
-    expect(page.locator(".drop-target.on")).to_have_count(1)
+    expect(page.locator(".dock-target.on")).to_have_count(1)
     page.keyboard.press("Escape")
     page.mouse.up()
-    expect(page.locator(".drop-target")).to_have_count(0)
+    expect(page.locator(".dock-target")).to_have_count(0)
     expect(page.locator("#dock-menu")).to_be_hidden()
     assert order() == default and stored() is None, (order(), stored())
     drag(grip("inspector"), 700, 885, drop=False)
     page.wait_for_timeout(200)
-    preview = box(".drop-target")
+    preview = box(".dock-target")
     page.mouse.up()
     assert order() == {**default, "right": [], "bottom": ["inspector"]}, order()
     for side in ["x", "y", "width", "height"]:

@@ -771,7 +771,10 @@ impl Engine {
             };
             let rows = guard.store.history(pid, &filter, None)?;
             let blotter = orders.into_iter().map(BlotterOrderDto::from).collect();
-            let entries = rows.iter().map(TimelineEntryDto::from_entry).collect();
+            let entries = rows
+                .iter()
+                .map(|row| TimelineEntryDto::from_entry(saved.profile.version, row))
+                .collect();
             let last_order_draft = guard.store.load_order_draft(pid).unwrap_or(None);
             (entries, blotter, last_order_draft)
         } else {
@@ -843,7 +846,7 @@ impl Engine {
         };
 
         Ok(EntryInspection {
-            entry: TimelineEntryDto::from_entry(&row),
+            entry: TimelineEntryDto::from_entry(version, &row),
             pipe_text: format_pipe(&row.raw),
             raw_escaped: escape(&row.raw),
             diagnosis: diagnosis.map(DiagnosisDto::from),

@@ -144,12 +144,12 @@ function rearrange(change) {
 
 /** Puts each open toolbar menu at its button. A panel clips its content, so the menus are fixed. */
 function placeMenus() {
-  for (const box of dockEl.querySelectorAll('.col-menu-body:not([hidden])')) {
+  for (const box of dockEl.querySelectorAll('.col-menu > .col-menu-body:not([hidden])')) {
     const at = box.parentElement.getBoundingClientRect();
     const [above, below] = [at.top, innerHeight - at.bottom];
     const up = below < above / 2 && below < box.scrollHeight;
     Object.assign(box.style, {
-      right: `${document.documentElement.clientWidth - at.right}px`,
+      right: `${Math.max(0, Math.min(innerWidth - at.right, innerWidth - box.offsetWidth))}px`,
       top: up ? 'auto' : `${at.bottom}px`,
       bottom: up ? `${innerHeight - at.top}px` : 'auto',
       maxHeight: `min(var(--panel-lg), ${up ? above : below}px)`,
@@ -326,7 +326,7 @@ function previewRect(panel, drop) {
 }
 
 function startDrag(panel, down) {
-  const target = Object.assign(document.createElement('div'), { className: 'drop-target' });
+  const target = Object.assign(document.createElement('div'), { className: 'dock-target' });
   const tag = Object.assign(document.createElement('div'), { className: 'drag-tag', textContent: PANELS[panel] });
   document.body.append(target, tag);
   document.body.classList.add('dragging-panel');

@@ -251,3 +251,37 @@ fn hidden_orders_give_their_space_to_the_timeline() {
     ui.settle();
     ui.divider("Resize Orders and Timeline");
 }
+
+#[test]
+fn a_short_orders_panel_still_reaches_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ui, mut peer) = connected_workspace(&dir.path().join("dock.db"));
+    peer.send(b"0", 2, &[]);
+    ui.click("New limit");
+    ui.enter("Symbol", "ACME");
+    ui.enter("Quantity", "10");
+    ui.enter("Price", "5");
+    ui.click("Send");
+    peer.receive(b"D", 2);
+    ui.wait_for_workspace();
+    // Orders at its minimum height: the toolbar and the bulk bar take all of it.
+    let line = ui.divider("Resize Orders and Timeline");
+    ui.drag_and_drop(line.center(), line.center() - egui::Vec2::Y * 600.0);
+    let panel_bottom = ui.divider("Resize Orders and Timeline").top();
+    let grip = ui.bounds(accesskit::Role::Button, "Arrange Orders");
+    ui.pointer(grip.center(), None);
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::Vec2::Y * -400.0,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: Modifiers::NONE,
+    };
+    ui.frame(vec![wheel], Modifiers::NONE);
+    // egui spreads a wheel step over some frames.
+    for _ in 0..60 {
+        ui.frame(Vec::new(), Modifiers::NONE);
+    }
+    let row = ui.bounds(accesskit::Role::CheckBox, "Select FT-");
+    assert!(row.bottom() <= panel_bottom, "{row:?} {panel_bottom}");
+}

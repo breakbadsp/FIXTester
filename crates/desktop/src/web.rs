@@ -493,6 +493,10 @@ async fn index_handler(State(state): State<WebState>, Query(query): Query<IndexQ
                 "/*BLOTTER_COLUMNS*/[]",
                 &crate::model::blotter::catalog_json(),
             )
+            .replace(
+                "/*MESSAGE_COLUMNS*/[]",
+                &crate::model::blotter::columns_json::<crate::model::blotter::MessageColumn>(),
+            )
             .replace("/*STATUS*/{}", &crate::status::vocabulary_json())
             .replace("<!--VERSION-->", crate::VERSION)
             .replace("<!--LOAD_GUIDE-->", &guide)
@@ -750,7 +754,7 @@ mod tests {
     /// column label is written in the page code.
     #[test]
     fn web_page_has_no_second_blotter_column_list() {
-        use crate::model::blotter::BlotterColumn;
+        use crate::model::blotter::{BlotterColumn, Column};
         // Labels that other tables of the page (timeline, tickets) also use.
         let shared = [
             "Time", "ClOrdID", "Symbol", "Side", "Qty", "Price", "Status",

@@ -6,6 +6,7 @@ mod kit;
 mod load;
 mod session_controls;
 mod sidebar;
+mod table;
 mod tests;
 mod theme;
 mod timeline;
@@ -167,6 +168,7 @@ pub struct Workspace {
     profiles: Vec<SavedProfile>,
     selected: Option<i64>,
     entries: Vec<Entry>,
+    message_details: Vec<fixtester_desktop::model::blotter::MessageDetails>,
     /// The newest history page with no filter: the source of the blotter and the order book.
     order_rows: Vec<Entry>,
     blotter: Vec<BlotterOrder>,
@@ -245,6 +247,7 @@ impl Workspace {
             profiles,
             selected,
             entries: Vec::new(),
+            message_details: Vec::new(),
             order_rows: Vec::new(),
             blotter: Vec::new(),
             order_book: Vec::new(),
@@ -565,6 +568,10 @@ impl Workspace {
         if self.pages.is_empty() {
             self.motion.track_entries(id, &rows);
         }
+        self.message_details = rows
+            .iter()
+            .map(|row| fixtester_desktop::model::blotter::message_details(version, row))
+            .collect();
         self.entries = rows;
         Ok(())
     }

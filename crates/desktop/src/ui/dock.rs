@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use egui::{self, CursorIcon, Key, Pos2, Rect, RichText, Stroke, accesskit};
-use fixtester_desktop::design::{control, dock, radius, space, stroke};
+use fixtester_desktop::design::{control, dock, panel, radius, space, stroke};
 use fixtester_desktop::model::dock::{
     Area, DockPanel, Drop, Frame, GAP, Region, Side, below_bar, columns, resize_columns,
 };
@@ -99,8 +99,8 @@ impl Workspace {
             shown.push((panel, rect));
             panel_at(ui, panel.key(), rect, &p, |ui| match panel {
                 DockPanel::Sessions => self.sidebar(ui, true),
-                DockPanel::Orders => self.orders_panel(ui, saved),
-                DockPanel::Timeline => self.timeline(ui, saved),
+                DockPanel::Orders => short_panel(ui, |ui| self.orders_panel(ui, saved)),
+                DockPanel::Timeline => short_panel(ui, |ui| self.timeline(ui, saved)),
                 DockPanel::Inspector => self.docked_inspector(ui, saved.profile.version),
             });
             if self.dock.dragging == Some(panel) {
@@ -494,6 +494,20 @@ fn eased_rect(ctx: &egui::Context, target: Rect) -> Rect {
         egui::pos2(ease("x0", target.left()), ease("y0", target.top())),
         egui::pos2(ease("x1", target.right()), ease("y1", target.bottom())),
     )
+}
+
+/// The height of the rows below a table header: the rest of the panel, or a few rows in a
+/// panel that is too short. See [`short_panel`].
+pub(super) fn rows_height(ui: &egui::Ui) -> f32 {
+    ui.available_height().max(panel::XS)
+}
+
+/// Scrolls a whole table panel that is too short for its toolbar and a few rows.
+fn short_panel(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::ScrollArea::vertical()
+        .id_salt("short-panel")
+        .auto_shrink(false)
+        .show(ui, add);
 }
 
 /// A rounded panel of exactly `rect`. Content that does not fit is cut at the panel edge.

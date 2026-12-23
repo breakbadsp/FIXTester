@@ -71,8 +71,8 @@ input:focus,select:focus,textarea:focus{outline:var(--stroke-thin) solid var(--a
 .panel.lifted{opacity:.4}
 .dragging-panel,.dragging-panel *{cursor:grabbing!important;user-select:none}
 .dragging-panel.no-drop,.dragging-panel.no-drop *{cursor:not-allowed!important}
-.drop-target{position:fixed;z-index:70;pointer-events:none;opacity:0;border:var(--stroke-thick) solid var(--accent-bright);border-radius:var(--radius-lg);background:color-mix(in srgb,var(--accent) 18%,transparent)}
-.drop-target.on{opacity:1;transition:left .12s,top .12s,width .12s,height .12s}
+.dock-target{position:fixed;z-index:70;pointer-events:none;opacity:0;border:var(--stroke-thick) solid var(--accent-bright);border-radius:var(--radius-lg);background:color-mix(in srgb,var(--accent) 18%,transparent)}
+.dock-target.on{opacity:1;transition:left .12s,top .12s,width .12s,height .12s}
 .drag-tag{position:fixed;left:0;top:0;z-index:71;pointer-events:none;padding:var(--space-sm) var(--space-lg);border:var(--stroke-thin) solid var(--accent);border-radius:var(--radius-lg);background:var(--surface-elevated);font-weight:600;box-shadow:0 var(--space-sm) var(--space-xl) color-mix(in srgb,var(--shadow) 40%,transparent)}
 .dock-copy{position:absolute;inset:0;visibility:hidden}
 #dock-menu{position:fixed;z-index:60;display:flex;flex-direction:column;min-width:var(--field-md);padding:var(--space-sm);background:var(--surface-elevated);border:var(--stroke-thin) solid var(--border-strong);border-radius:var(--radius-lg);box-shadow:0 var(--space-sm) var(--space-xl) color-mix(in srgb,var(--shadow) 40%,transparent)}
@@ -81,7 +81,7 @@ input:focus,select:focus,textarea:focus{outline:var(--stroke-thin) solid var(--a
 #dock-menu button{border-color:transparent;background:transparent;text-align:left}
 #dock-menu button:nth-child(5){margin-top:var(--space-sm)}
 #dock-menu button:hover:not(:disabled),#dock-menu button:focus-visible{background:var(--accent-fill);outline:none}
-@media(prefers-reduced-motion:reduce){.divider::after,.drop-target.on{transition:none}}
+@media(prefers-reduced-motion:reduce){.divider::after,.dock-target.on{transition:none}}
 /* Too narrow for the widest minimums (two table columns, the center, gaps, and page edges): the
    panels stack in their order, and docking is off. */
 @media(max-width:1015px){
@@ -122,10 +122,16 @@ th.num,td.num{text-align:right}
 .col-menu-body{position:fixed;z-index:5;background:var(--surface-elevated);border:var(--stroke-thin) solid var(--border-strong);border-radius:var(--radius-md);padding:var(--space-md);min-width:var(--field-lg);max-height:var(--panel-lg);overflow:auto;display:flex;flex-direction:column;gap:var(--space-xs)}
 .col-menu-body label{flex:1}
 .col-menu-body[hidden]{display:none}
-#blotter-table th,#blotter-table td{padding:var(--space-sm)}
-#blotter-table td{white-space:nowrap}
-#blotter-table .act-cell{position:sticky;right:0;background:var(--surface)}
-#blotter-table td .row{flex-wrap:nowrap}
+.data-grid{width:max-content;border-collapse:separate;border-spacing:0}
+.data-grid th,.data-grid td{white-space:nowrap;padding:var(--space-sm) var(--space-md);border-right:var(--stroke-thin) solid var(--border)}
+.data-grid th{cursor:grab;user-select:none}
+.data-grid .cell-value{display:block;overflow:hidden;text-overflow:ellipsis}
+.data-grid .resize{position:absolute;right:0;top:0;bottom:0;width:var(--space-md);cursor:col-resize;touch-action:none}
+.data-grid .resize:hover,.data-grid .resize.active{background:var(--accent-fill);border-right:var(--stroke-thick) solid var(--accent)}
+.data-grid th.drop-target{background:var(--accent-fill)}
+#blotter-menu{position:fixed;inset:auto;margin:0;min-width:0;max-height:100vh}
+#blotter-menu:not(:popover-open){display:none}
+#blotter-menu button{text-align:left}
 .codebox{font-family:var(--family-mono);font-size:var(--font-mono);background:var(--surface-recessed);border:var(--stroke-thin) solid var(--border);border-radius:var(--radius-md);padding:var(--space-md);white-space:pre-wrap;word-break:break-all;user-select:all}
 .diag{padding:var(--space-md);border-radius:var(--radius-md);margin-bottom:var(--space-md);border:var(--stroke-thin) solid var(--sell);background:var(--sell-fill)}
 .diag.warning{border-color:var(--warn);background:var(--warn-fill)}
@@ -276,6 +282,8 @@ details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weigh
         <div class="row" style="margin-bottom:var(--space-sm)">
           <button type="button" class="grip"></button>
           <strong id="blotter-title" class="grip-title">Live Order Blotter</strong>
+          <div class="row" id="blotter-actions" role="group" aria-label="Order actions"></div>
+          <div class="col-menu-body" id="blotter-menu" popover aria-label="Order actions"></div>
           <span style="flex:1"></span>
           <div class="col-menu">
             <button class="sm" id="blotter-cols-btn" aria-expanded="false">Columns</button>
@@ -284,7 +292,7 @@ details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weigh
         </div>
         <div class="row bulk-bar" id="blotter-bulk"></div>
         <div class="muted" id="blotter-empty" hidden></div>
-        <div class="blotter-box"><table id="blotter-table"></table></div>
+        <div class="blotter-box"><table class="data-grid" id="blotter-table"><thead></thead><tbody></tbody></table></div>
           </div>
         </section>
         <section class="panel" data-panel="timeline" aria-label="Timeline">
@@ -307,6 +315,10 @@ details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weigh
           </div>
           <button type="button" class="chip" id="f-err" aria-pressed="false" title="Show rejects, failed writes, bad frames, and automation skips only.">Errors only</button>
           <div class="col-menu">
+            <button class="sm" id="timeline-cols-btn" aria-expanded="false">Message columns</button>
+            <div class="col-menu-body" id="timeline-cols" hidden></div>
+          </div>
+          <div class="col-menu">
             <button class="sm" id="f-more" aria-expanded="false">More</button>
             <div class="col-menu-body" id="f-more-body" hidden>
               <button class="sm" id="tests-history" title="Analyze in FIX Conformance">Analyze history</button>
@@ -316,8 +328,8 @@ details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weigh
           </div>
         </div>
         <div class="scroll">
-          <table>
-            <thead><tr><th>Time</th><th>Dir</th><th>35</th><th>Seq</th><th>Tag</th><th>Summary</th><th>Status</th></tr></thead>
+          <table class="data-grid" id="timeline-table">
+            <thead></thead>
             <tbody id="timeline-body"></tbody>
           </table>
         </div>
@@ -1113,77 +1125,133 @@ function renderAutomation(p) {
 // The column catalog comes from the server (model/blotter.rs); this page keeps no second list.
 const BLOTTER_COLUMNS = /*BLOTTER_COLUMNS*/[];
 const STATUS = /*STATUS*/{};
-const BLOTTER_COLUMNS_KEY = 'ft_blotter_columns';
+const MESSAGE_COLUMNS = /*MESSAGE_COLUMNS*/[];
 
-function blotterColumn(key) {
-  return BLOTTER_COLUMNS.find((c) => c.key === key);
-}
-
-/** Saved column keys in display order; unknown keys are dropped and Actions stays. */
-function loadBlotterColumns() {
-  const keys = [];
-  for (const raw of (localStorage.getItem(BLOTTER_COLUMNS_KEY) || '').split(',')) {
-    const key = raw.trim();
-    if (blotterColumn(key) && !keys.includes(key)) keys.push(key);
+function columnTable(name, catalog, render) {
+  const table = $(name + '-table');
+  const picker = $(name + '-cols');
+  const button = $(name + '-cols-btn');
+  const storage = 'ft_' + name + '_columns';
+  const defaults = catalog.filter(c => c.default);
+  const columns = [];
+  const widths = new Map();
+  for (const item of (localStorage.getItem(storage) || '').split(',')) {
+    const [key, width] = item.trim().split(':');
+    const col = catalog.find(c => c.key === key);
+    if (!col || columns.includes(col)) continue;
+    columns.push(col);
+    if (Number.isInteger(+width) && +width > 0 && +width <= 65535) widths.set(key, +width);
   }
-  if (!keys.length) return BLOTTER_COLUMNS.filter((c) => c.default).map((c) => c.key);
-  if (!keys.includes('actions')) keys.push('actions');
-  return keys;
-}
+  if (!columns.length) columns.push(...defaults);
 
-function saveBlotterColumns(keys) {
-  localStorage.setItem(BLOTTER_COLUMNS_KEY, keys.join(','));
-  renderColumnPicker();
-  renderBlotter(currentProfile());
-}
-
-function renderColumnPicker() {
-  const keys = loadBlotterColumns();
-  const moveBtn = (key, at, dir) => {
-    const label = blotterColumn(key).label;
-    const word = dir < 0 ? 'up' : 'down';
-    const off = dir < 0 ? at === 0 : at === keys.length - 1;
-    return `<button class="sm" data-col-move="${esc(key)}" data-dir="${dir}" ${off ? 'disabled' : ''} aria-label="Move ${esc(label)} ${word}" title="Move ${esc(label)} ${word}">${dir < 0 ? '↑' : '↓'}</button>`;
-  };
-  const shown = keys.map((key, at) => `
-    <div class="row">
-      <label><input type="checkbox" checked data-col-toggle="${esc(key)}" ${key === 'actions' ? 'disabled title="Actions cannot be hidden."' : ''}> ${esc(blotterColumn(key).label)}</label>
-      ${moveBtn(key, at, -1)}${moveBtn(key, at, 1)}
-    </div>`).join('');
-  const hidden = BLOTTER_COLUMNS.filter((c) => !keys.includes(c.key)).map((c) => `
-    <div class="row"><label><input type="checkbox" data-col-toggle="${esc(c.key)}"> ${esc(c.label)}</label></div>`).join('');
-  const box = $('blotter-cols');
-  // Reset comes first, so it shows without a scroll however many columns there are.
-  box.innerHTML = `<button class="sm" id="blotter-cols-reset">Reset to default</button>${shown}${hidden}`;
-  box.querySelectorAll('[data-col-toggle]').forEach((input) => {
-    input.onchange = () => {
-      const key = input.dataset.colToggle;
-      const next = keys.filter((k) => k !== key);
-      if (input.checked) next.splice(next.indexOf('actions'), 0, key);
-      saveBlotterColumns(next);
+  function save() {
+    localStorage.setItem(storage, columns.map(c => c.key + (widths.has(c.key) ? ':' + widths.get(c.key) : '')).join(','));
+    if (!picker.hidden) renderPicker();
+    render();
+  }
+  function move(from, to) {
+    if (from === to || from < 0 || to < 0 || to >= columns.length) return;
+    columns.splice(to, 0, columns.splice(from, 1)[0]);
+    save();
+  }
+  function renderPicker() {
+    const moveBtn = (at, dir) => {
+      const label = 'Move ' + columns[at].label + (dir < 0 ? ' up' : ' down');
+      return `<button class="sm" data-move="${at}" data-dir="${dir}" ${columns[at+dir] ? '' : 'disabled'} aria-label="${esc(label)}" title="${esc(label)}">${dir < 0 ? '↑' : '↓'}</button>`;
     };
-  });
-  box.querySelectorAll('[data-col-move]').forEach((btn) => {
-    btn.onclick = () => {
-      const at = keys.indexOf(btn.dataset.colMove);
-      const to = at + Number(btn.dataset.dir);
-      [keys[at], keys[to]] = [keys[to], keys[at]];
-      saveBlotterColumns(keys);
+    const items = [...columns, ...catalog.filter(c => !columns.includes(c))];
+    picker.innerHTML = `<button class="sm" id="${name}-cols-reset">Reset to default</button>
+      <button class="sm" data-fit>Fit all columns</button>` + items.map((c, i) => {
+      const shown = i < columns.length;
+      return `<div class="row"><label><input type="checkbox" data-key="${c.key}" ${shown ? 'checked' : ''} ${shown && columns.length === 1 ? 'disabled' : ''}> ${esc(c.label)}</label>
+        ${shown ? moveBtn(i,-1) + moveBtn(i,1) : ''}</div>`;
+    }).join('');
+    picker.querySelectorAll('input').forEach(input => {
+      input.onchange = () => {
+        const col = catalog.find(c => c.key === input.dataset.key);
+        if (input.checked) columns.push(col);
+        else { columns.splice(columns.indexOf(col), 1); widths.delete(col.key); }
+        save();
+      };
+    });
+    picker.querySelectorAll('[data-move]').forEach(btn => {
+      const at = Number(btn.dataset.move);
+      btn.onclick = () => move(at, at + Number(btn.dataset.dir));
+    });
+    picker.querySelector('[data-fit]').onclick = () => { widths.clear(); save(); };
+    $(name + '-cols-reset').onclick = () => {
+      columns.splice(0, columns.length, ...defaults);
+      widths.clear();
+      save();
     };
-  });
-  $('blotter-cols-reset').onclick = () => {
-    localStorage.removeItem(BLOTTER_COLUMNS_KEY);
-    saveBlotterColumns(loadBlotterColumns());
+  }
+  button.onclick = () => {
+    picker.hidden = !picker.hidden;
+    button.setAttribute('aria-expanded', String(!picker.hidden));
+    if (picker.hidden) return;
+    renderPicker();
+    placeMenus();
   };
+  const value = (c, html) => `<span class="cell-value" style="width:var(--col-${c.key},auto)">${html}</span>`;
+  function header(prefix = '') {
+    for (const c of columns) {
+      if (widths.has(c.key)) table.style.setProperty('--col-' + c.key, widths.get(c.key) + 'px');
+      else table.style.removeProperty('--col-' + c.key);
+    }
+    const html = `<tr>${prefix}` + columns.map(c => `
+      <th class="${c.numeric ? 'num' : ''}" data-key="${c.key}" draggable="true" title="Drag to move this column">
+        ${value(c,esc(c.label))}<span class="resize" title="Drag to resize. Double-click to fit values."></span>
+      </th>`).join('') + '</tr>';
+    if (html === lastHeader) return;
+    lastHeader = html;
+    table.tHead.innerHTML = html;
+    table.tHead.querySelectorAll('th[data-key]').forEach((th, at) => {
+      const key = th.dataset.key;
+      th.ondragstart = e => {
+        e.dataTransfer.setData('application/x-' + name, key);
+        e.dataTransfer.effectAllowed = 'move';
+      };
+      th.ondragover = e => {
+        if (!e.dataTransfer.types.includes('application/x-' + name)) return;
+        e.preventDefault();
+        th.classList.add('drop-target');
+      };
+      th.ondragleave = () => th.classList.remove('drop-target');
+      th.ondrop = e => {
+        e.preventDefault();
+        th.classList.remove('drop-target');
+        const source = e.dataTransfer.getData('application/x-' + name);
+        move(columns.findIndex(c => c.key === source), at);
+      };
+      const handle = th.querySelector('.resize');
+      handle.onpointerdown = e => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        handle.setPointerCapture(e.pointerId);
+        const start = th.querySelector('.cell-value').offsetWidth;
+        handle.classList.add('active');
+        handle.onpointermove = event => {
+          const width = Math.max(24, Math.round(start + event.clientX - e.clientX));
+          widths.set(key, width);
+          table.style.setProperty('--col-' + key, width + 'px');
+        };
+        handle.onlostpointercapture = () => {
+          handle.classList.remove('active');
+          handle.onpointermove = null;
+          save();
+        };
+      };
+      handle.ondblclick = () => { widths.delete(key); save(); };
+    });
+  }
+  let lastHeader;
+  function cells(renderCell) {
+    return columns.map(c => `<td class="${c.numeric ? 'num mono' : 'mono'}" data-key="${c.key}">${value(c,renderCell(c.key))}</td>`).join('');
+  }
+  return {columns, header, cells};
 }
-
-$('blotter-cols-btn').onclick = () => {
-  const box = $('blotter-cols');
-  box.hidden = !box.hidden;
-  $('blotter-cols-btn').setAttribute('aria-expanded', String(!box.hidden));
-  if (!box.hidden) renderColumnPicker();
-  placeMenus();
-};
+const orderGrid = columnTable('blotter', BLOTTER_COLUMNS, () => renderBlotter(currentProfile()));
+const messageGrid = columnTable('timeline', MESSAGE_COLUMNS, renderTimeline);
 
 /** Row selection by root ClOrdID; the same rules as model/blotter.rs Selection. */
 function clickBlotterRow(roots, root, ev) {
@@ -1204,8 +1272,7 @@ function clickBlotterRow(roots, root, ev) {
   S.blotterAnchor = root;
 }
 
-function blotterCell(key, o, p, isAcc, idx) {
-  const off = p.active ? '' : 'disabled';
+function blotterCell(key, o) {
   switch (key) {
     case 'time': return `<span class="mono muted">${fmtTime(o.first_time_ms)}</span>`;
     case 'symbol': {
@@ -1215,89 +1282,33 @@ function blotterCell(key, o, p, isAcc, idx) {
     case 'cl_ord_id': return `<span class="mono">${esc(o.latest_cl_ord_id)}</span>`;
     case 'side': { const sb = sideBadge(o.side); return `<span class="pill ${sb.cls}">${sb.text}</span>`; }
     case 'status': { const st = orderStatus(o); return `<span class="pill ${st.cls}">${esc(st.text)}</span>`; }
-    case 'actions': return `<div class="row">${isAcc ? `
-        <button class="sm primary" ${off} data-blotter-act="ack" data-idx="${idx}">Ack</button>
-        <button class="sm" ${off} data-blotter-act="part" data-idx="${idx}">Part…</button>
-        <button class="sm primary" ${off} data-blotter-act="fill" data-idx="${idx}">Fill</button>
-        <button class="sm danger" ${off} data-blotter-act="reject" data-idx="${idx}">Rej</button>
-        <button class="sm" ${off} data-blotter-act="more" data-idx="${idx}" title="All execution actions">More…</button>` : `
-        <button class="sm" ${off} data-blotter-act="replace" data-idx="${idx}">Replace</button>
-        <button class="sm danger" ${off} data-blotter-act="cancel" data-idx="${idx}">Cancel</button>`}</div>`;
     default: return `<span class="mono">${esc(o[key])}</span>`;
   }
 }
 
-/** Numeric cells align right; the Actions cells stay in view when the table scrolls sideways. */
-function cellClass(c, numeric) {
-  return c.key === 'actions' ? 'act-cell' : (c.numeric ? numeric : '');
-}
-
-function renderBlotter(p) {
-  if (!p) {
-    $('blotter-empty').hidden = true;
-    $('blotter-bulk').innerHTML = '';
-    $('blotter-table').innerHTML = '';
-    return;
-  }
-  const isAcc = p.role === 'acceptor';
-  const rows = (S.snap.blotter || []).filter((o) => isAcc ? o.incoming : !o.incoming);
-  const roots = rows.map((o) => o.root_cl_ord_id);
-  if (S.blotterProfile !== p.id) {
-    S.blotterProfile = p.id;
-    S.blotterSel = new Set();
-    S.blotterAnchor = null;
-    S.bulkNotice = '';
-  }
-  S.blotterSel = new Set([...S.blotterSel].filter((r) => roots.includes(r)));
-  if (!roots.includes(S.blotterAnchor)) S.blotterAnchor = null;
-  $('blotter-title').textContent = isAcc ? `Incoming Orders Queue (${rows.length})` : `Live Order Blotter (${rows.length})`;
-  $('blotter-empty').hidden = rows.length > 0;
-  $('blotter-empty').textContent = isAcc ? 'Orders from the counterparty show here.' : 'Orders that you send show here.';
-  if (!rows.length) {
-    $('blotter-bulk').innerHTML = '';
-    $('blotter-table').innerHTML = '';
-    return;
-  }
-  renderBulkBar(p, isAcc, rows);
-  const cols = loadBlotterColumns().map(blotterColumn);
-  const all = rows.length > 0 && rows.every((o) => S.blotterSel.has(o.root_cl_ord_id));
-  $('blotter-table').innerHTML = `
-    <thead><tr>
-      ${isAcc ? '' : `<th><input type="checkbox" id="blotter-all" aria-label="Select all rows" ${all ? 'checked' : ''}></th>`}
-      ${cols.map((c) => `<th class="${cellClass(c, 'num')}">${esc(c.label)}</th>`).join('')}
-    </tr></thead>
-    <tbody>${rows.map((o, idx) => `
-      <tr class="clickable ${S.chain === o.root_cl_ord_id ? 'selected' : ''}" data-blotter-row="${idx}" title="Show the messages of this order">
-        ${isAcc ? '' : `<td><input type="checkbox" data-sel="${idx}" aria-label="Select ${esc(o.latest_cl_ord_id)}" ${S.blotterSel.has(o.root_cl_ord_id) ? 'checked' : ''}></td>`}
-        ${cols.map((c) => `<td class="${cellClass(c, 'num mono')}">${blotterCell(c.key, o, p, isAcc, idx)}</td>`).join('')}
-      </tr>`).join('')}</tbody>
-  `;
-  const tbl = $('blotter-table');
-  const allBox = $('blotter-all');
-  if (allBox) allBox.onclick = () => {
-    S.blotterSel = all ? new Set() : new Set(roots);
-    renderBlotter(p);
-  };
-  tbl.querySelectorAll('[data-sel]').forEach((box) => {
-    box.onmousedown = (ev) => { if (ev.shiftKey) ev.preventDefault(); };
-    box.onclick = (ev) => {
-      ev.stopPropagation();
-      clickBlotterRow(roots, rows[Number(box.dataset.sel)].root_cl_ord_id, ev);
-      renderBlotter(p);
-    };
-  });
-  tbl.querySelectorAll('[data-blotter-row]').forEach((tr) => {
-    tr.onclick = () => {
-      const o = rows[Number(tr.dataset.blotterRow)];
-      if (o) setChain(o);
-    };
-  });
-  tbl.querySelectorAll('[data-blotter-act]').forEach((btn) => {
-    btn.onclick = (ev) => {
-      ev.stopPropagation();
-      const o = rows[Number(btn.dataset.idx)];
-      if (!o) return;
-      const act = btn.dataset.blotterAct;
+function renderOrderActions(container, p, o) {
+  const menu = container.id === 'blotter-menu';
+  const receiver = p.role === 'acceptor';
+  const replacement = receiver && o && o.latest_cl_ord_id !== o.root_cl_ord_id;
+  const actions = receiver ? [
+    ['ack', menu ? 'Acknowledge' : 'Ack', 'primary'],
+    ['part', 'Partial fill…', ''],
+    ['fill', menu ? 'Full fill' : 'Fill', 'primary'],
+    ['reject', 'Reject', 'danger'],
+    ['more', 'More…', ''],
+  ] : [['replace', 'Replace…', ''], ['cancel', 'Cancel', 'danger']];
+  container.innerHTML = (o && !menu ? `<span class="mono">${esc(o.latest_cl_ord_id)}</span>` : '') +
+    actions.map(([act, label, style]) => {
+      const enabled = p.active && o && (replacement
+        ? act === 'more' && (o.eligible || o.ord_status === 'E')
+        : o.eligible);
+      return `<button class="sm ${style}" ${enabled ? '' : 'disabled'} data-blotter-act="${act}">${label}</button>`;
+    }).join('');
+  container.querySelectorAll('button').forEach((button) => {
+    button.onclick = () => {
+      if (!o || S.selectedProfile !== p.id || o.root_cl_ord_id !== S.chain) return;
+      if (menu) container.hidePopover();
+      const act = button.dataset.blotterAct;
       const px = o.price === 'MKT' ? '' : o.price;
       if (act === 'ack' || act === 'reject') quickExec(p.id, o.latest_order_entry_id, act, '', '', o.symbol);
       else if (act === 'fill') quickExec(p.id, o.latest_order_entry_id, 'fill', '', px, o.symbol);
@@ -1311,6 +1322,81 @@ function renderBlotter(p) {
         if (o.multileg) openMultilegFromEntry(p.id, o.latest_order_entry_id, 'cancel');
         else orderAction(p.id, o.latest_order_entry_id, 'cancel');
       }
+    };
+  });
+}
+
+function renderBlotter(p) {
+  const menu = $('blotter-menu');
+  const tbl = $('blotter-table');
+  const clear = () => {
+    for (const id of ['blotter-actions', 'blotter-bulk']) $(id).innerHTML = '';
+    tbl.hidden = true;
+  };
+  if (!p || S.snap.selected_profile !== p.id) {
+    menu.hidePopover();
+    $('blotter-title').textContent = 'Orders';
+    $('blotter-empty').hidden = true;
+    clear();
+    return;
+  }
+  const isAcc = p.role === 'acceptor';
+  const rows = (S.snap.blotter || []).filter((o) => isAcc ? o.incoming : !o.incoming);
+  const roots = rows.map((o) => o.root_cl_ord_id);
+  if (S.blotterProfile !== p.id) {
+    S.blotterProfile = p.id;
+    S.blotterSel = new Set();
+    S.blotterAnchor = null;
+    S.bulkNotice = '';
+  }
+  S.blotterSel = new Set([...S.blotterSel].filter((r) => roots.includes(r)));
+  if (!roots.includes(S.blotterAnchor)) S.blotterAnchor = null;
+  const selected = rows.find((o) => o.root_cl_ord_id === S.chain);
+  if (menu.matches(':popover-open')) {
+    if (selected && menu.dataset.target === `${p.id}/${selected.latest_order_entry_id}`) {
+      renderOrderActions(menu, p, selected);
+    } else menu.hidePopover();
+  }
+  $('blotter-title').textContent = isAcc ? `Incoming Orders Queue (${rows.length})` : `Live Order Blotter (${rows.length})`;
+  $('blotter-empty').hidden = rows.length > 0;
+  $('blotter-empty').textContent = isAcc ? 'Orders from the counterparty show here.' : 'Orders that you send show here.';
+  if (!rows.length) { clear(); return; }
+  tbl.hidden = false;
+  renderOrderActions($('blotter-actions'), p, selected);
+  renderBulkBar(p, isAcc, rows);
+  const all = rows.length > 0 && rows.every((o) => S.blotterSel.has(o.root_cl_ord_id));
+  orderGrid.header(isAcc ? '' : '<th><input type="checkbox" id="blotter-all" aria-label="Select all rows"></th>');
+  tbl.tBodies[0].innerHTML = rows.map((o, idx) => `
+      <tr class="clickable ${S.chain === o.root_cl_ord_id ? 'selected' : ''}" data-blotter-row="${idx}" title="Click to inspect this order. Right-click for actions.">
+        ${isAcc ? '' : `<td><input type="checkbox" data-sel="${idx}" aria-label="Select ${esc(o.latest_cl_ord_id)}" ${S.blotterSel.has(o.root_cl_ord_id) ? 'checked' : ''}></td>`}
+        ${orderGrid.cells(key => blotterCell(key, o))}
+      </tr>`).join('');
+  const allBox = $('blotter-all');
+  if (allBox) allBox.checked = all;
+  if (allBox) allBox.onclick = () => {
+    S.blotterSel = all ? new Set() : new Set(roots);
+    renderBlotter(p);
+  };
+  tbl.querySelectorAll('[data-sel]').forEach((box) => {
+    box.onmousedown = (ev) => { if (ev.shiftKey) ev.preventDefault(); };
+    box.onclick = (ev) => {
+      ev.stopPropagation();
+      clickBlotterRow(roots, rows[Number(box.dataset.sel)].root_cl_ord_id, ev);
+      renderBlotter(p);
+    };
+  });
+  tbl.querySelectorAll('[data-blotter-row]').forEach((tr) => {
+    const o = rows[Number(tr.dataset.blotterRow)];
+    tr.onclick = () => setChain(o);
+    tr.oncontextmenu = (ev) => {
+      ev.preventDefault();
+      setChain(o);
+      renderBlotter(p);
+      renderOrderActions(menu, p, o);
+      menu.dataset.target = `${p.id}/${o.latest_order_entry_id}`;
+      menu.showPopover();
+      menu.style.left = Math.max(0, Math.min(ev.clientX, innerWidth - menu.offsetWidth)) + 'px';
+      menu.style.top = Math.max(0, Math.min(ev.clientY, innerHeight - menu.offsetHeight)) + 'px';
     };
   });
 }
@@ -1424,24 +1510,20 @@ function openBulkReplaceModal(p, roots, scope) {
   preview();
 }
 
+function messageCell(r, key) {
+  if (key === 'direction') return `<span class="pill ${r.direction === 'TX' ? 'buy' : 'rx'}">${esc(r.direction)}</span>`;
+  if (key === 'badge') return r.badge ? `<span class="pill ${esc(r.badge_tone)}">${esc(r.badge)}</span>` : '';
+  return esc(r.details[key] ?? r[key] ?? '');
+}
+
 function renderTimeline() {
   const body = $('timeline-body');
   const rows = S.snap.entries || [];
-  if (!rows.length) {
-    body.innerHTML = '<tr><td colspan="7" class="muted">No messages match the current filter.</td></tr>';
-    return;
-  }
-  body.innerHTML = rows.map((r) => `
+  messageGrid.header();
+  body.innerHTML = rows.length ? rows.map(r => `
     <tr class="clickable sev-${esc(r.severity)} ${S.selectedEntry === r.id ? 'selected' : ''}" onclick="selectEntry(${r.id})">
-      <td class="mono muted">${fmtTime(r.time_ms)}</td>
-      <td><span class="pill ${r.direction === 'TX' ? 'buy' : 'rx'}">${esc(r.direction)}</span></td>
-      <td class="mono"><strong>${esc(r.kind)}</strong></td>
-      <td class="mono muted">${esc(r.seq)}</td>
-      <td>${r.badge ? `<span class="pill ${esc(r.badge_tone)}">${esc(r.badge)}</span>` : ''}</td>
-      <td class="mono">${esc(r.summary)}</td>
-      <td class="muted">${esc(r.status)}</td>
-    </tr>
-  `).join('');
+      ${messageGrid.cells(key => messageCell(r, key))}
+    </tr>`).join('') : `<tr><td colspan="${messageGrid.columns.length}" class="muted">No messages match the current filter.</td></tr>`;
 }
 
 async function selectEntry(entryId) {
@@ -3427,6 +3509,7 @@ $('btn-logout').onclick = async () => {
 document.addEventListener('keydown', (e) => {
   if ($('lt-guide').open || document.body.classList.contains('locked')) return;
   if (e.key === 'Escape') {
+    if ($('blotter-menu').matches(':popover-open')) return;
     const modal = $('modal-bg').classList.contains('open');
     closeModal();
     if (!modal && S.chain && S.view === 'workstation') setChain(null);

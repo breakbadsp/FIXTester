@@ -439,7 +439,7 @@ fn basic_trading_journey_ticket_blotter_replace_cancel_inspector_and_tabs() {
     report(&mut peer, 2, &original, None, b"0");
     wait_for_blotter_status(&mut ui, "New");
 
-    ui.click("Rpl");
+    ui.click("Replace…");
     ui.assert_selected_reference(original.as_bytes());
     ui.enter("Limit price", "10.25");
     ui.click("Send");
@@ -451,7 +451,7 @@ fn basic_trading_journey_ticket_blotter_replace_cancel_inspector_and_tabs() {
     report(&mut peer, 3, &replace, Some(&original), b"5");
     wait_for_blotter_status(&mut ui, "Replaced");
 
-    ui.click("Cxl");
+    ui.click("Cancel…");
     ui.assert_selected_reference(replace.as_bytes());
     ui.click("Send");
     let raw = peer.receive(b"F", 4);
@@ -897,7 +897,8 @@ fn execution_context_menu_sends_reports_and_uses_sent_trade_reference() {
     }
     ui.wait_for_workspace();
 
-    ui.click("ExecutionReport");
+    // Both reports are listed, in no fixed order: name the trade by its Text.
+    ui.click("Test fill=2");
     ui.click("Execution actions");
     ui.click("Trade bust");
     choose_status(&mut ui, "0 · New");
@@ -1920,9 +1921,8 @@ fn acceptor_one_click_queue_acknowledges_incoming_order() {
         ],
     );
 
-    // Wait for the incoming order to appear in the 1-click Incoming Orders Queue and click Ack.
     ui.wait_for(accesskit::Role::Label, "Incoming Orders Queue (1)");
-    // The queue has the column picker, but no row selection and no bulk bar.
+    // The queue has the column picker, but no bulk selection or bulk bar.
     ui.wait_for(accesskit::Role::Button, "Columns");
     for absent in [
         "Cancel all",
@@ -1939,7 +1939,8 @@ fn acceptor_one_click_queue_acknowledges_incoming_order() {
         ui.find(accesskit::Role::CheckBox, "Select all rows")
             .is_none()
     );
-    ui.click("Ack");
+    right_click_row(&mut ui, "IN-101");
+    ui.click("Acknowledge");
     ui.click("Send");
     let raw = peer.receive(b"8", 2);
     ui.wait_for_workspace();
@@ -1989,6 +1990,7 @@ fn acceptor_queue_offers_every_execution_action() {
     );
 
     ui.wait_for(accesskit::Role::Label, "Incoming Orders Queue (1)");
+    ui.click("IN-202");
     ui.click("More…");
     ui.click("More execution actions");
     ui.click("Suspended");
@@ -2042,6 +2044,7 @@ fn acceptor_quick_actions_populate_calculate_and_persist_across_sessions() {
     );
     ui.wait_for(accesskit::Role::Label, "Incoming Orders Queue (1)");
 
+    ui.click("ORD-100");
     // 1. Ack with zero input.
     ui.click("Ack");
     ui.click("Send");
@@ -2052,7 +2055,7 @@ fn acceptor_quick_actions_populate_calculate_and_persist_across_sessions() {
     ui.wait_for_workspace();
 
     // 2. Partial fill opens pre-populated; changing LastQty & LastPx recalculates CumQty/LeavesQty/AvgPx.
-    ui.click("Part…");
+    ui.click("Partial fill…");
     ui.enter("LastQty", "25");
     ui.enter("LastPx", "149.80");
     ui.enter_additional_tags("30=XNAS");
@@ -2068,8 +2071,8 @@ fn acceptor_quick_actions_populate_calculate_and_persist_across_sessions() {
     assert_eq!(p1.get(30), Some(&b"XNAS"[..]));
     ui.wait_for_workspace();
 
-    // 3. Reopening Part… recalls LastQty=25 & 30=XNAS and calculates CumQty=50, LeavesQty=50, AvgPx=149.9.
-    ui.click("Part…");
+    // 3. Reopening Partial fill… recalls LastQty=25 & 30=XNAS and calculates CumQty=50, LeavesQty=50, AvgPx=149.9.
+    ui.click("Partial fill…");
     ui.click("Send");
     let p2_raw = peer.receive(b"8", 4);
     let p2 = decoder.decode(&p2_raw).unwrap().fields();
@@ -2094,15 +2097,29 @@ fn acceptor_quick_actions_populate_calculate_and_persist_across_sessions() {
     assert_eq!(full.get(6), Some(&b"149.95"[..]));
     ui.wait_for_workspace();
 
+    peer.send(
+        b"D",
+        3,
+        &[
+            (11, b"ORD-101"),
+            (55, b"AAPL"),
+            (54, b"1"),
+            (38, b"100"),
+            (40, b"2"),
+            (44, b"150.00"),
+            (60, b"20260101-00:00:00.000"),
+        ],
+    );
+    ui.click("ORD-101");
     // 5. Edited preference on a closed (unsent) dialog also persists across dialog opens.
-    ui.click("Rej");
+    ui.click("Reject");
     let disc = ui.wait_for(accesskit::Role::DisclosureTriangle, "Additional FIX fields");
     ui.action(disc, accesskit::Action::Click);
     ui.enter("Text (58)", "Risk limit exceeded");
     ui.click("Close");
     ui.wait_for_workspace();
 
-    ui.click("Rej");
+    ui.click("Reject");
     ui.click("Send");
     let rej_raw = peer.receive(b"8", 6);
     let rej = decoder.decode(&rej_raw).unwrap().fields();
@@ -2785,8 +2802,7 @@ fn blotter_columns_selection_and_bulk_cancel_and_replace() {
     let order_id = ui.wait_for(accesskit::Role::CheckBox, "OrderID");
     ui.action(order_id, accesskit::Action::Click);
     ui.key(Key::Escape, Modifiers::NONE);
-    let expected =
-        "symbol,cl_ord_id,side,quantity,price,cum_qty,leaves_qty,avg_px,status,order_id,actions";
+    let expected = "symbol,cl_ord_id,side,quantity,price,cum_qty,leaves_qty,avg_px,status,order_id";
     assert_eq!(ui.workspace.layout.blotter_columns.encode(), expected);
     ui.wait_for(accesskit::Role::Label, "VENUE-1");
 
@@ -2875,6 +2891,80 @@ fn shows_only_order(workspace: &Workspace, id: &str, count: usize) -> bool {
 }
 
 #[test]
+#[allow(clippy::cast_possible_truncation)]
+fn timeline_headers_align_move_resize_and_fit() {
+    use fixtester_desktop::model::blotter::MessageColumn;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ui, mut peer) = connected_workspace(&dir.path().join("columns.db"));
+    send_orders(&mut ui, &mut peer, 1, 2);
+    let bounds = |driver: &mut Driver, label: &str| {
+        let id = driver.wait_for(accesskit::Role::Label, label);
+        let r = driver.node(id).bounds().unwrap();
+        egui::Rect::from_min_max(
+            egui::pos2(r.x0 as f32, r.y0 as f32),
+            egui::pos2(r.x1 as f32, r.y1 as f32),
+        )
+    };
+    let order = bounds(&mut ui, "New order");
+    let header = bounds(&mut ui, "Message");
+    let seq = bounds(&mut ui, "Seq");
+    let number = ui
+        .nodes
+        .iter()
+        .map(|(_, node)| node)
+        .find(|node| {
+            node.label().or_else(|| node.value()) == Some("2")
+                && node
+                    .bounds()
+                    .is_some_and(|r| (r.y0 as f32 - order.top()).abs() < 1.0)
+        })
+        .unwrap()
+        .bounds()
+        .unwrap();
+    assert!((order.left() - header.left()).abs() <= 1.0);
+    assert!((number.x1 as f32 - seq.right()).abs() <= 1.0);
+    let gesture = |driver: &mut Driver, from, to| {
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        for event in [
+            Event::PointerMoved(from),
+            button(from, true),
+            Event::PointerMoved(to),
+            button(to, false),
+        ] {
+            driver.frame(vec![event], Modifiers::NONE);
+        }
+        driver.frame(Vec::new(), Modifiers::NONE);
+    };
+    let edge = egui::pos2(f32::midpoint(seq.right(), header.left()), seq.center().y);
+    gesture(&mut ui, edge, edge + egui::vec2(60.0, 0.0));
+    let expanded = bounds(&mut ui, "Message");
+    assert!(expanded.left() > header.left() + 50.0);
+    let edge = edge + egui::vec2(60.0, 0.0);
+    gesture(&mut ui, edge, edge);
+    gesture(&mut ui, edge, edge);
+    assert!(
+        ui.workspace
+            .layout
+            .timeline_columns
+            .width(MessageColumn::Seq)
+            .is_none()
+    );
+    gesture(&mut ui, header.center(), seq.center());
+    assert!(
+        ui.workspace
+            .layout
+            .timeline_columns
+            .encode()
+            .starts_with("time,direction,kind,message,seq,")
+    );
+}
+
+#[test]
 fn timeline_toolbar_order_row_click_shows_its_chain_and_categories_persist() {
     use accesskit::Role::{Button, CheckBox, ComboBox, TextInput};
     let dir = tempfile::tempdir().unwrap();
@@ -2886,7 +2976,22 @@ fn timeline_toolbar_order_row_click_shows_its_chain_and_categories_persist() {
     }
     ui.wait_for(Button, "Cancel all (2)");
 
-    // Five controls: search, direction, categories, errors only, and More.
+    ui.wait_for(accesskit::Role::Label, "New order");
+    ui.wait_for(accesskit::Role::Label, "Execution report");
+    ui.click("Message columns");
+    ui.click("Move Seq up");
+    let symbol = ui.wait_for(CheckBox, "Symbol");
+    ui.action(symbol, accesskit::Action::Click);
+    ui.key(Key::Escape, Modifiers::NONE);
+    let visible = ui.workspace.layout.timeline_columns.encode();
+    assert!(visible.starts_with("time,direction,seq,kind,"));
+    assert!(!visible.contains("symbol"));
+    assert!(
+        ui.workspace
+            .layout
+            .blotter_columns
+            .is_visible(BlotterColumn::Symbol)
+    );
     ui.wait_for(TextInput, "Search tags, ClOrdID, or text");
     for name in ["All", "Sent", "Received", "More"] {
         ui.wait_for(Button, name);
@@ -2933,21 +3038,24 @@ fn timeline_toolbar_order_row_click_shows_its_chain_and_categories_persist() {
     assert!(ui.find(Button, &chip).is_none(), "× keeps the order chip");
     ui.wait_until("× shows every order", |w| w.entries.len() > 2);
 
-    // The row checkbox and the row actions do not limit the timeline.
+    // Bulk selection is independent of the order chain.
     ui.click_with(CheckBox, &format!("Select {}", ids[1]), Modifiers::NONE);
     ui.frame(Vec::new(), Modifiers::NONE);
     assert!(
         ui.find(Button, &chip).is_none(),
         "the checkbox set the chain"
     );
-    ui.click("Rpl");
+    right_click_row(&mut ui, &ids[0]);
+    ui.wait_for(Button, &chip);
+    assert!(ui.workspace.blotter_selection.contains(&ids[1]));
+    ui.key(Key::Escape, Modifiers::NONE);
+    ui.wait_for(Button, &chip);
+    ui.click("Replace…");
+    ui.assert_selected_reference(ids[0].as_bytes());
     ui.key(Key::Escape, Modifiers::NONE);
     ui.wait_for_workspace();
-    assert!(ui.find(Button, &chip).is_none(), "Rpl set the chain");
 
     // Stopping the session clears the order chain.
-    ui.click(&ids[0]);
-    ui.wait_for(Button, &chip);
     ui.key(Key::F5, Modifiers::NONE);
     ui.wait_for_stopped();
     ui.frame(Vec::new(), Modifiers::NONE);
@@ -2964,6 +3072,7 @@ fn timeline_toolbar_order_row_click_shows_its_chain_and_categories_persist() {
     assert_eq!(ui.toggled(heartbeat), Some(accesskit::Toggled::True));
     drop(ui);
     let mut reopened = Driver::new(&path);
+    assert_eq!(reopened.workspace.layout.timeline_columns.encode(), visible);
     let heartbeat = reopened.wait_for(CheckBox, "Heartbeat");
     assert_eq!(reopened.toggled(heartbeat), Some(accesskit::Toggled::True));
 }
