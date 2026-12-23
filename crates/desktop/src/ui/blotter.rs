@@ -1,18 +1,17 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use egui::{self, RichText};
-use fix_dict::Version;
 use fix_session::Role;
-use fixtester_desktop::design::{panel, space, stroke};
+use fixtester_desktop::design::{panel, radius, space, stroke};
 use fixtester_desktop::invalid;
 use fixtester_desktop::model::OrderKind;
-use fixtester_desktop::model::blotter::{BlotterColumn, ClickKind, ColumnLayout};
+use fixtester_desktop::model::blotter::{BlotterColumn, ClickKind};
 use fixtester_desktop::model::bulk::{self, BulkAction, BulkJob, BulkReport, ReplaceTicket};
-use fixtester_desktop::model::execution::Action;
 use fixtester_desktop::model::execution::automation::REQUESTS;
+use fixtester_desktop::model::execution::{Action, Source};
 use fixtester_desktop::model::inspect::{BlotterOrder, Severity};
 use fixtester_desktop::model::templates::builtin_automation_presets;
 use fixtester_desktop::status;
@@ -23,6 +22,7 @@ use super::dialogs::{
     execution::{self, ExecutionSelection},
 };
 use super::kit::{self, ButtonKind, Tone};
+use super::table::{self, Table};
 use super::theme::{self, Palette};
 use super::{Workspace, paint_left_accent};
 
@@ -62,82 +62,29 @@ impl Workspace {
         };
         let card = theme::card_frame(&p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
+            let selected = orders
+                .iter()
+                .find(|o| self.order_chain.as_ref() == Some(&o.root_cl_ord_id));
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(title).strong().color(p.accent_bright));
-                ui.menu_button("Columns", |ui| self.column_picker(ui));
+                if table::picker(ui, "Columns", &mut self.layout.blotter_columns, &p) {
+                    self.persist_active_layout();
+                }
+                ui.separator();
+                if let Some(order) = selected {
+                    ui.monospace(&order.latest_cl_ord_id);
+                }
+                self.blotter_actions(ui, saved, selected);
             });
             if !acceptor {
                 self.bulk_bar(ui, saved, &roots);
             }
-            egui::ScrollArea::both()
+            egui::ScrollArea::horizontal()
                 .id_salt(("blotter-rows", saved.id))
-                .max_height(panel::MD)
-                .show(ui, |ui| {
-                    if acceptor {
-                        self.acceptor_queue_table(ui, saved.profile.version, &orders);
-                    } else {
-                        self.initiator_blotter_table(ui, &orders, &roots);
-                    }
-                });
+                .show(ui, |ui| self.blotter_table(ui, saved, &orders, &roots));
         });
         paint_left_accent(ui, card.response.rect, p.accent, stroke::THICK);
         ui.add_space(space::SM);
-    }
-
-    /// The Columns menu: a checkbox for each column, and up and down for each shown column.
-    fn column_picker(&mut self, ui: &mut egui::Ui) {
-        // A menu draws inactive widgets without a border; an unchecked box would vanish.
-        let border = egui::Stroke::new(stroke::THIN, self.palette().border_strong);
-        ui.visuals_mut().widgets.inactive.bg_stroke = border;
-        let mut columns = self.layout.blotter_columns.clone();
-        let shown = columns.visible().to_vec();
-        egui::Grid::new("blotter-columns")
-            .num_columns(3)
-            .spacing([space::SM, space::XS])
-            .show(ui, |ui| {
-                for (at, &column) in shown.iter().enumerate() {
-                    let mut on = true;
-                    let fixed = column == BlotterColumn::Actions;
-                    let check =
-                        ui.add_enabled(!fixed, egui::Checkbox::new(&mut on, column.label()));
-                    if fixed {
-                        check.on_disabled_hover_text("Actions cannot be hidden.");
-                    }
-                    if !on {
-                        columns.set_visible(column, false);
-                    }
-                    ui.horizontal(|ui| {
-                        for (up, glyph, word, enabled) in [
-                            (true, "Up", "up", at > 0),
-                            (false, "Down", "down", at + 1 < shown.len()),
-                        ] {
-                            let button = ui.add_enabled(enabled, egui::Button::new(glyph).small());
-                            let name = format!("Move {} {word}", column.label());
-                            button.widget_info(|| {
-                                egui::WidgetInfo::labeled(egui::Role::Button, enabled, &name)
-                            });
-                            if button.on_hover_text(&name).clicked() {
-                                columns.shift(column, up);
-                            }
-                        }
-                    });
-                    ui.end_row();
-                }
-                for column in columns.hidden() {
-                    let mut on = false;
-                    if ui.checkbox(&mut on, column.label()).changed() && on {
-                        columns.set_visible(column, true);
-                    }
-                    ui.end_row();
-                }
-            });
-        if ui.button("Reset to default").clicked() {
-            columns = ColumnLayout::default();
-        }
-        if columns != self.layout.blotter_columns {
-            self.layout.blotter_columns = columns;
-            self.persist_active_layout();
-        }
     }
 
     /// Bulk Cancel and Replace over the selected rows or over every shown row.
@@ -316,277 +263,211 @@ impl Workspace {
         });
     }
 
-    fn initiator_blotter_table(
+    fn blotter_table(
         &mut self,
         ui: &mut egui::Ui,
+        saved: &SavedProfile,
         orders: &[BlotterOrder],
         roots: &[&str],
     ) {
         let p = self.palette();
-        let active = self.active();
-        let columns = self.layout.blotter_columns.visible().to_vec();
-        let widths = numeric_widths(ui, &columns, orders);
-        egui::Grid::new("init-blotter")
-            .num_columns(columns.len() + 1)
-            .striped(true)
-            .spacing([space::MD, space::SM])
+        let sender = saved.profile.role == Role::Initiator;
+        let layout = &mut self.layout.blotter_columns;
+        let table = Table::measure(ui, layout, sender, orders, |order, column| {
+            let padding = match column {
+                BlotterColumn::Side | BlotterColumn::Status => 2.0 * (space::SM + stroke::THIN),
+                _ => 0.0,
+            };
+            (order_text(order, column), padding)
+        });
+        let header = table.allocate(ui);
+        if sender {
+            let all = self.blotter_selection.all_selected(roots);
+            if table.checkbox(ui, header, all, "Select all rows").clicked() {
+                self.blotter_selection.toggle_all(roots);
+            }
+        }
+        if table.header(ui, header, layout, &p) {
+            self.persist_active_layout();
+        }
+        egui::ScrollArea::vertical()
+            .max_height(panel::MD)
             .show(ui, |ui| {
-                let all = self.blotter_selection.all_selected(roots);
-                if kit::row_checkbox(ui, all, "Select all rows").clicked() {
-                    self.blotter_selection.toggle_all(roots);
-                }
-                header_row(ui, &columns, &widths, &p);
-                for order in orders {
-                    let checked = self.blotter_selection.contains(&order.root_cl_ord_id);
-                    let name = format!("Select {}", order.latest_cl_ord_id);
-                    if kit::row_checkbox(ui, checked, &name).clicked() {
-                        let modifiers = ui.input(|input| input.modifiers);
-                        let kind = if modifiers.shift {
-                            ClickKind::Range
-                        } else if modifiers.command || modifiers.ctrl {
-                            ClickKind::Toggle
-                        } else {
-                            ClickKind::Plain
-                        };
-                        self.blotter_selection
-                            .click(roots, &order.root_cl_ord_id, kind);
+                for (at, order) in orders.iter().enumerate() {
+                    let rect = table.allocate(ui);
+                    let selected = self.order_chain.as_ref() == Some(&order.root_cl_ord_id);
+                    if selected || at % 2 == 1 {
+                        ui.painter().rect_filled(
+                            rect,
+                            radius::SM,
+                            if selected {
+                                p.accent_fill
+                            } else {
+                                p.surface_recessed
+                            },
+                        );
                     }
-                    let mut clicked = false;
-                    for &column in &columns {
-                        if column == BlotterColumn::Actions {
-                            self.initiator_actions(ui, order, active, &p);
-                        } else {
-                            clicked |= self.cell(ui, column, order, &widths, &p);
-                        }
+                    if sender {
+                        self.order_checkbox(ui, &table, rect, order, roots);
                     }
-                    if clicked {
+                    table.cells(ui, rect, &p, |cell, column| {
+                        order_cell(cell, order, column, &p);
+                    });
+                    let id = ui.make_persistent_id((saved.id, &order.root_cl_ord_id));
+                    let row = ui
+                        .interact(table.data_rect(rect), id, egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Click to inspect this order. Right-click for actions.");
+                    row.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::Role::Button,
+                            true,
+                            selected,
+                            &order.latest_cl_ord_id,
+                        )
+                    });
+                    if row.clicked() || row.secondary_clicked() {
                         self.show_order_chain(Some(order));
                     }
-                    ui.end_row();
+                    if self.order_chain.as_ref() == Some(&order.root_cl_ord_id) {
+                        egui::Popup::context_menu(&row).show(|ui| {
+                            self.blotter_actions(ui, saved, Some(order));
+                        });
+                    }
                 }
             });
     }
 
-    fn initiator_actions(
+    fn order_checkbox(
         &mut self,
         ui: &mut egui::Ui,
+        table: &Table<BlotterColumn>,
+        rect: egui::Rect,
         order: &BlotterOrder,
-        active: bool,
-        p: &Palette,
+        roots: &[&str],
     ) {
-        ui.horizontal(|ui| {
-            let rpl_btn = if active {
-                kit::button(p, ButtonKind::Secondary, RichText::new("Rpl").small()).small()
+        let checked = self.blotter_selection.contains(&order.root_cl_ord_id);
+        let name = format!("Select {}", order.latest_cl_ord_id);
+        if table.checkbox(ui, rect, checked, &name).clicked() {
+            let modifiers = ui.input(|input| input.modifiers);
+            let kind = if modifiers.shift {
+                ClickKind::Range
+            } else if modifiers.command || modifiers.ctrl {
+                ClickKind::Toggle
             } else {
-                egui::Button::new("Rpl").small()
+                ClickKind::Plain
             };
-            if ui.add_enabled(active, rpl_btn).clicked() {
-                self.selected_row = Some(order.latest_order_entry_id);
-                self.open_order(OrderKind::Replace, true);
-            }
-            let cxl_btn = if active {
-                kit::button(p, ButtonKind::Destructive, RichText::new("Cxl").small()).small()
-            } else {
-                egui::Button::new("Cxl").small()
-            };
-            if ui.add_enabled(active, cxl_btn).clicked() {
-                self.selected_row = Some(order.latest_order_entry_id);
-                self.open_order(OrderKind::Cancel, true);
-            }
-        });
+            self.blotter_selection
+                .click(roots, &order.root_cl_ord_id, kind);
+        }
     }
 
-    /// One cell of a catalog column other than Actions. Returns true when the user clicks it:
-    /// a click on a row shows the messages of its order.
-    fn cell(
-        &self,
-        ui: &mut egui::Ui,
-        column: BlotterColumn,
-        order: &BlotterOrder,
-        widths: &BTreeMap<BlotterColumn, f32>,
-        p: &Palette,
-    ) -> bool {
-        let response = match column {
-            BlotterColumn::ClOrdId => {
-                let shown = self.order_chain.as_ref() == Some(&order.root_cl_ord_id);
-                let text = RichText::new(&order.latest_cl_ord_id).monospace();
-                ui.selectable_label(shown, text)
-            }
-            BlotterColumn::Symbol => ui.label(
-                RichText::new(blotter_symbol_label(order))
-                    .monospace()
-                    .strong(),
-            ),
-            BlotterColumn::Side => side_badge(ui, &order.side, p),
-            BlotterColumn::Status => status_pill(ui, order, p),
-            BlotterColumn::Time => ui.label(
-                RichText::new(column.text(order))
-                    .monospace()
-                    .small()
-                    .color(p.muted),
-            ),
-            _ if column.numeric() => numeric_cell(ui, value_text(column, order), widths[&column]),
-            _ => ui.label(RichText::new(column.text(order)).monospace()),
-        };
-        response
-            .interact(egui::Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Show the messages of this order")
-            .clicked()
-    }
-
-    fn acceptor_queue_table(
+    fn blotter_actions(
         &mut self,
         ui: &mut egui::Ui,
-        version: Version,
-        orders: &[BlotterOrder],
+        saved: &SavedProfile,
+        order: Option<&BlotterOrder>,
     ) {
         let p = self.palette();
-        let active = self.active();
-        let columns = self.layout.blotter_columns.visible().to_vec();
-        let widths = numeric_widths(ui, &columns, orders);
-        let mut selection: Option<ExecutionSelection> = None;
-        egui::Grid::new("acc-queue")
-            .num_columns(columns.len())
-            .striped(true)
-            .spacing([space::MD, space::SM])
-            .show(ui, |ui| {
-                header_row(ui, &columns, &widths, &p);
-                for order in orders {
-                    let mut clicked = false;
-                    for &column in &columns {
-                        if column != BlotterColumn::Actions {
-                            clicked |= self.cell(ui, column, order, &widths, &p);
-                        } else if let Some(choice) =
-                            self.quick_respond(ui, version, order, active, &p)
-                        {
-                            selection = Some(choice);
-                        }
+        let menu = egui::containers::menu::is_in_menu(ui);
+        let entry = order
+            .filter(|_| self.active())
+            .and_then(|o| self.history_row(o.latest_order_entry_id));
+        let eligible = order.is_some_and(bulk::is_eligible);
+        if saved.profile.role == Role::Initiator {
+            let target = entry
+                .filter(|_| eligible && self.bulk_run.is_none())
+                .map(|row| row.id);
+            for (label, kind, style) in [
+                ("Replace…", OrderKind::Replace, ButtonKind::Secondary),
+                ("Cancel…", OrderKind::Cancel, ButtonKind::Destructive),
+            ] {
+                let button = kit::button(&p, style, label).small();
+                if ui.add_enabled(target.is_some(), button).clicked() {
+                    if menu {
+                        ui.close();
                     }
-                    if clicked {
-                        self.show_order_chain(Some(order));
-                    }
-                    ui.end_row();
+                    self.selected_row = target;
+                    self.open_order(kind, true);
+                }
+            }
+            return;
+        }
+
+        let version = saved.profile.version;
+        let source = entry.and_then(|row| Source::identify(version, row));
+        let mut choice = None;
+        for (label, action, tone) in [
+            (
+                if menu { "Acknowledge" } else { "Ack" },
+                Action::Acknowledge,
+                Tone::Positive,
+            ),
+            ("Partial fill…", Action::PartialFill, Tone::Info),
+            (
+                if menu { "Full fill" } else { "Fill" },
+                Action::FullFill,
+                Tone::Accent,
+            ),
+            ("Reject", Action::Reject, Tone::Negative),
+        ] {
+            let enabled = eligible && source.is_some_and(|s| s.actions().contains(&action));
+            let button = kit::tone_button(&p, tone, label).small();
+            if ui.add_enabled(enabled, button).clicked() {
+                if menu {
+                    ui.close();
+                }
+                choice = entry.map(|row| ExecutionSelection {
+                    entry: row.clone(),
+                    child: None,
+                    action,
+                });
+            }
+        }
+        let pending_replace = source == Some(Source::Replace)
+            && order.is_some_and(|o| o.ord_status == status::OrdStatus::PendingReplace.key());
+        ui.add_enabled_ui(source.is_some() && (eligible || pending_replace), |ui| {
+            ui.menu_button("More…", |ui| {
+                if let Some(row) = entry {
+                    choice = execution::menu(ui, version, row);
                 }
             });
-        if let Some(choice) = selection {
+        });
+        if let Some(choice) = choice {
             self.selected_row = Some(choice.entry.id);
             self.open_execution_for(version, Some(choice));
         }
     }
-
-    fn quick_respond(
-        &self,
-        ui: &mut egui::Ui,
-        version: Version,
-        order: &BlotterOrder,
-        active: bool,
-        p: &Palette,
-    ) -> Option<ExecutionSelection> {
-        let row = self.history_row(order.latest_order_entry_id)?;
-        let mut choice = None;
-        ui.horizontal(|ui| {
-            for (label, action, tone) in [
-                ("Ack", Action::Acknowledge, Tone::Positive),
-                ("Part…", Action::PartialFill, Tone::Info),
-                ("Fill", Action::FullFill, Tone::Accent),
-                ("Rej", Action::Reject, Tone::Negative),
-            ] {
-                let btn = if active {
-                    kit::tone_button(p, tone, RichText::new(label).small().strong()).small()
-                } else {
-                    egui::Button::new(label).small()
-                };
-                if ui.add_enabled(active, btn).clicked() {
-                    choice = Some(ExecutionSelection {
-                        entry: row.clone(),
-                        child: None,
-                        action,
-                    });
-                }
-            }
-            let more = ui.add_enabled_ui(active, |ui| {
-                ui.menu_button("More…", |ui| execution::menu(ui, version, row))
-                    .inner
-                    .flatten()
-            });
-            choice = choice.take().or(more.inner);
-        });
-        choice
-    }
 }
 
-/// Header labels of the shown columns; numeric headers are right-aligned like their cells.
-fn header_row(
-    ui: &mut egui::Ui,
-    columns: &[BlotterColumn],
-    widths: &BTreeMap<BlotterColumn, f32>,
-    p: &Palette,
-) {
-    for column in columns {
-        let text = header_text(*column).color(p.muted);
-        match widths.get(column) {
-            Some(width) => {
-                numeric_cell(ui, text, *width);
+fn order_cell(cell: &mut egui::Ui, order: &BlotterOrder, column: BlotterColumn, p: &Palette) {
+    match column {
+        BlotterColumn::Side => {
+            side_badge(cell, &order.side, p);
+        }
+        BlotterColumn::Status => {
+            status_pill(cell, order, p);
+        }
+        _ => {
+            let mut text = RichText::new(order_text(order, column)).monospace();
+            if column == BlotterColumn::Time {
+                text = text.color(p.muted);
             }
-            None => {
-                ui.label(text);
+            if column == BlotterColumn::Symbol {
+                text = text.strong();
             }
+            cell.add(egui::Label::new(text).truncate().selectable(false));
         }
     }
-    ui.end_row();
 }
 
-fn header_text(column: BlotterColumn) -> RichText {
-    RichText::new(column.label()).small()
-}
-
-fn value_text(column: BlotterColumn, order: &BlotterOrder) -> RichText {
-    RichText::new(column.text(order)).monospace()
-}
-
-/// Width of the widest header or value of each shown numeric column.
-fn numeric_widths(
-    ui: &egui::Ui,
-    columns: &[BlotterColumn],
-    orders: &[BlotterOrder],
-) -> BTreeMap<BlotterColumn, f32> {
-    let width = |text: RichText| {
-        egui::WidgetText::from(text)
-            .into_galley(
-                ui,
-                Some(egui::TextWrapMode::Extend),
-                f32::INFINITY,
-                egui::TextStyle::Body,
-            )
-            .size()
-            .x
-    };
-    columns
-        .iter()
-        .filter(|column| column.numeric())
-        .map(|&column| {
-            let widest = orders
-                .iter()
-                .map(|order| width(value_text(column, order)))
-                .fold(width(header_text(column)), f32::max);
-            (column, widest)
-        })
-        .collect()
-}
-
-/// A right-aligned cell of `width`, so the numbers of a column line up.
-fn numeric_cell(ui: &mut egui::Ui, text: RichText, width: f32) -> egui::Response {
-    let size = egui::vec2(width, ui.spacing().interact_size.y);
-    ui.allocate_ui_with_layout(
-        size,
-        egui::Layout::right_to_left(egui::Align::Center),
-        |ui| {
-            ui.set_min_width(width);
-            ui.label(text)
-        },
-    )
-    .inner
+fn order_text(order: &BlotterOrder, column: BlotterColumn) -> String {
+    match column {
+        BlotterColumn::Symbol => blotter_symbol_label(order),
+        BlotterColumn::Side => status::side(&order.side).0.to_owned(),
+        BlotterColumn::Status => format!("[{}]", order.status().0),
+        _ => column.text(order),
+    }
 }
 
 fn blotter_symbol_label(order: &BlotterOrder) -> String {

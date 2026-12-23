@@ -379,6 +379,7 @@ impl TemplateInput {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TimelineEntryDto {
+    pub details: crate::model::blotter::MessageDetails,
     pub id: i64,
     pub time_ms: u64,
     pub direction: String,
@@ -393,7 +394,7 @@ pub struct TimelineEntryDto {
 }
 
 impl TimelineEntryDto {
-    pub fn from_entry(row: &Entry) -> Self {
+    pub fn from_entry(version: Version, row: &Entry) -> Self {
         let sev = entry_severity(row);
         let badge = entry_badge(row);
         Self {
@@ -407,6 +408,7 @@ impl TimelineEntryDto {
             seq: row.seq.clone(),
             summary: row.summary.clone(),
             status: row.status.clone(),
+            details: crate::model::blotter::message_details(version, row),
             severity: severity_str(sev).into(),
             badge: badge.map(|(text, _)| text.to_owned()),
             badge_tone: badge.map(|(_, tone)| tone.key()),

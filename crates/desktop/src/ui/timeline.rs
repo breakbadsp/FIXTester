@@ -1,9 +1,10 @@
 use std::time::Instant;
 
+use super::table::{self, Table};
 use egui::{self, Color32, RichText};
-use fix_codec::write_utc_timestamp;
 use fix_dict::Version;
 use fixtester_desktop::design::{control, field, radius, stroke};
+use fixtester_desktop::model::blotter::{Column, MessageColumn, MessageDetails};
 use fixtester_desktop::model::execution::Source;
 use fixtester_desktop::model::inspect::{Severity, entry_badge, entry_severity, is_heartbeat};
 use fixtester_desktop::store::{Category, Direction, Entry, PAGE_ROWS, SavedProfile};
@@ -65,6 +66,9 @@ impl Workspace {
                     "Show rejects, failed writes, bad frames, and automation skips only.",
                 )
                 .changed();
+            if table::picker(ui, "Message columns", &mut self.layout.timeline_columns, &p) {
+                self.persist_active_layout();
+            }
             ui.menu_button("More", |ui| self.more_menu(ui));
             if changed {
                 self.reset_page();
@@ -112,45 +116,61 @@ impl Workspace {
     fn rows(&mut self, ui: &mut egui::Ui, version: Version) {
         let p = self.palette();
         self.timeline_pagination(ui);
-        ui.label(
-            RichText::new(format!(
-                "{:<12} {:<3} {:>6}  {:<26} {}",
-                "UTC", "I/O", "SEQ", "MESSAGE", "STATUS & SUMMARY"
-            ))
-            .monospace()
-            .small()
-            .color(p.muted),
-        );
         if self.entries.is_empty() {
             ui.label(RichText::new("No matching messages.").color(p.muted));
             return;
         }
         let active = self.active();
         let mut execution_selection = None;
-        egui::ScrollArea::vertical()
-            .id_salt(("messages", self.selected, self.pages.len()))
-            .max_height(ui.available_height())
-            .show_rows(ui, 26.0, self.entries.len(), |ui, range| {
-                for row in &self.entries[range] {
-                    let selected = self.selected_row == Some(row.id);
-                    let arrival_t = theme::flash_factor(
-                        self.motion.entry_arrivals.get(&row.id).copied(),
-                        720.0,
-                    );
-                    let response = timeline_row_button(ui, row, version, selected, arrival_t, &p);
-                    let can_report = active && Source::identify(version, row).is_some();
-                    if response.clicked() || (can_report && response.secondary_clicked()) {
-                        self.selected_row = Some(row.id);
-                    }
-                    if can_report {
-                        response.context_menu(|ui| {
-                            if let Some(selection) = execution::menu(ui, version, row) {
-                                execution_selection = Some(selection);
+        let mut save = false;
+        let rows: Vec<_> = self.entries.iter().zip(&self.message_details).collect();
+        egui::ScrollArea::horizontal()
+            .id_salt("message-columns")
+            .show(ui, |ui| {
+                let layout = &mut self.layout.timeline_columns;
+                let table = Table::measure(ui, layout, false, &rows, |&(row, details), col| {
+                    (message_text(row, details, col).to_owned(), 0.0)
+                });
+                let header = table.allocate(ui);
+                save = table.header(ui, header, layout, &p);
+                egui::ScrollArea::vertical()
+                    .id_salt(("messages", self.selected, self.pages.len()))
+                    .max_height(ui.available_height())
+                    .show_rows(ui, control::HEIGHT, rows.len(), |ui, range| {
+                        for &(row, details) in &rows[range] {
+                            let selected = self.selected_row == Some(row.id);
+                            let arrival_t = theme::flash_factor(
+                                self.motion.entry_arrivals.get(&row.id).copied(),
+                                720.0,
+                            );
+                            let rect = table.allocate(ui);
+                            let response =
+                                message_button(ui, rect, row, details, version, selected);
+                            paint_message(ui, row, &response, selected, arrival_t, &p);
+                            let color = row_text_color(row, &p);
+                            table.cells(ui, rect, &p, |cell, col| {
+                                let text = RichText::new(message_text(row, details, col))
+                                    .monospace()
+                                    .color(color);
+                                cell.add(egui::Label::new(text).truncate().selectable(false));
+                            });
+                            let can_report = active && Source::identify(version, row).is_some();
+                            if response.clicked() || (can_report && response.secondary_clicked()) {
+                                self.selected_row = Some(row.id);
                             }
-                        });
-                    }
-                }
+                            if can_report {
+                                response.context_menu(|ui| {
+                                    if let Some(selection) = execution::menu(ui, version, row) {
+                                        execution_selection = Some(selection);
+                                    }
+                                });
+                            }
+                        }
+                    });
             });
+        if save {
+            self.persist_active_layout();
+        }
         self.open_execution_for(version, execution_selection);
     }
 
@@ -198,41 +218,71 @@ impl Workspace {
     }
 }
 
-fn timeline_row_button(
+fn message_button(
     ui: &mut egui::Ui,
+    rect: egui::Rect,
     row: &Entry,
+    details: &MessageDetails,
     version: Version,
+    selected: bool,
+) -> egui::Response {
+    let response = ui
+        .interact(
+            rect,
+            ui.make_persistent_id(("message", row.id)),
+            egui::Sense::click(),
+        )
+        .on_hover_text(format!("{} · {}", row.status, row.summary));
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::Role::Button,
+            true,
+            selected,
+            row_label(row, version, details),
+        )
+    });
+    response
+}
+
+fn paint_message(
+    ui: &egui::Ui,
+    row: &Entry,
+    response: &egui::Response,
     selected: bool,
     arrival_t: f32,
     p: &Palette,
-) -> egui::Response {
-    let color = row_text_color(row, p);
+) {
+    let rect = response.rect;
     let stripe = row_stripe_color(row, p);
-    let label = row_label(row, version);
-    let mut button =
-        egui::Button::selectable(selected, RichText::new(label).monospace().color(color))
-            .truncate()
-            .corner_radius(radius::MD)
-            .min_size(egui::vec2(ui.available_width(), control::HEIGHT));
-    if !selected && let Some(fill) = row_fill(row, arrival_t, stripe, p) {
-        button = button.fill(fill);
+    let fill = if selected {
+        Some(p.accent_fill)
+    } else if response.hovered() {
+        Some(p.surface_elevated)
+    } else {
+        row_fill(row, arrival_t, stripe, p)
+    };
+    if let Some(fill) = fill {
+        ui.painter().rect_filled(rect, radius::SM, fill);
     }
-    let row_scope = egui::UiBuilder::new().scope_id(egui::Id::unique(("timeline-row", row.id)));
-    let response = ui
-        .scope_builder(row_scope, |ui| ui.add(button))
-        .inner
-        .on_hover_text(format!("{} · {}", row.status, row.summary));
-    paint_left_accent(
-        ui,
-        response.rect,
-        stripe,
-        if selected {
-            stroke::THICK + stroke::THIN
-        } else {
-            stroke::THICK
-        },
-    );
-    response
+    paint_left_accent(ui, rect, stripe, stroke::THICK);
+}
+
+fn message_text<'a>(row: &'a Entry, details: &'a MessageDetails, column: MessageColumn) -> &'a str {
+    match column {
+        MessageColumn::Direction => {
+            if row.direction == Direction::Received {
+                "RX"
+            } else {
+                "TX"
+            }
+        }
+        MessageColumn::Kind => &row.kind,
+        MessageColumn::Seq => &row.seq,
+        MessageColumn::Summary => &row.summary,
+        MessageColumn::Status => &row.status,
+        MessageColumn::Badge => entry_badge(row).map_or("", |(label, _)| label),
+        _ => details.get(column.key()).map_or("", String::as_str),
+    }
 }
 
 fn row_text_color(row: &Entry, p: &Palette) -> Color32 {
@@ -285,24 +335,12 @@ fn row_fill(row: &Entry, arrival_t: f32, stripe: Color32, p: &Palette) -> Option
     base
 }
 
-fn row_label(row: &Entry, version: Version) -> String {
-    let mut time = [0; 21];
-    let full = std::str::from_utf8(write_utc_timestamp(row.time, &mut time)).unwrap_or_default();
-    let clock = full.get(9..).unwrap_or(full);
-    let side = if row.direction == Direction::Received {
-        "RX"
-    } else {
-        "TX"
-    };
+fn row_label(row: &Entry, version: Version, details: &MessageDetails) -> String {
+    let clock = message_text(row, details, MessageColumn::Time);
+    let side = message_text(row, details, MessageColumn::Direction);
     let message = message_name(version, &row.kind);
-    let badge = entry_badge(row).map_or_default(|(text, _)| format!("[{text}] "));
-    let suffix = if matches!(row.status.as_str(), "Received" | "Sent") {
-        row.summary.as_str()
-    } else {
-        row.status.as_str()
-    };
     format!(
-        "{clock:<12} {side:<3} {:>6}  {message:<26.26} {badge}{suffix}",
-        row.seq
+        "{clock} {side}  {:>6}  {message} {} {}",
+        row.seq, row.status, row.summary
     )
 }
