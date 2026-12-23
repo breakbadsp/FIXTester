@@ -235,19 +235,23 @@ this occurs.
 | Ctrl+F | Focus timeline search. |
 | Escape | Close the current dialog. |
 
-The workspace uses a **Matte Emerald** (matte black & green) dark theme by
-default, with 4 additional selectable themes (**Matrix Neon**, **Bloomberg
-Carbon**, **Tokyo Midnight**, and **Crimson Tape**) persisted via the
-**Theme** picker, live pulsing status beacons, sequence-increment flashes,
-timeline arrival highlights, and semantic Buy/Connected (green) and
-Sell/Disconnected (red) visual cues. It uses a **3-column dockable layout**
-focused on one active session at a time: **Sessions & Templates** on the
-left, **Live Order Blotter / Incoming Queue + severity-coded Timeline** in
-the center, and a **Docked Inspector** on the right (drag its `⋮⋮` handle or
-click **Dock Bottom** / **Dock Right** to reposition, and save custom
-arrangements via **Save layout**). Order, Tag Editor, Execution, and
-Automation dialogs open as **non-blocking draggable floating windows** so the
-live timeline and inspector stay visible underneath.
+The desktop and the web both have a **Dark** and a **Light** theme.
+
+The Workstation has four panels: **Sessions**, **Orders**, **Timeline** and
+**Inspector**. Drag the handle at the start of a panel header to put the
+panel in the left, center or right column, or in the row across the bottom.
+A highlight shows the place, and Escape cancels. Click the handle to make
+the same moves from a menu. The center column always keeps one panel. In the
+desktop app, that panel cannot be Orders, because you can hide Orders.
+
+Drag the space between two panels to resize them, or focus it and use the
+arrow keys. **Load & Benchmark** and **FIX Conformance** have the same dividers, but
+their panels do not move. **Reset layout** puts the panels back and changes
+nothing else. The desktop keeps layouts by name in the **Layout** menu
+(**Save layout…**). The web keeps one layout in each browser, and stacks the
+panels when the page is too narrow for three columns.
+
+Desktop dialogs open as floating windows that do not block the workspace.
 
 In **New order (`35=D`)**, select **Buy** or **Sell**, **Order type**
 (`Limit`, `Market`, `Stop`, `Stop-Lim`), **Time in force** (`Auto`, `DAY`,
@@ -263,10 +267,9 @@ infrequent overrides. A live FIX wire preview updates as you edit. Use
 **Templates** sidebar tab with JSON Export/Import) to reuse common test
 orders. New recalls the most recent values per symbol automatically.
 
-In the **Timeline**, use **Hide HB** (hides `Heartbeat 0` while keeping
-`Logon`, `Logout`, `Reject`, and `ResendRequest` visible), **Errors**, or
-blotter **Chain** isolation to spot issues quickly. In the **Docked
-Inspector**, switch between **Fields** (with an automatic reject diagnosis
+In the **Timeline**, use the **Application**, **Admin** and **Heartbeat**
+filters or **Errors only** to spot issues quickly. Click an order to show only
+its messages. In the **Inspector**, switch between **Fields** (with an automatic reject diagnosis
 banner, `Jump to Seq`, and collapsible repeating-group trees), **Diff**
 (tag-by-tag diff against the referenced request or original order), and
 **Raw** (`Pipe |` vs `SOH \x01` toggle with one-click copy).
