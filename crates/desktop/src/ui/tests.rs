@@ -379,7 +379,7 @@ impl Workspace {
                 .hint_text("Local file path")
                 .desired_width(ui.available_width()),
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Raw log");
             let versions = Version::ALL.map(|v| (v, v.begin_string()));
             kit::segmented(ui, &self.palette(), &mut self.tests.raw_version, &versions);

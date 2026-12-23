@@ -158,6 +158,8 @@ scales! {
     field { XS = 48.0, SM = 72.0, MD = 120.0, LG = 180.0, XL = 260.0, XXL = 360.0 }
     /// Height of a scroll area or a chart.
     panel { XS = 88.0, SM = 136.0, MD = 240.0, LG = 360.0 }
+    /// Smallest width of a docked workspace column, and of the drop band at an empty edge.
+    dock { SIDE = 200.0, TABLE = 260.0, CENTER = 464.0, SETUP = 320.0, BAND = 56.0 }
     /// Width of a dialog or a window.
     dialog { MD = 560.0, LG = 780.0 }
     /// Height and padding of a button or an input.

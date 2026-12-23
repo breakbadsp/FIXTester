@@ -1,5 +1,6 @@
 mod blotter;
 mod dialogs;
+mod dock;
 mod inspector;
 mod kit;
 mod load;
@@ -21,14 +22,14 @@ use std::time::{Duration, Instant};
 
 use egui::{self, Color32, Key, Modifiers, RichText, Stroke};
 use fix_dict::Version;
-use fix_session::State;
+use fix_session::{Role, State};
 use fixtester_desktop::Result;
-use fixtester_desktop::design::{dialog, field, panel, radius, space, stroke};
+use fixtester_desktop::design::{field, radius, space, stroke};
 use fixtester_desktop::model::blotter::Selection;
 use fixtester_desktop::model::bulk;
 use fixtester_desktop::model::inspect::{BlotterOrder, build_blotter, chain_rows};
 use fixtester_desktop::model::templates::{
-    AutomationPreset, InspectorDock, OrderTemplate, ThemeId, WorkspaceLayout, builtin_layouts,
+    AutomationPreset, OrderTemplate, ThemeId, WorkspaceLayout, builtin_layouts,
 };
 use fixtester_desktop::model::{
     OrderKind,
@@ -40,6 +41,7 @@ use fixtester_desktop::store::{Entry, Filter, Reset, SavedProfile, Store};
 use fixtester_desktop::transport::{Handle, Phase, Send, Sessions, Status, UNCONFIRMED_RESET};
 
 use dialogs::{Dialog, ProfileDraft};
+use dock::{DockState, panel_at};
 use inspector::InspectorState;
 use kit::{ButtonKind, Tone};
 use session_controls::{PendingSessionOp, SeqDraft};
@@ -193,6 +195,7 @@ pub struct Workspace {
     order_templates: Vec<OrderTemplate>,
     automation_presets: Vec<AutomationPreset>,
     inspector: InspectorState,
+    dock: DockState,
     last_revision: Option<u64>,
     refresh: bool,
     search_changed: Option<Instant>,
@@ -264,6 +267,7 @@ impl Workspace {
             order_templates,
             automation_presets,
             inspector: InspectorState::initial(),
+            dock: DockState::default(),
             last_revision: None,
             refresh: true,
             search_changed: None,
@@ -438,6 +442,7 @@ impl Workspace {
             layout.theme = self.layout.theme;
         }
         self.filter.categories = layout.categories;
+        self.dock.start_glide();
         self.layout = layout;
         self.persist_active_layout();
         self.reset_page();
@@ -604,9 +609,24 @@ impl Workspace {
             self.session_header_row(ui, saved, &status, session);
             ui.add_space(space::SM);
             self.session_controls(ui, saved, &status, running);
+            self.session_notice(ui, &status);
+            ui.add_space(space::SM);
+            self.actions(ui);
+            if saved.profile.role == Role::Acceptor {
+                ui.add_space(space::SM);
+                self.acceptor_auto_strip(ui, saved.id);
+            }
         });
-        paint_left_accent(ui, card.response.rect, phase_color, stroke::THICK);
+        paint_left_accent(
+            ui,
+            card.response.rect,
+            radius::LG,
+            phase_color,
+            stroke::THICK,
+        );
+    }
 
+    fn session_notice(&mut self, ui: &mut egui::Ui, status: &Status) {
         let notice = if self.notice.is_empty() {
             status.notice.clone()
         } else {
@@ -617,10 +637,6 @@ impl Workspace {
             ui.add_space(space::SM);
             self.notice_banner(ui, &notice);
         }
-        ui.add_space(space::SM);
-        self.actions(ui);
-        ui.add_space(space::SM);
-        ui.separator();
     }
 
     fn session_header_row(
@@ -642,9 +658,6 @@ impl Workspace {
             if self.is_auto_match(saved.id) {
                 kit::badge(ui, &p, Tone::Accent, "[AUTO-MATCH]");
             }
-            ui.separator();
-            self.theme_picker(ui);
-            self.layout_picker(ui);
         });
     }
 
@@ -690,12 +703,11 @@ impl Workspace {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new(notice).color(fg));
             });
-        paint_left_accent(ui, frame.response.rect, fg, stroke::THICK);
+        paint_left_accent(ui, frame.response.rect, radius::MD, fg, stroke::THICK);
     }
 
     fn theme_picker(&mut self, ui: &mut egui::Ui) {
         let p = self.palette();
-        ui.label(RichText::new("Theme:").small().color(p.muted));
         let mut theme = self.layout.theme;
         let options = ThemeId::ALL.map(|id| (id, id.label()));
         if kit::segmented(ui, &p, &mut theme, &options) {
@@ -703,39 +715,33 @@ impl Workspace {
         }
     }
 
-    fn layout_picker(&mut self, ui: &mut egui::Ui) {
-        let p = self.palette();
-        ui.label(RichText::new("Layout:").small().color(p.muted));
+    fn layout_menu(&mut self, ui: &mut egui::Ui) {
         let mut chosen = None;
-        egui::ComboBox::from_id_salt("workspace-layout")
-            .selected_text(&self.layout.name)
-            .width(field::LG)
-            .show_ui(ui, |ui| {
-                for item in builtin_layouts() {
-                    if ui
-                        .selectable_label(self.layout.name == item.name, &item.name)
-                        .clicked()
-                    {
-                        chosen = Some(item);
-                    }
+        let label = format!("Layout: {}", self.layout.name);
+        ui.menu_button(label, |ui| {
+            for item in builtin_layouts().iter().chain(&self.saved_layouts) {
+                let button = egui::Button::new(&item.name).selected(self.layout.name == item.name);
+                if ui.add(button).clicked() {
+                    chosen = Some(item.clone());
+                    ui.close();
                 }
-                if !self.saved_layouts.is_empty() {
-                    ui.separator();
-                    for item in &self.saved_layouts {
-                        if ui
-                            .selectable_label(self.layout.name == item.name, &item.name)
-                            .clicked()
-                        {
-                            chosen = Some(item.clone());
-                        }
-                    }
-                }
-            });
+            }
+            ui.separator();
+            if ui.button("Save layout…").clicked() {
+                self.open_dialog(Dialog::SaveLayout(self.layout.name.clone()));
+                ui.close();
+            }
+            if ui
+                .button("Reset layout")
+                .on_hover_text("Put every panel back to its first place and size.")
+                .clicked()
+            {
+                self.reset_layout();
+                ui.close();
+            }
+        });
         if let Some(layout) = chosen {
             self.apply_layout(layout);
-        }
-        if ui.small_button("Save layout").clicked() {
-            self.open_dialog(Dialog::SaveLayout(self.layout.name.clone()));
         }
     }
 
@@ -982,142 +988,99 @@ impl Workspace {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.poll();
+        // Escape cancels a drag first; only the next one clears the order filter.
+        self.settle_dock(&ctx);
         self.keyboard(&ctx);
 
-        let panel_frame = egui::Frame::NONE
-            .fill(p.surface)
-            .inner_margin(egui::vec2(space::LG, space::LG))
-            .stroke(Stroke::new(stroke::THIN, p.border));
-
-        self.draw_navigation(ui, panel_frame);
-
-        let selected = self.selected().cloned();
-        if self.view == WorkspaceView::Workstation
-            && let Some(saved) = selected.as_ref()
-        {
-            self.draw_inspector_panel(ui, panel_frame, saved.profile.version);
-        }
-
-        self.draw_test_inspector(ui, panel_frame);
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(p.bg)
-                    .inner_margin(egui::vec2(space::LG, space::LG)),
-            )
+            .frame(egui::Frame::NONE.fill(p.bg).inner_margin(space::MD))
             .show(ui, |ui| {
-                if self.view == WorkspaceView::Tests {
-                    self.tests.results(ui, &self.store.lab, p);
-                } else if self.view == WorkspaceView::Load {
-                    self.load_panel.show(
-                        ui,
-                        &self.store,
-                        &mut self.sessions,
-                        &mut self.profiles,
-                        &p,
-                    );
-                    if self.selected.is_none()
-                        && let Some(first) = self.profiles.first()
-                    {
-                        self.select(first.id);
-                    }
-                } else if let Some(saved) = selected {
-                    self.session_bar(ui, &saved);
-                    self.timeline(ui, &saved);
-                } else {
-                    self.empty_welcome(ui);
-                }
+                let window = ui.max_rect();
+                let bar = theme::bar_frame(&p).show(ui, |ui| self.workspace_tabs(ui));
+                // The views keep to the window even when the bar does not fit in it.
+                let top = (bar.response.rect.bottom() + space::MD).min(window.bottom());
+                let builder = egui::UiBuilder::new().max_rect(window.with_min_y(top));
+                ui.scope_builder(builder, |ui| self.draw_view(ui));
             });
 
-        self.draw_dock_overlay(&ctx);
         self.show_dialog(&ctx);
         self.smoke_frame(&ctx);
         let animating = self.sessions.count() > 0
             || self.load_panel.coordinator.is_running()
             || self.load_panel.coordinator.has_connected_sessions()
             || self.motion.is_active()
-            || self.inspector.dragging
+            || self.dock.is_active()
             || self.profiles.is_empty();
         ctx.request_repaint_after(Duration::from_millis(if animating { 28 } else { 125 }));
     }
 
-    fn draw_test_inspector(&mut self, ui: &mut egui::Ui, panel_frame: egui::Frame) {
-        if self.view == WorkspaceView::Tests {
-            self.tests.sync(&self.store.lab);
-            let p = self.palette();
-            egui::Panel::right("test_evidence")
-                .frame(panel_frame)
-                .resizable(true)
-                .default_size(field::XXL)
-                .size_range(field::XL..=dialog::MD)
-                .show(ui, |ui| self.tests.evidence(ui, &self.store.lab, p));
-        }
-    }
-    fn draw_inspector_panel(
-        &mut self,
-        ui: &mut egui::Ui,
-        panel_frame: egui::Frame,
-        version: Version,
-    ) {
-        match self.layout.inspector_dock {
-            InspectorDock::Right => {
-                let right_resp = egui::Panel::right("inspector")
-                    .frame(panel_frame)
-                    .resizable(true)
-                    .default_size(self.layout.right_width)
-                    .size_range(field::XL..=dialog::MD)
-                    .show(ui, |ui| self.docked_inspector(ui, version));
-                self.layout.right_width = right_resp.response.rect.width();
-            }
-            InspectorDock::Bottom => {
-                let bot_resp = egui::Panel::bottom("inspector")
-                    .frame(panel_frame)
-                    .resizable(true)
-                    .default_size(self.layout.bottom_height)
-                    .size_range(panel::SM..=panel::LG)
-                    .show(ui, |ui| self.docked_inspector(ui, version));
-                self.layout.bottom_height = bot_resp.response.rect.height();
-            }
-        }
-    }
-
-    fn draw_dock_overlay(&self, ctx: &egui::Context) {
-        if !self.inspector.dragging {
+    fn draw_view(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette();
+        let selected = self.selected().cloned();
+        if self.view == WorkspaceView::Workstation
+            && let Some(saved) = selected.as_ref()
+        {
+            self.draw_workstation(ui, saved);
             return;
         }
-        let p = self.palette();
-        let rect = ctx.content_rect();
-        let cursor = ctx.pointer_latest_pos().unwrap_or(rect.center());
-        let is_bottom = cursor.y > rect.bottom() - rect.height() * 0.34;
-        let zone = if is_bottom {
-            egui::Rect::from_min_max(
-                egui::pos2(rect.left() + 180.0, rect.bottom() - rect.height() * 0.32),
-                rect.max,
-            )
-        } else {
-            egui::Rect::from_min_max(
-                egui::pos2(rect.right() - 320.0, rect.top() + 10.0),
-                rect.max,
-            )
-        };
-        let painter = ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Foreground,
-            egui::Id::unique("dock-overlay"),
-        ));
-        painter.rect(
-            zone,
-            radius::LG,
-            theme::with_alpha(p.accent, 36),
-            Stroke::new(stroke::THICK, p.accent),
-            egui::StrokeKind::Inside,
-        );
+        let tests = self.view == WorkspaceView::Tests;
+        let [side, main, right] = self.side_columns(ui, tests);
+        if tests {
+            self.tests.sync(&self.store.lab);
+            panel_at(ui, "test-sources", side, &p, |ui| self.test_sources(ui));
+            panel_at(ui, "test-results", main, &p, |ui| {
+                self.tests.results(ui, &self.store.lab, p);
+            });
+            panel_at(ui, "test-evidence", right, &p, |ui| {
+                self.tests.evidence(ui, &self.store.lab, p);
+            });
+            return;
+        }
+        panel_at(ui, "sidebar", side, &p, |ui| self.sidebar(ui, false));
+        let builder = egui::UiBuilder::new()
+            .scope_id(egui::Id::unique("main-view"))
+            .max_rect(main);
+        ui.scope_builder(builder, |ui| {
+            if self.view == WorkspaceView::Load {
+                self.draw_load(ui, &p);
+            } else {
+                self.empty_welcome(ui);
+            }
+        });
+    }
+
+    fn draw_load(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let status = self.load_panel.header(ui, &self.store, p);
+        let area = ui.available_rect_before_wrap();
+        let [setup, report] = self.load_columns(ui, area);
+        panel_at(ui, "load-setup", setup, p, |ui| {
+            self.load_panel.draw_setup_column(
+                ui,
+                &self.store,
+                &mut self.sessions,
+                &mut self.profiles,
+                &status,
+                p,
+            );
+        });
+        panel_at(ui, "load-report", report, p, |ui| {
+            self.load_panel
+                .draw_report_column(ui, &self.store, &status, p);
+        });
+        if self.selected.is_none()
+            && let Some(first) = self.profiles.first()
+        {
+            self.select(first.id);
+        }
     }
 }
 
-fn paint_left_accent(ui: &egui::Ui, rect: egui::Rect, color: Color32, width: f32) {
+/// A color strip on the left edge of a box with the corner radius `corner`.
+fn paint_left_accent(ui: &egui::Ui, rect: egui::Rect, corner: f32, color: Color32, width: f32) {
+    let inset = corner.min(rect.height() / 2.0);
     let strip = egui::Rect::from_min_max(
-        egui::pos2(rect.left(), rect.top() + 2.0),
-        egui::pos2(rect.left() + width, rect.bottom() - 2.0),
+        egui::pos2(rect.left(), rect.top() + inset),
+        egui::pos2(rect.left() + width, rect.bottom() - inset),
     );
     ui.painter().rect_filled(strip, radius::SM, color);
 }

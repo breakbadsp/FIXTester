@@ -1,6 +1,7 @@
 mod additional;
 pub mod blotter;
 pub mod bulk;
+pub mod dock;
 pub mod execution;
 pub mod grouped;
 pub mod inspect;

@@ -1,17 +1,22 @@
 <style>
   #tests-view {
-    display: grid;
+    display: flex;
+    min-width: 0;
     min-height: 0;
-    grid-template-columns: var(--field-xl) minmax(var(--field-xxl), 1fr) minmax(var(--field-xxl), 32%);
-    gap: var(--space-xs);
-    background: var(--border);
-    overflow: auto;
   }
   #tests-view section {
-    background: var(--bg);
-    min-width: 0;
+    display: block;
+    flex: 0 1 auto;
+    min-width: var(--dock-side);
     overflow: auto;
-    padding: var(--space-xl);
+    padding: var(--space-lg);
+  }
+  #tests-view section[data-rest] {
+    flex: 1 1 0;
+    min-width: var(--dock-setup);
+  }
+  #tests-view section[data-split="evidence"] {
+    min-width: var(--dock-table);
   }
   #tests-view h3 {
     margin: 0 0 var(--space-md);
@@ -200,15 +205,19 @@
   }
   @media (max-width: 920px) {
     #tests-view {
-      grid-template-columns: var(--field-xl) 1fr;
+      display: block;
+      overflow: auto;
     }
-    #tests-view section:last-child {
-      grid-column: 1/-1;
+    #tests-view section {
+      margin-bottom: var(--space-md);
+    }
+    #tests-view .divider {
+      display: none;
     }
   }
 </style>
 <div id="tests-view" style="display: none">
-  <section>
+  <section class="panel" data-split="sources">
     <h3>FIX Conformance</h3>
     <div class="stack">
       <span class="muted">Choose a session or import a file.</span>
@@ -298,7 +307,8 @@
     </details>
     <button id="ct-stop" class="danger" hidden>Stop</button>
   </section>
-  <section>
+  <div data-divider="sources"></div>
+  <section class="panel" data-rest>
     <div class="row">
       <h3>Results</h3>
       <span id="ct-status" role="status" class="muted"></span>
@@ -321,7 +331,8 @@
     />
     <div id="ct-list"></div>
   </section>
-  <section>
+  <div data-divider="evidence"></div>
+  <section class="panel" data-split="evidence">
     <h3>Evidence</h3>
     <div id="ct-explain" class="wrap"></div>
     <div id="ct-links"></div>

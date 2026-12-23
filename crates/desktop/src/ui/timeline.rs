@@ -1,10 +1,12 @@
 use std::time::Instant;
 
+use super::dock::rows_height;
 use super::table::{self, Table};
 use egui::{self, Color32, RichText};
 use fix_dict::Version;
-use fixtester_desktop::design::{control, field, radius, stroke};
+use fixtester_desktop::design::{control, field, stroke};
 use fixtester_desktop::model::blotter::{Column, MessageColumn, MessageDetails};
+use fixtester_desktop::model::dock::DockPanel;
 use fixtester_desktop::model::execution::Source;
 use fixtester_desktop::model::inspect::{Severity, entry_badge, entry_severity, is_heartbeat};
 use fixtester_desktop::store::{Category, Direction, Entry, PAGE_ROWS, SavedProfile};
@@ -17,9 +19,7 @@ use super::{Workspace, paint_left_accent};
 
 impl Workspace {
     pub(super) fn timeline(&mut self, ui: &mut egui::Ui, saved: &SavedProfile) {
-        self.blotter_section(ui, saved);
         self.timeline_toolbar(ui);
-        ui.separator();
         self.rows(ui, saved.profile.version);
     }
 
@@ -28,7 +28,7 @@ impl Workspace {
     fn timeline_toolbar(&mut self, ui: &mut egui::Ui) {
         let p = self.palette();
         ui.horizontal_wrapped(|ui| {
-            ui.strong("Timeline");
+            self.grip(ui, DockPanel::Timeline, Some("Timeline"));
             let search = ui
                 .add(
                     egui::TextEdit::singleline(&mut self.filter.text)
@@ -70,6 +70,7 @@ impl Workspace {
                 self.persist_active_layout();
             }
             ui.menu_button("More", |ui| self.more_menu(ui));
+            self.timeline_pagination(ui);
             if changed {
                 self.reset_page();
             }
@@ -115,7 +116,6 @@ impl Workspace {
 
     fn rows(&mut self, ui: &mut egui::Ui, version: Version) {
         let p = self.palette();
-        self.timeline_pagination(ui);
         if self.entries.is_empty() {
             ui.label(RichText::new("No matching messages.").color(p.muted));
             return;
@@ -126,6 +126,7 @@ impl Workspace {
         let rows: Vec<_> = self.entries.iter().zip(&self.message_details).collect();
         egui::ScrollArea::horizontal()
             .id_salt("message-columns")
+            .auto_shrink(false)
             .show(ui, |ui| {
                 let layout = &mut self.layout.timeline_columns;
                 let table = Table::measure(ui, layout, false, &rows, |&(row, details), col| {
@@ -135,7 +136,9 @@ impl Workspace {
                 save = table.header(ui, header, layout, &p);
                 egui::ScrollArea::vertical()
                     .id_salt(("messages", self.selected, self.pages.len()))
-                    .max_height(ui.available_height())
+                    .min_scrolled_height(rows_height(ui))
+                    .max_height(rows_height(ui))
+                    .auto_shrink(false)
                     .show_rows(ui, control::HEIGHT, rows.len(), |ui, range| {
                         for &(row, details) in &rows[range] {
                             let selected = self.selected_row == Some(row.id);
@@ -176,45 +179,43 @@ impl Workspace {
 
     fn timeline_pagination(&mut self, ui: &mut egui::Ui) {
         let p = self.palette();
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!self.pages.is_empty(), egui::Button::new("Newer"))
-                .clicked()
-            {
-                self.pages.pop();
-                self.refresh = true;
-                self.selected_row = None;
-            }
-            if ui
-                .add_enabled(
-                    self.entries.len() == PAGE_ROWS as usize,
-                    egui::Button::new("Older"),
-                )
-                .clicked()
-            {
-                self.pages.push(self.entries.last().map(|row| row.id));
-                self.refresh = true;
-                self.selected_row = None;
-            }
-            ui.label(
-                RichText::new(format!(
-                    "Page {}  ·  {} messages",
-                    self.pages.len() + 1,
-                    self.entries.len()
-                ))
-                .small()
-                .color(p.muted),
-            );
-            let blotter_label = if self.layout.show_blotter {
-                "Hide blotter"
-            } else {
-                "Show blotter"
-            };
-            if ui.small_button(blotter_label).clicked() {
-                self.layout.show_blotter = !self.layout.show_blotter;
-                self.persist_active_layout();
-            }
-        });
+        if ui
+            .add_enabled(!self.pages.is_empty(), egui::Button::new("Newer"))
+            .clicked()
+        {
+            self.pages.pop();
+            self.refresh = true;
+            self.selected_row = None;
+        }
+        if ui
+            .add_enabled(
+                self.entries.len() == PAGE_ROWS as usize,
+                egui::Button::new("Older"),
+            )
+            .clicked()
+        {
+            self.pages.push(self.entries.last().map(|row| row.id));
+            self.refresh = true;
+            self.selected_row = None;
+        }
+        ui.label(
+            RichText::new(format!(
+                "Page {}  ·  {} messages",
+                self.pages.len() + 1,
+                self.entries.len()
+            ))
+            .small()
+            .color(p.muted),
+        );
+        let blotter_label = if self.layout.show_blotter {
+            "Hide blotter"
+        } else {
+            "Show blotter"
+        };
+        if ui.small_button(blotter_label).clicked() {
+            self.layout.show_blotter = !self.layout.show_blotter;
+            self.persist_active_layout();
+        }
     }
 }
 
@@ -262,9 +263,10 @@ fn paint_message(
         row_fill(row, arrival_t, stripe, p)
     };
     if let Some(fill) = fill {
-        ui.painter().rect_filled(rect, radius::SM, fill);
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::ZERO, fill);
     }
-    paint_left_accent(ui, rect, stripe, stroke::THICK);
+    paint_left_accent(ui, rect, 0.0, stripe, stroke::THICK);
 }
 
 fn message_text<'a>(row: &'a Entry, details: &'a MessageDetails, column: MessageColumn) -> &'a str {

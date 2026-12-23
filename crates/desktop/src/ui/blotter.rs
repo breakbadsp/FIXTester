@@ -5,11 +5,12 @@ use std::time::Duration;
 
 use egui::{self, RichText};
 use fix_session::Role;
-use fixtester_desktop::design::{panel, radius, space, stroke};
+use fixtester_desktop::design::{space, stroke};
 use fixtester_desktop::invalid;
 use fixtester_desktop::model::OrderKind;
 use fixtester_desktop::model::blotter::{BlotterColumn, ClickKind};
 use fixtester_desktop::model::bulk::{self, BulkAction, BulkJob, BulkReport, ReplaceTicket};
+use fixtester_desktop::model::dock::DockPanel;
 use fixtester_desktop::model::execution::automation::REQUESTS;
 use fixtester_desktop::model::execution::{Action, Source};
 use fixtester_desktop::model::inspect::{BlotterOrder, Severity};
@@ -17,14 +18,15 @@ use fixtester_desktop::model::templates::builtin_automation_presets;
 use fixtester_desktop::status;
 use fixtester_desktop::store::SavedProfile;
 
+use super::Workspace;
 use super::dialogs::{
     BulkReplaceDraft, CancelAllDraft, Dialog,
     execution::{self, ExecutionSelection},
 };
+use super::dock::rows_height;
 use super::kit::{self, ButtonKind, Tone};
 use super::table::{self, Table};
-use super::theme::{self, Palette};
-use super::{Workspace, paint_left_accent};
+use super::theme::Palette;
 
 /// A bulk send running on its own thread.
 pub(super) struct BulkRun {
@@ -35,14 +37,9 @@ pub(super) struct BulkRun {
 }
 
 impl Workspace {
-    pub(super) fn blotter_section(&mut self, ui: &mut egui::Ui, saved: &SavedProfile) {
+    /// The Orders panel: the orders that this session sent or received, newest state first.
+    pub(super) fn orders_panel(&mut self, ui: &mut egui::Ui, saved: &SavedProfile) {
         let acceptor = saved.profile.role == Role::Acceptor;
-        if acceptor {
-            self.acceptor_auto_strip(ui, saved.id);
-        }
-        if !self.layout.show_blotter {
-            return;
-        }
         let orders: Vec<BlotterOrder> = self
             .blotter
             .iter()
@@ -51,40 +48,47 @@ impl Workspace {
             .collect();
         let roots: Vec<&str> = orders.iter().map(|o| o.root_cl_ord_id.as_str()).collect();
         self.blotter_selection.retain_visible(&roots);
-        if orders.is_empty() {
-            return;
-        }
         let p = self.palette();
         let title = if acceptor {
             format!("Incoming Orders Queue ({})", orders.len())
         } else {
             format!("Live Order Blotter ({})", orders.len())
         };
-        let card = theme::card_frame(&p).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let selected = orders
-                .iter()
-                .find(|o| self.order_chain.as_ref() == Some(&o.root_cl_ord_id));
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(title).strong().color(p.accent_bright));
-                if table::picker(ui, "Columns", &mut self.layout.blotter_columns, &p) {
-                    self.persist_active_layout();
-                }
-                ui.separator();
-                if let Some(order) = selected {
-                    ui.monospace(&order.latest_cl_ord_id);
-                }
-                self.blotter_actions(ui, saved, selected);
-            });
-            if !acceptor {
-                self.bulk_bar(ui, saved, &roots);
+        let selected = orders
+            .iter()
+            .find(|o| self.order_chain.as_ref() == Some(&o.root_cl_ord_id));
+        ui.horizontal_wrapped(|ui| {
+            self.grip(ui, DockPanel::Orders, Some(&title));
+            if table::picker(ui, "Columns", &mut self.layout.blotter_columns, &p) {
+                self.persist_active_layout();
             }
-            egui::ScrollArea::horizontal()
-                .id_salt(("blotter-rows", saved.id))
-                .show(ui, |ui| self.blotter_table(ui, saved, &orders, &roots));
+            if orders.is_empty() {
+                return;
+            }
+            ui.separator();
+            if let Some(order) = selected {
+                ui.monospace(&order.latest_cl_ord_id);
+            }
+            self.blotter_actions(ui, saved, selected);
         });
-        paint_left_accent(ui, card.response.rect, p.accent, stroke::THICK);
-        ui.add_space(space::SM);
+        if orders.is_empty() {
+            ui.label(
+                RichText::new(if acceptor {
+                    "Orders from the counterparty show here."
+                } else {
+                    "Orders that you send show here."
+                })
+                .color(p.muted),
+            );
+            return;
+        }
+        if !acceptor {
+            self.bulk_bar(ui, saved, &roots);
+        }
+        egui::ScrollArea::horizontal()
+            .id_salt(("blotter-rows", saved.id))
+            .auto_shrink(false)
+            .show(ui, |ui| self.blotter_table(ui, saved, &orders, &roots));
     }
 
     /// Bulk Cancel and Replace over the selected rows or over every shown row.
@@ -220,7 +224,7 @@ impl Workspace {
         self.refresh = true;
     }
 
-    fn acceptor_auto_strip(&mut self, ui: &mut egui::Ui, id: i64) {
+    pub(super) fn acceptor_auto_strip(&mut self, ui: &mut egui::Ui, id: i64) {
         let p = self.palette();
         let running = self.sessions.is_running(id);
         let settings = self.automation.get(&id).cloned().unwrap_or_default();
@@ -291,7 +295,9 @@ impl Workspace {
             self.persist_active_layout();
         }
         egui::ScrollArea::vertical()
-            .max_height(panel::MD)
+            .min_scrolled_height(rows_height(ui))
+            .max_height(rows_height(ui))
+            .auto_shrink(false)
             .show(ui, |ui| {
                 for (at, order) in orders.iter().enumerate() {
                     let rect = table.allocate(ui);
@@ -299,7 +305,7 @@ impl Workspace {
                     if selected || at % 2 == 1 {
                         ui.painter().rect_filled(
                             rect,
-                            radius::SM,
+                            egui::CornerRadius::ZERO,
                             if selected {
                                 p.accent_fill
                             } else {

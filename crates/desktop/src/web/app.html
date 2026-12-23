@@ -20,8 +20,8 @@ button.sm{padding:var(--space-xs) var(--space-md);font-size:var(--font-mono)}
 input:focus,select:focus,textarea:focus{outline:var(--stroke-thin) solid var(--accent);border-color:var(--accent)}
 .mono{font-family:var(--family-mono)}
 .muted{color:var(--muted)}
-.app{display:grid;grid-template-rows:auto 1fr;height:100vh}
-.topbar{display:flex;align-items:center;gap:var(--space-md);padding:var(--space-md) var(--space-lg);background:var(--surface);border-bottom:var(--stroke-thin) solid var(--border)}
+.app{display:grid;grid-template-rows:auto minmax(0,1fr);gap:var(--space-md);padding:var(--space-md);height:100vh}
+.topbar{display:flex;align-items:center;gap:var(--space-md);padding:var(--space-md) var(--space-lg);background:var(--surface);border:var(--stroke-thin) solid var(--border);border-radius:var(--radius-lg)}
 .brand{font-weight:700;letter-spacing:0.0308em;color:var(--accent-bright);display:flex;align-items:center;gap:var(--space-md)}
 .dot{width:var(--space-md);height:var(--space-md);border-radius:50%;display:inline-block;background:var(--muted)}
 .dot.ok{background:var(--buy);box-shadow:0 0 var(--space-md) var(--buy)}
@@ -40,12 +40,58 @@ input:focus,select:focus,textarea:focus{outline:var(--stroke-thin) solid var(--a
 .pill.accent{color:var(--accent-bright);background:var(--accent-fill);border-color:var(--accent)}
 .pill.rx,.pill.info{color:var(--rx);background:var(--rx-fill);border-color:var(--rx)}
 .pill.warn,.pill.warning{color:var(--warn);background:var(--warn-fill);border-color:var(--warn)}
-.main{display:grid;grid-template-columns:var(--field-xl) 1fr var(--field-xxl);min-height:0;overflow:hidden}
-@media(max-width:1100px){.main{grid-template-columns:var(--field-lg) 1fr var(--field-xl)}}
-@media(max-width:860px){.main{grid-template-columns:1fr;grid-template-rows:auto 1fr auto;overflow:auto}}
-.rail{background:var(--surface);border-right:var(--stroke-thin) solid var(--border);display:flex;flex-direction:column;min-height:0;overflow:hidden}
-.inspector{background:var(--surface);border-left:var(--stroke-thin) solid var(--border);display:flex;flex-direction:column;min-height:0;overflow:hidden}
-.center{display:flex;flex-direction:column;min-height:0;overflow:hidden;padding:var(--space-lg);gap:var(--space-md)}
+/* Docked panels: see dock.js. Regions and panels hold their wished size in flex-basis or flex-grow. */
+.panel{background:var(--surface);border:var(--stroke-thin) solid var(--border);border-radius:var(--radius-lg);display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden}
+.main{display:flex;flex-direction:column;position:relative;min-width:0;min-height:0}
+.dock-cols{display:flex;flex:1 1 0;min-height:var(--panel-md)}
+.dock-region{display:flex;flex-direction:column;flex:0 1 auto;min-width:var(--dock-table);min-height:0;overflow:auto}
+.dock-region.empty:not(.dock-center){display:none}
+.dock-region:has(> [data-panel="sessions"]:only-child){min-width:var(--dock-side)}
+.dock-center{flex:1 1 0;min-width:var(--dock-center)}
+.dock-bottom{min-width:0;min-height:var(--panel-xs)}
+.dock-region > .panel{flex:1 1 0;min-height:var(--panel-xs)}
+.dock-region > [data-panel="timeline"]{min-height:var(--panel-sm)}
+#dock-bar{flex:none;display:flex;flex-direction:column;gap:var(--space-md);padding-bottom:var(--space-md)}
+.panel-body{display:flex;flex-direction:column;flex:1;min-height:0;padding:var(--space-md);overflow:auto}
+/* In a short panel the toolbar scrolls away too, so the rows stay reachable. */
+.panel-body > .blotter-box,.panel-body > .scroll{min-height:var(--panel-xs)}
+.panel-body > .row{flex:none}
+.divider{flex:0 0 var(--space-md);position:relative;cursor:col-resize;touch-action:none;outline:none}
+.divider.flat{cursor:row-resize}
+.divider[hidden]{display:none}
+.divider::after{content:"";position:absolute;inset:0;margin:auto;width:var(--space-xs);height:var(--space-xxl);border-radius:var(--radius-pill);background:var(--border-strong);transition:height .16s,width .16s,background .16s}
+.divider.flat::after{width:var(--space-xxl);height:var(--space-xs)}
+.divider:hover::after,.divider:focus-visible::after,.divider.live::after{height:100%;background:var(--accent)}
+.divider.flat:hover::after,.divider.flat:focus-visible::after,.divider.flat.live::after{width:100%;height:var(--space-xs)}
+.grip,.grip:hover:not(:disabled){--tile:calc(var(--space-sm) + var(--stroke-thin));flex:none;width:var(--space-xl);height:var(--space-xxl);padding:calc((var(--space-xxl) - 3 * var(--tile)) / 2) calc((var(--space-xl) - 2 * var(--tile)) / 2);border:0;background:radial-gradient(circle,var(--dot,var(--muted)) var(--stroke-thin),transparent calc(var(--stroke-thin) * 1.6)) 0 0/var(--tile) var(--tile) content-box;cursor:grab;touch-action:none}
+.grip:hover:not(:disabled),.grip[aria-expanded="true"]{--dot:var(--accent-bright)}
+.grip:focus-visible{outline:var(--stroke-thin) solid var(--accent)}
+.grip-title{cursor:grab;user-select:none;touch-action:none;color:var(--accent-bright);font-weight:600}
+.tabs .grip{align-self:center;margin-left:var(--space-sm)}
+.panel.lifted{opacity:.4}
+.dragging-panel,.dragging-panel *{cursor:grabbing!important;user-select:none}
+.dragging-panel.no-drop,.dragging-panel.no-drop *{cursor:not-allowed!important}
+.dock-target{position:fixed;z-index:70;pointer-events:none;opacity:0;border:var(--stroke-thick) solid var(--accent-bright);border-radius:var(--radius-lg);background:color-mix(in srgb,var(--accent) 18%,transparent)}
+.dock-target.on{opacity:1;transition:left .12s,top .12s,width .12s,height .12s}
+.drag-tag{position:fixed;left:0;top:0;z-index:71;pointer-events:none;padding:var(--space-sm) var(--space-lg);border:var(--stroke-thin) solid var(--accent);border-radius:var(--radius-lg);background:var(--surface-elevated);font-weight:600;box-shadow:0 var(--space-sm) var(--space-xl) color-mix(in srgb,var(--shadow) 40%,transparent)}
+.dock-copy{position:absolute;inset:0;visibility:hidden}
+#dock-menu{position:fixed;z-index:60;display:flex;flex-direction:column;min-width:var(--field-md);padding:var(--space-sm);background:var(--surface-elevated);border:var(--stroke-thin) solid var(--border-strong);border-radius:var(--radius-lg);box-shadow:0 var(--space-sm) var(--space-xl) color-mix(in srgb,var(--shadow) 40%,transparent)}
+#dock-menu[hidden]{display:none}
+#dock-menu:focus{outline:none}
+#dock-menu button{border-color:transparent;background:transparent;text-align:left}
+#dock-menu button:nth-child(5){margin-top:var(--space-sm)}
+#dock-menu button:hover:not(:disabled),#dock-menu button:focus-visible{background:var(--accent-fill);outline:none}
+@media(prefers-reduced-motion:reduce){.divider::after,.dock-target.on{transition:none}}
+/* Too narrow for the widest minimums (two table columns, the center, gaps, and page edges): the
+   panels stack in their order, and docking is off. */
+@media(max-width:1015px){
+  .main,.dock-cols,.dock-region,#dock-bar{display:block}
+  .main{overflow:auto}
+  .dock-region,.dock-center{min-width:0;overflow:visible}
+  .dock-region > .panel{margin-bottom:var(--space-md);max-height:70vh}
+  .main .divider,.main .grip,#reset-layout{display:none}
+  .grip-title{cursor:auto;touch-action:auto}
+}
 .tabs{display:flex;border-bottom:var(--stroke-thin) solid var(--border);background:var(--surface-recessed)}
 .tab{flex:1;border:0;border-radius:0;border-bottom:var(--stroke-thick) solid transparent;padding:var(--space-md) var(--space-md);background:transparent;font-size:var(--font-mono);color:var(--muted)}
 .tab.active{color:var(--accent-bright);border-bottom-color:var(--accent);font-weight:600}
@@ -54,7 +100,7 @@ input:focus,select:focus,textarea:focus{outline:var(--stroke-thin) solid var(--a
 .profile-card{padding:var(--space-md);border:var(--stroke-thin) solid var(--border);border-radius:var(--radius-md);margin-bottom:var(--space-sm);background:var(--surface-recessed);cursor:pointer}
 .profile-card.selected{border-color:var(--accent);background:var(--accent-fill)}
 .profile-row{display:flex;align-items:center;justify-content:space-between;gap:var(--space-sm)}
-.card{background:var(--surface);border:var(--stroke-thin) solid var(--border);border-left:var(--stroke-thick) solid var(--accent);border-radius:var(--radius-md);padding:var(--space-md) var(--space-lg)}
+.card{background:var(--surface);border:var(--stroke-thin) solid var(--border);border-left:var(--stroke-thick) solid var(--accent);border-radius:var(--radius-lg);padding:var(--space-md) var(--space-lg)}
 .row{display:flex;align-items:center;gap:var(--space-sm);flex-wrap:wrap}
 .notice{padding:var(--space-sm) var(--space-md);border-radius:var(--radius-md);font-size:var(--font-mono);border:var(--stroke-thin) solid var(--border);background:var(--surface-recessed)}
 .notice.err{border-color:var(--sell);background:var(--sell-fill);color:var(--sell-bright)}
@@ -68,12 +114,12 @@ tr.selected{background:var(--accent-fill)!important}
 tr.sev-error td{color:var(--sell-bright)}
 tr.sev-warning td{color:var(--warn)}
 tr.sev-success td:first-child{border-left:var(--stroke-thick) solid var(--buy)}
-.blotter-box{max-height:var(--panel-md);overflow:auto}
+.blotter-box{flex:1;min-height:0;overflow:auto}
 th.num,td.num{text-align:right}
 .bulk-bar{margin-bottom:var(--space-sm)}
 .bulk-gap{width:var(--space-xxl)}
 .col-menu{position:relative}
-.col-menu-body{position:absolute;right:0;top:100%;z-index:5;background:var(--surface-elevated);border:var(--stroke-thin) solid var(--border-strong);border-radius:var(--radius-md);padding:var(--space-md);min-width:var(--field-lg);max-height:var(--panel-lg);overflow:auto;display:flex;flex-direction:column;gap:var(--space-xs)}
+.col-menu-body{position:fixed;z-index:5;background:var(--surface-elevated);border:var(--stroke-thin) solid var(--border-strong);border-radius:var(--radius-md);padding:var(--space-md);min-width:var(--field-lg);max-height:var(--panel-lg);overflow:auto;display:flex;flex-direction:column;gap:var(--space-xs)}
 .col-menu-body label{flex:1}
 .col-menu-body[hidden]{display:none}
 .data-grid{width:max-content;border-collapse:separate;border-spacing:0}
@@ -133,11 +179,15 @@ td .seg-btn{padding:var(--space-xs) var(--space-sm)}
 .view-nav{display:flex;gap:var(--space-sm);margin-left:var(--space-md)}
 .view-btn{padding:var(--space-sm) var(--space-lg);font-size:var(--font-mono);border-radius:var(--radius-md);border:var(--stroke-thin) solid var(--border);background:var(--surface-recessed);color:var(--muted)}
 .view-btn.active{border-color:var(--accent);background:var(--accent-fill);color:var(--accent-bright);font-weight:600}
-.load-main{display:grid;grid-template-columns:minmax(var(--field-xxl),30%) 1fr;min-height:0;overflow:hidden}
-@media(max-width:1050px){.load-main{grid-template-columns:1fr;overflow:auto}}
-.load-side{background:var(--surface);border-right:var(--stroke-thin) solid var(--border);display:flex;flex-direction:column;min-height:0;overflow:hidden}
-.load-report{display:flex;flex-direction:column;min-height:0;overflow:auto;padding:var(--space-lg);gap:var(--space-md)}
-.lt-sec{border:var(--stroke-thin) solid var(--border);border-radius:var(--radius-md);padding:var(--space-md) var(--space-lg);margin-bottom:var(--space-md);background:var(--surface-recessed)}
+.load-main{display:flex;min-width:0;min-height:0}
+.load-side{flex:0 1 auto;min-width:var(--dock-setup)}
+.load-report{display:flex;flex-direction:column;flex:1 1 0;min-width:var(--dock-setup);min-height:0;overflow:auto;border-radius:var(--radius-lg);gap:var(--space-md)}
+@media(max-width:1050px){
+  .load-main{display:block;overflow:auto}
+  .load-side{margin-bottom:var(--space-md)}
+  .load-main .divider{display:none}
+}
+.lt-sec{border:var(--stroke-thin) solid var(--border);border-radius:var(--radius-lg);padding:var(--space-md) var(--space-lg);margin-bottom:var(--space-md);background:var(--surface-recessed)}
 .lt-sec h4{margin:0 0 var(--space-md);font-size:var(--font-mono);text-transform:uppercase;letter-spacing:0.0385em;color:var(--accent-bright)}
 .lt-grid{display:grid;grid-template-columns:1fr 1fr;gap:var(--space-sm) var(--space-md);align-items:center}
 .lt-field{display:flex;flex-direction:column;gap:var(--space-xs)}
@@ -153,7 +203,7 @@ td .seg-btn{padding:var(--space-xs) var(--space-sm)}
 details.lt-collapse{border:var(--stroke-thin) solid var(--border);border-radius:var(--radius-md);padding:var(--space-md) var(--space-md);margin-top:var(--space-sm);background:var(--surface)}
 details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weight:600;color:var(--accent-bright);user-select:none}
 .kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(var(--field-md),1fr));gap:var(--space-md)}
-.kpi-card{background:var(--surface);border:var(--stroke-thin) solid var(--border);border-radius:var(--radius-md);padding:var(--space-md) var(--space-lg)}
+.kpi-card{background:var(--surface);border:var(--stroke-thin) solid var(--border);border-radius:var(--radius-lg);padding:var(--space-md) var(--space-lg)}
 .kpi-card.kpi-primary{border-left:var(--stroke-thick) solid var(--accent)}
 .kpi-card .kl{font-size:var(--font-caption);text-transform:uppercase;color:var(--muted)}
 .kpi-card .kv{font-size:var(--font-title);font-weight:700;font-family:var(--family-mono);color:var(--accent-bright);margin-top:var(--space-xs)}
@@ -164,7 +214,7 @@ details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weigh
 .prog-bar{height:var(--space-md);border-radius:var(--radius-pill);background:var(--surface-recessed);border:var(--stroke-thin) solid var(--border);overflow:hidden;margin:var(--space-sm) 0}
 .prog-fill{height:100%;background:var(--accent);transition:width .18s}
 .chart-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(var(--field-xxl),1fr));gap:var(--space-md)}
-.chart-box{background:var(--surface);border:var(--stroke-thin) solid var(--border);border-radius:var(--radius-md);padding:var(--space-lg)}
+.chart-box{background:var(--surface);border:var(--stroke-thin) solid var(--border);border-radius:var(--radius-lg);padding:var(--space-lg)}
 .chart-box h4{margin:0 0 var(--space-sm);font-size:var(--font-mono);color:var(--accent-bright)}
 .warn-box{padding:var(--space-md) var(--space-lg);border-radius:var(--radius-md);margin-bottom:var(--space-sm);border-left:var(--stroke-thick) solid var(--warn);background:var(--warn-fill);font-size:var(--font-mono)}
 .warn-box.critical{border-color:var(--sell);background:var(--sell-fill);color:var(--sell-bright)}
@@ -196,12 +246,24 @@ details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weigh
         <option value="light">Light</option>
       </select>
     </label>
+    <button id="reset-layout" title="Put every panel back to its first place and size.">Reset layout</button>
     <button id="btn-logout" class="sm" style="display:none">Lock</button>
   </header>
 
-  <div class="main">
-    <aside class="rail">
+  <div class="main" id="dock">
+    <div class="dock-cols">
+      <div class="dock-region" data-region="left"></div>
+      <div data-divider="left"></div>
+      <main class="dock-region dock-center" data-region="center">
+        <div id="dock-bar" data-fixed>
+      <div id="session-bar" class="card">
+        <div class="muted">Select or add a FIX profile on the left to begin.</div>
+      </div>
+      <div id="auto-strip" class="card" style="display:none"></div>
+        </div>
+        <section class="panel" data-panel="sessions" aria-label="Sessions">
       <div class="tabs">
+        <button type="button" class="grip"></button>
         <button class="tab active" data-rail="sessions">Sessions</button>
         <button class="tab" data-rail="templates">Templates</button>
       </div>
@@ -214,16 +276,12 @@ details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weigh
       <div id="rail-templates" class="scroll pad" style="display:none">
         <div id="template-list"></div>
       </div>
-    </aside>
-
-    <main class="center">
-      <div id="session-bar" class="card">
-        <div class="muted">Select or add a FIX profile on the left to begin.</div>
-      </div>
-      <div id="auto-strip" class="card" style="display:none"></div>
-      <div id="blotter-card" class="card" style="display:none">
+        </section>
+        <section class="panel" data-panel="orders" aria-label="Orders">
+          <div class="panel-body" id="blotter-card">
         <div class="row" style="margin-bottom:var(--space-sm)">
-          <strong id="blotter-title" style="color:var(--accent-bright)">Live Order Blotter</strong>
+          <button type="button" class="grip"></button>
+          <strong id="blotter-title" class="grip-title">Live Order Blotter</strong>
           <div class="row" id="blotter-actions" role="group" aria-label="Order actions"></div>
           <div class="col-menu-body" id="blotter-menu" popover aria-label="Order actions"></div>
           <span style="flex:1"></span>
@@ -233,10 +291,16 @@ details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weigh
           </div>
         </div>
         <div class="row bulk-bar" id="blotter-bulk"></div>
+        <div class="muted" id="blotter-empty" hidden></div>
         <div class="blotter-box"><table class="data-grid" id="blotter-table"><thead></thead><tbody></tbody></table></div>
-      </div>
-      <div class="card" style="flex:1;display:flex;flex-direction:column;min-height:0">
-        <div class="row" id="timeline-bar" style="margin-bottom:var(--space-sm)">
+          </div>
+        </section>
+        <section class="panel" data-panel="timeline" aria-label="Timeline">
+          <div class="panel-body">
+        <div class="row" style="margin-bottom:var(--space-sm);align-items:flex-start;flex-wrap:nowrap">
+          <button type="button" class="grip"></button>
+          <strong class="grip-title" style="line-height:var(--space-xxl)">Timeline</strong>
+          <div class="row" id="timeline-bar" style="flex:1">
           <input id="f-q" placeholder="Search tags, values, ClOrdID, summary… (/)" aria-label="Search messages" style="flex:1;min-width:var(--field-lg)">
           <span class="pill chip-order" id="f-chain" hidden></span>
           <div class="seg-group" id="f-dir" role="group" aria-label="Direction">
@@ -261,6 +325,7 @@ details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weigh
               <button class="sm" id="f-export">Export…</button>
             </div>
           </div>
+          </div>
         </div>
         <div class="scroll">
           <table class="data-grid" id="timeline-table">
@@ -268,11 +333,11 @@ details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weigh
             <tbody id="timeline-body"></tbody>
           </table>
         </div>
-      </div>
-    </main>
-
-    <aside class="inspector">
+          </div>
+        </section>
+        <section class="panel" data-panel="inspector" aria-label="Inspector">
       <div class="tabs">
+        <button type="button" class="grip"></button>
         <button class="tab active" data-insp="fields">Fields</button>
         <button class="tab" data-insp="diff">Diff</button>
         <button class="tab" data-insp="pipe">Pipe</button>
@@ -281,13 +346,20 @@ details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weigh
       <div id="insp-body" class="scroll pad">
         <div class="muted">Click any message in the timeline or blotter to inspect its decoded FIX fields, diagnosis, and wire bytes.</div>
       </div>
-    </aside>
+        </section>
+      </main>
+      <div data-divider="right"></div>
+      <div class="dock-region" data-region="right"></div>
+    </div>
+    <div data-divider="bottom"></div>
+    <div class="dock-region dock-bottom" data-region="bottom"></div>
   </div>
+  <div id="dock-menu" role="menu" tabindex="-1" hidden></div>
 
   <!-- Load & Benchmark Studio View -->
   <!--TESTS-->
   <div id="load-view" class="load-main" style="display:none">
-    <aside class="load-side">
+    <aside class="panel load-side" data-split="setup">
       <div class="pad" style="border-bottom:var(--stroke-thin) solid var(--border);background:var(--surface-recessed)">
         <div class="row" style="margin-bottom:var(--space-sm)">
           <select id="lt-preset-sel" style="flex:1"></select>
@@ -537,7 +609,8 @@ details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weigh
       </div>
     </aside>
 
-    <section class="load-report">
+    <div data-divider="setup"></div>
+    <section class="load-report" data-rest>
       <div id="lt-live-card" class="card">
         <div class="row" style="justify-content:space-between">
           <div>
@@ -1117,13 +1190,7 @@ function columnTable(name, catalog, render) {
     button.setAttribute('aria-expanded', String(!picker.hidden));
     if (picker.hidden) return;
     renderPicker();
-    const rect = button.getBoundingClientRect();
-    const below = innerHeight - rect.bottom;
-    const above = below < rect.top;
-    picker.style.position = 'fixed';
-    picker.style.right = Math.max(0, Math.min(innerWidth - rect.right, innerWidth - picker.offsetWidth)) + 'px';
-    picker.style.maxHeight = `min(var(--panel-lg), ${Math.max(below, rect.top)}px)`;
-    picker.style.top = (above ? rect.top - picker.offsetHeight : rect.bottom) + 'px';
+    placeMenus();
   };
   const value = (c, html) => `<span class="cell-value" style="width:var(--col-${c.key},auto)">${html}</span>`;
   function header(prefix = '') {
@@ -1260,9 +1327,19 @@ function renderOrderActions(container, p, o) {
 }
 
 function renderBlotter(p) {
-  const card = $('blotter-card');
   const menu = $('blotter-menu');
-  if (!p || S.snap.selected_profile !== p.id) { menu.hidePopover(); card.style.display = 'none'; return; }
+  const tbl = $('blotter-table');
+  const clear = () => {
+    for (const id of ['blotter-actions', 'blotter-bulk']) $(id).innerHTML = '';
+    tbl.hidden = true;
+  };
+  if (!p || S.snap.selected_profile !== p.id) {
+    menu.hidePopover();
+    $('blotter-title').textContent = 'Orders';
+    $('blotter-empty').hidden = true;
+    clear();
+    return;
+  }
   const isAcc = p.role === 'acceptor';
   const rows = (S.snap.blotter || []).filter((o) => isAcc ? o.incoming : !o.incoming);
   const roots = rows.map((o) => o.root_cl_ord_id);
@@ -1280,13 +1357,14 @@ function renderBlotter(p) {
       renderOrderActions(menu, p, selected);
     } else menu.hidePopover();
   }
-  if (!rows.length) { card.style.display = 'none'; return; }
-  card.style.display = 'block';
   $('blotter-title').textContent = isAcc ? `Incoming Orders Queue (${rows.length})` : `Live Order Blotter (${rows.length})`;
+  $('blotter-empty').hidden = rows.length > 0;
+  $('blotter-empty').textContent = isAcc ? 'Orders from the counterparty show here.' : 'Orders that you send show here.';
+  if (!rows.length) { clear(); return; }
+  tbl.hidden = false;
   renderOrderActions($('blotter-actions'), p, selected);
   renderBulkBar(p, isAcc, rows);
   const all = rows.length > 0 && rows.every((o) => S.blotterSel.has(o.root_cl_ord_id));
-  const tbl = $('blotter-table');
   orderGrid.header(isAcc ? '' : '<th><input type="checkbox" id="blotter-all" aria-label="Select all rows"></th>');
   tbl.tBodies[0].innerHTML = rows.map((o, idx) => `
       <tr class="clickable ${S.chain === o.root_cl_ord_id ? 'selected' : ''}" data-blotter-row="${idx}" title="Click to inspect this order. Right-click for actions.">
@@ -3379,6 +3457,7 @@ $('f-more').onclick = () => {
   const box = $('f-more-body');
   box.hidden = !box.hidden;
   $('f-more').setAttribute('aria-expanded', String(!box.hidden));
+  placeMenus();
 };
 $('f-more-body').addEventListener('click', () => {
   $('f-more-body').hidden = true;
@@ -3570,6 +3649,7 @@ async function showCharts(host, current, base) {
 }
 
 /*TESTS*/
+/*DOCK*/
 function setView(v) {
   if (v !== 'load') {
     clearCharts();
