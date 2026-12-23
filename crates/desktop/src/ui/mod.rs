@@ -988,6 +988,8 @@ impl Workspace {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.poll();
+        // Escape cancels a drag first; only the next one clears the order filter.
+        self.settle_dock(&ctx);
         self.keyboard(&ctx);
 
         egui::CentralPanel::default()
@@ -1013,7 +1015,6 @@ impl Workspace {
     }
 
     fn draw_view(&mut self, ui: &mut egui::Ui) {
-        self.settle_dock(ui.ctx());
         let p = self.palette();
         let selected = self.selected().cloned();
         if self.view == WorkspaceView::Workstation

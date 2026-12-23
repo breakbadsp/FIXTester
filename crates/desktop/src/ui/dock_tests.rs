@@ -285,3 +285,22 @@ fn a_short_orders_panel_still_reaches_its_rows() {
     let row = ui.bounds(accesskit::Role::CheckBox, "Select FT-");
     assert!(row.bottom() <= panel_bottom, "{row:?} {panel_bottom}");
 }
+
+#[test]
+fn escape_cancels_a_drag_before_it_clears_the_order_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ui = idle_workspace(&dir.path().join("dock.db"));
+    ui.workspace.order_chain = Some("FT-1".into());
+    let first = ui.workspace.layout.dock.clone();
+    let from = ui.grip(DockPanel::Inspector);
+    ui.drag(from, egui::pos2(600.0, 740.0));
+    assert_eq!(ui.workspace.dock.dragging, Some(DockPanel::Inspector));
+    ui.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(ui.workspace.dock.dragging, None);
+    ui.pointer(egui::pos2(600.0, 740.0), Some(false));
+    assert_eq!(ui.workspace.layout.dock, first);
+    assert_eq!(ui.workspace.order_chain.as_deref(), Some("FT-1"));
+    // The next Escape clears the filter as before.
+    ui.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(ui.workspace.order_chain, None);
+}
