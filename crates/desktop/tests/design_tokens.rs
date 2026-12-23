@@ -58,7 +58,12 @@ const DIMENSION_CALLS: &[&str] = &[
 /// Files under `src/ui` that may hold literal values.
 const RUST_EXEMPT: &[&str] = &["theme.rs", "tests.rs", "verification.rs"];
 
-const WEB_FILES: &[&str] = &["src/web/app.html", "src/web/tests.html", "src/web/tests.js"];
+const WEB_FILES: &[&str] = &[
+    "src/web/app.html",
+    "src/web/dock.js",
+    "src/web/tests.html",
+    "src/web/tests.js",
+];
 
 fn is_ident(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_'

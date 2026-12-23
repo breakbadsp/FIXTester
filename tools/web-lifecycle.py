@@ -1175,6 +1175,153 @@ def check_theme(page):
     assert background() == "#0c0e0f", background()
 
 
+@journey
+def check_layout(page):
+    """Panels dock, divide both ways, survive a reload, and reset, with the mouse and the keyboard."""
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.goto(url)
+    page.evaluate("localStorage.removeItem('ft_layout')")
+    page.reload()
+    page.locator("#nav-workstation").click()
+
+    def order():
+        return page.evaluate("""() => Object.fromEntries([...document.querySelectorAll('[data-region]')]
+            .map((r) => [r.dataset.region, [...r.querySelectorAll('[data-panel]')].map((p) => p.dataset.panel)]))""")
+
+    def box(selector):
+        return page.evaluate(
+            "(s) => { const r = document.querySelector(s).getBoundingClientRect();"
+            " return {x: r.x, y: r.y, width: r.width, height: r.height}; }", selector)
+
+    def panel(name):
+        return box(f'[data-panel="{name}"]')
+
+    def settled(name, side, expected):
+        wait_until(lambda: abs(panel(name)[side] - expected) < 2)
+
+    def middle(selector):
+        b = box(selector)
+        return b["x"] + b["width"] / 2, b["y"] + b["height"] / 2
+
+    def drag(selector, x, y, drop=True):
+        page.mouse.move(*middle(selector))
+        page.mouse.down()
+        page.mouse.move(x, y, steps=8)
+        if drop:
+            page.mouse.up()
+
+    def grip(name):
+        return f'[data-panel="{name}"] .grip'
+
+    def stored():
+        return page.evaluate("localStorage.getItem('ft_layout')")
+
+    default = {"left": ["sessions"], "center": ["orders", "timeline"], "right": ["inspector"],
+               "bottom": []}
+    assert order() == default, order()
+    sizes = {name: panel(name) for name in ["sessions", "orders", "timeline", "inspector"]}
+
+    # Escape cancels a drag. The preview shows the place that the drop then gives.
+    drag(grip("inspector"), 700, 885, drop=False)
+    expect(page.locator(".drop-target.on")).to_have_count(1)
+    page.keyboard.press("Escape")
+    page.mouse.up()
+    expect(page.locator(".drop-target")).to_have_count(0)
+    expect(page.locator("#dock-menu")).to_be_hidden()
+    assert order() == default and stored() is None, (order(), stored())
+    drag(grip("inspector"), 700, 885, drop=False)
+    page.wait_for_timeout(200)
+    preview = box(".drop-target")
+    page.mouse.up()
+    assert order() == {**default, "right": [], "bottom": ["inspector"]}, order()
+    for side in ["x", "y", "width", "height"]:
+        settled("inspector", side, preview[side])
+    assert panel("inspector")["width"] > 1400, panel("inspector")
+
+    # Both resize directions, then a reload.
+    before = {"sessions": panel("sessions"), "inspector": panel("inspector")}
+    x, y = middle('[data-divider="left"]')
+    drag('[data-divider="left"]', x + 100, y)
+    settled("sessions", "width", before["sessions"]["width"] + 100)
+    x, y = middle('[data-divider="bottom"]')
+    drag('[data-divider="bottom"]', x, y - 60)
+    settled("inspector", "height", before["inspector"]["height"] + 60)
+    split = page.get_by_role("separator", name="Resize Orders and Timeline")
+    top = panel("orders")["height"]
+    split.focus()
+    page.keyboard.press("ArrowDown")
+    settled("orders", "height", top + 16)
+    side = panel("sessions")["width"]
+    page.get_by_role("separator", name="Resize left column").focus()
+    page.keyboard.press("ArrowLeft")
+    settled("sessions", "width", side - 16)
+    kept = {name: panel(name) for name in sizes}
+    page.reload()
+    assert order()["bottom"] == ["inspector"], order()
+    for name, was in kept.items():
+        for key, value in was.items():
+            settled(name, key, value)
+
+    # A small window shows smaller panels but keeps the stored sizes.
+    page.set_viewport_size({"width": 1000, "height": 640})
+    page.set_viewport_size({"width": 1440, "height": 900})
+    settled("sessions", "width", kept["sessions"]["width"])
+
+    # The menu makes the same moves from the keyboard. Center keeps its last panel.
+    page.get_by_role("button", name="Arrange Orders").focus()
+    page.keyboard.press("Enter")
+    page.get_by_role("menuitem", name="Right column").press("Enter")
+    assert order()["right"] == ["orders"], order()
+    expect(page.get_by_role("button", name="Arrange Orders")).to_be_focused()
+    page.get_by_role("button", name="Arrange Timeline").click()
+    menu = page.get_by_role("menu", name="Arrange Timeline")
+    expect(menu.get_by_role("menuitem", name="Bottom row")).to_be_disabled()
+    page.keyboard.press("Escape")
+    expect(menu).to_be_hidden()
+    expected = order()
+    drag(grip("timeline"), *middle('[data-panel="sessions"]'))
+    assert order() == expected, order()
+
+    # Load and Conformance: dividers only. Reset layout keeps the theme.
+    theme = page.get_by_role("group", name="Theme")
+    theme.get_by_role("button", name="Light").click()
+    for nav, name in [("load", "setup"), ("tests", "sources"), ("tests", "evidence")]:
+        page.locator(f"#nav-{nav}").click()
+        start = box(f'[data-split="{name}"]')["width"]
+        x, y = middle(f'[data-divider="{name}"]')
+        drag(f'[data-divider="{name}"]', x + (-40 if name == "evidence" else 40), y)
+        now = box(f'[data-split="{name}"]')["width"]
+        assert abs(now - start - 40) < 2, (name, start, now)
+    page.locator("#nav-workstation").click()
+    page.get_by_role("button", name="Reset layout").click()
+    assert order() == default, order()
+    for name, was in sizes.items():
+        for key, value in was.items():
+            settled(name, key, value)
+    expect(page.locator("html")).to_have_attribute("data-theme", "light")
+    theme.get_by_role("button", name="Dark").click()
+
+    # Damaged storage gives every panel exactly one place.
+    for damaged in ["{", "null", "[1]", '{"left":["x"],"center":"y","size":{"left":"wide"}}',
+                    '{"left":[["sessions",1],["sessions",2],["timeline",-4]],"center":[["orders",1]]}',
+                    '{"left":[["sessions",1],["orders",1],["timeline",1],["inspector",1]]}']:
+        page.evaluate("(text) => localStorage.setItem('ft_layout', text)", damaged)
+        page.reload()
+        placed = order()
+        assert sorted(sum(placed.values(), [])) == sorted(sizes), (damaged, placed)
+        assert placed["center"], (damaged, placed)
+    page.evaluate("localStorage.removeItem('ft_layout')")
+
+    # Too narrow for columns: the panels stack, and nothing scrolls sideways.
+    page.set_viewport_size({"width": 700, "height": 900})
+    page.reload()
+    expect(page.locator(grip("inspector"))).to_be_hidden()
+    boxes = [panel(name) for name in ["sessions", "orders", "timeline", "inspector"]]
+    assert all(a["y"] + a["height"] <= b["y"] for a, b in zip(boxes, boxes[1:])), boxes
+    assert page.evaluate("document.documentElement.scrollWidth - innerWidth") <= 0
+    page.set_viewport_size({"width": 1280, "height": 720})
+
+
 def load_run(page, name, fields):
     """Fills a short Count in Duration run, starts it, and waits for its report."""
     page.locator("#lt-name").fill(name)
@@ -1484,6 +1631,7 @@ def check_web(directory):
             check_timeline_filters(page)
             check_ticket_codes(page)
             check_theme(page)
+            check_layout(page)
             assert not errors, errors
             with urllib.request.urlopen(url + "/api/events", timeout=3):
                 app.terminate()

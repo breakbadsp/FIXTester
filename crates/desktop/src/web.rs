@@ -498,7 +498,8 @@ async fn index_handler(State(state): State<WebState>, Query(query): Query<IndexQ
             .replace("<!--LOAD_GUIDE-->", &guide)
             .replace("<!--TESTS-->", include_str!("web/tests.html"))
             .replace("/*BENCHMARK_CHARTS*/", crate::load::charts::SCRIPT)
-            .replace("/*TESTS*/", include_str!("web/tests.js")),
+            .replace("/*TESTS*/", include_str!("web/tests.js"))
+            .replace("/*DOCK*/", include_str!("web/dock.js")),
     )
     .into_response()
 }
