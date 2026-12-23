@@ -432,8 +432,7 @@ impl DockLayout {
             }
             Region::Center => return,
         };
-        let sides = self.sides(frame);
-        let [left, right] = resize_columns(frame.width, sides, dock::CENTER, own, size);
+        let [left, right] = resize_columns(frame.width, self.sides(frame), dock::CENTER, own, size);
         self.left = left.map_or(self.left, |side| side.wish);
         self.right = right.map_or(self.right, |side| side.wish);
     }
@@ -680,10 +679,10 @@ pub fn resize_columns(
 ) -> [Option<Side>; 2] {
     let (left, center, right) = columns(total, sides[0], center_min, sides[1]);
     let shown = [left, right];
-    let (Some(side), Some(now)) = (sides[own], shown[own]) else {
+    let (Some(Side { min, .. }), Some(now)) = (sides[own], shown[own]) else {
         return sides;
     };
-    let size = size.min(now + center - center_min).max(side.min);
+    let size = size.min(now + center - center_min).max(min);
     // Nothing moves when no minimum fits, or at a limit: the stored widths stay as they are.
     if center < center_min - 0.01 || (size - now).abs() < 0.01 {
         return sides;
