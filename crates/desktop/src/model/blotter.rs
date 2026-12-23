@@ -1,45 +1,57 @@
-//! Blotter columns, the column layout, and the row selection. The desktop UI and the web page
-//! both render from [`BlotterColumn::ALL`]; the web page gets it from [`catalog_json`].
+//! Column catalogs and saved layouts for the order blotter and FIX timeline.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use fix_codec::write_utc_timestamp;
+use fix_codec::{Decoder, write_utc_timestamp};
+use fix_dict::Version;
 
-use super::inspect::BlotterOrder;
+use super::{
+    FIELDS_MAX,
+    inspect::{BlotterOrder, enum_label},
+};
+use crate::store::{Entry, escape};
+
+pub trait Column: Copy + Ord + std::hash::Hash + 'static {
+    const ALL: &'static [Self];
+    fn key(self) -> &'static str;
+    fn label(self) -> &'static str;
+    fn default_visible(self) -> bool;
+    fn numeric(self) -> bool;
+}
 
 macro_rules! columns {
-    ($($variant:ident = ($key:literal, $label:literal, $default:literal, $numeric:literal)),+ $(,)?) => {
+    ($name:ident, $($variant:ident = ($key:literal, $label:literal, $default:literal, $numeric:literal)),+ $(,)?) => {
         /// One blotter column. Declaration order is the default display order.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub enum BlotterColumn {
+        pub enum $name {
             $($variant,)+
         }
 
-        impl BlotterColumn {
-            pub const ALL: &[Self] = &[$(Self::$variant,)+];
+        impl Column for $name {
+            const ALL: &[Self] = &[$(Self::$variant,)+];
 
             /// Stable key for saved layouts and the web page.
-            pub const fn key(self) -> &'static str {
+            fn key(self) -> &'static str {
                 match self { $(Self::$variant => $key,)+ }
             }
 
-            pub const fn label(self) -> &'static str {
+            fn label(self) -> &'static str {
                 match self { $(Self::$variant => $label,)+ }
             }
 
-            pub const fn default_visible(self) -> bool {
+            fn default_visible(self) -> bool {
                 match self { $(Self::$variant => $default,)+ }
             }
 
             /// Numeric columns are right-aligned.
-            pub const fn numeric(self) -> bool {
+            fn numeric(self) -> bool {
                 match self { $(Self::$variant => $numeric,)+ }
             }
         }
     };
 }
 
-columns! {
+columns! { BlotterColumn,
     Time = ("time", "Time", true, false),
     ClOrdId = ("cl_ord_id", "ClOrdID", true, false),
     Symbol = ("symbol", "Symbol", true, false),
@@ -50,7 +62,6 @@ columns! {
     Leaves = ("leaves_qty", "Leaves", true, true),
     AvgPx = ("avg_px", "AvgPx", true, true),
     Status = ("status", "Status", true, false),
-    Actions = ("actions", "Actions", true, false),
     OrderId = ("order_id", "OrderID", false, false),
     OrigClOrdId = ("orig_cl_ord_id", "OrigClOrdID", false, false),
     Account = ("account", "Account", false, false),
@@ -62,12 +73,99 @@ columns! {
     Text = ("text", "Text", false, false),
 }
 
-impl BlotterColumn {
-    pub fn from_key(key: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|column| column.key() == key)
-    }
+columns! { MessageColumn,
+    Time = ("time", "UTC", true, false),
+    Direction = ("direction", "Dir", true, false),
+    Kind = ("kind", "35", true, false),
+    Seq = ("seq", "Seq", true, true),
+    Message = ("message", "Message", true, false),
+    Badge = ("badge", "Event", true, false),
+    Symbol = ("symbol", "Symbol", true, false),
+    Side = ("side", "Side", true, false),
+    Qty = ("quantity", "Qty", true, true),
+    Price = ("price", "Price", true, true),
+    ClOrdId = ("cl_ord_id", "ClOrdID", true, false),
+    ExecType = ("exec_type", "ExecType", true, false),
+    Status = ("status", "Status", true, false),
+    Summary = ("summary", "Summary", true, false),
+    OrderId = ("order_id", "OrderID", false, false),
+    OrigClOrdId = ("orig_cl_ord_id", "OrigClOrdID", false, false),
+    ExecId = ("exec_id", "ExecID", false, false),
+    OrdType = ("order_type", "OrdType", false, false),
+    Tif = ("tif", "TIF", false, false),
+    OrdStatus = ("ord_status", "OrdStatus", false, false),
+    CumQty = ("cum_qty", "CumQty", false, true),
+    Leaves = ("leaves_qty", "Leaves", false, true),
+    LastQty = ("last_qty", "LastQty", false, true),
+    LastPx = ("last_px", "LastPx", false, true),
+    Sender = ("sender", "Sender", false, false),
+    Target = ("target", "Target", false, false),
+    Text = ("text", "Text", false, false),
+}
 
-    /// Plain text of the cell. Side, Status, and Actions have their own widgets; this gives
+pub type MessageDetails = BTreeMap<&'static str, String>;
+
+/// Decode each message independently. A report must never inherit fields from a later order.
+pub fn message_details(version: Version, row: &Entry) -> MessageDetails {
+    use MessageColumn as M;
+    let mut details = MessageDetails::new();
+    let mut buffer = [0; 21];
+    let time = std::str::from_utf8(write_utc_timestamp(row.time, &mut buffer)).unwrap_or_default();
+    details.insert(M::Time.key(), time.get(9..).unwrap_or(time).to_owned());
+    let name = match row.kind.as_str() {
+        "D" => "New order",
+        "G" => "Replace request",
+        "F" => "Cancel request",
+        "8" => "Execution report",
+        "9" => "Cancel reject",
+        "AB" => "Multileg order",
+        "AC" => "Multileg replace",
+        "H" => "Status request",
+        "1" => "Test request",
+        "2" => "Resend request",
+        "4" => "Sequence reset",
+        "" => "Unframed data",
+        kind => version.dictionary().message(kind).map_or(kind, |m| m.name),
+    };
+    details.insert(M::Message.key(), name.to_owned());
+    let mut decoder = Decoder::new(FIELDS_MAX);
+    if let Ok(message) = decoder.decode(&row.raw) {
+        let fields = message.fields();
+        for (column, tag) in [
+            (M::Symbol, 55),
+            (M::Side, 54),
+            (M::Qty, 38),
+            (M::Price, 44),
+            (M::ClOrdId, 11),
+            (M::ExecType, 150),
+            (M::OrderId, 37),
+            (M::OrigClOrdId, 41),
+            (M::ExecId, 17),
+            (M::OrdType, 40),
+            (M::Tif, 59),
+            (M::OrdStatus, 39),
+            (M::CumQty, 14),
+            (M::Leaves, 151),
+            (M::LastQty, 32),
+            (M::LastPx, 31),
+            (M::Sender, 49),
+            (M::Target, 56),
+            (M::Text, 58),
+        ] {
+            if let Some(raw) = fields.get(tag) {
+                let value = match tag {
+                    54 | 150 | 40 | 59 | 39 => enum_label(version, tag, raw),
+                    _ => escape(raw),
+                };
+                details.insert(column.key(), value);
+            }
+        }
+    }
+    details
+}
+
+impl BlotterColumn {
+    /// Plain text of the cell. Side and Status have their own widgets; this gives
     /// their raw value.
     pub fn text(self, order: &BlotterOrder) -> String {
         match self {
@@ -86,7 +184,6 @@ impl BlotterColumn {
             Self::Leaves => order.leaves_qty.clone(),
             Self::AvgPx => order.avg_px.clone(),
             Self::Status => order.status().0.to_owned(),
-            Self::Actions => String::new(),
             Self::OrderId => order.order_id.clone(),
             Self::OrigClOrdId => order.orig_cl_ord_id.clone(),
             Self::Account => order.account.clone(),
@@ -102,7 +199,11 @@ impl BlotterColumn {
 
 /// The catalog as a JSON array for the web page.
 pub fn catalog_json() -> String {
-    let items: Vec<serde_json::Value> = BlotterColumn::ALL
+    columns_json::<BlotterColumn>()
+}
+
+pub fn columns_json<C: Column>() -> String {
+    let items: Vec<serde_json::Value> = C::ALL
         .iter()
         .map(|column| {
             serde_json::json!({
@@ -116,98 +217,127 @@ pub fn catalog_json() -> String {
     serde_json::Value::Array(items).to_string()
 }
 
-/// The visible columns in display order. Actions is always visible and no column shows twice.
+/// The visible columns in display order. At least one column stays visible.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ColumnLayout(Vec<BlotterColumn>);
+pub struct Columns<C> {
+    visible: Vec<C>,
+    widths: BTreeMap<C, u16>,
+}
 
-impl Default for ColumnLayout {
+pub type ColumnLayout = Columns<BlotterColumn>;
+pub type TimelineLayout = Columns<MessageColumn>;
+
+impl<C: Column> Default for Columns<C> {
     fn default() -> Self {
-        Self(
-            BlotterColumn::ALL
+        Self {
+            visible: C::ALL
                 .iter()
                 .copied()
                 .filter(|column| column.default_visible())
                 .collect(),
-        )
+            widths: BTreeMap::new(),
+        }
     }
 }
 
-impl ColumnLayout {
+impl<C: Column> Columns<C> {
     /// Reads a comma-separated key list. Unknown and repeated keys are dropped. A value with
     /// no known key gives the default.
     pub fn parse(text: &str) -> Self {
-        let mut columns = Vec::new();
-        for column in text
-            .split(',')
-            .filter_map(|key| BlotterColumn::from_key(key.trim()))
-        {
-            if !columns.contains(&column) {
-                columns.push(column);
+        let mut layout = Self {
+            visible: Vec::new(),
+            widths: BTreeMap::new(),
+        };
+        for item in text.split(',').map(str::trim) {
+            let (key, width) = item.split_once(':').unwrap_or((item, ""));
+            if let Some(column) = C::ALL.iter().copied().find(|c| c.key() == key)
+                && !layout.is_visible(column)
+            {
+                layout.visible.push(column);
+                layout.resize(column, width.parse().ok());
             }
         }
-        if columns.is_empty() {
-            return Self::default();
+        if layout.visible.is_empty() {
+            Self::default()
+        } else {
+            layout
         }
-        if !columns.contains(&BlotterColumn::Actions) {
-            columns.push(BlotterColumn::Actions);
-        }
-        Self(columns)
     }
 
     pub fn encode(&self) -> String {
-        self.0
+        self.visible
             .iter()
-            .map(|column| column.key())
+            .map(|&column| match self.width(column) {
+                Some(width) => format!("{}:{width}", column.key()),
+                None => column.key().to_owned(),
+            })
             .collect::<Vec<_>>()
             .join(",")
     }
 
-    pub fn visible(&self) -> &[BlotterColumn] {
-        &self.0
+    pub fn width(&self, column: C) -> Option<u16> {
+        self.widths.get(&column).copied()
     }
 
-    pub fn is_visible(&self, column: BlotterColumn) -> bool {
-        self.0.contains(&column)
+    pub fn resize(&mut self, column: C, width: Option<u16>) {
+        if let Some(width) = width.filter(|&w| w > 0) {
+            self.widths.insert(column, width);
+        } else {
+            self.widths.remove(&column);
+        }
+    }
+
+    pub fn fit_all(&mut self) {
+        self.widths.clear();
+    }
+
+    pub fn move_to(&mut self, column: C, to: usize) {
+        if let Some(at) = self.visible.iter().position(|&c| c == column)
+            && to < self.visible.len()
+        {
+            self.visible.remove(at);
+            self.visible.insert(to, column);
+        }
+    }
+
+    pub fn visible(&self) -> &[C] {
+        &self.visible
+    }
+
+    pub fn is_visible(&self, column: C) -> bool {
+        self.visible.contains(&column)
     }
 
     /// Hidden columns in catalog order.
-    pub fn hidden(&self) -> Vec<BlotterColumn> {
-        BlotterColumn::ALL
+    pub fn hidden(&self) -> Vec<C> {
+        C::ALL
             .iter()
             .copied()
             .filter(|column| !self.is_visible(*column))
             .collect()
     }
 
-    /// Shows or hides `column`. A shown column goes before Actions. Actions stays visible.
-    pub fn set_visible(&mut self, column: BlotterColumn, visible: bool) {
-        if column == BlotterColumn::Actions || visible == self.is_visible(column) {
-            return;
-        }
-        if visible {
-            let at = self
-                .0
-                .iter()
-                .position(|c| *c == BlotterColumn::Actions)
-                .unwrap_or(self.0.len());
-            self.0.insert(at, column);
-        } else {
-            self.0.retain(|c| *c != column);
+    pub fn set_visible(&mut self, column: C, visible: bool) {
+        if visible && !self.is_visible(column) {
+            self.visible.push(column);
+        } else if !visible && self.visible.len() > 1 {
+            self.widths.remove(&column);
+            self.visible.retain(|c| *c != column);
         }
     }
 
     /// Moves a visible column one place earlier (`up`) or later.
-    pub fn shift(&mut self, column: BlotterColumn, up: bool) {
-        let Some(at) = self.0.iter().position(|c| *c == column) else {
+    pub fn shift(&mut self, column: C, up: bool) {
+        let Some(at) = self.visible.iter().position(|c| *c == column) else {
             return;
         };
         let to = if up {
             at.checked_sub(1)
         } else {
-            Some(at + 1).filter(|to| *to < self.0.len())
+            Some(at + 1).filter(|to| *to < self.visible.len())
         };
         if let Some(to) = to {
-            self.0.swap(at, to);
+            self.visible.swap(at, to);
         }
     }
 }
@@ -306,6 +436,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn message_values_keep_fix_codes_and_do_not_carry_forward() {
+        use super::super::inspect::tests::entry;
+        use crate::store::Direction;
+        let order = entry(
+            1,
+            0,
+            Direction::Sent,
+            "D",
+            &[(55, "XYZ"), (54, "1"), (40, "2"), (44, "10.00")],
+        );
+        let fields = message_details(Version::Fix44, &order);
+        assert_eq!(fields["message"], "New order");
+        assert_eq!(fields["side"], "1  Buy");
+        assert_eq!(fields["order_type"], "2  Limit");
+        assert_eq!(fields["price"], "10.00");
+        let report = entry(2, 0, Direction::Received, "8", &[(150, "F"), (39, "1")]);
+        let fields = message_details(Version::Fix44, &report);
+        assert_eq!(fields["exec_type"], "F  Trade");
+        assert!(!fields.contains_key("price"));
+    }
+
+    #[test]
     fn catalog_lists_each_column_once_with_the_default_set_in_order() {
         let keys: Vec<_> = BlotterColumn::ALL.iter().map(|c| c.key()).collect();
         let unique: BTreeSet<_> = keys.iter().collect();
@@ -319,7 +471,7 @@ mod tests {
             default,
             [
                 "Time", "ClOrdID", "Symbol", "Side", "Qty", "Price", "CumQty", "Leaves", "AvgPx",
-                "Status", "Actions"
+                "Status"
             ]
         );
         let optional: Vec<_> = ColumnLayout::default()
@@ -361,7 +513,7 @@ mod tests {
         assert_eq!(json.as_array().unwrap().len(), BlotterColumn::ALL.len());
         assert_eq!(json[0]["key"], "time");
         assert_eq!(json[4]["numeric"], true);
-        assert_eq!(json[11]["default"], false);
+        assert_eq!(json[10]["default"], false);
     }
 
     #[test]
@@ -370,14 +522,11 @@ mod tests {
         let cases: [(&str, &[&str]); 7] = [
             ("", &[]),
             ("garbage,,nope", &[]),
-            ("symbol,price", &["symbol", "price", "actions"]),
-            (
-                "symbol,old_key,symbol,price",
-                &["symbol", "price", "actions"],
-            ),
-            ("actions,symbol", &["actions", "symbol"]),
-            (" text , order_id ", &["text", "order_id", "actions"]),
-            ("actions", &["actions"]),
+            ("symbol,price", &["symbol", "price"]),
+            ("symbol,old_key,symbol,price", &["symbol", "price"]),
+            ("actions,symbol", &["symbol"]),
+            (" text , order_id ", &["text", "order_id"]),
+            ("actions", &[]),
         ];
         for (text, expected) in cases {
             let layout = ColumnLayout::parse(text);
@@ -392,21 +541,21 @@ mod tests {
     }
 
     #[test]
-    fn picker_hides_shows_and_moves_but_never_hides_actions() {
+    fn picker_hides_shows_and_moves_but_keeps_one_column() {
         let mut layout = ColumnLayout::default();
-        layout.set_visible(BlotterColumn::Actions, false);
-        assert!(layout.is_visible(BlotterColumn::Actions));
         layout.set_visible(BlotterColumn::Time, false);
         assert!(!layout.is_visible(BlotterColumn::Time));
         layout.set_visible(BlotterColumn::Text, true);
         let keys: Vec<_> = layout.visible().iter().map(|c| c.key()).collect();
-        assert_eq!(keys[keys.len() - 2..], ["text", "actions"]);
+        assert_eq!(keys.last(), Some(&"text"));
         layout.shift(BlotterColumn::Text, true);
         layout.shift(BlotterColumn::ClOrdId, true);
-        layout.shift(BlotterColumn::Actions, false);
         let keys: Vec<_> = layout.visible().iter().map(|c| c.key()).collect();
         assert_eq!(keys[0], "cl_ord_id");
-        assert_eq!(keys[keys.len() - 3..], ["text", "status", "actions"]);
+        assert_eq!(keys[keys.len() - 2..], ["text", "status"]);
+        let mut single = ColumnLayout::parse("actions,symbol");
+        single.set_visible(BlotterColumn::Symbol, false);
+        assert_eq!(single.encode(), "symbol");
         assert_eq!(ColumnLayout::parse(&layout.encode()), layout);
     }
 

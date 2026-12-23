@@ -186,8 +186,6 @@ and **Cancel**, or load a built-in / saved preset. Select **Enable
 automation**, close the dialog, then select **Listen**. Saved rules and
 presets persist in SQLite across restarts; for safety, **Stop** and app
 startup always start disarmed (**Automation off**) until re-enabled.
-Acceptor sessions also display an **Incoming Orders Queue** with one-click
-**Ack**, **Part…**, **Fill**, and **Rej** actions alongside the timeline.
 
 | Rule | New | Replace | Cancel |
 |---|---|---|---|
@@ -263,10 +261,21 @@ infrequent overrides. A live FIX wire preview updates as you edit. Use
 **Templates** sidebar tab with JSON Export/Import) to reuse common test
 orders. New recalls the most recent values per symbol automatically.
 
-In the **Timeline**, use **Hide HB** (hides `Heartbeat 0` while keeping
-`Logon`, `Logout`, `Reject`, and `ResendRequest` visible), **Errors**, or
-blotter **Chain** isolation to spot issues quickly. In the **Docked
-Inspector**, switch between **Fields** (with an automatic reject diagnosis
+In the **Live Order Blotter** or **Incoming Orders Queue**, click an order
+to show its messages and use the toolbar. Right-click an order to open
+the same actions for that order. The sender checkboxes control only
+**Cancel selected** and **Replace selected**.
+
+Use **Columns** for orders and **Message columns** for the FIX timeline.
+Drag a header to move the column. Drag its right edge to set a width.
+Double-click the edge to fit the header and values on the current page.
+**Fit all columns** restores automatic widths without changing the column order.
+
+Press **Esc** to show all orders again. In the **Timeline**, turn off
+**Heartbeat** to hide heartbeat messages or select **Errors only** to
+review failures.
+
+In the **Docked Inspector**, switch between **Fields** (with an automatic reject diagnosis
 banner, `Jump to Seq`, and collapsible repeating-group trees), **Diff**
 (tag-by-tag diff against the referenced request or original order), and
 **Raw** (`Pipe |` vs `SOH \x01` toggle with one-click copy).

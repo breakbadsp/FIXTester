@@ -185,6 +185,7 @@ impl Workspace {
         self.error_counts.remove(&id);
         self.selected = self.profiles.first().map(|saved| saved.id);
         self.entries.clear();
+        self.message_details.clear();
         self.order_rows.clear();
         self.blotter.clear();
         self.show_order_chain(None);

@@ -4,7 +4,7 @@ use fix_dict::Version;
 use serde::{Deserialize, Serialize};
 
 use super::OrderValues;
-use super::blotter::ColumnLayout;
+use super::blotter::{ColumnLayout, TimelineLayout};
 use super::execution::automation::{Response, Rule, Settings};
 use crate::status::Side;
 use crate::store::Categories;
@@ -700,6 +700,7 @@ pub struct WorkspaceLayout {
     pub categories: Categories,
     pub visible_optional_tags: Vec<u32>,
     pub blotter_columns: ColumnLayout,
+    pub timeline_columns: TimelineLayout,
 }
 
 impl Default for WorkspaceLayout {
@@ -717,6 +718,7 @@ impl Default for WorkspaceLayout {
             categories: Categories::VIEW,
             visible_optional_tags: default_visible_optional_tags(),
             blotter_columns: ColumnLayout::default(),
+            timeline_columns: TimelineLayout::default(),
         }
     }
 }
@@ -809,7 +811,7 @@ pub fn encode_layout(layout: &WorkspaceLayout) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "dock={dock}\nleft={:.1}\nright={:.1}\nbottom={:.1}\nblotter={}\ntab={tab}\ncategories={}\ntags={tags}\ntheme={}\nblotter_cols={}",
+        "dock={dock}\nleft={:.1}\nright={:.1}\nbottom={:.1}\nblotter={}\ntab={tab}\ncategories={}\ntags={tags}\ntheme={}\nblotter_cols={}\ntimeline_cols={}",
         layout.left_width,
         layout.right_width,
         layout.bottom_height,
@@ -817,6 +819,7 @@ pub fn encode_layout(layout: &WorkspaceLayout) -> String {
         layout.categories.encode(),
         layout.theme.key(),
         layout.blotter_columns.encode(),
+        layout.timeline_columns.encode(),
     )
 }
 
@@ -871,6 +874,7 @@ pub fn decode_layout(id: Option<i64>, name: String, raw: &str) -> WorkspaceLayou
                     .collect();
             }
             "theme" => layout.theme = ThemeId::from_key(value),
+            "timeline_cols" => layout.timeline_columns = TimelineLayout::parse(value),
             "blotter_cols" => layout.blotter_columns = ColumnLayout::parse(value),
             "categories" => categories = Some(Categories::parse(value)),
             "hide_hb" => hide_heartbeats = Some(value == "1"),
@@ -1157,6 +1161,13 @@ mod tests {
         assert!(!text.contains("hide_hb"), "{text}");
         let reopened = decode_layout(None, "Saved".into(), &text);
         assert_eq!(reopened.categories, saved.categories);
+    }
+
+    #[test]
+    fn layout_round_trips_independent_order_and_message_widths() {
+        let raw = "blotter_cols=symbol:110,quantity\ntimeline_cols=seq,symbol:145,kind";
+        let saved = encode_layout(&decode_layout(None, "Custom".into(), raw));
+        assert!(saved.contains(raw), "{saved}");
     }
 
     #[test]
