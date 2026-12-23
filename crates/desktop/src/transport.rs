@@ -563,10 +563,7 @@ fn run_worker(
     listener: Option<&TcpListener>,
 ) {
     let id = saved.id;
-    crate::log_event(format_args!(
-        "Session {id} starting ({:?})",
-        saved.profile.role
-    ));
+    tracing::info!("Session {id} starting ({:?})", saved.profile.role);
     let result = open().and_then(|mut store| match listener {
         Some(listener) => listen(listener, &mut store, saved, control),
         None => run_initiator(&mut store, saved, control),
@@ -574,10 +571,10 @@ fn run_worker(
     control.update(|status| {
         status.phase = Phase::Stopped;
         if let Err(error) = result {
-            crate::log_event(format_args!("Session {id} failed: {error}"));
+            tracing::error!("Session {id} failed: {error}");
             status.notice = error.to_string();
         } else {
-            crate::log_event(format_args!("Session {id} stopped"));
+            tracing::info!("Session {id} stopped");
         }
     });
 }

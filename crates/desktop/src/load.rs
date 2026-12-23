@@ -817,12 +817,12 @@ impl LoadCoordinator {
         let handle = thread::Builder::new()
             .name("fix-smoke-coord".into())
             .spawn(move || {
-                crate::log_event(format_args!(
+                tracing::info!(
                     "Smoke test starting ({} symbols, {} initiators, {} acceptors)",
                     unique_symbols.len(),
                     init_dispatch.len(),
                     broker_dispatch.len()
-                ));
+                );
                 let outcome = execute_persistent_smoke_run(
                     connector,
                     &run,
@@ -838,16 +838,16 @@ impl LoadCoordinator {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 match outcome {
                     Ok(report) => {
-                        crate::log_event(format_args!(
-                            "Smoke test {}: {}",
-                            if report.passed { "passed" } else { "failed" },
-                            report.summary
-                        ));
+                        if report.passed {
+                            tracing::info!("Smoke test passed: {}", report.summary);
+                        } else {
+                            tracing::warn!("Smoke test failed: {}", report.summary);
+                        }
                         res.latest_smoke = Some(report);
                         res.last_error = None;
                     }
                     Err(err) => {
-                        crate::log_event(format_args!("Smoke test failed: {err}"));
+                        tracing::error!("Smoke test failed: {err}");
                         res.last_error = Some(err.to_string());
                     }
                 }
@@ -981,11 +981,11 @@ impl LoadCoordinator {
         let handle = thread::Builder::new()
             .name("fix-load-coord".into())
             .spawn(move || {
-                crate::log_event(format_args!(
+                tracing::info!(
                     "Load test starting ({} initiators, {} acceptors)",
                     init_pairs.len(),
                     acc_pairs.len()
-                ));
+                );
                 let outcome = execute_coordinated_run(
                     connector, &run, &config, init_pairs, acc_pairs, &live_c, &stop_c, &abort_c,
                 );
@@ -999,12 +999,12 @@ impl LoadCoordinator {
                         } else {
                             "finished"
                         };
-                        crate::log_event(format_args!("Load test {state}"));
+                        tracing::info!("Load test {state}");
                         res.latest_report = Some(report);
                         res.last_error = None;
                     }
                     Err(err) => {
-                        crate::log_event(format_args!("Load test failed: {err}"));
+                        tracing::error!("Load test failed: {err}");
                         res.last_error = Some(err.to_string());
                     }
                 }
@@ -1078,11 +1078,11 @@ impl LoadCoordinator {
         let handle = thread::Builder::new()
             .name("fix-load-pcoord".into())
             .spawn(move || {
-                crate::log_event(format_args!(
+                tracing::info!(
                     "Load test starting on persistent sessions ({} initiators, {} acceptors)",
                     init_dispatch.len(),
                     broker_dispatch.len()
-                ));
+                );
                 let outcome = execute_persistent_run(
                     connector,
                     &run,
@@ -1103,12 +1103,12 @@ impl LoadCoordinator {
                         } else {
                             "finished"
                         };
-                        crate::log_event(format_args!("Load test {state}"));
+                        tracing::info!("Load test {state}");
                         res.latest_report = Some(report);
                         res.last_error = None;
                     }
                     Err(err) => {
-                        crate::log_event(format_args!("Load test failed: {err}"));
+                        tracing::error!("Load test failed: {err}");
                         res.last_error = Some(err.to_string());
                     }
                 }

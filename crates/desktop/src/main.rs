@@ -5,6 +5,7 @@ mod ui;
 
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -302,6 +303,17 @@ fn configured_unix_backend() -> Option<UnixBackend> {
     select_unix_backend(explicit.as_deref(), has_display, is_wsl())
 }
 
+/// A terminal gets no log lines: they would draw over the terminal UI.
+fn init_logging() -> Result<()> {
+    if std::io::stderr().is_terminal() {
+        return Ok(());
+    }
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .try_init()
+        .map_err(|error| invalid(format!("Logging did not start: {error}")))
+}
+
 fn run() -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
 
@@ -324,6 +336,7 @@ fn run() -> Result<()> {
         .create(&cli.directory)?;
     let (database, _lock) = lock_database(&cli.directory.join("fixtester.sqlite3"))?;
 
+    init_logging()?;
     eprintln!(
         "{} starting {:?} (PID {})",
         fixtester_desktop::VERSION,
