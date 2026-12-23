@@ -1006,6 +1006,7 @@ impl Workspace {
     }
 
     fn draw_view(&mut self, ui: &mut egui::Ui) {
+        self.settle_dock(ui.ctx());
         let p = self.palette();
         let selected = self.selected().cloned();
         if self.view == WorkspaceView::Workstation

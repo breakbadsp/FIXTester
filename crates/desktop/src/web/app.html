@@ -82,14 +82,15 @@ input:focus,select:focus,textarea:focus{outline:var(--stroke-thin) solid var(--a
 #dock-menu button:nth-child(5){margin-top:var(--space-sm)}
 #dock-menu button:hover:not(:disabled),#dock-menu button:focus-visible{background:var(--accent-fill);outline:none}
 @media(prefers-reduced-motion:reduce){.divider::after,.drop-target.on{transition:none}}
-/* Too narrow for three columns: the panels stack in their order, and docking is off. */
-@media(max-width:980px){
+/* Too narrow for the widest minimums (two table columns, the center, gaps, and page edges): the
+   panels stack in their order, and docking is off. */
+@media(max-width:1015px){
   .main,.dock-cols,.dock-region,#dock-bar{display:block}
   .main{overflow:auto}
   .dock-region,.dock-center{min-width:0;overflow:visible}
   .dock-region > .panel{margin-bottom:var(--space-md);max-height:70vh}
   .main .divider,.main .grip,#reset-layout{display:none}
-  .grip-title{cursor:auto}
+  .grip-title{cursor:auto;touch-action:auto}
 }
 .tabs{display:flex;border-bottom:var(--stroke-thin) solid var(--border);background:var(--surface-recessed)}
 .tab{flex:1;border:0;border-radius:0;border-bottom:var(--stroke-thick) solid transparent;padding:var(--space-md) var(--space-md);background:transparent;font-size:var(--font-mono);color:var(--muted)}

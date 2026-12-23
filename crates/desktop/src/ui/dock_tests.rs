@@ -208,6 +208,37 @@ fn load_and_conformance_columns_resize_and_keep_their_width() {
 }
 
 #[test]
+fn a_squeezed_conformance_column_follows_its_divider() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ui = idle_workspace(&dir.path().join("dock.db"));
+    ui.workspace.view = crate::ui::WorkspaceView::Tests;
+    ui.workspace.layout.splits.side = 400.0;
+    ui.workspace.layout.splits.evidence = 900.0;
+    ui.frame(Vec::new(), Modifiers::NONE);
+    // Results is at its minimum, so the left column can shrink but cannot grow.
+    for (by, expected) in [(30.0, 0.0), (-20.0, -20.0), (12.0, 12.0)] {
+        let line = ui.divider("Resize left column");
+        let other = ui.divider("Resize evidence");
+        ui.drag_and_drop(line.center(), line.center() + egui::Vec2::X * by);
+        let moved = ui.divider("Resize left column").left() - line.left();
+        assert!((moved - expected).abs() < 1.0, "{by}: {moved}");
+        assert!((ui.divider("Resize evidence").left() - other.left()).abs() < 1.0);
+    }
+}
+
+#[test]
+fn a_layout_change_in_another_view_does_not_keep_the_app_animating() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ui = idle_workspace(&dir.path().join("dock.db"));
+    ui.workspace.view = crate::ui::WorkspaceView::Load;
+    ui.workspace.reset_layout();
+    ui.workspace.dock.dragging = Some(DockPanel::Timeline);
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    ui.frame(Vec::new(), Modifiers::NONE);
+    assert!(!ui.workspace.dock.is_active());
+}
+
+#[test]
 fn hidden_orders_give_their_space_to_the_timeline() {
     let dir = tempfile::tempdir().unwrap();
     let mut ui = idle_workspace(&dir.path().join("dock.db"));

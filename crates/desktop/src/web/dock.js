@@ -65,6 +65,11 @@ function moved(of, panel, { region, index }) {
   const stack = next[region];
   if (!same) slot[1] = stack.length ? stack.reduce((sum, [, share]) => sum + share, 0) / stack.length : 1;
   stack.splice(same && index > from.index ? index - 1 : index, 0, slot);
+  // Without this, a stack that a large panel leaves would keep only small shares.
+  for (const slots of [next[from.region], stack]) {
+    const sum = slots.reduce((total, [, share]) => total + share, 0);
+    for (const each of slots) each[1] /= sum;
+  }
   return next;
 }
 
@@ -75,10 +80,12 @@ function arrange(root, of, find) {
     el.classList.toggle('empty', !of[region].length);
     if (region !== 'center') el.style.flexBasis = `${of.size[region]}px`;
     const wanted = [];
+    const smallest = Math.min(...of[region].map(([, share]) => share));
     of[region].forEach(([panel, share], at) => {
       if (at) wanted.push(stackDivider(root, of[region][at - 1][0], panel));
       const node = find(panel);
-      node.style.flexGrow = share;
+      // Flex leaves space empty when the factors add up to less than 1.
+      node.style.flexGrow = share / smallest;
       wanted.push(node);
     });
     const fixed = [...el.children].filter((node) => node.hasAttribute('data-fixed'));
@@ -258,7 +265,12 @@ for (const [name, grow, label] of SPLITS) {
   const own = document.querySelector(`[data-split="${name}"]`);
   const rest = own.parentElement.querySelector('[data-rest]');
   makeDivider(document.querySelector(`[data-divider="${name}"]`), label, grow, () => own, (size, now) => {
-    layout.size[name] = fitted(size, now, own, rest, 'width');
+    const wished = fitted(size, now, own, rest, 'width');
+    // The other columns keep the width that they show now.
+    for (const other of own.parentElement.querySelectorAll('[data-split]')) {
+      layout.size[other.dataset.split] = other.getBoundingClientRect().width;
+    }
+    layout.size[name] = wished;
     applySplits();
   });
 }
@@ -427,7 +439,8 @@ for (const grip of dockEl.querySelectorAll('.grip')) {
   for (const handle of [grip, ...grip.parentElement.querySelectorAll('.grip-title')]) {
     handle.addEventListener('pointerdown', (down) => {
       dragged = false;
-      if (down.button) return;
+      // The style sheet hides the grips of a page that is too narrow to dock.
+      if (down.button || !grip.offsetWidth) return;
       const watch = (ev) => {
         if (Math.hypot(ev.clientX - down.clientX, ev.clientY - down.clientY) < 5) return;
         stop();

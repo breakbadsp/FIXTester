@@ -1216,6 +1216,20 @@ def check_layout(page):
     def stored():
         return page.evaluate("localStorage.getItem('ft_layout')")
 
+    def fills(scrolls=False):
+        """The panels of each region use its full height, and none leaves the window. A region that
+        is too short for its panels scrolls."""
+        page.wait_for_timeout(250)
+        for region, names in order().items():
+            if not names:
+                continue
+            area, last = box(f'[data-region="{region}"]'), panel(names[-1])
+            assert scrolls or abs(area["y"] + area["height"] - last["y"] - last["height"]) < 2, (region, area, last)
+            for name in names:
+                p, view = panel(name), page.viewport_size
+                assert p["x"] >= 0 and p["x"] + p["width"] <= view["width"], (name, p)
+                assert scrolls or p["y"] >= 0 and p["y"] + p["height"] <= view["height"], (name, p)
+
     default = {"left": ["sessions"], "center": ["orders", "timeline"], "right": ["inspector"],
                "bottom": []}
     assert order() == default, order()
@@ -1263,7 +1277,8 @@ def check_layout(page):
             settled(name, key, value)
 
     # A small window shows smaller panels but keeps the stored sizes.
-    page.set_viewport_size({"width": 1000, "height": 640})
+    page.set_viewport_size({"width": 1024, "height": 640})
+    fills(scrolls=True)
     page.set_viewport_size({"width": 1440, "height": 900})
     settled("sessions", "width", kept["sessions"]["width"])
 
@@ -1272,6 +1287,7 @@ def check_layout(page):
     page.keyboard.press("Enter")
     page.get_by_role("menuitem", name="Right column").press("Enter")
     assert order()["right"] == ["orders"], order()
+    fills()
     expect(page.get_by_role("button", name="Arrange Orders")).to_be_focused()
     page.get_by_role("button", name="Arrange Timeline").click()
     menu = page.get_by_role("menu", name="Arrange Timeline")
@@ -1281,6 +1297,35 @@ def check_layout(page):
     expected = order()
     drag(grip("timeline"), *middle('[data-panel="sessions"]'))
     assert order() == expected, order()
+
+    # A side column of tables next to the inspector needs the widest page that still docks.
+    page.evaluate("""localStorage.setItem('ft_layout', JSON.stringify({
+        left: [['sessions', 0.2], ['orders', 0.1]], center: [['timeline', 0.3]],
+        right: [['inspector', 0.4]], size: {left: 700, right: 700}}))""")
+    page.set_viewport_size({"width": 1016, "height": 900})
+    page.reload()
+    expect(page.locator(grip("inspector"))).to_be_visible()
+    fills()
+    page.set_viewport_size({"width": 1015, "height": 900})
+    expect(page.locator(grip("inspector"))).to_be_hidden()
+
+    # In a squeezed Conformance view, a divider goes the way of the pointer.
+    page.evaluate("""localStorage.setItem('ft_layout',
+        JSON.stringify({size: {sources: 400, evidence: 700}}))""")
+    page.set_viewport_size({"width": 1000, "height": 900})
+    page.reload()
+    page.locator("#nav-tests").click()
+    for name, by in [("sources", 30), ("sources", -10), ("sources", 6), ("evidence", 10)]:
+        start, other = (box(f'[data-split="{n}"]')["width"] for n in ["sources", "evidence"])
+        x, y = middle(f'[data-divider="{name}"]')
+        drag(f'[data-divider="{name}"]', x + by, y)
+        now, after = (box(f'[data-split="{n}"]')["width"] for n in ["sources", "evidence"])
+        moved = {("sources", 30): (0, 0), ("evidence", 10): (0, -10)}.get((name, by), (by, 0))
+        assert abs(now - start - moved[0]) < 2, (name, by, start, now)
+        assert abs(after - other - moved[1]) < 2, (name, by, other, after)
+    page.locator("#nav-workstation").click()
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.get_by_role("button", name="Reset layout").click()
 
     # Load and Conformance: dividers only. Reset layout keeps the theme.
     theme = page.get_by_role("group", name="Theme")
@@ -1319,6 +1364,12 @@ def check_layout(page):
     boxes = [panel(name) for name in ["sessions", "orders", "timeline", "inspector"]]
     assert all(a["y"] + a["height"] <= b["y"] for a, b in zip(boxes, boxes[1:])), boxes
     assert page.evaluate("document.documentElement.scrollWidth - innerWidth") <= 0
+    page.mouse.move(*middle('[data-panel="orders"] .grip-title'))
+    page.mouse.down()
+    page.mouse.move(350, 300, steps=8)
+    expect(page.locator(".drag-tag")).to_have_count(0)
+    page.mouse.up()
+    assert stored() is None and order() == default, (stored(), order())
     page.set_viewport_size({"width": 1280, "height": 720})
 
 

@@ -6,7 +6,7 @@ use std::time::Instant;
 use egui::{self, CursorIcon, Key, Pos2, Rect, RichText, Stroke, accesskit};
 use fixtester_desktop::design::{control, dock, radius, space, stroke};
 use fixtester_desktop::model::dock::{
-    Area, DockLayout, DockPanel, Drop, Frame, GAP, Region, Side, below_bar, columns,
+    Area, DockPanel, Drop, Frame, GAP, Region, Side, below_bar, columns, resize_columns,
 };
 use fixtester_desktop::store::SavedProfile;
 
@@ -83,15 +83,6 @@ impl Workspace {
     pub(super) fn draw_workstation(&mut self, ui: &mut egui::Ui, saved: &SavedProfile) {
         let p = self.palette();
         let area = ui.available_rect_before_wrap();
-        self.cancel_or_end_drag(ui.ctx());
-        if self
-            .dock
-            .glide
-            .as_ref()
-            .is_some_and(|(since, _)| theme::flash_factor(Some(*since), GLIDE_MS) <= 0.0)
-        {
-            self.dock.glide = None;
-        }
         let frame = Frame {
             width: area.width(),
             height: area.height(),
@@ -138,13 +129,23 @@ impl Workspace {
         }
     }
 
-    fn cancel_or_end_drag(&mut self, ctx: &egui::Context) {
+    /// Ends a finished slide and a cancelled drag. This runs in every view: the layout menu
+    /// starts a slide anywhere, and a view change can take the grip away during a drag.
+    pub(super) fn settle_dock(&mut self, ctx: &egui::Context) {
+        if self
+            .dock
+            .glide
+            .as_ref()
+            .is_some_and(|(since, _)| theme::flash_factor(Some(*since), GLIDE_MS) <= 0.0)
+        {
+            self.dock.glide = None;
+        }
         if self.dock.dragging.is_some()
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape))
         {
             self.dock.dragging = None;
         }
-        // A drag whose grip is gone, such as after a view change, ends here.
+        // A drag whose grip is gone ends here.
         if ctx.input(|input| !input.pointer.any_down() && !input.pointer.any_released()) {
             self.dock.dragging = None;
         }
@@ -367,7 +368,7 @@ impl Workspace {
             egui::Order::Foreground,
             egui::Id::unique("dock-overlay"),
         ));
-        if let Some(target) = drop.and_then(|drop| preview(&self.layout.dock, panel, drop, frame)) {
+        if let Some(target) = drop.and_then(|drop| self.layout.dock.preview(panel, drop, frame)) {
             let rect = eased_rect(ctx, to_rect(area, target));
             painter.rect(
                 rect,
@@ -415,11 +416,12 @@ impl Workspace {
             wish: self.layout.splits.side,
             min: dock::SIDE,
         };
-        let evidence = right.then_some(Side {
+        let evidence = Side {
             wish: self.layout.splits.evidence,
             min: dock::TABLE,
-        });
-        let (left_w, center_w, right_w) = columns(area.width(), Some(side), center_min, evidence);
+        };
+        let sides = [Some(side), right.then_some(evidence)];
+        let (left_w, center_w, right_w) = columns(area.width(), sides[0], center_min, sides[1]);
         let left_w = left_w.unwrap_or_default();
         let column = |x: f32, w: f32| {
             Rect::from_min_size(
@@ -433,20 +435,25 @@ impl Workspace {
             column(left_w + center_w + GAP * 2.0, right_w.unwrap_or_default()),
         ];
         let line = column(left_w, GAP);
-        let max = left_w + center_w - center_min;
+        let resize = |own, size| resize_columns(area.width(), sides, center_min, own, size);
         if let Some(moved) = divider(ui, "Resize left column", line, Grow::Right, left_w, &p) {
-            self.layout.splits.side = moved.size.min(max).max(dock::SIDE);
+            self.set_side_columns(resize(0, moved.size));
             self.save_after(&moved);
         }
         if let Some(width) = right_w {
             let line = column(left_w + center_w + GAP, GAP);
-            let max = width + center_w - center_min;
             if let Some(moved) = divider(ui, "Resize evidence", line, Grow::Left, width, &p) {
-                self.layout.splits.evidence = moved.size.min(max).max(dock::TABLE);
+                self.set_side_columns(resize(1, moved.size));
                 self.save_after(&moved);
             }
         }
         rects
+    }
+
+    fn set_side_columns(&mut self, [side, evidence]: [Option<Side>; 2]) {
+        let splits = &mut self.layout.splits;
+        splits.side = side.map_or(splits.side, |side| side.wish);
+        splits.evidence = evidence.map_or(splits.evidence, |side| side.wish);
     }
 
     /// The setup and report columns of Load, inside `area`.
@@ -456,7 +463,8 @@ impl Workspace {
             wish: self.layout.splits.setup,
             min: dock::SETUP,
         };
-        let (setup, report, _) = columns(area.width(), Some(side), dock::TABLE, None);
+        let sides = [Some(side), None];
+        let (setup, report, _) = columns(area.width(), sides[0], dock::TABLE, None);
         let setup = setup.unwrap_or_default();
         let column = |x: f32, w: f32| {
             Rect::from_min_size(
@@ -466,22 +474,12 @@ impl Workspace {
         };
         let line = column(setup, GAP);
         if let Some(moved) = divider(ui, "Resize setup", line, Grow::Right, setup, &p) {
-            let max = area.width() - GAP - dock::TABLE;
-            self.layout.splits.setup = moved.size.min(max).max(dock::SETUP);
+            let [setup, _] = resize_columns(area.width(), sides, dock::TABLE, 0, moved.size);
+            self.layout.splits.setup = setup.map_or(side.wish, |side| side.wish);
             self.save_after(&moved);
         }
         [column(0.0, setup), column(setup + GAP, report)]
     }
-}
-
-/// Where `panel` ends up after `drop`.
-fn preview(layout: &DockLayout, panel: DockPanel, drop: Drop, frame: Frame) -> Option<Area> {
-    let mut moved = layout.clone();
-    moved.move_panel(panel, drop);
-    moved
-        .solve(frame)
-        .into_iter()
-        .find_map(|(shown, area)| (shown == panel).then_some(area))
 }
 
 fn to_rect(area: Rect, at: Area) -> Rect {

@@ -224,18 +224,8 @@ impl DockLayout {
             fit_pair(self.bottom, min, top, frame.height - gap(frame.height))
         });
         let top_h = bottom.map_or(frame.height, |h| frame.height - gap(frame.height) - h);
-        let side = |region, wish| {
-            shown(region).then(|| Side {
-                wish,
-                min: self.min_width(region, frame.orders),
-            })
-        };
-        let (left, center, right) = columns(
-            frame.width,
-            side(Region::Left, self.left),
-            dock::CENTER,
-            side(Region::Right, self.right),
-        );
+        let [left, right] = self.sides(frame);
+        let (left, center, right) = columns(frame.width, left, dock::CENTER, right);
         let column = |x, w| Area {
             x,
             y: 0.0,
@@ -345,7 +335,25 @@ impl DockLayout {
             stack.iter().map(|s| s.share).sum::<f32>() / stack.len() as f32
         };
         stack.insert(index.min(stack.len()), Slot { panel, share });
+        // Without this, a stack that a large panel leaves would keep only small shares.
+        for region in [from.region, drop.region] {
+            let stack = &mut self.stacks[region as usize];
+            let sum: f32 = stack.iter().map(|slot| slot.share).sum();
+            for slot in stack {
+                slot.share /= sum;
+            }
+        }
         true
+    }
+
+    /// Where `panel` ends up after `drop`; `None` when it is hidden.
+    pub fn preview(&self, panel: DockPanel, drop: Drop, frame: Frame) -> Option<Area> {
+        let mut moved = self.clone();
+        moved.move_panel(panel, drop);
+        moved
+            .solve(frame)
+            .into_iter()
+            .find_map(|(shown, area)| (shown == panel).then_some(area))
     }
 
     /// Moves `panel` one place up or down past the next shown panel of its stack.
@@ -414,31 +422,29 @@ impl DockLayout {
 
     /// Sets the width of Left or Right, or the height of Bottom, within what `frame` allows.
     pub fn resize_region(&mut self, region: Region, size: f32, frame: Frame) {
-        let sizes = self.regions(frame);
-        let width = |region: Region| sizes[region as usize].map_or(0.0, |area| area.w + GAP);
-        let min = self.min_width(region, frame.orders);
-        // The other side keeps the width that it shows now.
-        match region {
-            Region::Left => {
-                let max = frame.width - dock::CENTER - GAP - width(Region::Right);
-                self.left = size.min(max).max(min);
-                if let Some(right) = sizes[Region::Right as usize] {
-                    self.right = right.w;
-                }
-            }
-            Region::Right => {
-                let max = frame.width - dock::CENTER - GAP - width(Region::Left);
-                self.right = size.min(max).max(min);
-                if let Some(left) = sizes[Region::Left as usize] {
-                    self.left = left.w;
-                }
-            }
+        let own = match region {
+            Region::Left => 0,
+            Region::Right => 1,
             Region::Bottom => {
                 let max = frame.height - GAP - self.min_top_height(frame);
                 self.bottom = size.min(max).max(self.min_height(region, frame));
+                return;
             }
-            Region::Center => {}
-        }
+            Region::Center => return,
+        };
+        let sides = self.sides(frame);
+        let [left, right] = resize_columns(frame.width, sides, dock::CENTER, own, size);
+        self.left = left.map_or(self.left, |side| side.wish);
+        self.right = right.map_or(self.right, |side| side.wish);
+    }
+
+    /// The side columns that have a panel to show.
+    fn sides(&self, frame: Frame) -> [Option<Side>; 2] {
+        [(Region::Left, self.left), (Region::Right, self.right)].map(|(region, wish)| {
+            self.visible(region, frame.orders).next()?;
+            let min = self.min_width(region, frame.orders);
+            Some(Side { wish, min })
+        })
     }
 
     /// Gives `upper` the height `size` and takes the difference from the panel below it.
@@ -469,7 +475,7 @@ impl DockLayout {
         }
     }
 
-    /// One line, such as `left:sessions*1.000;center:orders*0.380,timeline*0.620;…`, then the
+    /// One line, such as `left:sessions*1;center:orders*0.38,timeline*0.62;…`, then the
     /// region sizes.
     pub fn encode(&self) -> String {
         let mut out = String::new();
@@ -477,7 +483,7 @@ impl DockLayout {
             let _ = write!(out, "{}:", region.key());
             for (at, slot) in self.slots(region).iter().enumerate() {
                 let comma = if at == 0 { "" } else { "," };
-                let _ = write!(out, "{comma}{}*{:.4}", slot.panel.key(), slot.share);
+                let _ = write!(out, "{comma}{}*{}", slot.panel.key(), slot.share);
             }
             out.push(';');
         }
@@ -663,6 +669,33 @@ pub fn columns(
     (left, center, right)
 }
 
+/// The sides of [`columns`] after a divider asks for `size` on side `own`. The other side keeps
+/// the width that it shows, so only the middle column gives or takes the difference.
+pub fn resize_columns(
+    total: f32,
+    mut sides: [Option<Side>; 2],
+    center_min: f32,
+    own: usize,
+    size: f32,
+) -> [Option<Side>; 2] {
+    let (left, center, right) = columns(total, sides[0], center_min, sides[1]);
+    let shown = [left, right];
+    let (Some(side), Some(now)) = (sides[own], shown[own]) else {
+        return sides;
+    };
+    let size = size.min(now + center - center_min).max(side.min);
+    // Nothing moves when no minimum fits, or at a limit: the stored widths stay as they are.
+    if center < center_min - 0.01 || (size - now).abs() < 0.01 {
+        return sides;
+    }
+    for (at, (side, shown)) in sides.iter_mut().zip(shown).enumerate() {
+        if let (Some(side), Some(shown)) = (side, shown) {
+            side.wish = if at == own { size } else { shown };
+        }
+    }
+    sides
+}
+
 /// The size of the first of two neighbors that share `total`, near `wish`.
 pub fn fit_pair(wish: f32, min: f32, other_min: f32, total: f32) -> f32 {
     let total = total.max(0.0);
@@ -780,7 +813,7 @@ mod tests {
         }
     }
 
-    fn assert_sound(layout: &DockLayout, frame: Frame) -> Result<(), TestCaseError> {
+    fn assert_sound(layout: &DockLayout, frame: Frame, moved: bool) -> Result<(), TestCaseError> {
         for panel in DockPanel::ALL {
             let count = Region::ALL
                 .iter()
@@ -795,6 +828,11 @@ mod tests {
                 .iter()
                 .any(|slot| slot.panel != DockPanel::Orders)
         );
+        // Shares stay comparable, however many panels join and leave a stack.
+        for region in Region::ALL.into_iter().filter(|_| moved) {
+            let sum: f32 = layout.slots(region).iter().map(|slot| slot.share).sum();
+            prop_assert!(sum == 0.0 || (sum - 1.0).abs() < 0.02, "{region:?} {sum}");
+        }
         let panels = layout.solve(frame);
         prop_assert_eq!(panels.len(), if frame.orders { 4 } else { 3 });
         let slack = 0.05;
@@ -828,11 +866,11 @@ mod tests {
             let mut layout = DockLayout::default();
             for (step, frame) in &steps {
                 apply(&mut layout, *frame, step);
-                assert_sound(&layout, *frame)?;
+                assert_sound(&layout, *frame, true)?;
             }
-            assert_sound(&layout, last)?;
+            assert_sound(&layout, last, true)?;
             let reopened = DockLayout::decode(&layout.encode());
-            assert_sound(&reopened, last)?;
+            assert_sound(&reopened, last, true)?;
             for (a, b) in layout.solve(last).iter().zip(reopened.solve(last)) {
                 prop_assert_eq!(a.0, b.0);
                 prop_assert!((a.1.w - b.1.w).abs() < 1.0 && (a.1.h - b.1.h).abs() < 1.0);
@@ -844,19 +882,64 @@ mod tests {
             raw in "((left|center|right|bottom|size|x):((sessions|orders|timeline|inspector|z)(\\*(-?[0-9.]{1,6}|NaN|inf))?,?){0,5};?){0,6}|.{0,40}",
             frame in frame(),
         ) {
-            assert_sound(&DockLayout::decode(&raw), frame)?;
+            assert_sound(&DockLayout::decode(&raw), frame, false)?;
         }
 
         #[test]
         fn a_drop_lands_where_the_preview_shows_it(
-            panel in 0..4_usize, x in 0.0..1344_f32, y in 0.0..760_f32,
+            steps in prop::collection::vec(step(), 0..12),
+            frame in frame(),
+            panel in 0..4_usize, x in 0.0..1.0_f32, y in 0.0..1.0_f32,
         ) {
             let panel = DockPanel::ALL[panel];
             let mut layout = DockLayout::default();
-            if let Some(drop) = layout.drop_at(panel, FRAME, x, y) {
-                layout.move_panel(panel, drop);
-                prop_assert_eq!(layout.place(panel).region, drop.region);
+            for step in &steps {
+                apply(&mut layout, frame, step);
             }
+            let (x, y) = (x * frame.width, y * frame.height);
+            let Some(drop) = layout.drop_at(panel, frame, x, y) else {
+                return Ok(());
+            };
+            let under = layout.solve(frame).into_iter().find(|(_, area)| area.contains(x, y));
+            let alone = layout.visible(drop.region, frame.orders).next().is_none();
+            let preview = layout.preview(panel, drop, frame);
+            layout.move_panel(panel, drop);
+            let shown = layout.solve(frame).into_iter().find(|(p, _)| *p == panel);
+            prop_assert_eq!(preview, shown.map(|(_, area)| area));
+
+            let stack: Vec<_> = layout.visible(drop.region, frame.orders).map(|s| s.panel).collect();
+            let place = stack.iter().position(|p| *p == panel);
+            if alone {
+                prop_assert_eq!(stack.len(), usize::from(place.is_some()));
+            } else if let (Some(place), Some((target, area))) = (place, under)
+                && target != panel
+            {
+                // The upper half of a panel puts the dragged one above it, the lower half below.
+                let above = y < area.y + area.h / 2.0;
+                let next_to = if above { stack.get(place + 1) } else { stack[..place].last() };
+                prop_assert_eq!(next_to, Some(&target));
+            }
+        }
+
+        #[test]
+        fn a_column_divider_follows_the_pointer_at_any_width(
+            total in 0.0..2000_f32, left in 0.0..1200_f32, right in 0.0..1200_f32,
+            by in -400.0..400_f32, first in any::<bool>(),
+        ) {
+            let side = |wish, min| Some(Side { wish, min });
+            let sides = [side(left, dock::SIDE), side(right, dock::TABLE)];
+            let widths = |[left, right]: [Option<Side>; 2]| {
+                let (left, _, right) = columns(total, left, dock::CENTER, right);
+                [left.unwrap(), right.unwrap()]
+            };
+            let before = widths(sides);
+            let (own, other) = if first { (0, 1) } else { (1, 0) };
+            let after = widths(resize_columns(total, sides, dock::CENTER, own, before[own] + by));
+            let min = sides[own].unwrap().min;
+            let max = before[own] + total - gap(total) * 2.0 - before[0] - before[1] - dock::CENTER;
+            let wanted = (before[own] + by).min(max).max(min.min(before[own]));
+            prop_assert!((after[own] - wanted).abs() < 0.1, "{before:?} {after:?} {wanted}");
+            prop_assert!((after[other] - before[other]).abs() < 0.1, "{before:?} {after:?}");
         }
     }
 
