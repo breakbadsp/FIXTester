@@ -3,7 +3,8 @@ use std::time::Instant;
 use egui::{self, Color32, RichText};
 use fix_codec::write_utc_timestamp;
 use fix_dict::Version;
-use fixtester_desktop::design::{control, field, radius, stroke};
+use fixtester_desktop::design::{control, field, stroke};
+use fixtester_desktop::model::dock::DockPanel;
 use fixtester_desktop::model::execution::Source;
 use fixtester_desktop::model::inspect::{Severity, entry_badge, entry_severity, is_heartbeat};
 use fixtester_desktop::store::{Category, Direction, Entry, PAGE_ROWS, SavedProfile};
@@ -16,9 +17,7 @@ use super::{Workspace, paint_left_accent};
 
 impl Workspace {
     pub(super) fn timeline(&mut self, ui: &mut egui::Ui, saved: &SavedProfile) {
-        self.blotter_section(ui, saved);
         self.timeline_toolbar(ui);
-        ui.separator();
         self.rows(ui, saved.profile.version);
     }
 
@@ -27,7 +26,7 @@ impl Workspace {
     fn timeline_toolbar(&mut self, ui: &mut egui::Ui) {
         let p = self.palette();
         ui.horizontal_wrapped(|ui| {
-            ui.strong("Timeline");
+            self.grip(ui, DockPanel::Timeline, Some("Timeline"));
             let search = ui
                 .add(
                     egui::TextEdit::singleline(&mut self.filter.text)
@@ -66,6 +65,7 @@ impl Workspace {
                 )
                 .changed();
             ui.menu_button("More", |ui| self.more_menu(ui));
+            self.timeline_pagination(ui);
             if changed {
                 self.reset_page();
             }
@@ -111,7 +111,6 @@ impl Workspace {
 
     fn rows(&mut self, ui: &mut egui::Ui, version: Version) {
         let p = self.palette();
-        self.timeline_pagination(ui);
         ui.label(
             RichText::new(format!(
                 "{:<12} {:<3} {:>6}  {:<26} {}",
@@ -129,7 +128,7 @@ impl Workspace {
         let mut execution_selection = None;
         egui::ScrollArea::vertical()
             .id_salt(("messages", self.selected, self.pages.len()))
-            .max_height(ui.available_height())
+            .auto_shrink(false)
             .show_rows(ui, 26.0, self.entries.len(), |ui, range| {
                 for row in &self.entries[range] {
                     let selected = self.selected_row == Some(row.id);
@@ -156,45 +155,43 @@ impl Workspace {
 
     fn timeline_pagination(&mut self, ui: &mut egui::Ui) {
         let p = self.palette();
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!self.pages.is_empty(), egui::Button::new("Newer"))
-                .clicked()
-            {
-                self.pages.pop();
-                self.refresh = true;
-                self.selected_row = None;
-            }
-            if ui
-                .add_enabled(
-                    self.entries.len() == PAGE_ROWS as usize,
-                    egui::Button::new("Older"),
-                )
-                .clicked()
-            {
-                self.pages.push(self.entries.last().map(|row| row.id));
-                self.refresh = true;
-                self.selected_row = None;
-            }
-            ui.label(
-                RichText::new(format!(
-                    "Page {}  ·  {} messages",
-                    self.pages.len() + 1,
-                    self.entries.len()
-                ))
-                .small()
-                .color(p.muted),
-            );
-            let blotter_label = if self.layout.show_blotter {
-                "Hide blotter"
-            } else {
-                "Show blotter"
-            };
-            if ui.small_button(blotter_label).clicked() {
-                self.layout.show_blotter = !self.layout.show_blotter;
-                self.persist_active_layout();
-            }
-        });
+        if ui
+            .add_enabled(!self.pages.is_empty(), egui::Button::new("Newer"))
+            .clicked()
+        {
+            self.pages.pop();
+            self.refresh = true;
+            self.selected_row = None;
+        }
+        if ui
+            .add_enabled(
+                self.entries.len() == PAGE_ROWS as usize,
+                egui::Button::new("Older"),
+            )
+            .clicked()
+        {
+            self.pages.push(self.entries.last().map(|row| row.id));
+            self.refresh = true;
+            self.selected_row = None;
+        }
+        ui.label(
+            RichText::new(format!(
+                "Page {}  ·  {} messages",
+                self.pages.len() + 1,
+                self.entries.len()
+            ))
+            .small()
+            .color(p.muted),
+        );
+        let blotter_label = if self.layout.show_blotter {
+            "Hide blotter"
+        } else {
+            "Show blotter"
+        };
+        if ui.small_button(blotter_label).clicked() {
+            self.layout.show_blotter = !self.layout.show_blotter;
+            self.persist_active_layout();
+        }
     }
 }
 
@@ -212,7 +209,7 @@ fn timeline_row_button(
     let mut button =
         egui::Button::selectable(selected, RichText::new(label).monospace().color(color))
             .truncate()
-            .corner_radius(radius::MD)
+            .corner_radius(egui::CornerRadius::ZERO)
             .min_size(egui::vec2(ui.available_width(), control::HEIGHT));
     if !selected && let Some(fill) = row_fill(row, arrival_t, stripe, p) {
         button = button.fill(fill);
@@ -225,6 +222,7 @@ fn timeline_row_button(
     paint_left_accent(
         ui,
         response.rect,
+        0.0,
         stripe,
         if selected {
             stroke::THICK + stroke::THIN

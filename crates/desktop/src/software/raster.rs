@@ -693,6 +693,27 @@ fn is_top_left(ax: f32, ay: f32, bx: f32, by: f32) -> bool {
     ((ay - by).abs() < 1e-6 && bx < ax) || (by > ay)
 }
 
+/// The pixels of a row of `len` that can be inside a triangle, with a pixel to spare at each
+/// end. `edges` holds the value of each edge function at pixel 0 and its step per pixel. A
+/// rounded box is a fan of slivers whose bounding boxes each cover the whole box, so testing
+/// only this span is what makes a large rounded panel cheap.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn row_span(edges: [(f32, f32); 3], len: usize) -> std::ops::Range<usize> {
+    let (mut start, mut end) = (0, len);
+    for (at_zero, step) in edges {
+        // A float that is out of range saturates in the cast.
+        let zero = -at_zero / step;
+        if step > 0.0 {
+            start = start.max((zero - 1.0) as usize);
+        } else if step < 0.0 {
+            end = end.min((zero + 2.0) as usize);
+        } else if at_zero < 0.0 {
+            return 0..0;
+        }
+    }
+    start.min(end)..end
+}
+
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -806,11 +827,34 @@ fn draw_triangle(
         let sb = u32::from(c.b());
         let sa = u32::from(c.a());
         for y in min_y..max_y {
-            let mut w0 = w0_row;
-            let mut w1 = w1_row;
-            let mut w2 = w2_row;
-            let row = y * width;
-            for px in &mut target[row + min_x..row + max_x] {
+            let edges = [(w0_row, a12), (w1_row, a20), (w2_row, a01)];
+            let span = row_span(edges, max_x - min_x);
+            if sa == 255 {
+                // A triangle is convex, so its pixels in a row are one run.
+                #[allow(clippy::cast_precision_loss)]
+                let inside = |at: &usize| {
+                    edges
+                        .iter()
+                        .all(|(at_zero, step)| at_zero + step * *at as f32 >= 0.0)
+                };
+                if let (Some(first), Some(last)) =
+                    (span.clone().find(inside), span.rev().find(inside))
+                {
+                    let row = y * width + min_x;
+                    target[row + first..=row + last].fill(pack_rgb(sr, sg, sb));
+                }
+                w0_row += b12;
+                w1_row += b20;
+                w2_row += b01;
+                continue;
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let skipped = span.start as f32;
+            let mut w0 = w0_row + a12 * skipped;
+            let mut w1 = w1_row + a20 * skipped;
+            let mut w2 = w2_row + a01 * skipped;
+            let row = y * width + min_x;
+            for px in &mut target[row + span.start..row + span.end] {
                 if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
                     *px = blend_premultiplied(*px, sr, sg, sb, sa);
                 }
@@ -846,11 +890,15 @@ fn draw_triangle(
     ];
 
     for y in min_y..max_y {
-        let mut w0 = w0_row;
-        let mut w1 = w1_row;
-        let mut w2 = w2_row;
-        let row = y * width;
-        for px in &mut target[row + min_x..row + max_x] {
+        let edges = [(w0_row, a12), (w1_row, a20), (w2_row, a01)];
+        let span = row_span(edges, max_x - min_x);
+        #[allow(clippy::cast_precision_loss)]
+        let skipped = span.start as f32;
+        let mut w0 = w0_row + a12 * skipped;
+        let mut w1 = w1_row + a20 * skipped;
+        let mut w2 = w2_row + a01 * skipped;
+        let row = y * width + min_x;
+        for px in &mut target[row + span.start..row + span.end] {
             if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
                 let l0 = (w0 - bias0) * inv_area;
                 let l1 = (w1 - bias1) * inv_area;
@@ -1039,6 +1087,65 @@ mod tests {
 
         assert_eq!(buf[5 * 16 + 7], pack_rgb(240, 160, 40));
         assert_eq!(buf[0], 0);
+    }
+
+    #[test]
+    fn a_triangle_paints_every_pixel_inside_it_and_none_outside() {
+        // A small generator: the shapes only need to vary in slope, size, and winding.
+        let mut seed = 7_u32;
+        let mut next = |limit: f32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            #[allow(clippy::cast_precision_loss)]
+            let unit = (seed >> 8) as f32 / 16_777_216.0;
+            unit * limit * 1.5 - limit * 0.25
+        };
+        let (width, height) = (64_usize, 48_usize);
+        for case in 0..3000 {
+            // Every third triangle is a sliver, as in the fan of a rounded box.
+            let a = (next(64.0), next(48.0));
+            let b = (next(64.0), next(48.0));
+            let c = if case % 3 == 0 {
+                (b.0 + 1.5, b.1 + 0.5)
+            } else {
+                (next(64.0), next(48.0))
+            };
+            for flat in [true, false] {
+                let mut mesh = Mesh::default();
+                for (index, (x, y)) in [a, b, c].into_iter().enumerate() {
+                    let green = if flat || index > 0 { 255 } else { 254 };
+                    mesh.colored_vertex(pos2(x, y), Color32::from_rgb(255, green, 255));
+                }
+                mesh.add_triangle(0, 1, 2);
+                let mut buf = vec![0_u32; width * height];
+                solid_white_atlas().paint(
+                    &mut buf,
+                    width,
+                    height,
+                    1.0,
+                    Color32::BLACK,
+                    &[ClippedPrimitive {
+                        clip_rect: Rect::EVERYTHING,
+                        primitive: Primitive::Mesh(mesh),
+                    }],
+                );
+                let area = edge_fn(a.0, a.1, b.0, b.1, c.0, c.1);
+                if area.abs() < 0.01 {
+                    continue;
+                }
+                for (index, &pixel) in buf.iter().enumerate() {
+                    #[allow(clippy::cast_precision_loss)]
+                    let at = ((index % width) as f32 + 0.5, (index / width) as f32 + 0.5);
+                    let depth = [(a, b), (b, c), (c, a)]
+                        .into_iter()
+                        .map(|(p, q)| edge_fn(p.0, p.1, q.0, q.1, at.0, at.1) * area.signum())
+                        .fold(f32::INFINITY, f32::min);
+                    // Pixels within rounding error of an edge can go either way.
+                    if depth.abs() > 0.02 {
+                        assert_eq!(pixel != 0, depth > 0.0, "case {case} at {at:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

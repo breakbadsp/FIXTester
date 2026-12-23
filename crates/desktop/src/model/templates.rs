@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::OrderValues;
 use super::blotter::ColumnLayout;
+use super::dock::{DockLayout, Splits};
 use super::execution::automation::{Response, Rule, Settings};
 use crate::status::Side;
 use crate::store::Categories;
@@ -639,13 +640,6 @@ fn rule(response: Response, quantity: &str, price: &str, text: &str) -> Rule {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum InspectorDock {
-    #[default]
-    Right,
-    Bottom,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LeftTab {
     #[default]
     Sessions,
@@ -690,10 +684,8 @@ pub struct WorkspaceLayout {
     pub id: Option<i64>,
     pub name: String,
     pub theme: ThemeId,
-    pub inspector_dock: InspectorDock,
-    pub left_width: f32,
-    pub right_width: f32,
-    pub bottom_height: f32,
+    pub dock: DockLayout,
+    pub splits: Splits,
     pub show_blotter: bool,
     pub left_tab: LeftTab,
     /// Message categories that the timeline shows.
@@ -708,10 +700,8 @@ impl Default for WorkspaceLayout {
             id: None,
             name: "3-Col QA Default".into(),
             theme: ThemeId::default(),
-            inspector_dock: InspectorDock::Right,
-            left_width: 224.0,
-            right_width: 350.0,
-            bottom_height: 235.0,
+            dock: DockLayout::default(),
+            splits: Splits::default(),
             show_blotter: true,
             left_tab: LeftTab::Sessions,
             categories: Categories::VIEW,
@@ -721,20 +711,27 @@ impl Default for WorkspaceLayout {
     }
 }
 
+impl WorkspaceLayout {
+    /// Puts the panels of every view back to their first place and size. Other choices, such as
+    /// the theme, the columns, and hidden orders, stay.
+    pub fn reset_panels(&mut self) {
+        self.dock = DockLayout::default();
+        self.splits = Splits::default();
+    }
+}
+
 pub fn builtin_layouts() -> Vec<WorkspaceLayout> {
     vec![
         WorkspaceLayout::default(),
         WorkspaceLayout {
             name: "2-Col + Bottom Inspector".into(),
-            inspector_dock: InspectorDock::Bottom,
+            dock: DockLayout::with_bottom_inspector(),
             show_blotter: true,
             ..WorkspaceLayout::default()
         },
         WorkspaceLayout {
             name: "Compact Timeline Focus".into(),
-            inspector_dock: InspectorDock::Right,
-            left_width: 185.0,
-            right_width: 320.0,
+            dock: DockLayout::with_widths(200.0, 320.0),
             show_blotter: false,
             ..WorkspaceLayout::default()
         },
@@ -794,10 +791,6 @@ pub fn decode_automation_rules(raw: &str) -> [Rule; 3] {
 }
 
 pub fn encode_layout(layout: &WorkspaceLayout) -> String {
-    let dock = match layout.inspector_dock {
-        InspectorDock::Right => "right",
-        InspectorDock::Bottom => "bottom",
-    };
     let tab = match layout.left_tab {
         LeftTab::Sessions => "sessions",
         LeftTab::Templates => "templates",
@@ -809,10 +802,9 @@ pub fn encode_layout(layout: &WorkspaceLayout) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "dock={dock}\nleft={:.1}\nright={:.1}\nbottom={:.1}\nblotter={}\ntab={tab}\ncategories={}\ntags={tags}\ntheme={}\nblotter_cols={}",
-        layout.left_width,
-        layout.right_width,
-        layout.bottom_height,
+        "panels={}\nsplits={}\nblotter={}\ntab={tab}\ncategories={}\ntags={tags}\ntheme={}\nblotter_cols={}",
+        layout.dock.encode(),
+        layout.splits.encode(),
         u8::from(layout.show_blotter),
         layout.categories.encode(),
         layout.theme.key(),
@@ -829,33 +821,21 @@ pub fn decode_layout(id: Option<i64>, name: String, raw: &str) -> WorkspaceLayou
     // Layouts saved before the category set have `hide_hb`; it maps to the Heartbeat category.
     let mut categories = None;
     let mut hide_heartbeats = None;
+    // Layouts saved before panels could move have `dock`, `left`, `right`, and `bottom`.
+    let mut dock = None;
+    let mut old_bottom = false;
+    let mut old_sizes = [None; 3];
     for line in raw.lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
         match key {
-            "dock" => {
-                layout.inspector_dock = if value == "bottom" {
-                    InspectorDock::Bottom
-                } else {
-                    InspectorDock::Right
-                };
-            }
-            "left" => {
-                if let Ok(width) = value.parse::<f32>() {
-                    layout.left_width = width.clamp(150.0, 340.0);
-                }
-            }
-            "right" => {
-                if let Ok(width) = value.parse::<f32>() {
-                    layout.right_width = width.clamp(240.0, 560.0);
-                }
-            }
-            "bottom" => {
-                if let Ok(height) = value.parse::<f32>() {
-                    layout.bottom_height = height.clamp(140.0, 480.0);
-                }
-            }
+            "panels" => dock = Some(DockLayout::decode(value)),
+            "splits" => layout.splits = Splits::decode(value),
+            "dock" => old_bottom = value == "bottom",
+            "left" => old_sizes[0] = value.parse().ok(),
+            "right" => old_sizes[1] = value.parse().ok(),
+            "bottom" => old_sizes[2] = value.parse().ok(),
             "blotter" => layout.show_blotter = value != "0",
             "tab" => {
                 layout.left_tab = if value == "templates" {
@@ -877,6 +857,7 @@ pub fn decode_layout(id: Option<i64>, name: String, raw: &str) -> WorkspaceLayou
             _ => {}
         }
     }
+    layout.dock = dock.unwrap_or_else(|| DockLayout::decode_old(old_bottom, old_sizes));
     layout.categories = categories.unwrap_or_else(|| {
         hide_heartbeats.map_or(Categories::VIEW, |hide| {
             Categories::VIEW.with(crate::store::Category::Heartbeat, !hide)
@@ -1157,6 +1138,32 @@ mod tests {
         assert!(!text.contains("hide_hb"), "{text}");
         let reopened = decode_layout(None, "Saved".into(), &text);
         assert_eq!(reopened.categories, saved.categories);
+    }
+
+    #[test]
+    fn layouts_from_before_docking_keep_their_dock_and_sizes() {
+        use crate::model::dock::{DockPanel, Region, Splits};
+        let old = "dock=bottom\nleft=300.0\nright=350.0\nbottom=200.0\nblotter=0\ntheme=light";
+        let mut layout = decode_layout(None, "Old".into(), old);
+        assert_eq!(
+            layout.dock.place(DockPanel::Inspector).region,
+            Region::Bottom
+        );
+        assert!(layout.dock.encode().ends_with("size:300.0,350.0,200.0"));
+        assert!(!layout.show_blotter);
+        layout.splits = Splits {
+            side: 250.0,
+            setup: 500.0,
+            evidence: 410.0,
+        };
+        let reopened = decode_layout(None, "Old".into(), &encode_layout(&layout));
+        assert_eq!(reopened, layout);
+
+        layout.reset_panels();
+        let fresh = super::WorkspaceLayout::default();
+        assert_eq!((&layout.dock, layout.splits), (&fresh.dock, fresh.splits));
+        assert_eq!(layout.theme, ThemeId::Light);
+        assert!(!layout.show_blotter);
     }
 
     #[test]

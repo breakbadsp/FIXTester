@@ -2,12 +2,12 @@ use egui::{self, RichText, TextStyle};
 use fix_codec::Decoder;
 use fix_dict::Version;
 use fixtester_desktop::design::{radius, space, stroke};
+use fixtester_desktop::model::dock::DockPanel;
 use fixtester_desktop::model::execution::Source;
 use fixtester_desktop::model::inspect::{
     Diagnosis, DiffKind, FieldNode, Severity, decode_tree, diagnose, diff_against_chain,
     enum_label, format_pipe,
 };
-use fixtester_desktop::model::templates::InspectorDock;
 use fixtester_desktop::model::{FIELDS_MAX, OrderKind};
 use fixtester_desktop::store::{Direction, Entry, escape};
 
@@ -22,7 +22,6 @@ pub(super) struct InspectorState {
     pub(super) tab: InspectorTab,
     pub(super) raw_pipe: bool,
     pub(super) diff_changes_only: bool,
-    pub(super) dragging: bool,
 }
 
 impl InspectorState {
@@ -31,7 +30,6 @@ impl InspectorState {
             tab: InspectorTab::Fields,
             raw_pipe: true,
             diff_changes_only: false,
-            dragging: false,
         }
     }
 }
@@ -73,6 +71,7 @@ impl Workspace {
         ui.separator();
 
         egui::ScrollArea::both()
+            .auto_shrink(false)
             .id_salt(("inspector-scroll", entry.id, self.inspector.tab))
             .show(ui, |ui| match self.inspector.tab {
                 InspectorTab::Fields => self.inspector_fields_tab(ui, version, entry),
@@ -84,49 +83,13 @@ impl Workspace {
     fn inspector_header(&mut self, ui: &mut egui::Ui, version: Version, row: Option<&Entry>) {
         let p = self.palette();
         ui.horizontal_wrapped(|ui| {
-            let drag_resp = ui
-                .add(
-                    egui::Label::new(RichText::new("::").color(p.muted).strong())
-                        .sense(egui::Sense::drag()),
-                )
-                .on_hover_text("Drag to dock Inspector Right or Bottom");
-            if drag_resp.drag_started() {
-                self.inspector.dragging = true;
-            }
-            if drag_resp.drag_stopped() {
-                self.inspector.dragging = false;
-                if let Some(pos) = ui.ctx().pointer_latest_pos() {
-                    let rect = ui.ctx().content_rect();
-                    let next = if pos.y > rect.bottom() - rect.height() * 0.34 {
-                        InspectorDock::Bottom
-                    } else {
-                        InspectorDock::Right
-                    };
-                    if self.layout.inspector_dock != next {
-                        self.layout.inspector_dock = next;
-                        self.persist_active_layout();
-                    }
-                }
-            }
+            self.grip(ui, DockPanel::Inspector, Some("Inspector"));
             let tabs = [
                 (InspectorTab::Fields, "Fields"),
                 (InspectorTab::Diff, "Diff"),
                 (InspectorTab::Raw, "Raw"),
             ];
             kit::segmented(ui, &p, &mut self.inspector.tab, &tabs);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let dock_label = match self.layout.inspector_dock {
-                    InspectorDock::Right => "Dock Bottom",
-                    InspectorDock::Bottom => "Dock Right",
-                };
-                if ui.small_button(dock_label).clicked() {
-                    self.layout.inspector_dock = match self.layout.inspector_dock {
-                        InspectorDock::Right => InspectorDock::Bottom,
-                        InspectorDock::Bottom => InspectorDock::Right,
-                    };
-                    self.persist_active_layout();
-                }
-            });
         });
         if let Some(entry) = row {
             inspector_entry_meta(ui, version, entry, &p);
@@ -237,7 +200,7 @@ impl Workspace {
                     }
                 });
             });
-        paint_left_accent(ui, frame.response.rect, color, stroke::THICK);
+        paint_left_accent(ui, frame.response.rect, radius::LG, color, stroke::THICK);
     }
 
     fn jump_to_seq(&mut self, current: &Entry, seq: &str) {

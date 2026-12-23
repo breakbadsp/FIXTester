@@ -2,8 +2,9 @@ use std::fmt::Write as _;
 
 use egui::{self, Color32, RichText, Stroke};
 use fix_session::Role;
-use fixtester_desktop::design::{control, field, font, radius, space, stroke};
+use fixtester_desktop::design::{control, font, radius, space, stroke};
 use fixtester_desktop::model::SESSIONS_MAX;
+use fixtester_desktop::model::dock::DockPanel;
 use fixtester_desktop::model::templates::{LeftTab, builtin_automation_presets};
 use fixtester_desktop::status::{self, SessionState, is_sell_side};
 use fixtester_desktop::store::Reset;
@@ -15,38 +16,19 @@ use super::theme::{self, Palette};
 use super::{Workspace, WorkspaceView, paint_left_accent};
 
 impl Workspace {
-    pub(super) fn draw_navigation(&mut self, ui: &mut egui::Ui, panel_frame: egui::Frame) {
-        egui::Panel::top("workspace_tabs")
-            .frame(panel_frame.inner_margin(egui::vec2(space::LG, space::MD)))
-            .show(ui, |ui| self.workspace_tabs(ui));
-        let left_resp = egui::Panel::left("sessions")
-            .frame(panel_frame)
-            .resizable(true)
-            .default_size(self.layout.left_width)
-            .size_range(field::LG..=field::XXL)
-            .show(ui, |ui| self.sidebar(ui));
-        self.layout.left_width = left_resp.response.rect.width();
-    }
-
-    fn sidebar(&mut self, ui: &mut egui::Ui) {
-        if self.view == WorkspaceView::Tests {
-            self.test_sources(ui);
-            return;
-        }
+    /// The Sessions panel. `docked` is false where it cannot move: outside Workstation.
+    pub(super) fn sidebar(&mut self, ui: &mut egui::Ui, docked: bool) {
         let p = self.palette();
         let load_running = self.load_panel.coordinator.is_running();
-        ui.add_space(space::SM);
-        if ui
-            .add_enabled(
-                load_running,
-                kit::button(
+        if load_running
+            && ui
+                .add(kit::button(
                     &p,
                     ButtonKind::Destructive,
                     RichText::new("Abort load test").strong(),
-                ),
-            )
-            .on_hover_text("Stop the load test without waiting for replies.")
-            .clicked()
+                ))
+                .on_hover_text("Stop the load test without waiting for replies.")
+                .clicked()
         {
             self.load_panel.coordinator.stop(true);
             self.load_panel.notice = "Aborting load test…".into();
@@ -54,6 +36,9 @@ impl Workspace {
         }
         let prev_tab = self.layout.left_tab;
         ui.horizontal(|ui| {
+            if docked {
+                self.grip(ui, DockPanel::Sessions, None);
+            }
             ui.selectable_value(&mut self.layout.left_tab, LeftTab::Sessions, "Sessions");
             ui.selectable_value(&mut self.layout.left_tab, LeftTab::Templates, "Templates");
         });
@@ -67,7 +52,7 @@ impl Workspace {
         }
     }
 
-    fn workspace_tabs(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn workspace_tabs(&mut self, ui: &mut egui::Ui) {
         let p = self.palette();
         let active_count = self.sessions.count();
         ui.horizontal(|ui| {
@@ -99,7 +84,21 @@ impl Workspace {
                 } else {
                     Tone::Neutral
                 };
-                kit::badge(ui, &p, tone, &format!("{active_count}/{SESSIONS_MAX}"));
+                kit::badge(ui, &p, tone, &format!("{active_count}/{SESSIONS_MAX}"))
+                    .on_hover_text("Running sessions");
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    // Pushes the pickers to the right edge, in reading order.
+                    let id = egui::Id::unique("top-bar-pickers");
+                    let used: f32 = ui.data(|data| data.get_temp(id)).unwrap_or_default();
+                    ui.add_space((ui.available_width() - used - space::MD).max(0.0));
+                    let pickers = ui.scope(|ui| {
+                        self.theme_picker(ui);
+                        ui.separator();
+                        self.layout_menu(ui);
+                    });
+                    let width = pickers.response.rect.width();
+                    ui.data_mut(|data| data.insert_temp(id, width));
+                });
             });
         });
     }
@@ -269,7 +268,8 @@ impl Workspace {
                         .color(side_color),
                 );
             });
-            paint_left_accent(ui, frame.response.rect, side_color, stroke::THICK);
+            let card = frame.response.rect;
+            paint_left_accent(ui, card, radius::LG, side_color, stroke::THICK);
             ui.add_space(space::SM);
         }
     }
@@ -330,9 +330,11 @@ impl Workspace {
         );
         if self.saved_layouts.is_empty() {
             ui.label(
-                RichText::new("Use 'Save layout' in the top bar to save custom arrangements.")
-                    .color(p.muted)
-                    .small(),
+                RichText::new(
+                    "Use Layout > Save layout in the top bar to save custom arrangements.",
+                )
+                .color(p.muted)
+                .small(),
             );
             return;
         }
@@ -430,6 +432,7 @@ fn session_card(
     paint_left_accent(
         ui,
         response.rect,
+        radius::LG,
         accent,
         if selected {
             stroke::THICK + stroke::THIN

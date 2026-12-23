@@ -96,14 +96,8 @@ impl LoadPanelState {
         self.initialized = true;
     }
 
-    pub(super) fn show(
-        &mut self,
-        ui: &mut egui::Ui,
-        store: &Store,
-        sessions: &mut Sessions,
-        profiles: &mut Vec<SavedProfile>,
-        p: &Palette,
-    ) {
+    /// The title row above the two columns. Returns the state that both columns show.
+    pub(super) fn header(&mut self, ui: &mut egui::Ui, store: &Store, p: &Palette) -> LoadStatus {
         if !self.initialized {
             self.refresh_lists(store);
             if let Some(group) = self.globals.default_group().cloned() {
@@ -153,25 +147,7 @@ impl LoadPanelState {
         self.draw_guide(ui.ctx(), p);
         ui.add_space(space::SM);
 
-        let avail = ui.available_size();
-        let left_w = (avail.x * 0.36).clamp(320.0, 440.0);
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                Vec2::new(left_w, avail.y - 4.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    self.draw_setup_column(ui, store, sessions, profiles, &status, p);
-                },
-            );
-            ui.separator();
-            ui.allocate_ui_with_layout(
-                Vec2::new((avail.x - left_w - 16.0).max(280.0), avail.y - 4.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    self.draw_report_column(ui, store, &status, p);
-                },
-            );
-        });
+        status
     }
 
     fn draw_guide(&mut self, ctx: &egui::Context, p: &Palette) {
@@ -220,7 +196,7 @@ impl LoadPanelState {
         }
     }
 
-    fn draw_setup_column(
+    pub(super) fn draw_setup_column(
         &mut self,
         ui: &mut egui::Ui,
         store: &Store,
@@ -1054,7 +1030,7 @@ impl LoadPanelState {
             });
     }
 
-    fn draw_report_column(
+    pub(super) fn draw_report_column(
         &mut self,
         ui: &mut egui::Ui,
         store: &Store,

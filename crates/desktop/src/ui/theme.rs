@@ -173,6 +173,15 @@ fn configure_spacing(style: &mut egui::Style) {
     }
 }
 
+/// The rounded bar at the top of the window.
+pub(super) fn bar_frame(p: &Palette) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(p.surface)
+        .stroke(Stroke::new(stroke::THIN, p.border))
+        .corner_radius(radius::LG)
+        .inner_margin(egui::vec2(space::LG, space::MD))
+}
+
 /// Elevated surface card with a subtle drop shadow and a hairline border.
 pub(super) fn card_frame(p: &Palette) -> egui::Frame {
     egui::Frame::NONE

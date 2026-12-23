@@ -1832,7 +1832,7 @@ fn new_order_and_replace_support_22_48_defaults_common_tags_and_keep_open() {
 
 #[test]
 fn docked_inspector_diagnosis_diff_pipe_raw_and_dock_toggle() {
-    use fixtester_desktop::model::templates::InspectorDock;
+    use fixtester_desktop::model::dock::{DockPanel, Region};
 
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("inspector.db");
@@ -1871,16 +1871,15 @@ fn docked_inspector_diagnosis_diff_pipe_raw_and_dock_toggle() {
     ui.click("Raw");
     ui.wait_for(accesskit::Role::Button, "Pipe (|)");
 
-    // Dock Bottom toggle persists to SQLite.
-    ui.click("Dock Bottom");
-    assert_eq!(ui.workspace.layout.inspector_dock, InspectorDock::Bottom);
+    // The Bottom row move persists to SQLite.
+    ui.click("Arrange Inspector");
+    ui.click("Bottom row");
+    let region = |ui: &Driver| ui.workspace.layout.dock.place(DockPanel::Inspector).region;
+    assert_eq!(region(&ui), Region::Bottom);
     drop(ui);
     drop(peer);
     let reopened = Driver::new(&db);
-    assert_eq!(
-        reopened.workspace.layout.inspector_dock,
-        InspectorDock::Bottom
-    );
+    assert_eq!(region(&reopened), Region::Bottom);
 }
 
 #[test]
@@ -2369,9 +2368,10 @@ fn workspace_handles_maximize_extreme_resizes_and_hidpi_scales() {
         assert!(result.platform_output.accesskit_update.is_some());
     }
 
-    // Switch inspector dock to Bottom and repeat maximize/unmaximize transitions.
+    // Move Inspector to the bottom row and repeat maximize/unmaximize transitions.
     ui.key(Key::Escape, Modifiers::NONE);
-    ui.click("Dock Bottom");
+    ui.click("Arrange Inspector");
+    ui.click("Bottom row");
     for (width, height, maximized) in [(1920.0, 1080.0, true), (1200.0, 760.0, false)] {
         let mut input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -3200,3 +3200,6 @@ fn ticket_side_order_type_and_time_in_force_choices_put_their_codes_on_the_wire(
         assert_eq!(field(&raw, 59), tif.as_bytes(), "{case}");
     }
 }
+
+#[path = "dock_tests.rs"]
+mod dock_tests;

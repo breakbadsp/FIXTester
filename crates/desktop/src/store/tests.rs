@@ -699,8 +699,9 @@ fn order_templates_persist_and_round_trip_json() {
 
 #[test]
 fn layouts_and_automation_presets_persist_across_reopen() {
+    use crate::model::dock::DockLayout;
     use crate::model::execution::automation::{Response, Rule, Settings};
-    use crate::model::templates::{InspectorDock, ThemeId, WorkspaceLayout};
+    use crate::model::templates::{ThemeId, WorkspaceLayout};
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("workstation.db");
@@ -710,7 +711,7 @@ fn layouts_and_automation_presets_persist_across_reopen() {
     let layout = WorkspaceLayout {
         name: "QA Split".into(),
         theme: ThemeId::Light,
-        inspector_dock: InspectorDock::Bottom,
+        dock: DockLayout::with_bottom_inspector(),
         categories: Categories::ALL,
         visible_optional_tags: vec![1, 110, 167],
         ..WorkspaceLayout::default()
@@ -742,7 +743,7 @@ fn layouts_and_automation_presets_persist_across_reopen() {
     let reopened = Store::open(&path).unwrap();
     let active = reopened.load_active_layout().unwrap();
     assert_eq!(active.theme, ThemeId::Light);
-    assert_eq!(active.inspector_dock, InspectorDock::Bottom);
+    assert_eq!(active.dock, DockLayout::with_bottom_inspector());
     assert_eq!(active.categories, Categories::ALL);
     assert_eq!(active.visible_optional_tags, vec![1, 110, 167]);
     assert_eq!(reopened.workspace_layouts().unwrap().len(), 1);
