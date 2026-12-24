@@ -760,3 +760,94 @@ fn agreed_values_accept_lei_party_sources_only_when_listed() {
         assert_eq!(lab.report().unwrap().digest, strict.digest);
     }
 }
+
+fn problem_text(version: Version, body: &str, rule: &str, tag: u32) -> String {
+    let report = analyze(import(body.as_bytes(), version).unwrap(), Source::Import).unwrap();
+    let p = report
+        .problems
+        .iter()
+        .find(|p| p.rule == rule && p.tag == Some(tag))
+        .unwrap_or_else(|| panic!("{rule} {tag}: {:?}", report.problems));
+    assert_eq!(p.severity, Severity::MustFix);
+    format!("{} | {}", p.title, p.what)
+}
+
+const LATER: &str = "valid in higher versions (FIX.4.3 and FIX.4.4)";
+
+#[test]
+fn fields_name_the_versions_that_allow_them_in_the_message() {
+    let (v42, v44) = (Version::Fix42, Version::Fix44);
+    let parties = "35=8|453=1|448=P|447=D|452=3|";
+    for (version, body, rule, tag, expected) in [
+        (
+            v42,
+            parties,
+            "field.version",
+            453,
+            format!("NoPartyIDs (453) is not part of FIX.4.2, but is {LATER}"),
+        ),
+        (
+            v42,
+            parties,
+            "field.version",
+            447,
+            format!("PartyIDSource (447) is not part of FIX.4.2, but is {LATER}"),
+        ),
+        // Defined later, but not for this message.
+        (
+            v42,
+            "35=0|447=D|",
+            "field.version",
+            447,
+            format!("The field is {LATER}, but not for Heartbeat (35=0)"),
+        ),
+        // Defined in FIX 4.2, but allowed in this message only later.
+        (
+            v42,
+            "35=8|118=5|",
+            "field.disallowed",
+            118,
+            format!("in ExecutionReport (35=8), but is {LATER}"),
+        ),
+        // Removed later.
+        (
+            v44,
+            "35=8|20=0|",
+            "field.version",
+            20,
+            "ExecTransType (20) is not part of FIX.4.4, but is valid in a lower version (FIX.4.2)"
+                .into(),
+        ),
+    ] {
+        let text = problem_text(version, body, rule, tag);
+        assert!(text.contains(&expected), "{text}");
+    }
+    // Misplaced in a version that allows it: no claim about other versions.
+    let text = problem_text(Version::Fix43, "35=8|447=D|", "field.disallowed", 447);
+    assert!(!text.contains("valid in"), "{text}");
+}
+
+#[test]
+fn values_and_message_types_name_the_versions_that_define_them() {
+    let text = problem_text(Version::Fix42, "35=AE|", "message.type", 35);
+    assert!(
+        text.contains(&format!("35=AE (TradeCaptureReport) is {LATER}")),
+        "{text}"
+    );
+    let text = problem_text(Version::Fix42, "35=8|150=F|", "field.enum", 150);
+    assert!(
+        text.contains(&format!("150=F (Trade) is {LATER}")),
+        "{text}"
+    );
+    // Private mode shows this text and hides party values, so 447=G is not named.
+    let party = |code| {
+        let body = format!("35=8|453=1|448=P|447={code}|452=3|");
+        problem_text(Version::Fix43, &body, "field.enum", 447)
+    };
+    assert!(party("G").contains("A value sent here is valid in a higher version (FIX.4.4)"));
+    assert!(!party("G").contains("447=G"));
+    assert!(!party("Z").contains("valid in"));
+    let two = "35=8|453=2|448=P|447=Z|452=3|448=Q|447=G|452=1|";
+    let text = problem_text(Version::Fix43, two, "field.enum", 447);
+    assert!(text.contains("a higher version (FIX.4.4)"), "{text}");
+}

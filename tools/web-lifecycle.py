@@ -49,11 +49,14 @@ def check_workstation(page):
     expect(page.locator("#nav-tests")).to_have_attribute("aria-current", "page")
     page.locator("#ct-file").set_input_files({
         "name": "messages.log", "mimeType": "text/plain",
-        "buffer": b"35=D|54=Z|38=ABC|554=private-test|9001=DESK|\n35=0|100=XLON|",
+        "buffer": b"35=D|54=Z|38=ABC|554=private-test|109=C|9001=DESK|\n35=0|100=XLON|",
     })
     expect(page.locator("#ct-status")).to_have_text("Imported offline")
     problems = page.locator("#ct-list")
     expect(page.locator("#ct-overview .verdict")).to_contain_text("Not conformant")
+    expect(page.locator(".problem-head").filter(
+        has_text="ClientID (109) is not part of FIX.4.4, but is valid in a lower version (FIX.4.2)"
+    )).to_have_count(1)
     page.locator(".problem-head").filter(has_text="OrderQty (38)").click()
     expect(problems).to_contain_text("What this means")
     expect(problems.locator("tr.chosen")).to_contain_text("ABC")

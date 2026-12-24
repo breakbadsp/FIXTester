@@ -1,8 +1,8 @@
 //! Groups diagnostics and scenario verdicts into problems that a person can act on.
 use super::{Case, Row, visible};
-use fixreagent::{Check, Flow, Mode, Outcome, Profile};
+use fixreagent::{Check, Dictionary, Flow, Member, Mode, Outcome, Profile, Version};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Severity {
@@ -256,6 +256,8 @@ pub(super) fn problems(
     out.extend(cases.iter().filter_map(|c| scenario(c, &cx)));
     for p in &mut out {
         p.hits.sort_by_key(|h| h.id);
+        // First, because one message can carry several bad values.
+        explain_versions(p, &cx);
         p.hits.dedup_by_key(|h| h.id);
     }
     out.sort_by_key(|p| {
@@ -267,6 +269,117 @@ pub(super) fn problems(
         )
     });
     out
+}
+
+/// Whether the standard message of `version` can carry the field.
+fn carries(version: Version, kind: &str, tag: u32) -> bool {
+    fn has(d: &Dictionary, members: &[Member], tag: u32) -> bool {
+        members.iter().any(|m| match m {
+            Member::Field(t, _) => *t == tag,
+            Member::Group(t, _, children) => *t == tag || has(d, children, tag),
+            Member::Component(name, _) => d.components.get(name).is_some_and(|c| has(d, c, tag)),
+        })
+    }
+    let profile = Profile::standard(version);
+    let d = profile.dictionary();
+    let body = d.messages.get(kind).map_or(&[][..], |m| &m.members);
+    [body, &d.header, &d.trailer].iter().any(|m| has(d, m, tag))
+}
+
+/// "valid in higher versions (FIX.4.3 and FIX.4.4)", or `None` when no other
+/// built-in version matches.
+fn valid_in(current: Version, matches: impl Fn(&Profile) -> bool) -> Option<String> {
+    let (mut higher, mut lower) = (vec![], vec![]);
+    for v in Version::ALL.into_iter().filter(|&v| v != current) {
+        if matches(&Profile::standard(v)) {
+            if v as usize > current as usize {
+                higher.push(v.begin_string());
+            } else {
+                lower.push(v.begin_string());
+            }
+        }
+    }
+    let phrase = |list: Vec<&str>, order: &str| match list[..] {
+        [] => None,
+        [one] => Some(format!("a {order} version ({one})")),
+        _ => Some(format!("{order} versions ({})", list.join(" and "))),
+    };
+    let parts: Vec<_> = [phrase(higher, "higher"), phrase(lower, "lower")]
+        .into_iter()
+        .flatten()
+        .collect();
+    (!parts.is_empty()).then(|| format!("valid in {}", parts.join(" and ")))
+}
+
+/// Say where a rejected field, value or message type is valid. The finding
+/// stays a failure in the selected version.
+fn explain_versions(p: &mut Problem, cx: &Context) {
+    let version = cx.p.version();
+    let begin = version.begin_string();
+    let Some(tag) = p.tag else { return };
+    match p.rule.as_str() {
+        "field.version" => {
+            let Some(name) = Version::ALL
+                .into_iter()
+                .rev()
+                .find_map(|v| Some(Profile::standard(v).field(tag)?.name.clone()))
+            else {
+                return;
+            };
+            p.title = format!("{name} ({tag}) is not part of {begin}");
+            let message = &p.message;
+            if let Some(place) = valid_in(version, |o| carries(o.version(), &p.kind, tag)) {
+                p.title = format!("{}, but is {place}", p.title);
+                p.what =
+                    format!("{begin} does not define {name} ({tag}). It is {place} for {message}.");
+                p.fix = "Remove the field, or use a FIX version that defines it if the peer supports that version.".into();
+            } else if let Some(place) = valid_in(version, |o| o.field(tag).is_some()) {
+                p.what = format!(
+                    "{begin} does not define {name} ({tag}). The field is {place}, but not for {message}."
+                );
+            }
+        }
+        "field.disallowed" if !carries(version, &p.kind, tag) => {
+            if let Some(place) = valid_in(version, |o| carries(o.version(), &p.kind, tag)) {
+                p.title = format!("{}, but is {place}", p.title);
+            }
+        }
+        "field.enum" | "message.type" => {
+            let values: BTreeSet<_> = p
+                .hits
+                .iter()
+                .flat_map(|h| match cx.p.field(tag) {
+                    Some(d) if d.kind.starts_with("MULTIPLE") => h.observed.split(' ').collect(),
+                    _ => vec![h.observed.as_str()],
+                })
+                .filter(|v| cx.p.field(tag).is_none_or(|d| !d.values.contains_key(*v)))
+                .collect();
+            let notes: BTreeSet<_> = values
+                .into_iter()
+                .filter_map(|value| {
+                    let label = |o: &Profile| {
+                        if tag == 35 {
+                            o.dictionary().messages.get(value).map(|m| m.name.clone())
+                        } else {
+                            o.field(tag)?.values.get(value).cloned()
+                        }
+                    };
+                    let place = valid_in(version, |o| label(o).is_some())?;
+                    // Private mode shows this text, so it must not show a private value.
+                    if !p.public {
+                        return Some(format!(" A value sent here is {place}."));
+                    }
+                    let name = Version::ALL
+                        .into_iter()
+                        .rev()
+                        .find_map(|v| label(&Profile::standard(v)))?;
+                    Some(format!(" {tag}={value} ({name}) is {place}."))
+                })
+                .collect();
+            p.what.extend(notes);
+        }
+        _ => {}
+    }
 }
 
 fn from_check(
