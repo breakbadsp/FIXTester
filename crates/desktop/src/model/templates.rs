@@ -651,15 +651,17 @@ pub enum ThemeId {
     #[default]
     Dark,
     Light,
+    MeadowJade,
 }
 
 impl ThemeId {
-    pub const ALL: [Self; 2] = [Self::Dark, Self::Light];
+    pub const ALL: [Self; 3] = [Self::Dark, Self::Light, Self::MeadowJade];
 
     pub const fn key(self) -> &'static str {
         match self {
             Self::Dark => "dark",
             Self::Light => "light",
+            Self::MeadowJade => "meadow_jade",
         }
     }
 
@@ -667,6 +669,7 @@ impl ThemeId {
         match self {
             Self::Dark => "Dark",
             Self::Light => "Light",
+            Self::MeadowJade => "Meadow Jade",
         }
     }
 
@@ -674,6 +677,7 @@ impl ThemeId {
     pub fn from_key(key: &str) -> Self {
         match key.trim() {
             "light" => Self::Light,
+            "meadow_jade" => Self::MeadowJade,
             _ => Self::Dark,
         }
     }
@@ -1206,15 +1210,26 @@ mod tests {
 
     #[test]
     fn theme_keys_round_trip_and_old_keys_open_in_dark() {
-        assert_eq!(ThemeId::ALL, [ThemeId::Dark, ThemeId::Light]);
+        assert_eq!(
+            ThemeId::ALL,
+            [ThemeId::Dark, ThemeId::Light, ThemeId::MeadowJade]
+        );
         assert_eq!(ThemeId::default(), ThemeId::Dark);
         for theme in ThemeId::ALL {
             assert_eq!(ThemeId::from_key(theme.key()), theme);
+            let layout = WorkspaceLayout {
+                theme,
+                ..WorkspaceLayout::default()
+            };
+            let decoded = decode_layout(None, layout.name.clone(), &encode_layout(&layout));
+            assert_eq!(decoded.theme, theme);
         }
         let cases = [
             ("dark", ThemeId::Dark),
             ("light", ThemeId::Light),
             (" light ", ThemeId::Light),
+            ("meadow_jade", ThemeId::MeadowJade),
+            (" meadow_jade ", ThemeId::MeadowJade),
             ("matte_emerald", ThemeId::Dark),
             ("matrix_neon", ThemeId::Dark),
             ("bloomberg_carbon", ThemeId::Dark),
@@ -1226,6 +1241,9 @@ mod tests {
         for (key, expected) in cases {
             assert_eq!(ThemeId::from_key(key), expected, "key {key:?}");
         }
-        assert_eq!(ThemeId::ALL.map(ThemeId::label), ["Dark", "Light"]);
+        assert_eq!(
+            ThemeId::ALL.map(ThemeId::label),
+            ["Dark", "Light", "Meadow Jade"]
+        );
     }
 }

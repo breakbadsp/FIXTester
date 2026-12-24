@@ -56,6 +56,7 @@ impl Workspace {
         let p = self.palette();
         let active_count = self.sessions.count();
         ui.horizontal(|ui| {
+            theme::brand_mark(ui, font::DISPLAY);
             theme::status_beacon(ui, p.accent, active_count > 0, radius::MD);
             ui.heading(
                 RichText::new(fixtester_desktop::VERSION)

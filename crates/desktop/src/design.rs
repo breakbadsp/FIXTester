@@ -70,6 +70,20 @@ colors! {
     series_6,
 }
 
+/// Brand tile and Terraced Horizon mark colors (shared by desktop vector mark and `/favicon.svg`).
+pub const BRAND_TILE: Rgb = Rgb::hex(0x34c78b);
+pub const BRAND_GLOW: Rgb = Rgb::hex(0xd9fceb);
+pub const BRAND_BAR: Rgb = Rgb::hex(0xffffff);
+
+/// Unified Terraced Horizon on Meadow Jade SVG for the browser tab favicon and brand marks.
+pub const BRAND_SVG: &str = r##"<svg viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect width="32" height="32" rx="8.5" fill="#34C78B"/>
+  <rect x="7" y="8.5" width="13.5" height="4.2" rx="2.1" fill="#D9FCEB"/>
+  <rect x="11.5" y="14" width="13.5" height="4.2" rx="2.1" fill="#FFFFFF"/>
+  <rect x="7" y="19.5" width="14.5" height="4.2" rx="2.1" fill="#FFFFFF"/>
+</svg>
+"##;
+
 pub const DARK: Colors = Colors {
     bg: Rgb::hex(0x0c0e0f),
     surface: Rgb::hex(0x131618),
@@ -130,6 +144,36 @@ pub const LIGHT: Colors = Colors {
     series_6: Rgb::hex(0x475569),
 };
 
+pub const MEADOW_JADE: Colors = Colors {
+    bg: Rgb::hex(0x07100c),
+    surface: Rgb::hex(0x0d1813),
+    surface_elevated: Rgb::hex(0x13221b),
+    surface_recessed: Rgb::hex(0x050c09),
+    border: Rgb::hex(0x1e352b),
+    border_strong: Rgb::hex(0x2d4e40),
+    text: Rgb::hex(0xeaf7f1),
+    muted: Rgb::hex(0x89a89a),
+    accent: Rgb::hex(0x34c78b),
+    accent_bright: Rgb::hex(0x5ce0a8),
+    accent_fill: Rgb::hex(0x0d2f22),
+    buy: Rgb::hex(0x9ce22e),
+    buy_fill: Rgb::hex(0x1d2b09),
+    sell: Rgb::hex(0xef4444),
+    sell_bright: Rgb::hex(0xf87171),
+    sell_fill: Rgb::hex(0x331317),
+    warn: Rgb::hex(0xf59e0b),
+    warn_fill: Rgb::hex(0x30210a),
+    rx: Rgb::hex(0x60a5fa),
+    rx_fill: Rgb::hex(0x10223b),
+    shadow: Rgb::hex(0x020705),
+    series_1: Rgb::hex(0x60a5fa),
+    series_2: Rgb::hex(0xc084fc),
+    series_3: Rgb::hex(0xfbbf24),
+    series_4: Rgb::hex(0x5ce0a8),
+    series_5: Rgb::hex(0xf472b6),
+    series_6: Rgb::hex(0xcbd5e1),
+};
+
 macro_rules! scales {
     ($($(#[$doc:meta])* $group:ident { $($step:ident = $value:literal),+ $(,)? })+) => {
         $(
@@ -182,8 +226,8 @@ fn css_name(name: &str) -> String {
     name.to_ascii_lowercase().replace('_', "-")
 }
 
-/// CSS variables for the web page: the scales and Dark colors on `:root`, and the Light
-/// colors on `[data-theme="light"]`.
+/// CSS variables for the web page: the scales and Dark colors on `:root`, Light on
+/// `[data-theme="light"]`, and Meadow Jade on `[data-theme="meadow_jade"]`.
 pub fn css() -> String {
     use std::fmt::Write;
     let colors = |out: &mut String, colors: &Colors| {
@@ -203,6 +247,8 @@ pub fn css() -> String {
     colors(&mut out, &DARK);
     out.push_str("}\n[data-theme=\"light\"]{");
     colors(&mut out, &LIGHT);
+    out.push_str("}\n[data-theme=\"meadow_jade\"]{");
+    colors(&mut out, &MEADOW_JADE);
     out.push_str("}\n");
     out
 }
@@ -222,6 +268,7 @@ mod tests {
         let css = css();
         let root = block(&css, ":root");
         let light = block(&css, r#"[data-theme="light"]"#);
+        let meadow = block(&css, r#"[data-theme="meadow_jade"]"#);
         for (group, steps) in SCALES {
             for (step, value) in *steps {
                 let token = format!("--{group}-{}:{value}px;", css_name(step));
@@ -231,7 +278,7 @@ mod tests {
         for (family, value) in FAMILIES {
             assert!(root.contains(&format!("--family-{family}:{value};")));
         }
-        for (block, colors) in [(root, DARK), (light, LIGHT)] {
+        for (block, colors) in [(root, DARK), (light, LIGHT), (meadow, MEADOW_JADE)] {
             for (name, rgb) in colors.entries() {
                 let token = format!("--{}:{};", css_name(name), rgb.css());
                 assert!(block.contains(&token), "{token} missing");
@@ -242,6 +289,9 @@ mod tests {
         }
         assert!(light.contains("--bg:#f6f7f9;"));
         assert!(light.contains("--accent-bright:#4338ca;"));
+        assert!(meadow.contains("--bg:#07100c;"));
+        assert!(meadow.contains("--accent:#34c78b;"));
+        assert!(meadow.contains("--accent-bright:#5ce0a8;"));
     }
 
     fn luminance(color: Rgb) -> f64 {
@@ -261,11 +311,46 @@ mod tests {
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
+    fn hue_degrees(color: Rgb) -> f64 {
+        let (r, g, b) = (
+            f64::from(color.0) / 255.0,
+            f64::from(color.1) / 255.0,
+            f64::from(color.2) / 255.0,
+        );
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let delta = max - min;
+        if delta == 0.0 {
+            return 0.0;
+        }
+        let h = if (max - r).abs() < f64::EPSILON {
+            ((g - b) / delta).rem_euclid(6.0)
+        } else if (max - g).abs() < f64::EPSILON {
+            (b - r) / delta + 2.0
+        } else {
+            (r - g) / delta + 4.0
+        };
+        h * 60.0
+    }
+
+    fn hue_distance(a: Rgb, b: Rgb) -> f64 {
+        let diff = (hue_degrees(a) - hue_degrees(b)).abs().rem_euclid(360.0);
+        diff.min(360.0 - diff)
+    }
+
     #[test]
-    fn text_and_state_colors_are_readable_in_both_themes() {
-        for (theme, c) in [("dark", DARK), ("light", LIGHT)] {
+    fn text_and_state_colors_are_readable_in_all_themes() {
+        for (theme, c) in [
+            ("dark", DARK),
+            ("light", LIGHT),
+            ("meadow_jade", MEADOW_JADE),
+        ] {
             let mut pairs = Vec::new();
-            for (fg_name, fg) in [("text", c.text), ("muted", c.muted)] {
+            for (fg_name, fg) in [
+                ("text", c.text),
+                ("muted", c.muted),
+                ("accent_bright", c.accent_bright),
+            ] {
                 for (bg_name, bg) in [
                     ("bg", c.bg),
                     ("surface", c.surface),
@@ -285,6 +370,7 @@ mod tests {
                     "accent_fill",
                     c.accent_fill,
                 ),
+                ("text", c.text, "accent_fill", c.accent_fill),
             ]);
             for (fg_name, fg, bg_name, bg) in pairs {
                 let ratio = contrast(fg, bg);
@@ -294,6 +380,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn semantic_colors_stay_distinct_from_accent_in_meadow_jade() {
+        for (accent_name, accent) in [
+            ("accent", MEADOW_JADE.accent),
+            ("accent_bright", MEADOW_JADE.accent_bright),
+        ] {
+            for (role, color) in [
+                ("buy", MEADOW_JADE.buy),
+                ("sell", MEADOW_JADE.sell),
+                ("warn", MEADOW_JADE.warn),
+                ("rx", MEADOW_JADE.rx),
+            ] {
+                let separation = hue_distance(accent, color);
+                assert!(
+                    separation >= 45.0,
+                    "meadow_jade: {role} is only {separation:.1}° from {accent_name}"
+                );
+            }
+        }
+        assert_ne!(MEADOW_JADE.buy_fill, MEADOW_JADE.accent_fill);
+        // Proves the check catches a green buy too close to Meadow Jade.
+        assert!(hue_distance(MEADOW_JADE.accent, DARK.buy) < 45.0);
+    }
+
+    #[test]
+    fn brand_svg_matches_design_tokens() {
+        assert!(BRAND_SVG.contains(r#"viewBox="0 0 32 32""#));
+        assert!(BRAND_SVG.contains(&BRAND_TILE.css().to_ascii_uppercase()));
+        assert!(BRAND_SVG.contains(&BRAND_GLOW.css().to_ascii_uppercase()));
+        assert!(BRAND_SVG.contains(&BRAND_BAR.css().to_ascii_uppercase()));
     }
 
     #[test]

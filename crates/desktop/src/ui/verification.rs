@@ -2291,7 +2291,8 @@ fn session_management_match_peer_auto_match_toggle_and_test_request() {
 }
 
 #[test]
-fn theme_picker_defaults_to_dark_and_persists_light() {
+fn theme_picker_defaults_to_dark_and_persists_light_and_meadow_jade() {
+    use super::Palette;
     use fixtester_desktop::model::templates::ThemeId;
 
     let dir = tempfile::tempdir().unwrap();
@@ -2300,6 +2301,10 @@ fn theme_picker_defaults_to_dark_and_persists_light() {
     assert_eq!(ui.workspace.layout.theme, ThemeId::Dark);
     assert_eq!(ui.workspace.applied_theme, Some(ThemeId::Dark));
     assert!(ui.context.global_style().visuals.dark_mode);
+    assert_eq!(
+        ui.context.global_style().visuals.panel_fill,
+        Palette::for_theme(ThemeId::Dark).bg
+    );
     assert!(ui.workspace.motion.tx_flash.is_some());
 
     ui.wait_for(accesskit::Role::Button, "Dark");
@@ -2308,11 +2313,11 @@ fn theme_picker_defaults_to_dark_and_persists_light() {
         .iter()
         .filter_map(|(_, node)| node.label())
         .collect();
-    let themes: Vec<&str> = ["Dark", "Light"]
+    let themes: Vec<&str> = ["Dark", "Light", "Meadow Jade"]
         .into_iter()
         .filter(|theme| labels.contains(theme))
         .collect();
-    assert_eq!(themes, ["Dark", "Light"]);
+    assert_eq!(themes, ["Dark", "Light", "Meadow Jade"]);
     for removed in [
         "Matte Emerald",
         "Matrix Neon",
@@ -2331,15 +2336,46 @@ fn theme_picker_defaults_to_dark_and_persists_light() {
     assert_eq!(ui.workspace.layout.theme, ThemeId::Light);
     assert_eq!(ui.workspace.applied_theme, Some(ThemeId::Light));
     assert!(!ui.context.global_style().visuals.dark_mode);
+    assert_eq!(
+        ui.context.global_style().visuals.panel_fill,
+        Palette::for_theme(ThemeId::Light).bg
+    );
+
+    ui.click("Meadow Jade");
+    ui.frame(Vec::new(), Modifiers::NONE);
+    assert_eq!(ui.workspace.layout.theme, ThemeId::MeadowJade);
+    assert_eq!(ui.workspace.applied_theme, Some(ThemeId::MeadowJade));
+    assert!(ui.context.global_style().visuals.dark_mode);
+    assert_eq!(
+        ui.context.global_style().visuals.panel_fill,
+        Palette::for_theme(ThemeId::MeadowJade).bg
+    );
+    assert_eq!(
+        ui.context.global_style().visuals.hyperlink_color,
+        Palette::for_theme(ThemeId::MeadowJade).accent_bright
+    );
 
     drop(peer);
     ui.wait_for_stopped();
     drop(ui);
 
-    let reopened = Driver::new(&db);
-    assert_eq!(reopened.workspace.layout.theme, ThemeId::Light);
-    assert_eq!(reopened.workspace.applied_theme, Some(ThemeId::Light));
-    assert!(!reopened.context.global_style().visuals.dark_mode);
+    let mut reopened = Driver::new(&db);
+    assert_eq!(reopened.workspace.layout.theme, ThemeId::MeadowJade);
+    assert_eq!(reopened.workspace.applied_theme, Some(ThemeId::MeadowJade));
+    assert!(reopened.context.global_style().visuals.dark_mode);
+    assert_eq!(
+        reopened.context.global_style().visuals.panel_fill,
+        Palette::for_theme(ThemeId::MeadowJade).bg
+    );
+
+    // Switching from Meadow Jade back to Dark replaces the shared egui::Theme::Dark style.
+    reopened.click("Dark");
+    reopened.frame(Vec::new(), Modifiers::NONE);
+    assert_eq!(reopened.workspace.layout.theme, ThemeId::Dark);
+    assert_eq!(
+        reopened.context.global_style().visuals.panel_fill,
+        Palette::for_theme(ThemeId::Dark).bg
+    );
 }
 
 #[test]
