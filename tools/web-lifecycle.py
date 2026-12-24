@@ -1217,13 +1217,13 @@ def check_token_login(directory):
             page.set_default_timeout(8000)
             page.goto(url)
             locked = lambda: (expect(page.locator("#auth-modal")).to_be_visible(),
-                              expect(page.locator("#auth-modal .brand-mark")).to_be_visible(),
+                              expect(page.locator("#auth-modal .brand-mark.silicon-die")).to_be_visible(),
                               expect(page.locator("#conn-label")).to_have_text("Locked"),
                               expect(page.locator("#sse-dot")).to_have_class("dot"),
                               expect(page.locator("#profile-list")).to_be_hidden())
             locked()
-            assert page.locator("#auth-modal .brand-mark").evaluate(
-                "img => img.complete && img.naturalWidth > 0"
+            assert page.locator("#auth-modal .brand-mark.silicon-die").evaluate(
+                "svg => svg.tagName.toLowerCase() === 'svg' && svg.querySelectorAll('.die-blk').length === 5 && svg.getBoundingClientRect().width > 0"
             )
             fav = page.request.get(url + "/favicon.svg")
             assert fav.status == 200 and "image/svg+xml" in fav.headers.get("content-type", "")
@@ -1266,11 +1266,11 @@ def check_theme(page):
     fav_resp = page.request.get(url + "/favicon.svg")
     assert fav_resp.status == 200
     assert "image/svg+xml" in fav_resp.headers.get("content-type", "")
-    assert "#34C78B" in fav_resp.text()
-    expect(page.locator(".brand-mark")).to_have_count(2)
-    expect(page.locator(".brand .brand-mark")).to_be_visible()
-    assert page.locator(".brand .brand-mark").evaluate(
-        "img => img.complete && img.naturalWidth > 0"
+    assert "#081712" in fav_resp.text() and "#34C78B" in fav_resp.text()
+    expect(page.locator(".brand-mark.silicon-die")).to_have_count(2)
+    expect(page.locator(".brand .brand-mark.silicon-die")).to_be_visible()
+    assert page.locator(".brand .brand-mark.silicon-die").evaluate(
+        "svg => svg.tagName.toLowerCase() === 'svg' && svg.querySelectorAll('.die-blk').length === 5 && svg.getBoundingClientRect().width > 0"
     )
 
     expect(select.locator("option")).to_have_text(["Dark", "Light", "Meadow Jade"])
