@@ -271,19 +271,44 @@ pub(super) fn problems(
     out
 }
 
-/// Whether the standard message of `version` can carry the field.
-fn carries(version: Version, kind: &str, tag: u32) -> bool {
-    fn has(d: &Dictionary, members: &[Member], tag: u32) -> bool {
-        members.iter().any(|m| match m {
-            Member::Field(t, _) => *t == tag,
-            Member::Group(t, _, children) => *t == tag || has(d, children, tag),
-            Member::Component(name, _) => d.components.get(name).is_some_and(|c| has(d, c, tag)),
-        })
+/// The group paths where the standard message of `version` allows the field.
+/// An empty path is the top level.
+fn places(version: Version, kind: &str, tag: u32) -> BTreeSet<Vec<u32>> {
+    fn add(
+        d: &Dictionary,
+        members: &[Member],
+        tag: u32,
+        path: &mut Vec<u32>,
+        out: &mut BTreeSet<Vec<u32>>,
+    ) {
+        for member in members {
+            match member {
+                Member::Component(name, _) => {
+                    if let Some(children) = d.components.get(name) {
+                        add(d, children, tag, path, out);
+                    }
+                }
+                Member::Field(t, _) | Member::Group(t, _, _) => {
+                    if *t == tag {
+                        out.insert(path.clone());
+                    }
+                    if let Member::Group(_, _, children) = member {
+                        path.push(*t);
+                        add(d, children, tag, path, out);
+                        path.pop();
+                    }
+                }
+            }
+        }
     }
     let profile = Profile::standard(version);
     let d = profile.dictionary();
     let body = d.messages.get(kind).map_or(&[][..], |m| &m.members);
-    [body, &d.header, &d.trailer].iter().any(|m| has(d, m, tag))
+    let mut out = BTreeSet::new();
+    for members in [body, &d.header, &d.trailer] {
+        add(d, members, tag, &mut vec![], &mut out);
+    }
+    out
 }
 
 /// "valid in higher versions (FIX.4.3 and FIX.4.4)", or `None` when no other
@@ -317,6 +342,11 @@ fn explain_versions(p: &mut Problem, cx: &Context) {
     let version = cx.p.version();
     let begin = version.begin_string();
     let Some(tag) = p.tag else { return };
+    // Another version helps only if it allows the field where this one does not.
+    let here = places(version, &p.kind, tag);
+    let allowed = valid_in(version, |o| {
+        !places(o.version(), &p.kind, tag).is_subset(&here)
+    });
     match p.rule.as_str() {
         "field.version" => {
             let Some(name) = Version::ALL
@@ -328,7 +358,7 @@ fn explain_versions(p: &mut Problem, cx: &Context) {
             };
             p.title = format!("{name} ({tag}) is not part of {begin}");
             let message = &p.message;
-            if let Some(place) = valid_in(version, |o| carries(o.version(), &p.kind, tag)) {
+            if let Some(place) = allowed {
                 p.title = format!("{}, but is {place}", p.title);
                 p.what =
                     format!("{begin} does not define {name} ({tag}). It is {place} for {message}.");
@@ -339,8 +369,8 @@ fn explain_versions(p: &mut Problem, cx: &Context) {
                 );
             }
         }
-        "field.disallowed" if !carries(version, &p.kind, tag) => {
-            if let Some(place) = valid_in(version, |o| carries(o.version(), &p.kind, tag)) {
+        "field.disallowed" => {
+            if let Some(place) = allowed {
                 p.title = format!("{}, but is {place}", p.title);
             }
         }

@@ -822,6 +822,16 @@ fn fields_name_the_versions_that_allow_them_in_the_message() {
         let text = problem_text(version, body, rule, tag);
         assert!(text.contains(&expected), "{text}");
     }
+    // Allowed in this message here, but in another place only later.
+    for (body, tag) in [
+        ("35=J|159=5|", 159),
+        ("35=d|711=1|311=X|309=Y|", 311),
+        ("35=d|711=1|311=X|309=Y|", 309),
+    ] {
+        let text = problem_text(v42, body, "field.disallowed", tag);
+        assert!(text.contains("but is valid in"), "{text}");
+        assert!(text.contains("FIX.4.4"), "{text}");
+    }
     // Misplaced in a version that allows it: no claim about other versions.
     let text = problem_text(Version::Fix43, "35=8|447=D|", "field.disallowed", 447);
     assert!(!text.contains("valid in"), "{text}");
