@@ -371,6 +371,7 @@ pub(crate) fn build_router(state: WebState) -> Router {
 
     Router::new()
         .route("/", get(index_handler))
+        .route("/favicon.svg", get(favicon_handler))
         .route("/api/health", get(health_handler))
         .route("/api/auth/status", get(auth_status))
         .route("/api/auth/login", post(auth_login))
@@ -506,6 +507,17 @@ async fn index_handler(State(state): State<WebState>, Query(query): Query<IndexQ
             .replace("/*DOCK*/", include_str!("web/dock.js")),
     )
     .into_response()
+}
+
+async fn favicon_handler() -> Response {
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("image/svg+xml; charset=utf-8"),
+        )],
+        crate::design::BRAND_SVG,
+    )
+        .into_response()
 }
 
 async fn health_handler() -> Json<serde_json::Value> {
@@ -742,11 +754,48 @@ mod tests {
         let page = String::from_utf8(page.to_vec()).unwrap();
         assert!(page.contains(&crate::design::css()));
         assert!(!page.contains("/*TOKENS*/"));
+        assert!(page.contains(r#"<link rel="icon" type="image/svg+xml" href="/favicon.svg">"#));
         let catalog = crate::model::blotter::catalog_json();
         assert!(page.contains(&format!("const BLOTTER_COLUMNS = {catalog};")));
         assert!(!page.contains("/*BLOTTER_COLUMNS*/"));
         let vocabulary = crate::status::vocabulary_json();
         assert!(page.contains(&format!("const STATUS = {vocabulary};")));
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn favicon_svg_is_served_publicly_with_svg_content_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("favicon.sqlite3")).unwrap();
+        let app = build_router(WebState::new(
+            engine.clone(),
+            Some("secret-token".into()),
+            false,
+            true,
+        ));
+        let resp = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/favicon.svg")
+                    .header(header::HOST, "127.0.0.1:8080")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/svg+xml; charset=utf-8"
+        );
+        assert_eq!(
+            resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), crate::design::BRAND_SVG.as_bytes());
         engine.shutdown();
     }
 

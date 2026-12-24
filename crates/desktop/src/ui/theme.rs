@@ -41,6 +41,7 @@ impl Palette {
         match theme {
             ThemeId::Dark => Self::from_colors(&design::DARK, 150),
             ThemeId::Light => Self::from_colors(&design::LIGHT, 40),
+            ThemeId::MeadowJade => Self::from_colors(&design::MEADOW_JADE, 160),
         }
     }
 
@@ -87,7 +88,7 @@ impl Palette {
 pub(super) fn apply_theme(ctx: &egui::Context, id: ThemeId) {
     let p = Palette::for_theme(id);
     let (theme, visuals) = match id {
-        ThemeId::Dark => (egui::Theme::Dark, egui::Visuals::dark()),
+        ThemeId::Dark | ThemeId::MeadowJade => (egui::Theme::Dark, egui::Visuals::dark()),
         ThemeId::Light => (egui::Theme::Light, egui::Visuals::light()),
     };
     let mut style = egui::Style {
@@ -204,6 +205,22 @@ pub(super) fn recessed_frame(p: &Palette) -> egui::Frame {
 /// `color` with a new alpha.
 pub(super) fn with_alpha(color: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
+/// Terraced Horizon on Meadow Jade brand mark, matching `design::BRAND_SVG`.
+pub(super) fn brand_mark(ui: &mut egui::Ui, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let origin = rect.min;
+    let s = size / design::BRAND_VIEWBOX;
+    let painter = ui.painter();
+    painter.rect_filled(rect, design::BRAND_TILE_RADIUS * s, rgb(design::BRAND_TILE));
+    for (x, y, w, h, color) in design::BRAND_BARS {
+        let bar = egui::Rect::from_min_size(
+            egui::pos2(origin.x + x * s, origin.y + y * s),
+            egui::vec2(w * s, h * s),
+        );
+        painter.rect_filled(bar, design::BRAND_BAR_RADIUS * s, rgb(color));
+    }
 }
 
 /// Live status dot with a smooth breathing pulse ring when active/connecting.

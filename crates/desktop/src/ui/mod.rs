@@ -715,10 +715,11 @@ impl Workspace {
         }
     }
 
-    fn layout_menu(&mut self, ui: &mut egui::Ui) {
+    fn layout_menu(&mut self, ui: &mut egui::Ui, compact: bool) {
         let mut chosen = None;
-        let label = format!("Layout: {}", self.layout.name);
-        ui.menu_button(label, |ui| {
+        let full = format!("Layout: {}", self.layout.name);
+        let label = if compact { "Layout" } else { full.as_str() };
+        let menu = ui.menu_button(label, |ui| {
             for item in builtin_layouts().iter().chain(&self.saved_layouts) {
                 let button = egui::Button::new(&item.name).selected(self.layout.name == item.name);
                 if ui.add(button).clicked() {
@@ -740,6 +741,9 @@ impl Workspace {
                 ui.close();
             }
         });
+        if compact {
+            menu.response.on_hover_text(full);
+        }
         if let Some(layout) = chosen {
             self.apply_layout(layout);
         }

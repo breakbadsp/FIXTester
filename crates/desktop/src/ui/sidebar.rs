@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use egui::{self, Color32, RichText, Stroke};
 use fix_session::Role;
-use fixtester_desktop::design::{control, font, radius, space, stroke};
+use fixtester_desktop::design::{control, dock, font, radius, space, stroke};
 use fixtester_desktop::model::SESSIONS_MAX;
 use fixtester_desktop::model::dock::DockPanel;
 use fixtester_desktop::model::templates::{LeftTab, builtin_automation_presets};
@@ -56,6 +56,7 @@ impl Workspace {
         let p = self.palette();
         let active_count = self.sessions.count();
         ui.horizontal(|ui| {
+            theme::brand_mark(ui, font::DISPLAY);
             theme::status_beacon(ui, p.accent, active_count > 0, radius::MD);
             ui.heading(
                 RichText::new(fixtester_desktop::VERSION)
@@ -87,14 +88,18 @@ impl Workspace {
                 kit::badge(ui, &p, tone, &format!("{active_count}/{SESSIONS_MAX}"))
                     .on_hover_text("Running sessions");
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    // Pushes the pickers to the right edge, in reading order.
-                    let id = egui::Id::unique("top-bar-pickers");
+                    // Pushes the pickers to the right edge, in reading order, and uses a compact
+                    // Layout label when narrow so the pickers never overlap the session badge.
+                    let compact = ui.available_width() < dock::CENTER;
+                    let id = egui::Id::unique(("top-bar-pickers", compact));
                     let used: f32 = ui.data(|data| data.get_temp(id)).unwrap_or_default();
-                    ui.add_space((ui.available_width() - used - space::MD).max(0.0));
+                    if used > 0.0 {
+                        ui.add_space((ui.available_width() - used - space::MD).max(0.0));
+                    }
                     let pickers = ui.scope(|ui| {
                         self.theme_picker(ui);
                         ui.separator();
-                        self.layout_menu(ui);
+                        self.layout_menu(ui, compact);
                     });
                     let width = pickers.response.rect.width();
                     ui.data_mut(|data| data.insert_temp(id, width));
