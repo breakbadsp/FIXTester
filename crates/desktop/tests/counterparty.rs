@@ -832,9 +832,18 @@ fn fields_name_the_versions_that_allow_them_in_the_message() {
         assert!(text.contains("but is valid in"), "{text}");
         assert!(text.contains("FIX.4.4"), "{text}");
     }
-    // Misplaced in a version that allows it: no claim about other versions.
-    let text = problem_text(Version::Fix43, "35=8|447=D|", "field.disallowed", 447);
-    assert!(!text.contains("valid in"), "{text}");
+    // Misplaced in every version: no claim about other versions. PartySubID (523)
+    // has another parent group in FIX 4.4, but that group is not in the message.
+    let cut = "35=8|453=1|448=P|447=D|9001=X|452=3|523=Y|";
+    for (version, body, tag) in [
+        (Version::Fix43, "35=8|447=D|", 447),
+        (Version::Fix43, "35=8|523=X|", 523),
+        (v44, "35=8|523=X|", 523),
+        (Version::Fix43, cut, 523),
+    ] {
+        let text = problem_text(version, body, "field.disallowed", tag);
+        assert!(!text.contains("valid in"), "{text}");
+    }
 }
 
 #[test]

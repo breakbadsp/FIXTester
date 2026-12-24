@@ -336,16 +336,61 @@ fn valid_in(current: Version, matches: impl Fn(&Profile) -> bool) -> Option<Stri
     (!parts.is_empty()).then(|| format!("valid in {}", parts.join(" and ")))
 }
 
+/// One note for each rejected value that another version defines.
+fn value_notes(p: &Problem, cx: &Context, tag: u32) -> BTreeSet<String> {
+    let version = cx.p.version();
+    let values: BTreeSet<_> = p
+        .hits
+        .iter()
+        .flat_map(|h| match cx.p.field(tag) {
+            Some(d) if d.kind.starts_with("MULTIPLE") => h.observed.split(' ').collect(),
+            _ => vec![h.observed.as_str()],
+        })
+        .filter(|v| cx.p.field(tag).is_none_or(|d| !d.values.contains_key(*v)))
+        .collect();
+    values
+        .into_iter()
+        .filter_map(|value| {
+            let label = |o: &Profile| {
+                if tag == 35 {
+                    o.dictionary().messages.get(value).map(|m| m.name.clone())
+                } else {
+                    o.field(tag)?.values.get(value).cloned()
+                }
+            };
+            let place = valid_in(version, |o| label(o).is_some())?;
+            // Private mode shows this text, so it must not show a private value.
+            if !p.public {
+                return Some(format!(" A value sent here is {place}."));
+            }
+            let name = Version::ALL
+                .into_iter()
+                .rev()
+                .find_map(|v| label(&Profile::standard(v)))?;
+            Some(format!(" {tag}={value} ({name}) is {place}."))
+        })
+        .collect()
+}
+
 /// Say where a rejected field, value or message type is valid. The finding
 /// stays a failure in the selected version.
 fn explain_versions(p: &mut Problem, cx: &Context) {
     let version = cx.p.version();
     let begin = version.begin_string();
     let Some(tag) = p.tag else { return };
-    // Another version helps only if it allows the field where this one does not.
+    // Another version helps only if it allows the field in a place that this one
+    // does not, and the message has the groups that lead to that place.
     let here = places(version, &p.kind, tag);
+    let sent = |path: &[u32]| {
+        p.hits
+            .iter()
+            .filter_map(|h| cx.rows.get(&h.id))
+            .any(|r| path.iter().all(|group| r.tags.contains(group)))
+    };
     let allowed = valid_in(version, |o| {
-        !places(o.version(), &p.kind, tag).is_subset(&here)
+        places(o.version(), &p.kind, tag)
+            .difference(&here)
+            .any(|path| p.rule == "field.version" || sent(path))
     });
     match p.rule.as_str() {
         "field.version" => {
@@ -375,37 +420,7 @@ fn explain_versions(p: &mut Problem, cx: &Context) {
             }
         }
         "field.enum" | "message.type" => {
-            let values: BTreeSet<_> = p
-                .hits
-                .iter()
-                .flat_map(|h| match cx.p.field(tag) {
-                    Some(d) if d.kind.starts_with("MULTIPLE") => h.observed.split(' ').collect(),
-                    _ => vec![h.observed.as_str()],
-                })
-                .filter(|v| cx.p.field(tag).is_none_or(|d| !d.values.contains_key(*v)))
-                .collect();
-            let notes: BTreeSet<_> = values
-                .into_iter()
-                .filter_map(|value| {
-                    let label = |o: &Profile| {
-                        if tag == 35 {
-                            o.dictionary().messages.get(value).map(|m| m.name.clone())
-                        } else {
-                            o.field(tag)?.values.get(value).cloned()
-                        }
-                    };
-                    let place = valid_in(version, |o| label(o).is_some())?;
-                    // Private mode shows this text, so it must not show a private value.
-                    if !p.public {
-                        return Some(format!(" A value sent here is {place}."));
-                    }
-                    let name = Version::ALL
-                        .into_iter()
-                        .rev()
-                        .find_map(|v| label(&Profile::standard(v)))?;
-                    Some(format!(" {tag}={value} ({name}) is {place}."))
-                })
-                .collect();
+            let notes = value_notes(p, cx, tag);
             p.what.extend(notes);
         }
         _ => {}
