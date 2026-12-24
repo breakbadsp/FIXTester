@@ -49,11 +49,14 @@ def check_workstation(page):
     expect(page.locator("#nav-tests")).to_have_attribute("aria-current", "page")
     page.locator("#ct-file").set_input_files({
         "name": "messages.log", "mimeType": "text/plain",
-        "buffer": b"35=D|54=Z|38=ABC|554=private-test|\n35=0|100=XLON|",
+        "buffer": b"35=D|54=Z|38=ABC|554=private-test|109=C|9001=DESK|\n35=0|100=XLON|",
     })
     expect(page.locator("#ct-status")).to_have_text("Imported offline")
     problems = page.locator("#ct-list")
     expect(page.locator("#ct-overview .verdict")).to_contain_text("Not conformant")
+    expect(page.locator(".problem-head").filter(
+        has_text="ClientID (109) is not part of FIX.4.4, but is valid in a lower version (FIX.4.2)"
+    )).to_have_count(1)
     page.locator(".problem-head").filter(has_text="OrderQty (38)").click()
     expect(problems).to_contain_text("What this means")
     expect(problems.locator("tr.chosen")).to_contain_text("ABC")
@@ -78,8 +81,17 @@ def check_workstation(page):
         page.locator("#ct-save").click()
     saved = download.value.path().read_bytes()
     assert len(saved.splitlines()) == 3
+    page.locator("#ct-custom-tags").fill("9001")
     page.locator("#ct-replay").click()
     expect(page.locator("#ct-status")).to_have_text("Replayed offline")
+    expect(page.locator("#ct-overview")).to_contain_text("Allowed tags and values · 9001")
+    page.locator("#ct-tabs [data-tab=findings]").click()
+    expect(problems).not_to_contain_text("Tag 9001")
+    expect(problems).to_contain_text("OrderQty (38)")
+    page.locator("#ct-custom-tags").fill("")
+    page.locator("#ct-replay").click()
+    expect(problems).to_contain_text("Tag 9001")
+    expect(page.locator("#ct-overview")).not_to_contain_text("Allowed tags and values")
     page.locator("#ct-clear").click()
     expect(page.locator("#ct-save")).to_be_disabled()
     page.locator("#nav-load").click()

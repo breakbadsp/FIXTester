@@ -5,9 +5,12 @@ use crate::{
     store::{SavedProfile, Store},
     transport::Sessions,
 };
-use fixreagent::{Recording, Scenario, Version};
+use fixreagent::{Profile, Recording, Scenario, Version};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex, MutexGuard},
+};
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -27,6 +30,7 @@ pub enum Command {
     },
     Replay {
         generation: u64,
+        custom_tags: Option<String>,
     },
     Baseline {
         generation: u64,
@@ -145,6 +149,34 @@ impl Lab {
             Ok((input::import(&data, version)?, "Imported offline".into()))
         })
     }
+    fn replay(&self, generation: u64, tags: Option<&str>) -> Result<()> {
+        let report = self.report_at(generation)?;
+        let tags = tags.unwrap_or(&report.custom_tags);
+        let (profile, custom_tags) = agreed_profile(report.recording.header.version, tags)?;
+        self.spawn(
+            None,
+            "Replaying offline".into(),
+            |_| {},
+            move |lab| {
+                if lab.status().generation != generation {
+                    return "The recording changed. Select it again.".into();
+                }
+                match super::analyze_with(
+                    report.recording.clone(),
+                    Source::Replay,
+                    profile,
+                    custom_tags,
+                ) {
+                    Ok(result) => {
+                        lab.publish(result);
+                        "Replayed offline".into()
+                    }
+                    Err(e) => format!("Test error · {e}"),
+                }
+            },
+        )
+    }
+
     fn baseline(&self, generation: u64) -> Result<()> {
         let mut s = self.state();
         if s.status.busy || s.status.generation != generation {
@@ -235,6 +267,70 @@ impl Lab {
     }
 }
 
+/// The standard profile plus what both sides agreed: `9001` allows a custom
+/// tag, `447=N` allows one more value of a standard field.
+fn agreed_profile(version: Version, list: &str) -> Result<(Profile, String)> {
+    let mut profile = Profile::standard(version);
+    let mut tags = BTreeSet::new();
+    let mut values = BTreeSet::new();
+    for item in list.split(',').map(str::trim) {
+        if list.trim().is_empty() {
+            break;
+        }
+        let (tag, value) = item
+            .split_once('=')
+            .map_or((item, None), |(t, v)| (t.trim(), Some(v.trim())));
+        let number = tag
+            .parse::<u32>()
+            .ok()
+            .filter(|_| tag.bytes().all(|b| b.is_ascii_digit()) && value != Some(""))
+            .ok_or_else(|| {
+                invalid("Enter comma-separated custom tags or agreed values, e.g. 9001, 447=N.")
+            })?;
+        let Some(value) = value else {
+            if let Some(def) = profile.field(number) {
+                return Err(invalid(format!(
+                    "{} ({number}) is a standard field. Enter the agreed value, e.g. 447=N.",
+                    def.name
+                )));
+            }
+            tags.insert(number);
+            continue;
+        };
+        // MsgType (35) selects a message layout, so a value alone cannot define it.
+        if number == 35 || profile.field(number).is_none_or(|d| d.values.is_empty()) {
+            return Err(invalid(format!(
+                "Tag {number} has no value list to extend in {}.",
+                version.begin_string()
+            )));
+        }
+        values.insert((number, value.to_owned()));
+    }
+    if !values.is_empty() {
+        profile = profile
+            .derive(|dictionary| {
+                for (tag, value) in &values {
+                    if let Some(def) = dictionary.fields.get_mut(tag) {
+                        def.values
+                            .entry(value.clone())
+                            .or_insert_with(|| "Agreed value".into());
+                    }
+                }
+            })
+            .map_err(invalid)?;
+    }
+    let profile = profile
+        .with_custom_tags(&tags.iter().copied().collect::<Vec<_>>())
+        .map_err(invalid)?;
+    let shown = tags
+        .iter()
+        .map(u32::to_string)
+        .chain(values.iter().map(|(tag, value)| format!("{tag}={value}")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok((profile, shown))
+}
+
 impl Store {
     pub fn preview_test(
         &self,
@@ -308,12 +404,10 @@ impl Store {
                     active::run(lab, &saved, scenario, reply_ms)
                 })
             }
-            Command::Replay { generation } => {
-                let r = lab.report_at(generation)?;
-                lab.start(Source::Replay, None, move |_| {
-                    Ok((r.recording.clone(), "Replayed offline".into()))
-                })
-            }
+            Command::Replay {
+                generation,
+                custom_tags,
+            } => lab.replay(generation, custom_tags.as_deref()),
             Command::Baseline { generation } => lab.baseline(generation),
             Command::Suite(config) => self.suite(sessions, &config),
             Command::Stop => {

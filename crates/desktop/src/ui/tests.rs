@@ -157,6 +157,7 @@ pub(super) struct Panel {
     path: String,
     query: String,
     raw_version: Version,
+    custom_tags: String,
     generation: u64,
     selected: Option<u64>,
     focus: Option<u64>,
@@ -271,6 +272,7 @@ impl Default for Panel {
             path: String::new(),
             query: String::new(),
             raw_version: Version::Fix44,
+            custom_tags: String::new(),
             generation: 0,
             selected: None,
             focus: None,
@@ -397,8 +399,21 @@ impl Workspace {
         if ui.button("Set comparison baseline").clicked() {
             self.test_command(Command::Baseline { generation });
         }
+        let label = ui.label("Allowed tags and values");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.tests.custom_tags)
+                .hint_text("9001, 447=N")
+                .desired_width(ui.available_width()),
+        )
+        .labelled_by(label.id);
+        ui.small(
+            "Both directions, this recording only. Clear the list and replay for standard checks.",
+        );
         if ui.button("Replay offline").clicked() {
-            self.test_command(Command::Replay { generation });
+            self.test_command(Command::Replay {
+                generation,
+                custom_tags: Some(self.tests.custom_tags.clone()),
+            });
         }
         ui.label("Use a new path to save. Raw files can contain credentials and order data.");
         if ui.button("Save recording").clicked() {
@@ -531,6 +546,7 @@ impl Panel {
         let (generation, result) = lab.snapshot();
         if generation != self.generation {
             self.generation = generation;
+            self.custom_tags = result.as_ref().map_or_default(|r| r.custom_tags.clone());
             self.reason.clear();
             self.links.clear();
             self.selected = None;
@@ -598,6 +614,30 @@ impl Panel {
         ui.separator();
     }
 
+    fn overview(ui: &mut Ui, r: &Results, pal: Palette) {
+        verdict_box(ui, &r.summary, pal);
+        ui.label(format!(
+            "{:?} · {} · {} events · {} ms · {} ms reply policy",
+            r.source,
+            r.version,
+            r.rows.len(),
+            r.end_ms,
+            r.reply_ms
+        ));
+        if !r.custom_tags.is_empty() {
+            ui.label(format!("Allowed tags and values · {}", r.custom_tags));
+        }
+        for text in &r.limits {
+            ui.colored_label(egui::Color32::ORANGE, *text);
+        }
+        ui.collapsing("Analysis details", |ui| {
+            ui.monospace(format!(
+                "FIXReagent {}\nDictionary {}",
+                r.revision, r.digest
+            ));
+        });
+    }
+
     pub(super) fn results(&mut self, ui: &mut Ui, lab: &Lab, pal: Palette) {
         ui.horizontal(|ui| {
             ui.heading("FIX Conformance");
@@ -612,24 +652,7 @@ impl Panel {
             ui.label("Results stay in memory until replaced or cleared.");
             return;
         };
-        verdict_box(ui, &r.summary, pal);
-        ui.label(format!(
-            "{:?} · {} · {} events · {} ms · {} ms reply policy",
-            r.source,
-            r.version,
-            r.rows.len(),
-            r.end_ms,
-            r.reply_ms
-        ));
-        for text in &r.limits {
-            ui.colored_label(egui::Color32::ORANGE, *text);
-        }
-        ui.collapsing("Analysis details", |ui| {
-            ui.monospace(format!(
-                "FIXReagent {}\nDictionary {}",
-                r.revision, r.digest
-            ));
-        });
+        Self::overview(ui, &r, pal);
         ui.horizontal_wrapped(|ui| {
             for (tab, name) in [
                 (Tab::Findings, "Problems"),
