@@ -75,6 +75,17 @@ pub const BRAND_TILE: Rgb = Rgb::hex(0x34c78b);
 pub const BRAND_GLOW: Rgb = Rgb::hex(0xd9fceb);
 pub const BRAND_BAR: Rgb = Rgb::hex(0xffffff);
 
+/// Geometry of the 32×32 Terraced Horizon brand mark, shared by [`BRAND_SVG`] and the desktop
+/// egui renderer so the two cannot drift apart.
+pub const BRAND_VIEWBOX: f32 = 32.0;
+pub const BRAND_TILE_RADIUS: f32 = 8.5;
+pub const BRAND_BAR_RADIUS: f32 = 2.1;
+pub const BRAND_BARS: [(f32, f32, f32, f32, Rgb); 3] = [
+    (7.0, 8.5, 13.5, 4.2, BRAND_GLOW),
+    (11.5, 14.0, 13.5, 4.2, BRAND_BAR),
+    (7.0, 19.5, 14.5, 4.2, BRAND_BAR),
+];
+
 /// Unified Terraced Horizon on Meadow Jade SVG for the browser tab favicon and brand marks.
 pub const BRAND_SVG: &str = r##"<svg viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
   <rect width="32" height="32" rx="8.5" fill="#34C78B"/>
@@ -408,10 +419,21 @@ mod tests {
 
     #[test]
     fn brand_svg_matches_design_tokens() {
-        assert!(BRAND_SVG.contains(r#"viewBox="0 0 32 32""#));
-        assert!(BRAND_SVG.contains(&BRAND_TILE.css().to_ascii_uppercase()));
-        assert!(BRAND_SVG.contains(&BRAND_GLOW.css().to_ascii_uppercase()));
-        assert!(BRAND_SVG.contains(&BRAND_BAR.css().to_ascii_uppercase()));
+        use std::fmt::Write;
+        let mut expected = format!(
+            "<svg viewBox=\"0 0 {vb} {vb}\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect width=\"{vb}\" height=\"{vb}\" rx=\"{BRAND_TILE_RADIUS}\" fill=\"{tile}\"/>\n",
+            vb = BRAND_VIEWBOX,
+            tile = BRAND_TILE.css().to_ascii_uppercase(),
+        );
+        for (x, y, w, h, color) in BRAND_BARS {
+            let _ = writeln!(
+                expected,
+                "  <rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" rx=\"{BRAND_BAR_RADIUS}\" fill=\"{}\"/>",
+                color.css().to_ascii_uppercase()
+            );
+        }
+        expected.push_str("</svg>\n");
+        assert_eq!(BRAND_SVG, expected);
     }
 
     #[test]

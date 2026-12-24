@@ -233,7 +233,7 @@ this occurs.
 | Ctrl+F | Focus timeline search. |
 | Escape | Close the current dialog. |
 
-The desktop and the web both have a **Dark** and a **Light** theme.
+The desktop and the web both have **Dark**, **Light**, and **Meadow Jade** themes.
 
 The Workstation has four panels: **Sessions**, **Orders**, **Timeline** and
 **Inspector**. Drag the handle at the start of a panel header to put the

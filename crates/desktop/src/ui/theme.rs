@@ -211,19 +211,16 @@ pub(super) fn with_alpha(color: Color32, alpha: u8) -> Color32 {
 pub(super) fn brand_mark(ui: &mut egui::Ui, size: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
     let origin = rect.min;
-    let s = size / 32.0;
+    let s = size / design::BRAND_VIEWBOX;
     let painter = ui.painter();
-    painter.rect_filled(rect, 8.5 * s, rgb(design::BRAND_TILE));
-    let bar = |x: f32, y: f32, w: f32, h: f32, color: Color32| {
-        let r = egui::Rect::from_min_size(
+    painter.rect_filled(rect, design::BRAND_TILE_RADIUS * s, rgb(design::BRAND_TILE));
+    for (x, y, w, h, color) in design::BRAND_BARS {
+        let bar = egui::Rect::from_min_size(
             egui::pos2(origin.x + x * s, origin.y + y * s),
             egui::vec2(w * s, h * s),
         );
-        painter.rect_filled(r, 2.1 * s, color);
-    };
-    bar(7.0, 8.5, 13.5, 4.2, rgb(design::BRAND_GLOW));
-    bar(11.5, 14.0, 13.5, 4.2, rgb(design::BRAND_BAR));
-    bar(7.0, 19.5, 14.5, 4.2, rgb(design::BRAND_BAR));
+        painter.rect_filled(bar, design::BRAND_BAR_RADIUS * s, rgb(color));
+    }
 }
 
 /// Live status dot with a smooth breathing pulse ring when active/connecting.
