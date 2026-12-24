@@ -70,30 +70,159 @@ colors! {
     series_6,
 }
 
-/// Brand tile and Terraced Horizon mark colors (shared by desktop vector mark and `/favicon.svg`).
-pub const BRAND_TILE: Rgb = Rgb::hex(0x34c78b);
-pub const BRAND_GLOW: Rgb = Rgb::hex(0xd9fceb);
-pub const BRAND_BAR: Rgb = Rgb::hex(0xffffff);
+/// Silicon Die Floorplan brand colors (shared by desktop vector mark, inline web SVG, and
+/// `/favicon.svg`).
+pub const BRAND_SUBSTRATE: Rgb = Rgb::hex(0x081712);
+pub const BRAND_JADE_CORE: Rgb = Rgb::hex(0x34c78b);
+pub const BRAND_JADE_HOVER: Rgb = Rgb::hex(0x5ce0a8);
+pub const BRAND_JADE_GLOW: Rgb = Rgb::hex(0x7bf0be);
+pub const BRAND_JADE_DEEP: Rgb = Rgb::hex(0x185c42);
+pub const BRAND_WHITE: Rgb = Rgb::hex(0xffffff);
 
-/// Geometry of the 32×32 Terraced Horizon brand mark, shared by [`BRAND_SVG`] and the desktop
-/// egui renderer so the two cannot drift apart.
+/// Geometry and Clock-Cycle Repack timing of the 32×32 Silicon Die Floorplan brand mark,
+/// shared by [`BRAND_SVG`], [`brand_mark_svg`], [`css`], and the desktop egui renderer so
+/// desktop and web cannot drift apart.
 pub const BRAND_VIEWBOX: f32 = 32.0;
-pub const BRAND_TILE_RADIUS: f32 = 8.5;
-pub const BRAND_BAR_RADIUS: f32 = 2.1;
-pub const BRAND_BARS: [(f32, f32, f32, f32, Rgb); 3] = [
-    (7.0, 8.5, 13.5, 4.2, BRAND_GLOW),
-    (11.5, 14.0, 13.5, 4.2, BRAND_BAR),
-    (7.0, 19.5, 14.5, 4.2, BRAND_BAR),
+pub const BRAND_DIE_INSET: f32 = 2.0;
+pub const BRAND_DIE_SIZE: f32 = 28.0;
+pub const BRAND_DIE_RADIUS: f32 = 5.5;
+pub const BRAND_REPACK_DURATION_MS: u16 = 900;
+pub const BRAND_REPACK_STAGGER_MS: u16 = 50;
+pub const BRAND_EASE_EXPO_SILK: (f32, f32, f32, f32) = (0.19, 1.0, 0.22, 1.0);
+
+/// One functional block on the 32×32 Silicon Die Floorplan mark.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrandBlock {
+    pub class: &'static str,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub rx: f32,
+    pub hover_x: f32,
+    pub hover_y: f32,
+    pub stagger_ms: u16,
+    pub fill: Rgb,
+    pub hover_fill: Rgb,
+}
+
+impl BrandBlock {
+    pub const fn dx(self) -> f32 {
+        self.hover_x - self.x
+    }
+
+    pub const fn dy(self) -> f32 {
+        self.hover_y - self.y
+    }
+}
+
+pub const BRAND_BLOCKS: [BrandBlock; 5] = [
+    BrandBlock {
+        class: "die-core",
+        x: 5.0,
+        y: 5.0,
+        w: 12.5,
+        h: 12.5,
+        rx: 1.8,
+        hover_x: 14.5,
+        hover_y: 14.5,
+        stagger_ms: 0,
+        fill: BRAND_JADE_CORE,
+        hover_fill: BRAND_JADE_HOVER,
+    },
+    BrandBlock {
+        class: "die-io1",
+        x: 5.0,
+        y: 19.5,
+        w: 5.5,
+        h: 7.5,
+        rx: 1.5,
+        hover_x: 21.5,
+        hover_y: 5.0,
+        stagger_ms: BRAND_REPACK_STAGGER_MS * 4,
+        fill: BRAND_JADE_DEEP,
+        hover_fill: BRAND_JADE_GLOW,
+    },
+    BrandBlock {
+        class: "die-io2",
+        x: 12.5,
+        y: 19.5,
+        w: 5.0,
+        h: 7.5,
+        rx: 1.5,
+        hover_x: 14.5,
+        hover_y: 5.0,
+        stagger_ms: BRAND_REPACK_STAGGER_MS * 3,
+        fill: BRAND_JADE_CORE,
+        hover_fill: BRAND_JADE_DEEP,
+    },
+    BrandBlock {
+        class: "die-sram",
+        x: 19.5,
+        y: 14.0,
+        w: 7.5,
+        h: 13.0,
+        rx: 1.8,
+        hover_x: 5.0,
+        hover_y: 5.0,
+        stagger_ms: BRAND_REPACK_STAGGER_MS,
+        fill: BRAND_JADE_GLOW,
+        hover_fill: BRAND_JADE_CORE,
+    },
+    BrandBlock {
+        class: "die-ctrl",
+        x: 19.5,
+        y: 5.0,
+        w: 7.5,
+        h: 7.0,
+        rx: 1.5,
+        hover_x: 5.0,
+        hover_y: 20.0,
+        stagger_ms: BRAND_REPACK_STAGGER_MS * 2,
+        fill: BRAND_WHITE,
+        hover_fill: BRAND_WHITE,
+    },
 ];
 
-/// Unified Terraced Horizon on Meadow Jade SVG for the browser tab favicon and brand marks.
+/// Static Silicon Die Floorplan SVG served at `GET /favicon.svg` for browser tabs.
 pub const BRAND_SVG: &str = r##"<svg viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <rect width="32" height="32" rx="8.5" fill="#34C78B"/>
-  <rect x="7" y="8.5" width="13.5" height="4.2" rx="2.1" fill="#D9FCEB"/>
-  <rect x="11.5" y="14" width="13.5" height="4.2" rx="2.1" fill="#FFFFFF"/>
-  <rect x="7" y="19.5" width="14.5" height="4.2" rx="2.1" fill="#FFFFFF"/>
+  <rect x="2" y="2" width="28" height="28" rx="5.5" fill="#081712"/>
+  <rect x="5" y="5" width="12.5" height="12.5" rx="1.8" fill="#34C78B"/>
+  <rect x="5" y="19.5" width="5.5" height="7.5" rx="1.5" fill="#185C42"/>
+  <rect x="12.5" y="19.5" width="5" height="7.5" rx="1.5" fill="#34C78B"/>
+  <rect x="19.5" y="14" width="7.5" height="13" rx="1.8" fill="#7BF0BE"/>
+  <rect x="19.5" y="5" width="7.5" height="7" rx="1.5" fill="#FFFFFF"/>
 </svg>
 "##;
+
+/// Inline Silicon Die Floorplan SVG for the web workstation topbar and auth modal.
+/// Paired with the `.silicon-die` hover rules emitted by [`css`].
+pub fn brand_mark_svg() -> String {
+    use std::fmt::Write;
+    let mut out = format!(
+        r#"<svg class="brand-mark silicon-die" viewBox="0 0 {vb} {vb}" fill="none" aria-hidden="true" xmlns="http://www.w3.org/2000/svg"><rect x="{inset}" y="{inset}" width="{size}" height="{size}" rx="{r}" fill="{sub}"/>"#,
+        vb = BRAND_VIEWBOX,
+        inset = BRAND_DIE_INSET,
+        size = BRAND_DIE_SIZE,
+        r = BRAND_DIE_RADIUS,
+        sub = BRAND_SUBSTRATE.css().to_ascii_uppercase(),
+    );
+    for b in BRAND_BLOCKS {
+        let _ = write!(
+            out,
+            r#"<rect class="die-blk {cls}" x="{x}" y="{y}" width="{w}" height="{h}" rx="{rx}" fill="{fill}"/>"#,
+            cls = b.class,
+            x = b.x,
+            y = b.y,
+            w = b.w,
+            h = b.h,
+            rx = b.rx,
+            fill = b.fill.css().to_ascii_uppercase(),
+        );
+    }
+    out.push_str("</svg>");
+    out
+}
 
 pub const DARK: Colors = Colors {
     bg: Rgb::hex(0x0c0e0f),
@@ -261,7 +390,40 @@ pub fn css() -> String {
     out.push_str("}\n[data-theme=\"meadow_jade\"]{");
     colors(&mut out, &MEADOW_JADE);
     out.push_str("}\n");
+    append_brand_mark_css(&mut out);
     out
+}
+
+fn append_brand_mark_css(out: &mut String) {
+    use std::fmt::Write;
+    let (x1, y1, x2, y2) = BRAND_EASE_EXPO_SILK;
+    let dur = BRAND_REPACK_DURATION_MS;
+    let _ = writeln!(
+        out,
+        ".silicon-die{{display:block;overflow:visible}}\
+         .silicon-die .die-blk{{transition-property:transform,fill;\
+         transition-duration:{dur}ms,{dur}ms;\
+         transition-timing-function:cubic-bezier({x1},{y1},{x2},{y2}),ease;\
+         transform-box:fill-box;transform-origin:center;will-change:transform}}"
+    );
+    for b in BRAND_BLOCKS {
+        let _ = writeln!(
+            out,
+            ".silicon-die .{cls}{{transition-delay:{delay}ms}}\
+             .silicon-die:hover .{cls},.brand:hover .silicon-die .{cls},.auth-head:hover .silicon-die .{cls}\
+             {{transform:translate({dx}px,{dy}px);fill:{fill}}}",
+            cls = b.class,
+            delay = b.stagger_ms,
+            dx = b.dx(),
+            dy = b.dy(),
+            fill = b.hover_fill.css(),
+        );
+    }
+    out.push_str(
+        "@media(prefers-reduced-motion:reduce){\
+         .silicon-die .die-blk{transition:none}\
+         .silicon-die:hover .die-blk,.brand:hover .silicon-die .die-blk,.auth-head:hover .silicon-die .die-blk{transform:none}}\n",
+    );
 }
 
 #[cfg(test)]
@@ -421,19 +583,63 @@ mod tests {
     fn brand_svg_matches_design_tokens() {
         use std::fmt::Write;
         let mut expected = format!(
-            "<svg viewBox=\"0 0 {vb} {vb}\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect width=\"{vb}\" height=\"{vb}\" rx=\"{BRAND_TILE_RADIUS}\" fill=\"{tile}\"/>\n",
+            "<svg viewBox=\"0 0 {vb} {vb}\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"{inset}\" y=\"{inset}\" width=\"{size}\" height=\"{size}\" rx=\"{r}\" fill=\"{sub}\"/>\n",
             vb = BRAND_VIEWBOX,
-            tile = BRAND_TILE.css().to_ascii_uppercase(),
+            inset = BRAND_DIE_INSET,
+            size = BRAND_DIE_SIZE,
+            r = BRAND_DIE_RADIUS,
+            sub = BRAND_SUBSTRATE.css().to_ascii_uppercase(),
         );
-        for (x, y, w, h, color) in BRAND_BARS {
+        for b in BRAND_BLOCKS {
             let _ = writeln!(
                 expected,
-                "  <rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" rx=\"{BRAND_BAR_RADIUS}\" fill=\"{}\"/>",
-                color.css().to_ascii_uppercase()
+                "  <rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" rx=\"{rx}\" fill=\"{fill}\"/>",
+                x = b.x,
+                y = b.y,
+                w = b.w,
+                h = b.h,
+                rx = b.rx,
+                fill = b.fill.css().to_ascii_uppercase(),
             );
         }
         expected.push_str("</svg>\n");
         assert_eq!(BRAND_SVG, expected);
+
+        let inline = brand_mark_svg();
+        assert!(inline.starts_with(r#"<svg class="brand-mark silicon-die" viewBox="0 0 32 32""#));
+        assert!(inline.ends_with("</svg>"));
+        for b in BRAND_BLOCKS {
+            assert!(
+                inline.contains(&format!(r#"class="die-blk {}""#, b.class)),
+                "{} missing from inline SVG",
+                b.class
+            );
+        }
+
+        let stylesheet = css();
+        assert!(stylesheet.contains("transition-duration:900ms,900ms"));
+        assert!(stylesheet.contains("cubic-bezier(0.19,1,0.22,1),ease"));
+        assert!(stylesheet.contains("@media(prefers-reduced-motion:reduce)"));
+        for b in BRAND_BLOCKS {
+            assert!(
+                stylesheet.contains(&format!(
+                    ".silicon-die .{}{{transition-delay:{}ms}}",
+                    b.class, b.stagger_ms
+                )),
+                "stagger missing for {}",
+                b.class
+            );
+            assert!(
+                stylesheet.contains(&format!(
+                    "transform:translate({}px,{}px);fill:{}",
+                    b.dx(),
+                    b.dy(),
+                    b.hover_fill.css()
+                )),
+                "hover target missing for {}",
+                b.class
+            );
+        }
     }
 
     #[test]

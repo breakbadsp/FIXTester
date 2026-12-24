@@ -499,6 +499,7 @@ async fn index_handler(State(state): State<WebState>, Query(query): Query<IndexQ
                 &crate::model::blotter::columns_json::<crate::model::blotter::MessageColumn>(),
             )
             .replace("/*STATUS*/{}", &crate::status::vocabulary_json())
+            .replace("<!--BRAND_MARK-->", &crate::design::brand_mark_svg())
             .replace("<!--VERSION-->", crate::VERSION)
             .replace("<!--LOAD_GUIDE-->", &guide)
             .replace("<!--TESTS-->", include_str!("web/tests.html"))
@@ -755,6 +756,8 @@ mod tests {
         assert!(page.contains(&crate::design::css()));
         assert!(!page.contains("/*TOKENS*/"));
         assert!(page.contains(r#"<link rel="icon" type="image/svg+xml" href="/favicon.svg">"#));
+        assert!(!page.contains("<!--BRAND_MARK-->"));
+        assert_eq!(page.matches(&crate::design::brand_mark_svg()).count(), 2);
         let catalog = crate::model::blotter::catalog_json();
         assert!(page.contains(&format!("const BLOTTER_COLUMNS = {catalog};")));
         assert!(!page.contains("/*BLOTTER_COLUMNS*/"));
