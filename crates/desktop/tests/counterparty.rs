@@ -165,7 +165,9 @@ fn preview_is_offline_and_active_test_is_exclusive_and_replayable() {
     );
     assert_eq!(report.rows.len(), 4);
     let bytes = lab.save(generation).unwrap();
-    engine.counterparty(Command::Replay { generation }).unwrap();
+    engine
+        .counterparty(replay_command(generation, None))
+        .unwrap();
     wait(|| !lab.status().busy);
     assert!(lab.save(generation).is_err());
     assert_eq!(lab.save(lab.status().generation).unwrap(), bytes);
@@ -578,5 +580,137 @@ fn lost_evidence_never_establishes_a_peer_timeout() {
             && p.severity == Severity::CouldNotCheck
             && p.direction == Direction::Unknown));
         assert!(!r.cases.iter().any(|c| c.outcome == Outcome::Fail));
+    }
+}
+
+fn replay_command(generation: u64, tags: Option<&str>) -> Command {
+    Command::Replay {
+        generation,
+        custom_tags: tags.map(str::to_owned),
+    }
+}
+
+fn custom_tag_recording() -> Vec<u8> {
+    let mut log = Recording::new(
+        &Profile::standard(Version::Fix44),
+        Policy::default(),
+        0,
+        vec![],
+    );
+    for (flow, body) in [
+        (
+            Flow::Sent,
+            "35=1|49=C|56=B|34=1|52=20261213-10:00:00|112=PING|9001=x|",
+        ),
+        (
+            Flow::Received,
+            "35=0|49=B|56=C|34=1|52=20261213-10:00:00|112=PING|9001=y|",
+        ),
+        (
+            Flow::Received,
+            "35=8|49=B|56=C|34=2|52=20261213-10:00:00|37=O|17=E|150=0|39=0|55=ABC|54=1|151=2|14=0|6=0|453=1|448=P|9002=desk|447=D|452=3|",
+        ),
+    ] {
+        log.push_message(0, RecordedMessage::wire(flow, frame(body)))
+            .unwrap();
+    }
+    let mut bytes = vec![];
+    log.write(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn custom_tags_rescore_both_directions_without_rewriting_the_capture() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&dir.path().join("extensions.db")).unwrap();
+    let lab = engine.counterparty_lab();
+    let bytes = custom_tag_recording();
+    lab.import(bytes.clone(), Version::Fix44).unwrap();
+    wait(|| !lab.status().busy);
+    let strict = lab.report().unwrap();
+    let party = strict.problems.iter().find(|p| p.tag == Some(447)).unwrap();
+    assert!(party.title.contains("outside the Parties group"));
+    assert_eq!(party.rule, "field.disallowed");
+    let replay = |tags| engine.counterparty(replay_command(lab.status().generation, Some(tags)));
+    engine
+        .counterparty(Command::Baseline {
+            generation: lab.status().generation,
+        })
+        .unwrap();
+    replay("9002, 9001, 9001").unwrap();
+    wait(|| !lab.status().busy);
+    let report = lab.report().unwrap();
+    assert!(
+        !report
+            .problems
+            .iter()
+            .any(|p| matches!(p.tag, Some(447 | 452 | 9001 | 9002)))
+    );
+    assert_ne!(strict.digest, report.digest);
+    assert_eq!(report.custom_tags, "9001, 9002");
+    assert!(lab.status().comparison.contains("matching profiles"));
+    for case in [Scenario::PeerMessage, Scenario::TestRequest] {
+        assert!(
+            report
+                .cases
+                .iter()
+                .any(|c| c.spec.scenario == case && c.outcome == Outcome::Pass)
+        );
+    }
+    let detail = report.inspect(3, None, View::Full).unwrap();
+    for tag in [447, 9002] {
+        assert!(
+            detail
+                .fields
+                .iter()
+                .any(|f| f.tag == tag && f.path.first().is_some_and(|e| e.group == 453))
+        );
+    }
+    assert_eq!(lab.save(lab.status().generation).unwrap(), bytes);
+    let generation = lab.status().generation;
+    for bad in [
+        "447",
+        "0",
+        "9001,abc",
+        "9001,,9002",
+        "9001=foo",
+        "9001,35",
+        "4294967296",
+    ] {
+        assert!(replay(bad).is_err(), "{bad}");
+        assert_eq!(lab.status().generation, generation);
+    }
+    replay("").unwrap();
+    wait(|| !lab.status().busy);
+    let restored = lab.report().unwrap();
+    assert_eq!(restored.digest, strict.digest);
+    assert!(restored.problems.iter().any(|p| p.tag == Some(9001)));
+}
+
+#[test]
+fn party_source_explains_version_specific_values_and_group_order() {
+    for (version, valid, invalid) in [(Version::Fix43, "D", "G"), (Version::Fix44, "G", "Z")] {
+        let check = |fields: &str| {
+            let bytes = format!("35=8|453=1|448=P|{fields}|");
+            analyze(import(bytes.as_bytes(), version).unwrap(), Source::Import).unwrap()
+        };
+        assert!(
+            !check(&format!("447={valid}|452=3"))
+                .problems
+                .iter()
+                .any(|p| p.tag == Some(447))
+        );
+        let report = check(&format!("447={invalid}|452=3"));
+        let problem = report.problems.iter().find(|p| p.tag == Some(447)).unwrap();
+        assert_eq!(problem.rule, "field.enum");
+        assert!(problem.fix.contains("D (Proprietary)"));
+        assert_eq!(problem.fix.contains("G (MIC)"), version == Version::Fix44);
+        let order = check("452=3|447=D");
+        assert!(
+            order
+                .problems
+                .iter()
+                .any(|p| p.rule == "group.order" && p.fix.contains("448, 447, 452"))
+        );
     }
 }

@@ -5,7 +5,7 @@ use crate::{
     store::{SavedProfile, Store},
     transport::Sessions,
 };
-use fixreagent::{Recording, Scenario, Version};
+use fixreagent::{Profile, Recording, Scenario, Version};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -27,6 +27,7 @@ pub enum Command {
     },
     Replay {
         generation: u64,
+        custom_tags: Option<String>,
     },
     Baseline {
         generation: u64,
@@ -145,6 +146,56 @@ impl Lab {
             Ok((input::import(&data, version)?, "Imported offline".into()))
         })
     }
+    fn replay(&self, generation: u64, tags: Option<&str>) -> Result<()> {
+        let report = self.report_at(generation)?;
+        let tags = tags.unwrap_or(&report.custom_tags).trim();
+        let mut numbers = Vec::new();
+        if !tags.is_empty() {
+            for tag in tags.split(',').map(str::trim) {
+                let number = tag
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|_| tag.bytes().all(|b| b.is_ascii_digit()))
+                    .ok_or_else(|| {
+                        invalid("Enter comma-separated custom tag numbers, e.g. 9001, 9002.")
+                    })?;
+                numbers.push(number);
+            }
+        }
+        numbers.sort_unstable();
+        numbers.dedup();
+        let profile = Profile::standard(report.recording.header.version)
+            .with_custom_tags(&numbers)
+            .map_err(invalid)?;
+        let custom_tags = numbers
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.spawn(
+            None,
+            "Replaying offline".into(),
+            |_| {},
+            move |lab| {
+                if lab.status().generation != generation {
+                    return "The recording changed. Select it again.".into();
+                }
+                match super::analyze_with(
+                    report.recording.clone(),
+                    Source::Replay,
+                    profile,
+                    custom_tags,
+                ) {
+                    Ok(result) => {
+                        lab.publish(result);
+                        "Replayed offline".into()
+                    }
+                    Err(e) => format!("Test error · {e}"),
+                }
+            },
+        )
+    }
+
     fn baseline(&self, generation: u64) -> Result<()> {
         let mut s = self.state();
         if s.status.busy || s.status.generation != generation {
@@ -308,12 +359,10 @@ impl Store {
                     active::run(lab, &saved, scenario, reply_ms)
                 })
             }
-            Command::Replay { generation } => {
-                let r = lab.report_at(generation)?;
-                lab.start(Source::Replay, None, move |_| {
-                    Ok((r.recording.clone(), "Replayed offline".into()))
-                })
-            }
+            Command::Replay {
+                generation,
+                custom_tags,
+            } => lab.replay(generation, custom_tags.as_deref()),
             Command::Baseline { generation } => lab.baseline(generation),
             Command::Suite(config) => self.suite(sessions, &config),
             Command::Stop => {

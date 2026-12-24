@@ -407,6 +407,14 @@ through the reply deadline. **Set comparison baseline** keeps scenario
 verdicts for comparison with the next recording. Use the same dictionary
 and deadline. **Replay offline** sends no messages.
 
+For agreed extensions, enter comma-separated tag numbers such as `9001, 9002`
+in **Allowed custom tags** and select **Replay offline**. This rechecks both
+directions of the current recording. The tags remain visible and can occur
+inside a repeating group. Standard fields such as PartyIDSource (447)
+still use the selected FIX dictionary. Clear the list and replay to restore
+strict checks. Saved recordings retain the original bytes and dictionary.
+Reapply the list after import or a new capture.
+
 **Run test** opens a new plain TCP connection at sequence 1. Use a dedicated
 test initiator and a peer that expects a fresh session without credentials.
 Review the endpoint and templates in **Preview test**. Isolated scenarios

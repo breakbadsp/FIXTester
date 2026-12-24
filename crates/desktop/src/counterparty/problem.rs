@@ -285,6 +285,36 @@ fn from_check(
             .replace("{expected}", &f.expected)
             .replace("{tag}", &f.tag.map_or_default(|t| t.to_string()))
     };
+    let mut title = fill(text.title);
+    let mut what = fill(text.what);
+    let mut fix = fill(text.fix);
+    if f.tag == Some(447)
+        && let Some(def) = cx.p.field(447)
+    {
+        match f.rule.as_str() {
+            "field.enum" | "field.type" => {
+                let codes = def.values.keys().cloned().collect::<Vec<_>>().join(", ");
+                let mic = if def.values.contains_key("G") {
+                    " or G (MIC)"
+                } else {
+                    ""
+                };
+                fix = format!(
+                    "Choose one {} code from {codes}. For example, use D (Proprietary){mic} when applicable.",
+                    cx.p.version().begin_string()
+                );
+            }
+            "field.disallowed" if kind == "8" => {
+                title = fill("{field} is outside the Parties group in {message}");
+                what = "PartyIDSource belongs to a Parties entry. A missing count or an unexpected field can put it outside that entry.".into();
+                fix = "Check the count (453) and field order (448, 447, 452). If a custom tag interrupts the entry, add its number to Allowed custom tags and replay.".into();
+            }
+            "group.order" | "group.delimiter" => {
+                fix = "Start each Parties entry with PartyID (448). Send the fields in order (448, 447, 452).".into();
+            }
+            _ => {}
+        }
+    }
     Problem {
         severity,
         fix_first: severity == Severity::MustFix && matches!(area, Area::Framing | Area::Session),
@@ -295,10 +325,10 @@ fn from_check(
         kind: kind.into(),
         message: cx.type_label(kind),
         public: f.tag.is_none_or(visible),
-        title: fill(text.title),
-        what: fill(text.what),
+        title,
+        what,
         why: fill(text.why),
-        fix: fill(text.fix),
+        fix,
         expected: f.expected.clone(),
         hits: vec![],
     }
@@ -452,9 +482,9 @@ const TEXTS: &[Text] = &[
     t(
         "field.unknown",
         "Tag {tag} is not a defined FIX field",
-        "No FIX version defines this tag. It is possibly a user-defined field.",
+        "The built-in FIX dictionaries do not define this tag.",
         "A strict peer rejects the message (35=3, reason 0).",
-        "Remove the tag, or load the venue dictionary that defines it.",
+        "If both sides agreed to this tag, enter its number in Allowed custom tags and replay offline. Otherwise remove the tag.",
     ),
     t(
         "field.version",

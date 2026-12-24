@@ -49,7 +49,7 @@ def check_workstation(page):
     expect(page.locator("#nav-tests")).to_have_attribute("aria-current", "page")
     page.locator("#ct-file").set_input_files({
         "name": "messages.log", "mimeType": "text/plain",
-        "buffer": b"35=D|54=Z|38=ABC|554=private-test|\n35=0|100=XLON|",
+        "buffer": b"35=D|54=Z|38=ABC|554=private-test|9001=DESK|\n35=0|100=XLON|",
     })
     expect(page.locator("#ct-status")).to_have_text("Imported offline")
     problems = page.locator("#ct-list")
@@ -78,8 +78,17 @@ def check_workstation(page):
         page.locator("#ct-save").click()
     saved = download.value.path().read_bytes()
     assert len(saved.splitlines()) == 3
+    page.locator("#ct-custom-tags").fill("9001")
     page.locator("#ct-replay").click()
     expect(page.locator("#ct-status")).to_have_text("Replayed offline")
+    expect(page.locator("#ct-overview")).to_contain_text("Allowed custom tags · 9001")
+    page.locator("#ct-tabs [data-tab=findings]").click()
+    expect(problems).not_to_contain_text("Tag 9001")
+    expect(problems).to_contain_text("OrderQty (38)")
+    page.locator("#ct-custom-tags").fill("")
+    page.locator("#ct-replay").click()
+    expect(problems).to_contain_text("Tag 9001")
+    expect(page.locator("#ct-overview")).not_to_contain_text("Allowed custom tags")
     page.locator("#ct-clear").click()
     expect(page.locator("#ct-save")).to_be_disabled()
     page.locator("#nav-load").click()

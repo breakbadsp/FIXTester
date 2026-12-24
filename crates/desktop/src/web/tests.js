@@ -74,6 +74,7 @@ async function refreshTests() {
       const data = await api('/api/tests/results');
       tests.generation = data.generation;
       tests.result = data.results;
+      ct('custom-tags').value = tests.result?.custom_tags || '';
       tests.selected = tests.base = tests.open = tests.focusProblem = null;
       tests.all = {};
       tests.kind = 'all';
@@ -98,6 +99,7 @@ async function refreshTests() {
       ct('overview').innerHTML = r
         ? `${verdictHtml(r)}<strong>${r.source} · ${r.version}</strong> · ${r.rows.length} events · ${r.end_ms} ms<br>
         ${r.cases.filter((c) => c.outcome === 'Skipped').length} scenarios untested · ${r.reply_ms} ms reply policy
+        ${r.custom_tags ? `<div>Allowed custom tags · ${esc(r.custom_tags)}</div>` : ''}
         ${r.limits.map((v) => `<div class="danger-text">${esc(v)}</div>`).join('')}
         <details><summary>Analysis details</summary><div class="wrap mono">FIXReagent ${r.revision}<br>Dictionary ${esc(r.digest)}</div></details>`
         : 'Analyze a saved session, import a recording or observe a running connection. These actions send no FIX messages.';
@@ -109,7 +111,8 @@ async function refreshTests() {
         tests.focus = null;
       }
     }
-    ct('baseline').disabled = ct('save').disabled = ct('replay').disabled = status.busy || !tests.result;
+    ct('custom-tags').disabled = ct('baseline').disabled = ct('save').disabled = ct('replay').disabled =
+      status.busy || !tests.result;
   } catch (e) {
     ct('status').textContent = e.message;
   } finally {
@@ -392,7 +395,10 @@ $('tests-history').onclick = testAction(async () => {
   tests.focus = S.selectedEntry;
   await testsCommand('history', { profile: S.selectedProfile, focus: S.selectedEntry });
 });
-for (const op of ['stop', 'clear', 'replay', 'baseline'])
+ct('replay').onclick = testAction(() =>
+  testsCommand('replay', { generation: tests.generation, custom_tags: ct('custom-tags').value }),
+);
+for (const op of ['stop', 'clear', 'baseline'])
   ct(op).onclick = testAction(() => testsCommand(op, { generation: tests.generation }));
 ct('import').onclick = () => ct('file').click();
 ct('file').onchange = testAction(async () => {
