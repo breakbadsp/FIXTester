@@ -2514,10 +2514,10 @@ fn counterparty_import_inspect_save_and_replay_offline() {
     ui.workspace.tests.set_file_for_test(&saved);
     ui.click("Save recording");
     assert!(saved.exists());
-    ui.enter("Allowed custom tags", "9001");
+    ui.enter("Allowed tags and values", "9001");
     ui.click("Replay offline");
     ui.wait_for(accesskit::Role::Label, "Replayed offline");
-    ui.wait_for(accesskit::Role::Label, "Allowed custom tags · 9001");
+    ui.wait_for(accesskit::Role::Label, "Allowed tags and values · 9001");
     assert!(ui.find(accesskit::Role::Button, "Tag 9001").is_none());
     ui.wait_for(accesskit::Role::Button, "Side (54) has an undefined value");
     ui.click("Clear results");

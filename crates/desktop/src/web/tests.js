@@ -99,7 +99,7 @@ async function refreshTests() {
       ct('overview').innerHTML = r
         ? `${verdictHtml(r)}<strong>${r.source} · ${r.version}</strong> · ${r.rows.length} events · ${r.end_ms} ms<br>
         ${r.cases.filter((c) => c.outcome === 'Skipped').length} scenarios untested · ${r.reply_ms} ms reply policy
-        ${r.custom_tags ? `<div>Allowed custom tags · ${esc(r.custom_tags)}</div>` : ''}
+        ${r.custom_tags ? `<div>Allowed tags and values · ${esc(r.custom_tags)}</div>` : ''}
         ${r.limits.map((v) => `<div class="danger-text">${esc(v)}</div>`).join('')}
         <details><summary>Analysis details</summary><div class="wrap mono">FIXReagent ${r.revision}<br>Dictionary ${esc(r.digest)}</div></details>`
         : 'Analyze a saved session, import a recording or observe a running connection. These actions send no FIX messages.';

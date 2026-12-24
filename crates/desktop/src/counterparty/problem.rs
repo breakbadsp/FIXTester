@@ -303,11 +303,14 @@ fn from_check(
                     "Choose one {} code from {codes}. For example, use D (Proprietary){mic} when applicable.",
                     cx.p.version().begin_string()
                 );
+                if !def.values.contains_key("N") {
+                    fix.push_str(" N (Legal Entity Identifier) joined FIX in a later extension pack. If both sides agreed to it, enter 447=N in Allowed tags and values and replay offline.");
+                }
             }
             "field.disallowed" if kind == "8" => {
                 title = fill("{field} is outside the Parties group in {message}");
                 what = "PartyIDSource belongs to a Parties entry. A missing count or an unexpected field can put it outside that entry.".into();
-                fix = "Check the count (453) and field order (448, 447, 452). If a custom tag interrupts the entry, add its number to Allowed custom tags and replay.".into();
+                fix = "Check the count (453) and field order (448, 447, 452). If a custom tag interrupts the entry, add its number to Allowed tags and values and replay.".into();
             }
             "group.order" | "group.delimiter" => {
                 fix = "Start each Parties entry with PartyID (448). Send the fields in order (448, 447, 452).".into();
@@ -470,7 +473,7 @@ const TEXTS: &[Text] = &[
         "{field} has an undefined value in {message}",
         "The value is not one that {version} defines for this field. Expected: {expected}.",
         "The peer can reject the message (35=3, reason 5) or misread it.",
-        "Map the value to a defined FIX value, or agree on a venue dictionary with the peer.",
+        "Map the value to a defined FIX value. If both sides agreed to this value, enter {tag}=value in Allowed tags and values and replay offline.",
     ),
     t(
         "field.type",
@@ -484,7 +487,7 @@ const TEXTS: &[Text] = &[
         "Tag {tag} is not a defined FIX field",
         "The built-in FIX dictionaries do not define this tag.",
         "A strict peer rejects the message (35=3, reason 0).",
-        "If both sides agreed to this tag, enter its number in Allowed custom tags and replay offline. Otherwise remove the tag.",
+        "If both sides agreed to this tag, enter its number in Allowed tags and values and replay offline. Otherwise remove the tag.",
     ),
     t(
         "field.version",

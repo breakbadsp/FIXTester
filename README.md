@@ -407,11 +407,12 @@ through the reply deadline. **Set comparison baseline** keeps scenario
 verdicts for comparison with the next recording. Use the same dictionary
 and deadline. **Replay offline** sends no messages.
 
-For agreed extensions, enter comma-separated tag numbers such as `9001, 9002`
-in **Allowed custom tags** and select **Replay offline**. This rechecks both
-directions of the current recording. The tags remain visible and can occur
-inside a repeating group. Standard fields such as PartyIDSource (447)
-still use the selected FIX dictionary. Clear the list and replay to restore
+For agreed extensions, enter a comma-separated list such as `9001, 447=N` in
+**Allowed tags and values** and select **Replay offline**. `9001` allows a
+custom tag, also inside a repeating group. `447=N` allows one more value of a
+standard field: PartyIDSource N (Legal Entity Identifier) is newer than FIX
+4.4, so the strict check reports it. The list applies to both directions of the
+current recording, and the fields remain visible. Clear the list and replay to restore
 strict checks. Saved recordings retain the original bytes and dictionary.
 Reapply the list after import or a new capture.
 

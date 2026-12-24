@@ -399,10 +399,10 @@ impl Workspace {
         if ui.button("Set comparison baseline").clicked() {
             self.test_command(Command::Baseline { generation });
         }
-        let label = ui.label("Allowed custom tags");
+        let label = ui.label("Allowed tags and values");
         ui.add(
             egui::TextEdit::singleline(&mut self.tests.custom_tags)
-                .hint_text("9001, 9002")
+                .hint_text("9001, 447=N")
                 .desired_width(ui.available_width()),
         )
         .labelled_by(label.id);
@@ -625,7 +625,7 @@ impl Panel {
             r.reply_ms
         ));
         if !r.custom_tags.is_empty() {
-            ui.label(format!("Allowed custom tags · {}", r.custom_tags));
+            ui.label(format!("Allowed tags and values · {}", r.custom_tags));
         }
         for text in &r.limits {
             ui.colored_label(egui::Color32::ORANGE, *text);

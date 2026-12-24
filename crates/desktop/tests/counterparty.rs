@@ -676,6 +676,10 @@ fn custom_tags_rescore_both_directions_without_rewriting_the_capture() {
         "9001=foo",
         "9001,35",
         "4294967296",
+        "447=",
+        "=N",
+        "448=N",
+        "35=ZZ",
     ] {
         assert!(replay(bad).is_err(), "{bad}");
         assert_eq!(lab.status().generation, generation);
@@ -712,5 +716,47 @@ fn party_source_explains_version_specific_values_and_group_order() {
                 .iter()
                 .any(|p| p.rule == "group.order" && p.fix.contains("448, 447, 452"))
         );
+    }
+}
+
+#[test]
+fn agreed_values_accept_lei_party_sources_only_when_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&dir.path().join("values.db")).unwrap();
+    let lab = engine.counterparty_lab();
+    let sources = |observed: &[&str]| {
+        let report = lab.report().unwrap();
+        let hits: Vec<_> = report
+            .problems
+            .iter()
+            .filter(|p| p.tag == Some(447))
+            .flat_map(|p| p.hits.iter().map(|h| h.observed.clone()))
+            .collect();
+        assert_eq!(hits, observed);
+    };
+    for version in [Version::Fix43, Version::Fix44] {
+        let log = b"35=8|453=2|448=A|447=D|452=1|448=B|447=N|452=3|\n35=8|453=1|448=A|447=D|452=1|\n35=8|453=1|448=A|447=Z|452=1|";
+        lab.import(log.to_vec(), version).unwrap();
+        wait(|| !lab.status().busy);
+        sources(&["N", "Z"]);
+        let strict = lab.report().unwrap();
+        let problem = strict.problems.iter().find(|p| p.tag == Some(447)).unwrap();
+        assert!(
+            problem
+                .fix
+                .contains("enter 447=N in Allowed tags and values")
+        );
+        for (list, shown, remaining) in [
+            ("447=N, 9001,447=N", "9001, 447=N", &["Z"][..]),
+            ("", "", &["N", "Z"][..]),
+        ] {
+            engine
+                .counterparty(replay_command(lab.status().generation, Some(list)))
+                .unwrap();
+            wait(|| !lab.status().busy);
+            assert_eq!(lab.report().unwrap().custom_tags, shown);
+            sources(remaining);
+        }
+        assert_eq!(lab.report().unwrap().digest, strict.digest);
     }
 }
