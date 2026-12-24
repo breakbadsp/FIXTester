@@ -18,7 +18,7 @@ use fixreagent::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const REVISION: &str = "06a601757ff163ccb0157bf5c1523f6897f7cd1f";
+pub const REVISION: &str = "c98a1650d290cceee67bf7b526ae8093ad8e0073";
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 pub enum Source {

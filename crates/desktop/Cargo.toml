@@ -24,7 +24,7 @@ web = [
 tui = ["dep:crossterm", "dep:ratatui"]
 
 [dependencies]
-fixreagent = { git = "https://github.com/breakbadsp/FIXReagent.git", rev = "06a601757ff163ccb0157bf5c1523f6897f7cd1f" }
+fixreagent = { git = "https://github.com/breakbadsp/FIXReagent.git", rev = "c98a1650d290cceee67bf7b526ae8093ad8e0073" }
 axum = { version = "0.8", optional = true, default-features = false, features = [
   "http1",
   "json",
