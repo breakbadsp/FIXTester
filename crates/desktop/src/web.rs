@@ -1672,6 +1672,8 @@ mod tests {
             .find(|(id, _)| *id == bust)
             .unwrap();
         assert!(pipe.contains("|19="), "bust needs ExecRefID: {pipe}");
+        // The peer can have the bust before the sender records it, and only a recorded bust counts.
+        wait_for(&app, acc, "8", "Sent", "|150=H|").await;
 
         let rejected = HttpRequest::builder()
             .method("POST")
@@ -2406,6 +2408,11 @@ mod tests {
         post_ok(&app, &session("heartbeat"), None).await;
         let (_, beat) = wait_message(&app, acc, "0", "Received", last, "|35=0|").await;
         assert!(!beat.contains("|112="), "{beat}");
+        // The peer can have the Heartbeat before the sender records it.
+        wait_profile(&app, init, "Heartbeat not recorded", |p| {
+            p["next_sender"] == 4
+        })
+        .await;
 
         let kept = numbers(&profile(&app, init).await);
         post_ok(&app, &session("clear-history"), None).await;
