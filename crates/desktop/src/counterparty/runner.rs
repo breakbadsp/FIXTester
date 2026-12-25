@@ -1,6 +1,6 @@
 use super::{Results, Source, Tap, active, analyze, input, live, oms};
 use crate::{
-    Result, invalid,
+    Error, Result, invalid,
     load::LoadCoordinator,
     logging,
     store::{SavedProfile, Store},
@@ -253,7 +253,7 @@ impl Lab {
                         message
                     }
                     Err(error) => {
-                        tracing::error!(target: logging::CONFORMANCE, "Failed: {error}");
+                        log_failure(&error);
                         format!("Test error · {error}")
                     }
                 };
@@ -267,6 +267,16 @@ impl Lab {
         s.status.active = active;
         s.status.message = message;
         Ok(())
+    }
+}
+
+/// The reason for `Invalid` can quote a recorded message, so only the page shows it.
+pub(super) fn log_failure(error: &Error) {
+    match error {
+        Error::Invalid(_) => {
+            tracing::error!(target: logging::CONFORMANCE, "Failed; the FIX Conformance page shows the reason");
+        }
+        error => tracing::error!(target: logging::CONFORMANCE, "Failed: {error}"),
     }
 }
 

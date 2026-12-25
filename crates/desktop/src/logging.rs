@@ -9,7 +9,8 @@
 //!
 //! A log line never has the bytes, the Text (58), or another free-text value of a FIX message:
 //! a Logon has credentials, and a peer can repeat them in a Text. Log the MsgType, the sequence
-//! number, and numeric codes. The message itself is in the timeline.
+//! number, and numeric codes. The message itself is in the timeline. A parser error can quote its
+//! input, so do not log the text of one for a message or a recording.
 
 use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
@@ -38,8 +39,10 @@ pub const WEB: &str = "fixtester::web";
 const PREFIX: &str = "fixtester";
 const AREAS: [&str; 6] = [APP, SESSION, LOAD, CONFORMANCE, STORAGE, WEB];
 
-/// A running FIXTester reads this file in its data directory, applies it, and removes it.
+/// `--set-log-level` writes this file in the data directory. The running FIXTester renames it to
+/// `TAKEN`, applies it, and removes it as the answer.
 const REQUEST: &str = "log-level";
+const TAKEN: &str = "log-level.taken";
 const POLL: Duration = Duration::from_millis(250);
 const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 
@@ -145,34 +148,41 @@ pub fn start(levels: &Levels, directory: &Path, to_file: bool) -> Result<()> {
         .map_err(|error| invalid(format!("The log did not start: {error}")))?;
 
     // A request that no process applied must not change this run.
-    let request = directory.join(REQUEST);
-    match std::fs::remove_file(&request) {
-        Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
-        _ => {}
+    for name in [REQUEST, TAKEN] {
+        match std::fs::remove_file(directory.join(name)) {
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
     }
+    let directory = directory.to_owned();
     thread::Builder::new()
         .name("fixtester-log".into())
-        .spawn(move || watch(&request, &handle))?;
+        .spawn(move || watch(&directory, &handle))?;
     Ok(())
 }
 
-fn watch(request: &Path, handle: &reload::Handle<Targets, Registry>) {
+fn watch(directory: &Path, handle: &reload::Handle<Targets, Registry>) {
+    let taken = directory.join(TAKEN);
     loop {
         thread::sleep(POLL);
-        match std::fs::read_to_string(request) {
+        // The rename decides between this process and a command that withdraws its request.
+        match std::fs::rename(directory.join(REQUEST), &taken) {
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            Err(error) => tracing::warn!(target: APP, "Cannot read the log level: {error}"),
-            Ok(text) => match text.parse::<Levels>() {
-                Ok(levels) => apply(&levels, handle),
-                Err(error) => tracing::warn!(target: APP, "Log level not changed. {error}"),
-            },
+            Err(error) => {
+                tracing::error!(target: APP, "The log level cannot change until the next start: {error}");
+                return;
+            }
+            Ok(()) => {}
         }
-        if let Err(error) = std::fs::remove_file(request) {
-            tracing::error!(
-                target: APP,
-                "Cannot remove the log level request, so the level stays as it is until the next start: {error}"
-            );
-            return;
+        match std::fs::read_to_string(&taken)
+            .map_err(Error::from)
+            .and_then(|text| text.parse::<Levels>())
+        {
+            Ok(levels) => apply(&levels, handle),
+            Err(error) => tracing::warn!(target: APP, "Log level not changed: {error}"),
+        }
+        if let Err(error) = std::fs::remove_file(&taken) {
+            tracing::warn!(target: APP, "Cannot confirm the log level: {error}");
         }
     }
 }
@@ -198,18 +208,23 @@ pub fn request(directory: &Path, levels: &Levels) -> Result<()> {
             directory.display()
         )));
     }
-    let request = directory.join(REQUEST);
+    // One command at a time, so each one gets the answer to its own request.
+    let turn = File::open(directory)?;
+    turn.lock()?;
+    let (request, taken) = (directory.join(REQUEST), directory.join(TAKEN));
     // A rename shows the reader a complete file.
-    let partial = directory.join(format!("{REQUEST}.{}", std::process::id()));
+    let partial = directory.join("log-level.new");
     std::fs::write(&partial, &levels.text)?;
     std::fs::rename(&partial, &request)?;
     let deadline = Instant::now() + ANSWER_LIMIT;
-    while request.try_exists()? {
+    // The order matters: a request that is gone is already `taken`.
+    while request.try_exists()? || taken.try_exists()? {
         if Instant::now() >= deadline {
-            let _ = std::fs::remove_file(&request);
-            return Err(invalid(
-                "The running FIXTester did not answer, so its log level is unchanged. Restart it with --log-level.",
-            ));
+            return Err(invalid(if std::fs::remove_file(&request).is_ok() {
+                "The running FIXTester did not answer, so its log level is unchanged."
+            } else {
+                "The running FIXTester has the new log level but cannot write its log now. The level changes when it can, for example when its terminal is no longer paused."
+            }));
         }
         thread::sleep(Duration::from_millis(50));
     }

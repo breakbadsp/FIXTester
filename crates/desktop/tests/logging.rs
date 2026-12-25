@@ -120,12 +120,15 @@ impl App {
         });
     }
 
-    /// Sends a POST and returns the response.
     fn post(&self, path: &str, body: &str) -> String {
+        self.request("POST", path, body)
+    }
+
+    fn request(&self, method: &str, path: &str, body: &str) -> String {
         let mut stream = TcpStream::connect(&self.address).unwrap();
         write!(
             stream,
-            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\n\
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\n\
              Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
@@ -272,6 +275,16 @@ fn the_log_never_shows_a_credential_at_any_level() {
         .write_all(b"8=FIX.4.4\x01554=password-e07b\x01")
         .unwrap();
     app.wait_for_log("Session 1 lost its connection");
+    // The parser of an imported recording quotes the value that it refuses.
+    let import = r#"{"version":"8=FIX.4.4|35=A|554=password-e07b|"}"#;
+    app.post("/api/tests/import/FIX.4.4", import);
+    app.wait_for_log("ERROR fixtester::conformance: ");
+    let mut status = String::new();
+    wait("import result", || {
+        status = app.request("GET", "/api/tests", "");
+        status.contains("Test error")
+    });
+    assert!(status.contains("password-e07b"), "{status}");
     // The web token, right in each request above and wrong here.
     app.post("/api/auth/login", r#"{"token":"wrong-token-b4"}"#);
     app.wait_for_log("Login refused");
@@ -318,6 +331,84 @@ fn the_start_up_level_controls_the_first_lines_and_a_wrong_level_stops_the_start
 }
 
 #[test]
+fn two_level_changes_at_the_same_time_both_apply() {
+    let app = App::start(&[]);
+    let directory = app.directory.path();
+    for _ in 0..4 {
+        thread::scope(|scope| {
+            scope.spawn(|| change_level(directory, "debug"));
+            scope.spawn(|| change_level(directory, "trace"));
+        });
+    }
+    let log = app.log();
+    assert_eq!(
+        log.matches("Log level changes to debug").count(),
+        4,
+        "{log}"
+    );
+    assert_eq!(
+        log.matches("Log level changes to trace").count(),
+        4,
+        "{log}"
+    );
+}
+
+#[test]
+fn a_paused_terminal_delays_a_level_change_and_the_next_one_works() {
+    let (mut keyboard, terminal) = open_terminal();
+    let directory = tempfile::tempdir().unwrap();
+    let mut process = fixtester(directory.path())
+        .args(["--web", "--listen", "127.0.0.1:0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(terminal)
+        .spawn()
+        .unwrap();
+    let mut screen = String::new();
+    let mut read_until = |keyboard: &mut File, text: &str| {
+        while !screen.contains(text) {
+            let mut bytes = [0; 256];
+            let count = keyboard.read(&mut bytes).unwrap();
+            screen.push_str(&String::from_utf8_lossy(&bytes[..count]));
+        }
+    };
+    read_until(&mut keyboard, "starting Web");
+
+    // Ctrl-S pauses the terminal, so the process waits in its write of the next line.
+    keyboard.write_all(b"\x13").unwrap();
+    let late = set_level(directory.path(), "debug");
+    assert!(!late.status.success());
+    let problem = String::from_utf8(late.stderr).unwrap();
+    assert!(problem.contains("cannot write its log now"), "{problem}");
+    keyboard.write_all(b"\x11").unwrap();
+    read_until(&mut keyboard, "Log level changes to debug");
+    change_level(directory.path(), "trace");
+    read_until(&mut keyboard, "Log level changes to trace");
+    process.kill().unwrap();
+    process.wait().unwrap();
+}
+
+#[test]
+fn a_stopped_process_leaves_the_level_unchanged() {
+    let app = App::start(&[]);
+    let signal = |name: &str| {
+        let status = Command::new("kill")
+            .args([name, &app.process.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    signal("-STOP");
+    let output = set_level(app.directory.path(), "debug");
+    signal("-CONT");
+    assert!(!output.status.success());
+    let problem = String::from_utf8(output.stderr).unwrap();
+    assert!(problem.contains("its log level is unchanged"), "{problem}");
+    change_level(app.directory.path(), "trace");
+    assert!(!app.log().contains("changes to debug"), "{}", app.log());
+}
+
+#[test]
 fn a_damaged_database_is_an_error_line() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(directory.path().join("fixtester.sqlite3"), [b'x'; 8192]).unwrap();
@@ -353,8 +444,8 @@ fn a_level_change_with_no_running_fixtester_says_so() {
     check();
 }
 
-#[test]
-fn the_terminal_ui_logs_to_a_private_file_and_not_on_its_terminal() {
+/// The keyboard and screen side of a terminal, and the side for a process.
+fn open_terminal() -> (File, File) {
     let master = rustix::pty::openpt(rustix::pty::OpenptFlags::RDWR).unwrap();
     rustix::pty::grantpt(&master).unwrap();
     rustix::pty::unlockpt(&master).unwrap();
@@ -371,7 +462,12 @@ fn the_terminal_ui_logs_to_a_private_file_and_not_on_its_terminal() {
         .write(true)
         .open(name.to_str().unwrap())
         .unwrap();
-    let mut keyboard = File::from(master);
+    (File::from(master), terminal)
+}
+
+#[test]
+fn the_terminal_ui_logs_to_a_private_file_and_not_on_its_terminal() {
+    let (mut keyboard, terminal) = open_terminal();
     let mut screen = keyboard.try_clone().unwrap();
     // The read fails with EIO when no process has the terminal open.
     let reader = thread::spawn(move || {
