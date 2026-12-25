@@ -25,7 +25,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 
 use crate::engine::Engine;
-use crate::{Result, invalid};
+use crate::{Result, invalid, logging};
 
 const APP_HTML: &str = include_str!("web/app.html");
 const COOKIE_NAME: &str = "fixtester_token";
@@ -396,10 +396,12 @@ async fn security_and_csrf_middleware(
             .and_then(|v| v.to_str().ok())
         && !is_loopback_host(host)
     {
+        tracing::warn!(target: logging::WEB, "Request blocked: its Host header is not a loopback name");
         return forbidden("Host header is not permitted for loopback binding.");
     }
 
     if is_mutating_method(request.method()) && is_cross_site_request(request.headers()) {
+        tracing::warn!(target: logging::WEB, "Request blocked: another site sent it");
         return forbidden("Cross-site state-changing request rejected.");
     }
 
@@ -550,6 +552,7 @@ async fn auth_login(State(state): State<WebState>, Json(body): Json<LoginBody>) 
         return Json(serde_json::json!({ "ok": true })).into_response();
     };
     if !constant_time_eq(expected.as_bytes(), body.token.trim().as_bytes()) {
+        tracing::warn!(target: logging::WEB, "Login refused: the access token is wrong");
         tokio::time::sleep(Duration::from_millis(250)).await;
         return (
             StatusCode::UNAUTHORIZED,

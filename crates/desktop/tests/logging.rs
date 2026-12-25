@@ -1,0 +1,410 @@
+#![allow(clippy::unwrap_used)]
+#![cfg(all(feature = "web", feature = "tui"))]
+//! The log of a running FIXTester: what each level shows, how a level changes, and what the log
+//! must never show.
+
+use std::fs::File;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use fix_dict::Version;
+use fix_session::Role;
+use fixtester_desktop::model::Profile;
+use fixtester_desktop::store::Store;
+
+#[allow(dead_code)]
+#[path = "support/wire.rs"]
+mod wire;
+use wire::Wire;
+
+const TOKEN: &str = "web-token-7f3a";
+
+fn wait(what: &str, mut condition: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !condition() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "Timed out: {what}"
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn fixtester(directory: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fixtester"));
+    command.arg("--data-dir").arg(directory);
+    command
+}
+
+fn set_level(directory: &Path, levels: &str) -> Output {
+    fixtester(directory)
+        .args(["--set-log-level", levels])
+        .output()
+        .unwrap()
+}
+
+fn change_level(directory: &Path, levels: &str) {
+    let output = set_level(directory, levels);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("The log level is now {levels}.\n")
+    );
+}
+
+/// A FIXTester web server with one acceptor session. Its stderr goes to a file.
+struct App {
+    directory: tempfile::TempDir,
+    process: Child,
+    /// FIXTester prints more lines after the address, and a closed pipe would stop it.
+    _stdout: ChildStdout,
+    address: String,
+    profile: Profile,
+}
+
+impl App {
+    fn start(arguments: &[&str]) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let free = TcpListener::bind("127.0.0.1:0").unwrap();
+        let profile = Profile {
+            name: "Log".into(),
+            version: Version::Fix44,
+            sender: "TESTER".into(),
+            target: "PEER".into(),
+            role: Role::Acceptor,
+            address: free.local_addr().unwrap(),
+            heartbeat: 30,
+        };
+        drop(free);
+        let id = Store::open(&directory.path().join("fixtester.sqlite3"))
+            .unwrap()
+            .save_profile(None, &profile)
+            .unwrap();
+        assert_eq!(id, 1);
+        let mut process = fixtester(directory.path())
+            .args(["--web", "--listen", "127.0.0.1:0", "--token", TOKEN])
+            .args(arguments)
+            .stdout(Stdio::piped())
+            .stderr(File::create(directory.path().join("stderr")).unwrap())
+            .spawn()
+            .unwrap();
+        let mut banner = String::new();
+        let mut stdout = process.stdout.take().unwrap();
+        while !banner.contains('\n') {
+            let mut byte = [0];
+            stdout.read_exact(&mut byte).unwrap();
+            banner.push(char::from(byte[0]));
+        }
+        let address = banner.trim().rsplit("//").next().unwrap().to_owned();
+        Self {
+            directory,
+            process,
+            _stdout: stdout,
+            address,
+            profile,
+        }
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.directory.path().join("stderr")).unwrap()
+    }
+
+    fn wait_for_log(&self, text: &str) {
+        wait(&format!("{text:?} in:\n{}", self.log()), || {
+            self.log().contains(text)
+        });
+    }
+
+    /// Sends a POST and returns the response.
+    fn post(&self, path: &str, body: &str) -> String {
+        let mut stream = TcpStream::connect(&self.address).unwrap();
+        write!(
+            stream,
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    /// Starts the session and connects a peer to it.
+    fn peer(&self) -> Wire {
+        let response = self.post("/api/sessions/1/start", "{}");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        Wire::new(
+            TcpStream::connect(self.profile.address).unwrap(),
+            &self.profile,
+        )
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+/// The reply shows that FIXTester handled each earlier message.
+fn test_request(wire: &mut Wire, seq: u64, reply_seq: u64) {
+    wire.send(b"1", seq, &[(112, b"SYNC")]);
+    wire.receive(b"0", reply_seq);
+}
+
+#[test]
+fn the_level_changes_while_a_session_stays_connected() {
+    let app = App::start(&[]);
+    let directory = app.directory.path();
+    let mut wire = app.peer();
+    wire.logon(1, false);
+    wire.receive(b"A", 1);
+    app.wait_for_log("INFO fixtester::session: Session 1 logged on");
+
+    // `info` is the default: no line for each message.
+    test_request(&mut wire, 2, 2);
+    assert!(!app.log().contains("TRACE"), "{}", app.log());
+    assert!(!app.log().contains("DEBUG"), "{}", app.log());
+
+    change_level(directory, "info,session=trace");
+    test_request(&mut wire, 3, 3);
+    app.wait_for_log("TRACE fixtester::session: Session 1 RX 35=1 34=3");
+    app.wait_for_log("TRACE fixtester::session: Session 1 TX 35=0 34=3");
+    // Another area keeps its level.
+    assert!(!app.log().contains("fixtester::storage"), "{}", app.log());
+
+    // A reject is a `warn`, so `error` hides it and `warn` shows it.
+    change_level(directory, "error");
+    wire.send(b"3", 4, &[(45, b"2"), (373, b"5")]);
+    test_request(&mut wire, 5, 4);
+    assert!(!app.log().contains("rejected message"), "{}", app.log());
+    change_level(directory, "warn");
+    wire.send(b"3", 6, &[(45, b"3"), (373, b"5")]);
+    test_request(&mut wire, 7, 5);
+    app.wait_for_log(
+        "WARN fixtester::session: Session 1: the peer rejected message 3 (reason 5, tag 0)",
+    );
+    assert!(!app.log().contains("34=7"), "{}", app.log());
+
+    // A wrong level names the problem and changes nothing.
+    let refused = set_level(directory, "debgu");
+    assert!(!refused.status.success());
+    let problem = String::from_utf8(refused.stderr).unwrap();
+    assert!(problem.contains("Unknown log level \"debgu\""), "{problem}");
+    wire.send(b"3", 8, &[(45, b"4"), (373, b"5")]);
+    app.wait_for_log("the peer rejected message 4");
+    assert!(!directory.join("log-level").exists());
+}
+
+#[test]
+fn a_sequence_gap_a_resend_and_a_logout_each_log_one_line() {
+    let app = App::start(&[]);
+    let mut wire = app.peer();
+    wire.logon(1, false);
+    wire.receive(b"A", 1);
+    wire.send(b"0", 5, &[]);
+    wire.receive(b"2", 2);
+    wire.send(b"4", 2, &[(123, b"Y"), (36, b"6")]);
+    wire.send(b"2", 6, &[(7, b"1"), (16, b"0")]);
+    wire.receive(b"4", 1);
+    wire.send(b"5", 7, &[]);
+    wire.receive(b"5", 3);
+    app.wait_for_log("logged out");
+    let log = app.log();
+    for line in [
+        "WARN fixtester::session: Session 1 sequence gap: expected 2, received 5;",
+        "INFO fixtester::session: Session 1 sequence gap closed",
+        "WARN fixtester::session: Session 1: the peer asked for a resend of 1 to 0;",
+        "INFO fixtester::session: Session 1 logged out",
+    ] {
+        assert_eq!(log.matches(line).count(), 1, "{line:?} in:\n{log}");
+    }
+}
+
+#[test]
+fn the_log_never_shows_a_credential_at_any_level() {
+    let app = App::start(&["--log-level", "trace"]);
+    let mut wire = app.peer();
+    wire.send(
+        b"A",
+        1,
+        &[
+            (98, b"0"),
+            (108, b"30"),
+            (95, b"12"),
+            (96, b"rawdata-9c1e"),
+            (553, b"user-51aa"),
+            (554, b"password-e07b"),
+            (925, b"newpassword-22d9"),
+        ],
+    );
+    wire.receive(b"A", 1);
+    // The peer repeats the password in a Text and in the MsgType.
+    let echo = b"password-e07b is wrong";
+    wire.send(b"3", 2, &[(45, b"1"), (373, b"5"), (58, echo)]);
+    wire.send(b"j", 3, &[(45, b"1"), (380, b"3"), (58, echo)]);
+    wire.send(b"8", 4, &[(37, b"1"), (39, b"8"), (103, b"0"), (58, echo)]);
+    wire.send(b"password-e07b", 5, &[(554, b"password-e07b")]);
+    app.wait_for_log("34=5");
+    // FIXTester sends one too.
+    let raw = r#"{"raw":"35=D|11=A1|55=X|54=1|38=1|40=1|554=password-e07b|","delimiter":"|"}"#;
+    let sent = app.post("/api/sessions/1/raw/send", raw);
+    assert!(sent.starts_with("HTTP/1.1 200"), "{sent}");
+    app.wait_for_log("TX 35=D");
+    // A damaged Logon takes the paths for bad input.
+    let mut damaged = wire.message(b"A", 6, &[(554, b"password-e07b")]);
+    let checksum = damaged.len() - 2;
+    damaged[checksum] = if damaged[checksum] == b'0' {
+        b'1'
+    } else {
+        b'0'
+    };
+    wire.stream.write_all(&damaged).unwrap();
+    app.wait_for_log("Invalid checksum");
+    wire.stream
+        .write_all(b"8=FIX.4.4\x01554=password-e07b\x01")
+        .unwrap();
+    app.wait_for_log("Session 1 lost its connection");
+    // The web token, right in each request above and wrong here.
+    app.post("/api/auth/login", r#"{"token":"wrong-token-b4"}"#);
+    app.wait_for_log("Login refused");
+
+    let log = app.log();
+    for line in [
+        "RX 35=A 34=1",
+        "the peer rejected message 1 (reason 5, tag 0)",
+        "the peer rejected business message 1 (reason 3)",
+        "order rejected (message 4, reason 0)",
+        "RX 35=? 34=5",
+    ] {
+        assert!(log.contains(line), "no {line:?} in:\n{log}");
+    }
+    for secret in [
+        "rawdata-9c1e",
+        "user-51aa",
+        "password-e07b",
+        "newpassword-22d9",
+        TOKEN,
+        "wrong-token-b4",
+    ] {
+        assert!(!log.contains(secret), "{secret} in:\n{log}");
+    }
+}
+
+#[test]
+fn the_start_up_level_controls_the_first_lines_and_a_wrong_level_stops_the_start() {
+    let directory = tempfile::tempdir().unwrap();
+    let run = |levels: &[&str]| {
+        let output = fixtester(directory.path())
+            .args(levels)
+            .args(["--load-config", "/nonexistent.json"])
+            .output()
+            .unwrap();
+        String::from_utf8(output.stderr).unwrap()
+    };
+    assert!(run(&[]).contains("INFO fixtester::app: "));
+    assert!(!run(&["--log-level", "warn"]).contains("fixtester::app"));
+    assert!(run(&["--log-level", "warn,app=info"]).contains("INFO fixtester::app: "));
+    let refused = run(&["--log-level", "verbose"]);
+    assert!(refused.starts_with("FIXTester: Unknown log level \"verbose\". Use error, warn, info"));
+    assert!(!refused.contains("starting"), "{refused}");
+}
+
+#[test]
+fn a_damaged_database_is_an_error_line() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("fixtester.sqlite3"), [b'x'; 8192]).unwrap();
+    let output = fixtester(directory.path())
+        .args(["--web", "--listen", "127.0.0.1:0"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let log = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        log.contains("ERROR fixtester::storage: Database error: file is not a database"),
+        "{log}"
+    );
+}
+
+#[test]
+fn a_level_change_with_no_running_fixtester_says_so() {
+    let directory = tempfile::tempdir().unwrap();
+    let check = || {
+        let output = set_level(directory.path(), "debug");
+        assert!(!output.status.success());
+        let problem = String::from_utf8(output.stderr).unwrap();
+        assert!(problem.contains("No running FIXTester uses"), "{problem}");
+        assert!(!directory.path().join("log-level").exists());
+    };
+    check();
+    // A stopped FIXTester leaves its database and its lock file.
+    fixtester(directory.path())
+        .args(["--load-config", "/nonexistent.json"])
+        .output()
+        .unwrap();
+    assert!(directory.path().join("fixtester.sqlite3.lock").exists());
+    check();
+}
+
+#[test]
+fn the_terminal_ui_logs_to_a_private_file_and_not_on_its_terminal() {
+    let master = rustix::pty::openpt(rustix::pty::OpenptFlags::RDWR).unwrap();
+    rustix::pty::grantpt(&master).unwrap();
+    rustix::pty::unlockpt(&master).unwrap();
+    let size = rustix::termios::Winsize {
+        ws_row: 40,
+        ws_col: 120,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    rustix::termios::tcsetwinsize(&master, size).unwrap();
+    let name = rustix::pty::ptsname(&master, Vec::new()).unwrap();
+    let terminal = File::options()
+        .read(true)
+        .write(true)
+        .open(name.to_str().unwrap())
+        .unwrap();
+    let mut keyboard = File::from(master);
+    let mut screen = keyboard.try_clone().unwrap();
+    // The read fails with EIO when no process has the terminal open.
+    let reader = thread::spawn(move || {
+        let mut shown = Vec::new();
+        let _ = screen.read_to_end(&mut shown);
+        String::from_utf8_lossy(&shown).into_owned()
+    });
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut process = fixtester(directory.path())
+        .arg("--tui")
+        .stdin(terminal.try_clone().unwrap())
+        .stdout(terminal.try_clone().unwrap())
+        .stderr(terminal)
+        .spawn()
+        .unwrap();
+    let path: PathBuf = directory.path().join("fixtester.log");
+    let log = || std::fs::read_to_string(&path).unwrap_or_default();
+    wait("start line", || log().contains("starting Tui"));
+    wait("database", || {
+        directory.path().join("fixtester.sqlite3-wal").exists()
+    });
+    change_level(directory.path(), "debug");
+    assert!(log().contains("Log level changes to debug"), "{}", log());
+    keyboard.write_all(b"q").unwrap();
+    wait("exit", || process.try_wait().unwrap().is_some());
+
+    assert!(log().contains("FIXTester stopped"), "{}", log());
+    // A new database is not an update.
+    assert!(!log().contains("Database updated"), "{}", log());
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let shown = reader.join().unwrap();
+    assert_ne!(shown, "");
+    assert!(!shown.contains("fixtester::app"), "{shown}");
+}

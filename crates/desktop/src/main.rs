@@ -9,7 +9,8 @@ use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use fixtester_desktop::{Result, invalid};
+use fixtester_desktop::logging::{self, Levels};
+use fixtester_desktop::{DATABASE, Result, invalid};
 
 #[cfg(feature = "gui")]
 use std::sync::{
@@ -33,6 +34,13 @@ Modes:
   --load-config PATH    Headless load/benchmark runner from a LoadConfig JSON file
   --smoke               Verify rendered desktop frame and exit
   --smoke-resize        Verify desktop resize/maximize lifecycle and exit
+
+Log options:
+  --log-level LEVELS      Log level at start (default: info)
+  --set-log-level LEVELS  Change the log level of the running FIXTester and exit
+                          LEVELS: error, warn, info, debug, trace or off, for all areas
+                          or for one: info,session=debug
+                          Areas: app, session, load, conformance, storage, web
 
 Load options (with --load-config):
   --load-report-out PATH  Write standalone report (.html, .json, or .csv)
@@ -79,6 +87,8 @@ struct CliArgs {
     tls_key: Option<PathBuf>,
     load_config: Option<PathBuf>,
     load_report_out: Option<PathBuf>,
+    log_level: Levels,
+    set_log_level: Option<Levels>,
     show_help: bool,
 }
 
@@ -101,6 +111,8 @@ fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<CliArgs> 
         tls_key: None,
         load_config: None,
         load_report_out: None,
+        log_level: Levels::default(),
+        set_log_level: None,
         show_help: false,
     };
 
@@ -192,6 +204,10 @@ fn apply_flag(
         set_mode(cli, requested_mode, AppMode::Load)?;
     } else if arg == "--load-report-out" {
         cli.load_report_out = Some(PathBuf::from(next_arg(iter, "--load-report-out")?));
+    } else if arg == "--log-level" {
+        cli.log_level = next_levels(iter, "--log-level")?;
+    } else if arg == "--set-log-level" {
+        cli.set_log_level = Some(next_levels(iter, "--set-log-level")?);
     } else if arg == "--smoke" {
         cli.smoke = SmokeMode::Frame;
     } else if arg == "--smoke-resize" {
@@ -216,6 +232,10 @@ fn set_mode(cli: &mut CliArgs, requested: &mut Option<AppMode>, mode: AppMode) -
 fn next_arg(iter: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<OsString> {
     iter.next()
         .ok_or_else(|| invalid(format!("{flag} requires a value.")))
+}
+
+fn next_levels(iter: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<Levels> {
+    next_arg(iter, flag)?.to_string_lossy().parse()
 }
 
 fn default_data_directory() -> Option<PathBuf> {
@@ -303,17 +323,6 @@ fn configured_unix_backend() -> Option<UnixBackend> {
     select_unix_backend(explicit.as_deref(), has_display, is_wsl())
 }
 
-/// A terminal gets no log lines: they would draw over the terminal UI.
-fn init_logging() -> Result<()> {
-    if std::io::stderr().is_terminal() {
-        return Ok(());
-    }
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .try_init()
-        .map_err(|error| invalid(format!("Logging did not start: {error}")))
-}
-
 fn run() -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
 
@@ -330,18 +339,28 @@ fn run() -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
+    if let Some(levels) = &cli.set_log_level {
+        logging::request(&cli.directory, levels)?;
+        println!("The log level is now {levels}.");
+        return Ok(());
+    }
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&cli.directory)?;
-    let (database, _lock) = lock_database(&cli.directory.join("fixtester.sqlite3"))?;
+    let (database, _lock) = lock_database(&cli.directory.join(DATABASE))?;
 
-    init_logging()?;
-    eprintln!(
-        "{} starting {:?} (PID {})",
+    // Log lines on the terminal would draw over the terminal UI.
+    let to_file = cli.mode == AppMode::Tui && std::io::stderr().is_terminal();
+    logging::start(&cli.log_level, &cli.directory, to_file)?;
+    tracing::info!(
+        target: logging::APP,
+        "{} starting {:?} (PID {}), log level {}, data directory {}",
         fixtester_desktop::VERSION,
         cli.mode,
-        std::process::id()
+        std::process::id(),
+        cli.log_level,
+        cli.directory.display()
     );
     let result = match cli.mode {
         AppMode::Gui => run_gui(&database, cli.smoke),
@@ -349,7 +368,7 @@ fn run() -> Result<()> {
         AppMode::Tui => run_tui(&database),
         AppMode::Load => run_headless_load(&database, &cli),
     };
-    eprintln!("FIXTester stopped");
+    tracing::info!(target: logging::APP, "FIXTester stopped");
     result
 }
 

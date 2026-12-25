@@ -19,7 +19,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 
-use crate::{Result, invalid};
+use crate::{Result, invalid, logging};
 
 const MAX_CONCURRENT_TLS_CONNS: usize = 256;
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -72,7 +72,7 @@ pub async fn serve_tls(
                 match accepted {
                     Ok((stream, _)) => stream,
                     Err(err) => {
-                        eprintln!("FIXTester TLS accept warning: {err}");
+                        tracing::warn!(target: logging::WEB, "Cannot accept a TLS connection: {err}");
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
                     }
@@ -80,6 +80,7 @@ pub async fn serve_tls(
             }
         };
         let Ok(permit) = Arc::clone(&limiter).try_acquire_owned() else {
+            tracing::debug!(target: logging::WEB, "TLS connection dropped: the limit is reached");
             drop(stream);
             continue;
         };
@@ -90,6 +91,7 @@ pub async fn serve_tls(
             let Ok(Ok(tls_stream)) =
                 tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
             else {
+                tracing::debug!(target: logging::WEB, "A TLS handshake failed or timed out");
                 return;
             };
             let io = TokioIo::new(tls_stream);

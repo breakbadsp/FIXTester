@@ -105,8 +105,8 @@ winit = { version = "0.30.13", optional = true, default-features = false, featur
 proptest = "1"
 # The pin publication test runs a purge from the SQLite WAL hook.
 rusqlite = { version = "0.37.0", features = ["bundled", "hooks"] }
-# A log test gives the binary a terminal.
-rustix = { version = "1", features = ["pty"] }
+# A log test gives the terminal UI a terminal.
+rustix = { version = "1", features = ["pty", "termios"] }
 tower = { version = "0.5", features = ["util"] }
 
 [[bin]]

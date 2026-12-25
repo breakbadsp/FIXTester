@@ -2,10 +2,8 @@
 //! The load run verdict as a CI user sees it: the `--load-config` exit code, the report
 //! files, and the saved status of an aborted or stopped run.
 
-use std::fs::File;
-use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,15 +32,6 @@ fn short_run(pair: &fixtester_desktop::store::LoopbackPair) -> LoadConfig {
 
 /// Runs `fixtester --load-config` on a fresh data directory with one loopback pair.
 fn run_cli(edit: impl FnOnce(&mut LoadConfig), report: &str) -> (Output, Option<Vec<u8>>) {
-    run_cli_with(edit, report, Stdio::piped())
-}
-
-/// The same run with its stderr on `stderr`.
-fn run_cli_with(
-    edit: impl FnOnce(&mut LoadConfig),
-    report: &str,
-    stderr: Stdio,
-) -> (Output, Option<Vec<u8>>) {
     let dir = tempfile::tempdir().unwrap();
     let pair = Store::open(&dir.path().join("fixtester.sqlite3"))
         .unwrap()
@@ -60,7 +49,6 @@ fn run_cli_with(
         .arg(&config_path)
         .arg("--load-report-out")
         .arg(&report_path)
-        .stderr(stderr)
         .output()
         .unwrap();
     (output, std::fs::read(&report_path).ok())
@@ -235,51 +223,29 @@ fn a_stopped_run_drains_and_is_judged_on_the_orders_it_sent() {
     engine.shutdown();
 }
 
-/// `line` is `<UTC time> <level> <module>: <message>`.
-fn is_log_line(line: &str, level: &str, module: &str, message: &str) -> bool {
+/// `line` is `<UTC time> <level> <area>: <message>`.
+fn is_log_line(line: &str, level: &str, area: &str, message: &str) -> bool {
     let Some((time, rest)) = line.split_once(' ') else {
         return false;
     };
     time.len() == "2026-12-23T18:00:00.000000Z".len()
         && time.as_bytes()[10] == b'T'
         && time.ends_with('Z')
-        && rest.trim_start() == format!("{level} {module}: {message}")
+        && rest.trim_start() == format!("{level} {area}: {message}")
 }
 
 #[test]
-fn a_redirected_stderr_gets_log_lines_with_a_time_and_a_level() {
+fn a_load_run_logs_lines_with_a_time_a_level_and_an_area() {
     let (output, _) = run_cli(|_| {}, "report.json");
     let log = stderr(&output);
     for message in [
         "Load test starting (1 initiators, 1 acceptors)",
-        "Load test finished",
+        "Load test finished: Passed, 20 orders sent, 20 acknowledged, 0 rejected",
     ] {
         assert!(
             log.lines()
-                .any(|line| is_log_line(line, "INFO", "fixtester_desktop::load", message)),
+                .any(|line| is_log_line(line, "INFO", "fixtester::load", message)),
             "no log line for {message:?} in:\n{log}"
         );
     }
-}
-
-#[test]
-fn a_terminal_stderr_gets_no_log_lines() {
-    let master = rustix::pty::openpt(rustix::pty::OpenptFlags::RDWR).unwrap();
-    rustix::pty::grantpt(&master).unwrap();
-    rustix::pty::unlockpt(&master).unwrap();
-    let name = rustix::pty::ptsname(&master, Vec::new()).unwrap();
-    let terminal = File::options()
-        .read(true)
-        .write(true)
-        .open(name.to_str().unwrap())
-        .unwrap();
-    let (output, _) = run_cli_with(|_| {}, "report.json", terminal.into());
-    assert!(output.status.success(), "{}", stdout(&output));
-
-    // The read fails with EIO after the last byte: no process has the terminal open.
-    let mut shown = Vec::new();
-    let _ = File::from(master).read_to_end(&mut shown);
-    let shown = String::from_utf8_lossy(&shown);
-    assert!(shown.contains("FIXTester stopped"), "{shown}");
-    assert!(!shown.contains("Load test"), "{shown}");
 }

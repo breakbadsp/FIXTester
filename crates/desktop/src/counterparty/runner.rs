@@ -2,6 +2,7 @@ use super::{Results, Source, Tap, active, analyze, input, live, oms};
 use crate::{
     Result, invalid,
     load::LoadCoordinator,
+    logging,
     store::{SavedProfile, Store},
     transport::Sessions,
 };
@@ -159,20 +160,15 @@ impl Lab {
             |_| {},
             move |lab| {
                 if lab.status().generation != generation {
-                    return "The recording changed. Select it again.".into();
+                    return Ok("The recording changed. Select it again.".into());
                 }
-                match super::analyze_with(
+                lab.publish(super::analyze_with(
                     report.recording.clone(),
                     Source::Replay,
                     profile,
                     custom_tags,
-                ) {
-                    Ok(result) => {
-                        lab.publish(result);
-                        "Replayed offline".into()
-                    }
-                    Err(e) => format!("Test error · {e}"),
-                }
+                )?);
+                Ok("Replayed offline".into())
             },
         )
     }
@@ -208,14 +204,10 @@ impl Lab {
             active,
             format!("{source:?} in progress"),
             reset,
-            move |lab| match work(lab)
-                .and_then(|(log, message)| Ok((analyze(log, source)?, message)))
-            {
-                Ok((report, message)) => {
-                    lab.publish(report);
-                    message
-                }
-                Err(e) => format!("Test error · {e}"),
+            move |lab| {
+                let (log, message) = work(lab)?;
+                lab.publish(analyze(log, source)?);
+                Ok(message)
             },
         )
     }
@@ -231,7 +223,7 @@ impl Lab {
             let report = oms::run_suite(lab, &legs, &options, &scenarios);
             let message = report.summary();
             lab.state().suite = Some(Arc::new(report));
-            message
+            Ok(message)
         })
     }
 
@@ -242,7 +234,7 @@ impl Lab {
         active: Option<i64>,
         message: String,
         reset: impl FnOnce(&mut State),
-        job: impl FnOnce(&Self) -> String + Send + 'static,
+        job: impl FnOnce(&Self) -> Result<String> + Send + 'static,
     ) -> Result<()> {
         let mut s = self.state();
         if s.status.busy {
@@ -250,10 +242,21 @@ impl Lab {
         }
         reset(&mut s);
         let lab = self.clone();
+        let task = message.clone();
         std::thread::Builder::new()
             .name("counterparty".into())
             .spawn(move || {
-                let message = job(&lab);
+                tracing::info!(target: logging::CONFORMANCE, "{task}");
+                let message = match job(&lab) {
+                    Ok(message) => {
+                        tracing::info!(target: logging::CONFORMANCE, "Finished: {message}");
+                        message
+                    }
+                    Err(error) => {
+                        tracing::error!(target: logging::CONFORMANCE, "Failed: {error}");
+                        format!("Test error · {error}")
+                    }
+                };
                 let mut state = lab.state();
                 state.status.busy = false;
                 state.status.active = None;

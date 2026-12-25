@@ -1,6 +1,6 @@
 use super::{input, runner::Lab};
 use crate::{
-    Result, invalid,
+    Result, invalid, logging,
     model::{MESSAGE_MAX, now},
     store::{Reset, SavedProfile, Store},
 };
@@ -271,6 +271,9 @@ pub(super) fn run(
     };
     let status = exchange
         .drive(lab, &profile, &plan, scenario)
-        .unwrap_or_else(|e| format!("Test error · {e}"));
+        .unwrap_or_else(|e| {
+            tracing::error!(target: logging::CONFORMANCE, "Test stopped: {e}");
+            format!("Test error · {e}")
+        });
     Ok((exchange.finish(saved.id)?, status))
 }

@@ -46,6 +46,30 @@ SLA limit that failed or had no samples, at run level or at a ladder step.
 You can also compile a minimal headless binary (Web + TUI only, zero windowing
 crates) with `cargo build --release --no-default-features --features web,tui`.
 
+## Log
+
+The log goes to stderr. The terminal UI draws on its terminal, so it writes to
+`fixtester.log` in the data directory instead. The default level is `info`.
+
+```sh
+# Set the level at start, in each mode
+./fixtester --web --log-level debug
+# Change the level of the running FIXTester, in each mode. Sessions stay connected.
+./fixtester --set-log-level info,session=trace
+# Go back to the default
+./fixtester --set-log-level info
+```
+
+Levels are `error`, `warn`, `info`, `debug`, `trace`, and `off`. A level alone
+applies to all areas. `AREA=LEVEL` changes one area: `app`, `session`, `load`,
+`conformance`, `storage`, or `web`. If the running FIXTester uses `--data-dir`,
+give the same one with `--set-log-level`. The change lasts until FIXTester stops.
+There is no web control for the level: it needs a shell on the host, as the log does.
+
+The log never shows message contents, so no Logon password or Text (58) is in it.
+Use the timeline for these. `crates/desktop/src/logging.rs` has the rule for which
+level to use.
+
 ## Load generation & OMS benchmarking
 
 FIXTester includes a built-in **⚡ Load & Benchmark Studio** available in the
