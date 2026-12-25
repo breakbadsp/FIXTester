@@ -1,7 +1,4 @@
-use super::{
-    input,
-    runner::{Lab, log_failure},
-};
+use super::{input, runner::Lab};
 use crate::{
     Result, invalid,
     model::{MESSAGE_MAX, now},
@@ -250,12 +247,13 @@ impl Exchange {
     }
 }
 
+/// A failed test still has the messages up to its failure.
 pub(super) fn run(
     lab: &Lab,
     saved: &SavedProfile,
     scenario: Scenario,
     reply_ms: u64,
-) -> Result<(Recording, String)> {
+) -> Result<(Recording, Result<String>)> {
     lab.progress("Connecting to test initiator target");
     if lab.stopped() {
         return Err(invalid("Stopped before connecting."));
@@ -272,11 +270,6 @@ pub(super) fn run(
         utc: vec![],
         log: plan.recording(),
     };
-    let status = exchange
-        .drive(lab, &profile, &plan, scenario)
-        .unwrap_or_else(|e| {
-            log_failure(&e);
-            format!("Test error · {e}")
-        });
+    let status = exchange.drive(lab, &profile, &plan, scenario);
     Ok((exchange.finish(saved.id)?, status))
 }

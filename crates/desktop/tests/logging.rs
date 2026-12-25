@@ -409,6 +409,46 @@ fn a_stopped_process_leaves_the_level_unchanged() {
 }
 
 #[test]
+fn a_failed_conformance_test_logs_one_error_line() {
+    let app = App::start(&[]);
+    let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = target.local_addr().unwrap();
+    app.post(
+        "/api/profiles",
+        &format!(
+            r#"{{"id":null,"name":"Target","version":"FIX.4.4","sender":"A","target":"B","role":"Initiator","address":"{address}","heartbeat":30}}"#
+        ),
+    );
+    let test = "profile=2&scenario=test_request&reply_ms=500";
+    let preview = app.request("GET", &format!("/api/tests/preview?{test}"), "");
+    let (_, preview) = preview.split_once("\r\n\r\n").unwrap();
+    let preview: serde_json::Value = serde_json::from_str(preview).unwrap();
+    assert!(preview["target"].is_string(), "{preview}");
+    let run = serde_json::json!({
+        "op": "run", "profile": 2, "scenario": "test_request", "reply_ms": 500,
+        "target": preview["target"],
+    });
+    let started = app.post("/api/tests", &run.to_string());
+    assert!(started.starts_with("HTTP/1.1 200"), "{started}");
+    // A close with the Logon unread resets the connection.
+    let (stream, _) = target.accept().unwrap();
+    stream.peek(&mut [0]).unwrap();
+    drop(stream);
+    app.wait_for_log("ERROR fixtester::conformance: Failed: Network or file error: ");
+    let mut status = String::new();
+    wait("test result", || {
+        status = app.request("GET", "/api/tests", "");
+        status.contains(r#""busy":false"#)
+    });
+    assert!(status.contains("Test error"), "{status}");
+    let log = app.log();
+    assert!(!log.contains("Finished"), "{log}");
+    // The page still gets the messages up to the failure.
+    let results = app.request("GET", "/api/tests/results", "");
+    assert!(results.contains("35=A"), "{results}");
+}
+
+#[test]
 fn a_damaged_database_is_an_error_line() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(directory.path().join("fixtester.sqlite3"), [b'x'; 8192]).unwrap();

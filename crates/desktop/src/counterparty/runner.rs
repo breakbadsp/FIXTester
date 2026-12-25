@@ -147,7 +147,10 @@ impl Lab {
     }
     pub fn import(&self, data: Vec<u8>, version: Version) -> Result<()> {
         self.start(Source::Import, None, move |_| {
-            Ok((input::import(&data, version)?, "Imported offline".into()))
+            Ok((
+                input::import(&data, version)?,
+                Ok("Imported offline".into()),
+            ))
         })
     }
     fn replay(&self, generation: u64, tags: Option<&str>) -> Result<()> {
@@ -193,7 +196,7 @@ impl Lab {
         &self,
         source: Source,
         active: Option<i64>,
-        work: impl FnOnce(&Self) -> Result<(Recording, String)> + Send + 'static,
+        work: impl FnOnce(&Self) -> Result<(Recording, Result<String>)> + Send + 'static,
     ) -> Result<()> {
         let reset = |s: &mut State| {
             s.report = None;
@@ -207,7 +210,7 @@ impl Lab {
             move |lab| {
                 let (log, message) = work(lab)?;
                 lab.publish(analyze(log, source)?);
-                Ok(message)
+                message
             },
         )
     }
@@ -271,7 +274,7 @@ impl Lab {
 }
 
 /// The reason for `Invalid` can quote a recorded message, so only the page shows it.
-pub(super) fn log_failure(error: &Error) {
+fn log_failure(error: &Error) {
     match error {
         Error::Invalid(_) => {
             tracing::error!(target: logging::CONFORMANCE, "Failed; the FIX Conformance page shows the reason");
@@ -386,7 +389,7 @@ impl Store {
                 lab.start(Source::History, None, move |_| {
                     Ok((
                         input::history(&open()?, &saved, focus)?,
-                        "Saved history · offline".into(),
+                        Ok("Saved history · offline".into()),
                     ))
                 })
             }
@@ -396,7 +399,8 @@ impl Store {
                     return Err(invalid("Start this session in Workstation first."));
                 }
                 lab.start(Source::Live, None, move |lab| {
-                    Ok(live::observe(lab, &saved))
+                    let (log, message) = live::observe(lab, &saved);
+                    Ok((log, Ok(message)))
                 })
             }
             Command::Run {
