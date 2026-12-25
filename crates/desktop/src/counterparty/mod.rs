@@ -18,7 +18,7 @@ use fixreagent::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const REVISION: &str = "d24bb05500ae331417adbd07658871467ef2e31d";
+pub const REVISION: &str = "c98a1650d290cceee67bf7b526ae8093ad8e0073";
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 pub enum Source {
@@ -60,6 +60,9 @@ pub struct Results {
     pub revision: &'static str,
     pub version: &'static str,
     pub digest: String,
+    pub custom_tags: String,
+    #[serde(skip)]
+    profile: Profile,
     pub reply_ms: u64,
     pub end_ms: u64,
     pub limits: Vec<&'static str>,
@@ -200,7 +203,7 @@ impl Results {
     }
 
     pub fn inspect(&self, id: u64, base: Option<u64>, view: View) -> Result<Detail> {
-        let p = Profile::standard(self.recording.header.version);
+        let p = &self.profile;
         let m = self.message(id)?;
         let a = p.validate(m.input());
         let diff = if let Some(other) = base.filter(|&v| v != id) {
@@ -244,8 +247,26 @@ impl Results {
 }
 
 pub fn analyze(recording: Recording, source: Source) -> Result<Results> {
-    let header = &recording.header;
-    let p = Profile::standard(header.version);
+    let p = Profile::standard(recording.header.version);
+    analyze_with(recording, source, p, String::new())
+}
+
+fn analyze_with(
+    mut recording: Recording,
+    source: Source,
+    p: Profile,
+    custom_tags: String,
+) -> Result<Results> {
+    // Only a previously verified recording can be re-scored. Keep its original
+    // dictionary identity for export, including after a custom replay.
+    let original = if custom_tags.is_empty() {
+        None
+    } else {
+        Some(std::mem::replace(
+            &mut recording.header.profile,
+            p.digest().into(),
+        ))
+    };
     let mut checks = recording.replay(&p).map_err(invalid)?.checks;
     for c in &mut checks {
         if c.finding.rule == "session.test_request" {
@@ -256,6 +277,10 @@ pub fn analyze(recording: Recording, source: Source) -> Result<Results> {
     let rows = timeline(&recording, &p);
     let problems = problem::problems(&checks, &cases, &rows, &p);
     let summary = problem::summary(&problems, &rows);
+    if let Some(original) = original {
+        recording.header.profile = original;
+    }
+    let header = &recording.header;
     let mut limits = vec![];
     if recording
         .events
@@ -283,6 +308,8 @@ pub fn analyze(recording: Recording, source: Source) -> Result<Results> {
         revision: REVISION,
         version: p.version().begin_string(),
         digest: p.digest().into(),
+        custom_tags,
+        profile: p,
         reply_ms: header.policy.reply_ms,
         end_ms: header.end_ms,
         limits,

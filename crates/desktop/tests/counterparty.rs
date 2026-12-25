@@ -165,7 +165,9 @@ fn preview_is_offline_and_active_test_is_exclusive_and_replayable() {
     );
     assert_eq!(report.rows.len(), 4);
     let bytes = lab.save(generation).unwrap();
-    engine.counterparty(Command::Replay { generation }).unwrap();
+    engine
+        .counterparty(replay_command(generation, None))
+        .unwrap();
     wait(|| !lab.status().busy);
     assert!(lab.save(generation).is_err());
     assert_eq!(lab.save(lab.status().generation).unwrap(), bytes);
@@ -579,4 +581,292 @@ fn lost_evidence_never_establishes_a_peer_timeout() {
             && p.direction == Direction::Unknown));
         assert!(!r.cases.iter().any(|c| c.outcome == Outcome::Fail));
     }
+}
+
+fn replay_command(generation: u64, tags: Option<&str>) -> Command {
+    Command::Replay {
+        generation,
+        custom_tags: tags.map(str::to_owned),
+    }
+}
+
+fn custom_tag_recording() -> Vec<u8> {
+    let mut log = Recording::new(
+        &Profile::standard(Version::Fix44),
+        Policy::default(),
+        0,
+        vec![],
+    );
+    for (flow, body) in [
+        (
+            Flow::Sent,
+            "35=1|49=C|56=B|34=1|52=20261213-10:00:00|112=PING|9001=x|",
+        ),
+        (
+            Flow::Received,
+            "35=0|49=B|56=C|34=1|52=20261213-10:00:00|112=PING|9001=y|",
+        ),
+        (
+            Flow::Received,
+            "35=8|49=B|56=C|34=2|52=20261213-10:00:00|37=O|17=E|150=0|39=0|55=ABC|54=1|151=2|14=0|6=0|453=1|448=P|9002=desk|447=D|452=3|",
+        ),
+    ] {
+        log.push_message(0, RecordedMessage::wire(flow, frame(body)))
+            .unwrap();
+    }
+    let mut bytes = vec![];
+    log.write(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn custom_tags_rescore_both_directions_without_rewriting_the_capture() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&dir.path().join("extensions.db")).unwrap();
+    let lab = engine.counterparty_lab();
+    let bytes = custom_tag_recording();
+    lab.import(bytes.clone(), Version::Fix44).unwrap();
+    wait(|| !lab.status().busy);
+    let strict = lab.report().unwrap();
+    let party = strict.problems.iter().find(|p| p.tag == Some(447)).unwrap();
+    assert!(party.title.contains("outside the Parties group"));
+    assert_eq!(party.rule, "field.disallowed");
+    let replay = |tags| engine.counterparty(replay_command(lab.status().generation, Some(tags)));
+    engine
+        .counterparty(Command::Baseline {
+            generation: lab.status().generation,
+        })
+        .unwrap();
+    replay("9002, 9001, 9001").unwrap();
+    wait(|| !lab.status().busy);
+    let report = lab.report().unwrap();
+    assert!(
+        !report
+            .problems
+            .iter()
+            .any(|p| matches!(p.tag, Some(447 | 452 | 9001 | 9002)))
+    );
+    assert_ne!(strict.digest, report.digest);
+    assert_eq!(report.custom_tags, "9001, 9002");
+    assert!(lab.status().comparison.contains("matching profiles"));
+    for case in [Scenario::PeerMessage, Scenario::TestRequest] {
+        assert!(
+            report
+                .cases
+                .iter()
+                .any(|c| c.spec.scenario == case && c.outcome == Outcome::Pass)
+        );
+    }
+    let detail = report.inspect(3, None, View::Full).unwrap();
+    for tag in [447, 9002] {
+        assert!(
+            detail
+                .fields
+                .iter()
+                .any(|f| f.tag == tag && f.path.first().is_some_and(|e| e.group == 453))
+        );
+    }
+    assert_eq!(lab.save(lab.status().generation).unwrap(), bytes);
+    let generation = lab.status().generation;
+    for bad in [
+        "447",
+        "0",
+        "9001,abc",
+        "9001,,9002",
+        "9001=foo",
+        "9001,35",
+        "4294967296",
+        "447=",
+        "=N",
+        "448=N",
+        "35=ZZ",
+    ] {
+        assert!(replay(bad).is_err(), "{bad}");
+        assert_eq!(lab.status().generation, generation);
+    }
+    replay("").unwrap();
+    wait(|| !lab.status().busy);
+    let restored = lab.report().unwrap();
+    assert_eq!(restored.digest, strict.digest);
+    assert!(restored.problems.iter().any(|p| p.tag == Some(9001)));
+}
+
+#[test]
+fn party_source_explains_version_specific_values_and_group_order() {
+    for (version, valid, invalid) in [(Version::Fix43, "D", "G"), (Version::Fix44, "G", "Z")] {
+        let check = |fields: &str| {
+            let bytes = format!("35=8|453=1|448=P|{fields}|");
+            analyze(import(bytes.as_bytes(), version).unwrap(), Source::Import).unwrap()
+        };
+        assert!(
+            !check(&format!("447={valid}|452=3"))
+                .problems
+                .iter()
+                .any(|p| p.tag == Some(447))
+        );
+        let report = check(&format!("447={invalid}|452=3"));
+        let problem = report.problems.iter().find(|p| p.tag == Some(447)).unwrap();
+        assert_eq!(problem.rule, "field.enum");
+        assert!(problem.fix.contains("D (Proprietary)"));
+        assert_eq!(problem.fix.contains("G (MIC)"), version == Version::Fix44);
+        let order = check("452=3|447=D");
+        assert!(
+            order
+                .problems
+                .iter()
+                .any(|p| p.rule == "group.order" && p.fix.contains("448, 447, 452"))
+        );
+    }
+}
+
+#[test]
+fn agreed_values_accept_lei_party_sources_only_when_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&dir.path().join("values.db")).unwrap();
+    let lab = engine.counterparty_lab();
+    let sources = |observed: &[&str]| {
+        let report = lab.report().unwrap();
+        let hits: Vec<_> = report
+            .problems
+            .iter()
+            .filter(|p| p.tag == Some(447))
+            .flat_map(|p| p.hits.iter().map(|h| h.observed.clone()))
+            .collect();
+        assert_eq!(hits, observed);
+    };
+    for version in [Version::Fix43, Version::Fix44] {
+        let log = b"35=8|453=2|448=A|447=D|452=1|448=B|447=N|452=3|\n35=8|453=1|448=A|447=D|452=1|\n35=8|453=1|448=A|447=Z|452=1|";
+        lab.import(log.to_vec(), version).unwrap();
+        wait(|| !lab.status().busy);
+        sources(&["N", "Z"]);
+        let strict = lab.report().unwrap();
+        let problem = strict.problems.iter().find(|p| p.tag == Some(447)).unwrap();
+        assert!(
+            problem
+                .fix
+                .contains("enter 447=N in Allowed tags and values")
+        );
+        for (list, shown, remaining) in [
+            ("447=N, 9001,447=N", "9001, 447=N", &["Z"][..]),
+            ("", "", &["N", "Z"][..]),
+        ] {
+            engine
+                .counterparty(replay_command(lab.status().generation, Some(list)))
+                .unwrap();
+            wait(|| !lab.status().busy);
+            assert_eq!(lab.report().unwrap().custom_tags, shown);
+            sources(remaining);
+        }
+        assert_eq!(lab.report().unwrap().digest, strict.digest);
+    }
+}
+
+fn problem_text(version: Version, body: &str, rule: &str, tag: u32) -> String {
+    let report = analyze(import(body.as_bytes(), version).unwrap(), Source::Import).unwrap();
+    let p = report
+        .problems
+        .iter()
+        .find(|p| p.rule == rule && p.tag == Some(tag))
+        .unwrap_or_else(|| panic!("{rule} {tag}: {:?}", report.problems));
+    assert_eq!(p.severity, Severity::MustFix);
+    format!("{} | {}", p.title, p.what)
+}
+
+const LATER: &str = "valid in higher versions (FIX.4.3 and FIX.4.4)";
+
+#[test]
+fn fields_name_the_versions_that_allow_them_in_the_message() {
+    let (v42, v44) = (Version::Fix42, Version::Fix44);
+    let parties = "35=8|453=1|448=P|447=D|452=3|";
+    for (version, body, rule, tag, expected) in [
+        (
+            v42,
+            parties,
+            "field.version",
+            453,
+            format!("NoPartyIDs (453) is not part of FIX.4.2, but is {LATER}"),
+        ),
+        (
+            v42,
+            parties,
+            "field.version",
+            447,
+            format!("PartyIDSource (447) is not part of FIX.4.2, but is {LATER}"),
+        ),
+        // Defined later, but not for this message.
+        (
+            v42,
+            "35=0|447=D|",
+            "field.version",
+            447,
+            format!("The field is {LATER}, but not for Heartbeat (35=0)"),
+        ),
+        // Defined in FIX 4.2, but allowed in this message only later.
+        (
+            v42,
+            "35=8|118=5|",
+            "field.disallowed",
+            118,
+            format!("in ExecutionReport (35=8), but is {LATER}"),
+        ),
+        // Removed later.
+        (
+            v44,
+            "35=8|20=0|",
+            "field.version",
+            20,
+            "ExecTransType (20) is not part of FIX.4.4, but is valid in a lower version (FIX.4.2)"
+                .into(),
+        ),
+    ] {
+        let text = problem_text(version, body, rule, tag);
+        assert!(text.contains(&expected), "{text}");
+    }
+    // Allowed in this message here, but in another place only later.
+    for (body, tag) in [
+        ("35=J|159=5|", 159),
+        ("35=d|711=1|311=X|309=Y|", 311),
+        ("35=d|711=1|311=X|309=Y|", 309),
+    ] {
+        let text = problem_text(v42, body, "field.disallowed", tag);
+        assert!(text.contains("but is valid in"), "{text}");
+        assert!(text.contains("FIX.4.4"), "{text}");
+    }
+    // Misplaced in every version: no claim about other versions. PartySubID (523)
+    // has another parent group in FIX 4.4, but that group is not in the message.
+    let cut = "35=8|453=1|448=P|447=D|9001=X|452=3|523=Y|";
+    for (version, body, tag) in [
+        (Version::Fix43, "35=8|447=D|", 447),
+        (Version::Fix43, "35=8|523=X|", 523),
+        (v44, "35=8|523=X|", 523),
+        (Version::Fix43, cut, 523),
+    ] {
+        let text = problem_text(version, body, "field.disallowed", tag);
+        assert!(!text.contains("valid in"), "{text}");
+    }
+}
+
+#[test]
+fn values_and_message_types_name_the_versions_that_define_them() {
+    let text = problem_text(Version::Fix42, "35=AE|", "message.type", 35);
+    assert!(
+        text.contains(&format!("35=AE (TradeCaptureReport) is {LATER}")),
+        "{text}"
+    );
+    let text = problem_text(Version::Fix42, "35=8|150=F|", "field.enum", 150);
+    assert!(
+        text.contains(&format!("150=F (Trade) is {LATER}")),
+        "{text}"
+    );
+    // Private mode shows this text and hides party values, so 447=G is not named.
+    let party = |code| {
+        let body = format!("35=8|453=1|448=P|447={code}|452=3|");
+        problem_text(Version::Fix43, &body, "field.enum", 447)
+    };
+    assert!(party("G").contains("A value sent here is valid in a higher version (FIX.4.4)"));
+    assert!(!party("G").contains("447=G"));
+    assert!(!party("Z").contains("valid in"));
+    let two = "35=8|453=2|448=P|447=Z|452=3|448=Q|447=G|452=1|";
+    let text = problem_text(Version::Fix43, two, "field.enum", 447);
+    assert!(text.contains("a higher version (FIX.4.4)"), "{text}");
 }

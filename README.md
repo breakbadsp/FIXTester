@@ -233,7 +233,7 @@ this occurs.
 | Ctrl+F | Focus timeline search. |
 | Escape | Close the current dialog. |
 
-The desktop and the web both have a **Dark** and a **Light** theme.
+The desktop and the web both have **Dark**, **Light**, and **Meadow Jade** themes.
 
 The Workstation has four panels: **Sessions**, **Orders**, **Timeline** and
 **Inspector**. Drag the handle at the start of a panel header to put the
@@ -406,6 +406,19 @@ Diagnostics include both directions. A timeout requires continuous observation
 through the reply deadline. **Set comparison baseline** keeps scenario
 verdicts for comparison with the next recording. Use the same dictionary
 and deadline. **Replay offline** sends no messages.
+
+Content from another FIX version is a failure, but the problem says where it
+is valid: a FIX 4.4 tag, value or message type sent on FIX 4.2 names the higher
+versions that define it. The check knows FIX 4.2, 4.3 and 4.4 only.
+
+For agreed extensions, enter a comma-separated list such as `9001, 447=N` in
+**Allowed tags and values** and select **Replay offline**. `9001` allows a
+custom tag, also inside a repeating group. `447=N` allows one more value of a
+standard field: PartyIDSource N (Legal Entity Identifier) is newer than FIX
+4.4, so the strict check reports it. The list applies to both directions of the
+current recording, and the fields remain visible. Clear the list and replay to restore
+strict checks. Saved recordings retain the original bytes and dictionary.
+Reapply the list after import or a new capture.
 
 **Run test** opens a new plain TCP connection at sequence 1. Use a dedicated
 test initiator and a peer that expects a fresh session without credentials.

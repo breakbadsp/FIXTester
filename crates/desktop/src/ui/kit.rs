@@ -14,8 +14,9 @@
 //! | Typed value | Text or number field, checked while you type |
 //! | Command | Primary, secondary, or destructive button: [`button`] |
 //!
-//! A status or a short fact uses a tone badge: [`badge`]. Green and red mean a side (buy or
-//! sell) or a good or bad state, never a command; commands use the indigo accent.
+//! A status or a short fact uses a tone badge: [`badge`]. Buy/positive and sell/negative tones
+//! mark sides or good/bad states, never commands; commands use the theme accent (indigo in Dark
+//! and Light; Meadow Jade keeps its jade command accent distinct from warm-lime `buy`).
 
 use egui::{Color32, RichText, Stroke};
 use fixtester_desktop::design::{radius, space, stroke};

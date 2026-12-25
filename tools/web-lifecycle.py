@@ -49,11 +49,14 @@ def check_workstation(page):
     expect(page.locator("#nav-tests")).to_have_attribute("aria-current", "page")
     page.locator("#ct-file").set_input_files({
         "name": "messages.log", "mimeType": "text/plain",
-        "buffer": b"35=D|54=Z|38=ABC|554=private-test|\n35=0|100=XLON|",
+        "buffer": b"35=D|54=Z|38=ABC|554=private-test|109=C|9001=DESK|\n35=0|100=XLON|",
     })
     expect(page.locator("#ct-status")).to_have_text("Imported offline")
     problems = page.locator("#ct-list")
     expect(page.locator("#ct-overview .verdict")).to_contain_text("Not conformant")
+    expect(page.locator(".problem-head").filter(
+        has_text="ClientID (109) is not part of FIX.4.4, but is valid in a lower version (FIX.4.2)"
+    )).to_have_count(1)
     page.locator(".problem-head").filter(has_text="OrderQty (38)").click()
     expect(problems).to_contain_text("What this means")
     expect(problems.locator("tr.chosen")).to_contain_text("ABC")
@@ -78,8 +81,17 @@ def check_workstation(page):
         page.locator("#ct-save").click()
     saved = download.value.path().read_bytes()
     assert len(saved.splitlines()) == 3
+    page.locator("#ct-custom-tags").fill("9001")
     page.locator("#ct-replay").click()
     expect(page.locator("#ct-status")).to_have_text("Replayed offline")
+    expect(page.locator("#ct-overview")).to_contain_text("Allowed tags and values · 9001")
+    page.locator("#ct-tabs [data-tab=findings]").click()
+    expect(problems).not_to_contain_text("Tag 9001")
+    expect(problems).to_contain_text("OrderQty (38)")
+    page.locator("#ct-custom-tags").fill("")
+    page.locator("#ct-replay").click()
+    expect(problems).to_contain_text("Tag 9001")
+    expect(page.locator("#ct-overview")).not_to_contain_text("Allowed tags and values")
     page.locator("#ct-clear").click()
     expect(page.locator("#ct-save")).to_be_disabled()
     page.locator("#nav-load").click()
@@ -1205,10 +1217,16 @@ def check_token_login(directory):
             page.set_default_timeout(8000)
             page.goto(url)
             locked = lambda: (expect(page.locator("#auth-modal")).to_be_visible(),
+                              expect(page.locator("#auth-modal .brand-mark.silicon-die")).to_be_visible(),
                               expect(page.locator("#conn-label")).to_have_text("Locked"),
                               expect(page.locator("#sse-dot")).to_have_class("dot"),
                               expect(page.locator("#profile-list")).to_be_hidden())
             locked()
+            assert page.locator("#auth-modal .brand-mark.silicon-die").evaluate(
+                "svg => svg.tagName.toLowerCase() === 'svg' && svg.querySelectorAll('.die-blk').length === 5 && svg.getBoundingClientRect().width > 0"
+            )
+            fav = page.request.get(url + "/favicon.svg")
+            assert fav.status == 200 and "image/svg+xml" in fav.headers.get("content-type", "")
             page.locator("#auth-token-input").fill("wrong-token")
             page.locator("#auth-submit").click()
             expect(page.locator("#auth-err")).to_have_text("Invalid access token.")
@@ -1236,28 +1254,57 @@ def check_theme(page):
     page.goto(url)
     select, root = page.locator("#theme-sel"), page.locator("html")
 
-    def background():
+    def token(name):
         return page.evaluate(
-            "getComputedStyle(document.documentElement).getPropertyValue('--bg').trim()"
+            "(n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim()",
+            name,
         )
 
-    expect(select.locator("option")).to_have_text(["Dark", "Light"])
+    favicon = page.locator('head link[rel="icon"]')
+    expect(favicon).to_have_attribute("type", "image/svg+xml")
+    expect(favicon).to_have_attribute("href", "/favicon.svg")
+    fav_resp = page.request.get(url + "/favicon.svg")
+    assert fav_resp.status == 200
+    assert "image/svg+xml" in fav_resp.headers.get("content-type", "")
+    assert "#081712" in fav_resp.text() and "#34C78B" in fav_resp.text()
+    expect(page.locator(".brand-mark.silicon-die")).to_have_count(2)
+    expect(page.locator(".brand .brand-mark.silicon-die")).to_be_visible()
+    assert page.locator(".brand .brand-mark.silicon-die").evaluate(
+        "svg => svg.tagName.toLowerCase() === 'svg' && svg.querySelectorAll('.die-blk').length === 5 && svg.getBoundingClientRect().width > 0"
+    )
+
+    expect(select.locator("option")).to_have_text(["Dark", "Light", "Meadow Jade"])
     expect(select).to_have_value("dark")
-    assert background() == "#0c0e0f", background()
+    assert token("--bg") == "#0c0e0f", token("--bg")
     theme = page.get_by_role("group", name="Theme")
-    expect(theme.get_by_role("button")).to_have_text(["Dark", "Light"])
+    expect(theme.get_by_role("button")).to_have_text(["Dark", "Light", "Meadow Jade"])
     theme.get_by_role("button", name="Light").click()
     expect(theme.get_by_role("button", name="Light")).to_have_class("seg-btn active")
     expect(root).to_have_attribute("data-theme", "light")
-    assert background() == "#f6f7f9", background()
+    assert token("--bg") == "#f6f7f9", token("--bg")
     page.reload()
     expect(select).to_have_value("light")
     expect(root).to_have_attribute("data-theme", "light")
-    assert background() == "#f6f7f9", background()
-    page.evaluate("localStorage.setItem('ft_theme', 'matrix')")
+    assert token("--bg") == "#f6f7f9", token("--bg")
+
+    theme.get_by_role("button", name="Meadow Jade").click()
+    expect(theme.get_by_role("button", name="Meadow Jade")).to_have_class("seg-btn active")
+    expect(root).to_have_attribute("data-theme", "meadow_jade")
+    assert token("--bg") == "#07100c", token("--bg")
+    assert token("--accent") == "#34c78b", token("--accent")
+    assert token("--accent-bright") == "#5ce0a8", token("--accent-bright")
+    assert token("--buy") != token("--accent")
     page.reload()
-    expect(select).to_have_value("dark")
-    assert background() == "#0c0e0f", background()
+    expect(select).to_have_value("meadow_jade")
+    expect(root).to_have_attribute("data-theme", "meadow_jade")
+    assert token("--bg") == "#07100c", token("--bg")
+    assert token("--accent") == "#34c78b", token("--accent")
+
+    for removed in ["matrix", "matte_emerald"]:
+        page.evaluate("(t) => localStorage.setItem('ft_theme', t)", removed)
+        page.reload()
+        expect(select).to_have_value("dark")
+        assert token("--bg") == "#0c0e0f", token("--bg")
 
 
 @journey

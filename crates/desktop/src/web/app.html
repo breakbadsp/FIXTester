@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>FIXTester Web Workstation</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
 /*TOKENS*/
 *{box-sizing:border-box}
@@ -23,6 +24,9 @@ input:focus,select:focus,textarea:focus{outline:var(--stroke-thin) solid var(--a
 .app{display:grid;grid-template-rows:auto minmax(0,1fr);gap:var(--space-md);padding:var(--space-md);height:100vh}
 .topbar{display:flex;align-items:center;gap:var(--space-md);padding:var(--space-md) var(--space-lg);background:var(--surface);border:var(--stroke-thin) solid var(--border);border-radius:var(--radius-lg)}
 .brand{font-weight:700;letter-spacing:0.0308em;color:var(--accent-bright);display:flex;align-items:center;gap:var(--space-md)}
+.brand-mark{width:var(--font-display);height:var(--font-display);display:block;flex:none}
+.auth-head{display:flex;align-items:center;gap:var(--space-md)}
+.auth-head .brand-mark{width:var(--space-xxl);height:var(--space-xxl)}
 .dot{width:var(--space-md);height:var(--space-md);border-radius:50%;display:inline-block;background:var(--muted)}
 .dot.ok{background:var(--buy);box-shadow:0 0 var(--space-md) var(--buy)}
 .dot.warn{background:var(--warn)}
@@ -231,7 +235,7 @@ details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weigh
 <body>
 <div class="app">
   <header class="topbar">
-    <div class="brand"><span id="sse-dot" class="dot"></span> <!--VERSION--> <span class="pill">WEB</span></div>
+    <div class="brand"><!--BRAND_MARK--><span id="sse-dot" class="dot"></span> <!--VERSION--> <span class="pill">WEB</span></div>
     <nav class="view-nav" aria-label="Workspaces">
       <button id="nav-workstation" aria-current="page" class="view-btn active" data-view="workstation">Workstation</button>
       <button id="nav-load" class="view-btn" data-view="load">⚡ Load &amp; Benchmark <span id="nav-load-badge" class="pill buy" style="display:none;margin-left:var(--space-sm)">RUN</span></button>
@@ -244,6 +248,7 @@ details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weigh
       <select id="theme-sel" data-seg="Theme">
         <option value="dark">Dark</option>
         <option value="light">Light</option>
+        <option value="meadow_jade">Meadow Jade</option>
       </select>
     </label>
     <button id="reset-layout" title="Put every panel back to its first place and size.">Reset layout</button>
@@ -669,7 +674,10 @@ details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weigh
 <!-- Auth Modal -->
 <div id="auth-modal" class="modal-bg">
   <div class="modal">
-    <h3 style="margin:0;color:var(--accent-bright)">FIXTester Authentication</h3>
+    <div class="auth-head">
+      <!--BRAND_MARK-->
+      <h3 style="margin:0;color:var(--accent-bright)">FIXTester Authentication</h3>
+    </div>
     <p class="muted" style="margin:0">Enter the access token printed by the FIXTester server.</p>
     <input id="auth-token-input" type="password" placeholder="Access token" autocomplete="off">
     <div id="auth-err" class="notice err" style="display:none"></div>
@@ -3478,7 +3486,9 @@ document.querySelectorAll('[data-insp]').forEach((b) => b.onclick = () => {
 segmentizeAll();
 new MutationObserver(segmentizeAll).observe(document.body, { childList: true, subtree: true });
 // Removed theme names from older versions open in Dark.
-const savedTheme = localStorage.getItem('ft_theme') === 'light' ? 'light' : 'dark';
+const storedTheme = localStorage.getItem('ft_theme');
+const validThemes = new Set([...$('theme-sel').options].map((o) => o.value));
+const savedTheme = validThemes.has(storedTheme) ? storedTheme : 'dark';
 document.documentElement.dataset.theme = savedTheme;
 $('theme-sel').value = savedTheme;
 $('theme-sel').onchange = (e) => {

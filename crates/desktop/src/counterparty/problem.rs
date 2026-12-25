@@ -1,8 +1,8 @@
 //! Groups diagnostics and scenario verdicts into problems that a person can act on.
 use super::{Case, Row, visible};
-use fixreagent::{Check, Flow, Mode, Outcome, Profile};
+use fixreagent::{Check, Dictionary, Flow, Member, Mode, Outcome, Profile, Version};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Severity {
@@ -256,6 +256,8 @@ pub(super) fn problems(
     out.extend(cases.iter().filter_map(|c| scenario(c, &cx)));
     for p in &mut out {
         p.hits.sort_by_key(|h| h.id);
+        // First, because one message can carry several bad values.
+        explain_versions(p, &cx);
         p.hits.dedup_by_key(|h| h.id);
     }
     out.sort_by_key(|p| {
@@ -267,6 +269,162 @@ pub(super) fn problems(
         )
     });
     out
+}
+
+/// The group paths where the standard message of `version` allows the field.
+/// An empty path is the top level.
+fn places(version: Version, kind: &str, tag: u32) -> BTreeSet<Vec<u32>> {
+    fn add(
+        d: &Dictionary,
+        members: &[Member],
+        tag: u32,
+        path: &mut Vec<u32>,
+        out: &mut BTreeSet<Vec<u32>>,
+    ) {
+        for member in members {
+            match member {
+                Member::Component(name, _) => {
+                    if let Some(children) = d.components.get(name) {
+                        add(d, children, tag, path, out);
+                    }
+                }
+                Member::Field(t, _) | Member::Group(t, _, _) => {
+                    if *t == tag {
+                        out.insert(path.clone());
+                    }
+                    if let Member::Group(_, _, children) = member {
+                        path.push(*t);
+                        add(d, children, tag, path, out);
+                        path.pop();
+                    }
+                }
+            }
+        }
+    }
+    let profile = Profile::standard(version);
+    let d = profile.dictionary();
+    let body = d.messages.get(kind).map_or(&[][..], |m| &m.members);
+    let mut out = BTreeSet::new();
+    for members in [body, &d.header, &d.trailer] {
+        add(d, members, tag, &mut vec![], &mut out);
+    }
+    out
+}
+
+/// "valid in higher versions (FIX.4.3 and FIX.4.4)", or `None` when no other
+/// built-in version matches.
+fn valid_in(current: Version, matches: impl Fn(&Profile) -> bool) -> Option<String> {
+    let (mut higher, mut lower) = (vec![], vec![]);
+    for v in Version::ALL.into_iter().filter(|&v| v != current) {
+        if matches(&Profile::standard(v)) {
+            if v as usize > current as usize {
+                higher.push(v.begin_string());
+            } else {
+                lower.push(v.begin_string());
+            }
+        }
+    }
+    let phrase = |list: Vec<&str>, order: &str| match list[..] {
+        [] => None,
+        [one] => Some(format!("a {order} version ({one})")),
+        _ => Some(format!("{order} versions ({})", list.join(" and "))),
+    };
+    let parts: Vec<_> = [phrase(higher, "higher"), phrase(lower, "lower")]
+        .into_iter()
+        .flatten()
+        .collect();
+    (!parts.is_empty()).then(|| format!("valid in {}", parts.join(" and ")))
+}
+
+/// One note for each rejected value that another version defines.
+fn value_notes(p: &Problem, cx: &Context, tag: u32) -> BTreeSet<String> {
+    let version = cx.p.version();
+    let values: BTreeSet<_> = p
+        .hits
+        .iter()
+        .flat_map(|h| match cx.p.field(tag) {
+            Some(d) if d.kind.starts_with("MULTIPLE") => h.observed.split(' ').collect(),
+            _ => vec![h.observed.as_str()],
+        })
+        .filter(|v| cx.p.field(tag).is_none_or(|d| !d.values.contains_key(*v)))
+        .collect();
+    values
+        .into_iter()
+        .filter_map(|value| {
+            let label = |o: &Profile| {
+                if tag == 35 {
+                    o.dictionary().messages.get(value).map(|m| m.name.clone())
+                } else {
+                    o.field(tag)?.values.get(value).cloned()
+                }
+            };
+            let place = valid_in(version, |o| label(o).is_some())?;
+            // Private mode shows this text, so it must not show a private value.
+            if !p.public {
+                return Some(format!(" A value sent here is {place}."));
+            }
+            let name = Version::ALL
+                .into_iter()
+                .rev()
+                .find_map(|v| label(&Profile::standard(v)))?;
+            Some(format!(" {tag}={value} ({name}) is {place}."))
+        })
+        .collect()
+}
+
+/// Say where a rejected field, value or message type is valid. The finding
+/// stays a failure in the selected version.
+fn explain_versions(p: &mut Problem, cx: &Context) {
+    let version = cx.p.version();
+    let begin = version.begin_string();
+    let Some(tag) = p.tag else { return };
+    // Another version helps only if it allows the field in a place that this one
+    // does not, and the message has the groups that lead to that place.
+    let here = places(version, &p.kind, tag);
+    let sent = |path: &[u32]| {
+        p.hits
+            .iter()
+            .filter_map(|h| cx.rows.get(&h.id))
+            .any(|r| path.iter().all(|group| r.tags.contains(group)))
+    };
+    let allowed = valid_in(version, |o| {
+        places(o.version(), &p.kind, tag)
+            .difference(&here)
+            .any(|path| p.rule == "field.version" || sent(path))
+    });
+    match p.rule.as_str() {
+        "field.version" => {
+            let Some(name) = Version::ALL
+                .into_iter()
+                .rev()
+                .find_map(|v| Some(Profile::standard(v).field(tag)?.name.clone()))
+            else {
+                return;
+            };
+            p.title = format!("{name} ({tag}) is not part of {begin}");
+            let message = &p.message;
+            if let Some(place) = allowed {
+                p.title = format!("{}, but is {place}", p.title);
+                p.what =
+                    format!("{begin} does not define {name} ({tag}). It is {place} for {message}.");
+                p.fix = "Remove the field, or use a FIX version that defines it if the peer supports that version.".into();
+            } else if let Some(place) = valid_in(version, |o| o.field(tag).is_some()) {
+                p.what = format!(
+                    "{begin} does not define {name} ({tag}). The field is {place}, but not for {message}."
+                );
+            }
+        }
+        "field.disallowed" => {
+            if let Some(place) = allowed {
+                p.title = format!("{}, but is {place}", p.title);
+            }
+        }
+        "field.enum" | "message.type" => {
+            let notes = value_notes(p, cx, tag);
+            p.what.extend(notes);
+        }
+        _ => {}
+    }
 }
 
 fn from_check(
@@ -285,6 +443,39 @@ fn from_check(
             .replace("{expected}", &f.expected)
             .replace("{tag}", &f.tag.map_or_default(|t| t.to_string()))
     };
+    let mut title = fill(text.title);
+    let mut what = fill(text.what);
+    let mut fix = fill(text.fix);
+    if f.tag == Some(447)
+        && let Some(def) = cx.p.field(447)
+    {
+        match f.rule.as_str() {
+            "field.enum" | "field.type" => {
+                let codes = def.values.keys().cloned().collect::<Vec<_>>().join(", ");
+                let mic = if def.values.contains_key("G") {
+                    " or G (MIC)"
+                } else {
+                    ""
+                };
+                fix = format!(
+                    "Choose one {} code from {codes}. For example, use D (Proprietary){mic} when applicable.",
+                    cx.p.version().begin_string()
+                );
+                if !def.values.contains_key("N") {
+                    fix.push_str(" N (Legal Entity Identifier) joined FIX in a later extension pack. If both sides agreed to it, enter 447=N in Allowed tags and values and replay offline.");
+                }
+            }
+            "field.disallowed" if kind == "8" => {
+                title = fill("{field} is outside the Parties group in {message}");
+                what = "PartyIDSource belongs to a Parties entry. A missing count or an unexpected field can put it outside that entry.".into();
+                fix = "Check the count (453) and field order (448, 447, 452). If a custom tag interrupts the entry, add its number to Allowed tags and values and replay.".into();
+            }
+            "group.order" | "group.delimiter" => {
+                fix = "Start each Parties entry with PartyID (448). Send the fields in order (448, 447, 452).".into();
+            }
+            _ => {}
+        }
+    }
     Problem {
         severity,
         fix_first: severity == Severity::MustFix && matches!(area, Area::Framing | Area::Session),
@@ -295,10 +486,10 @@ fn from_check(
         kind: kind.into(),
         message: cx.type_label(kind),
         public: f.tag.is_none_or(visible),
-        title: fill(text.title),
-        what: fill(text.what),
+        title,
+        what,
         why: fill(text.why),
-        fix: fill(text.fix),
+        fix,
         expected: f.expected.clone(),
         hits: vec![],
     }
@@ -440,7 +631,7 @@ const TEXTS: &[Text] = &[
         "{field} has an undefined value in {message}",
         "The value is not one that {version} defines for this field. Expected: {expected}.",
         "The peer can reject the message (35=3, reason 5) or misread it.",
-        "Map the value to a defined FIX value, or agree on a venue dictionary with the peer.",
+        "Map the value to a defined FIX value. If both sides agreed to this value, enter {tag}=value in Allowed tags and values and replay offline.",
     ),
     t(
         "field.type",
@@ -452,9 +643,9 @@ const TEXTS: &[Text] = &[
     t(
         "field.unknown",
         "Tag {tag} is not a defined FIX field",
-        "No FIX version defines this tag. It is possibly a user-defined field.",
+        "The built-in FIX dictionaries do not define this tag.",
         "A strict peer rejects the message (35=3, reason 0).",
-        "Remove the tag, or load the venue dictionary that defines it.",
+        "If both sides agreed to this tag, enter its number in Allowed tags and values and replay offline. Otherwise remove the tag.",
     ),
     t(
         "field.version",

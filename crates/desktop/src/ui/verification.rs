@@ -2291,7 +2291,8 @@ fn session_management_match_peer_auto_match_toggle_and_test_request() {
 }
 
 #[test]
-fn theme_picker_defaults_to_dark_and_persists_light() {
+fn theme_picker_defaults_to_dark_and_persists_light_and_meadow_jade() {
+    use super::Palette;
     use fixtester_desktop::model::templates::ThemeId;
 
     let dir = tempfile::tempdir().unwrap();
@@ -2300,6 +2301,10 @@ fn theme_picker_defaults_to_dark_and_persists_light() {
     assert_eq!(ui.workspace.layout.theme, ThemeId::Dark);
     assert_eq!(ui.workspace.applied_theme, Some(ThemeId::Dark));
     assert!(ui.context.global_style().visuals.dark_mode);
+    assert_eq!(
+        ui.context.global_style().visuals.panel_fill,
+        Palette::for_theme(ThemeId::Dark).bg
+    );
     assert!(ui.workspace.motion.tx_flash.is_some());
 
     ui.wait_for(accesskit::Role::Button, "Dark");
@@ -2308,11 +2313,11 @@ fn theme_picker_defaults_to_dark_and_persists_light() {
         .iter()
         .filter_map(|(_, node)| node.label())
         .collect();
-    let themes: Vec<&str> = ["Dark", "Light"]
+    let themes: Vec<&str> = ["Dark", "Light", "Meadow Jade"]
         .into_iter()
         .filter(|theme| labels.contains(theme))
         .collect();
-    assert_eq!(themes, ["Dark", "Light"]);
+    assert_eq!(themes, ["Dark", "Light", "Meadow Jade"]);
     for removed in [
         "Matte Emerald",
         "Matrix Neon",
@@ -2331,15 +2336,114 @@ fn theme_picker_defaults_to_dark_and_persists_light() {
     assert_eq!(ui.workspace.layout.theme, ThemeId::Light);
     assert_eq!(ui.workspace.applied_theme, Some(ThemeId::Light));
     assert!(!ui.context.global_style().visuals.dark_mode);
+    assert_eq!(
+        ui.context.global_style().visuals.panel_fill,
+        Palette::for_theme(ThemeId::Light).bg
+    );
+
+    ui.click("Meadow Jade");
+    ui.frame(Vec::new(), Modifiers::NONE);
+    assert_eq!(ui.workspace.layout.theme, ThemeId::MeadowJade);
+    assert_eq!(ui.workspace.applied_theme, Some(ThemeId::MeadowJade));
+    assert!(ui.context.global_style().visuals.dark_mode);
+    assert_eq!(
+        ui.context.global_style().visuals.panel_fill,
+        Palette::for_theme(ThemeId::MeadowJade).bg
+    );
+    assert_eq!(
+        ui.context.global_style().visuals.hyperlink_color,
+        Palette::for_theme(ThemeId::MeadowJade).accent_bright
+    );
 
     drop(peer);
     ui.wait_for_stopped();
     drop(ui);
 
-    let reopened = Driver::new(&db);
-    assert_eq!(reopened.workspace.layout.theme, ThemeId::Light);
-    assert_eq!(reopened.workspace.applied_theme, Some(ThemeId::Light));
-    assert!(!reopened.context.global_style().visuals.dark_mode);
+    let mut reopened = Driver::new(&db);
+    assert_eq!(reopened.workspace.layout.theme, ThemeId::MeadowJade);
+    assert_eq!(reopened.workspace.applied_theme, Some(ThemeId::MeadowJade));
+    assert!(reopened.context.global_style().visuals.dark_mode);
+    assert_eq!(
+        reopened.context.global_style().visuals.panel_fill,
+        Palette::for_theme(ThemeId::MeadowJade).bg
+    );
+
+    // Switching from Meadow Jade back to Dark replaces the shared egui::Theme::Dark style.
+    reopened.click("Dark");
+    reopened.frame(Vec::new(), Modifiers::NONE);
+    assert_eq!(reopened.workspace.layout.theme, ThemeId::Dark);
+    assert_eq!(
+        reopened.context.global_style().visuals.panel_fill,
+        Palette::for_theme(ThemeId::Dark).bg
+    );
+}
+
+#[test]
+fn top_bar_controls_do_not_overlap_at_minimum_width() {
+    use fixtester_desktop::model::templates::{ThemeId, builtin_layouts};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("topbar_960.db");
+    let mut ui = Driver::new(&db);
+    ui.workspace.set_theme(ThemeId::MeadowJade);
+    ui.workspace.apply_layout(builtin_layouts()[1].clone());
+
+    let min_width = 960.0_f64;
+    let badge = format!("0/{}", fixtester_desktop::model::SESSIONS_MAX);
+    let wanted = [
+        fixtester_desktop::VERSION,
+        "Workstation",
+        "Load & Benchmark",
+        "FIX Conformance",
+        "Dark",
+        "Light",
+        "Meadow Jade",
+        "Layout",
+        badge.as_str(),
+    ];
+    for frame in 0..3 {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(960.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut result = ui.context.run_ui(input, |ui_ctx| ui.workspace.draw(ui_ctx));
+        result.textures_delta.clear();
+        ui.nodes = result.platform_output.accesskit_update.unwrap().nodes;
+
+        let mut rects: Vec<(&str, accesskit::Rect)> = Vec::new();
+        for text in wanted {
+            let rect = ui
+                .nodes
+                .iter()
+                .find_map(|(_, node)| {
+                    let name = node.label().or_else(|| node.value());
+                    (name == Some(text)
+                        || name.is_some_and(|l| l.starts_with("Layout")) && text == "Layout")
+                        .then(|| node.bounds())
+                        .flatten()
+                })
+                .unwrap_or_else(|| {
+                    panic!("top-bar item {text:?} missing at 960 px (frame {frame})")
+                });
+            assert!(
+                rect.x0 >= 0.0 && rect.x1 <= min_width,
+                "top-bar item {text:?} out of bounds on frame {frame}: {rect:?}"
+            );
+            rects.push((text, rect));
+        }
+        rects.sort_by(|(_, a), (_, b)| a.x0.total_cmp(&b.x0));
+        for pair in rects.windows(2) {
+            let (left_name, left) = pair[0];
+            let (right_name, right) = pair[1];
+            assert!(
+                left.x1 <= right.x0 + 0.5,
+                "top-bar overlap at 960 px (frame {frame}): {left_name:?} ({left:?}) overlaps {right_name:?} ({right:?})"
+            );
+        }
+    }
 }
 
 #[test]
@@ -2498,7 +2602,7 @@ fn counterparty_import_inspect_save_and_replay_offline() {
     let dir = tempfile::tempdir().unwrap();
     let mut ui = Driver::new(&dir.path().join("lab.db"));
     let path = dir.path().join("raw.log");
-    std::fs::write(&path, b"35=D|54=Z|554=secret|").unwrap();
+    std::fs::write(&path, b"35=D|54=Z|554=secret|9001=x|").unwrap();
     ui.click("FIX Conformance");
     ui.workspace.tests.set_file_for_test(&path);
     ui.click("Import recording");
@@ -2514,8 +2618,12 @@ fn counterparty_import_inspect_save_and_replay_offline() {
     ui.workspace.tests.set_file_for_test(&saved);
     ui.click("Save recording");
     assert!(saved.exists());
+    ui.enter("Allowed tags and values", "9001");
     ui.click("Replay offline");
     ui.wait_for(accesskit::Role::Label, "Replayed offline");
+    ui.wait_for(accesskit::Role::Label, "Allowed tags and values · 9001");
+    assert!(ui.find(accesskit::Role::Button, "Tag 9001").is_none());
+    ui.wait_for(accesskit::Role::Button, "Side (54) has an undefined value");
     ui.click("Clear results");
     assert!(ui.workspace.store.lab.report().is_none());
 }
