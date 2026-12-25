@@ -972,6 +972,7 @@ fn update_init_state(
     let mut guard = state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.log_change(label, active, error.as_deref());
     label.clone_into(&mut guard.state);
     guard.active = active;
     guard.next_sender = seq.next_sender;

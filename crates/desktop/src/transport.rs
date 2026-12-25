@@ -22,7 +22,7 @@ use crate::model::{
     grouped::GroupedOrder,
 };
 use crate::store::{Reset, SavedProfile, Store};
-use crate::{Result, invalid};
+use crate::{Result, invalid, logging};
 
 const POLL: Duration = Duration::from_millis(25);
 const MAX_AUTO_MATCH_RETRIES: usize = 3;
@@ -404,12 +404,14 @@ impl Sessions {
         if let Some(worker) = self.workers.get(&id) {
             worker.force_stop.store(true, Ordering::Relaxed);
             worker.stop.store(true, Ordering::Relaxed);
+            tracing::info!(target: logging::SESSION, "Session {id}: the operator dropped the connection");
         }
     }
 
     pub fn delete_profile(&mut self, store: &Store, id: i64) -> Result<()> {
         self.require_stopped(id)?;
         store.delete_profile(id)?;
+        tracing::info!(target: logging::SESSION, "Session {id} deleted with its history");
         self.workers.remove(&id);
         Ok(())
     }
@@ -417,6 +419,7 @@ impl Sessions {
     pub fn reset(&mut self, store: &Store, id: i64) -> Result<()> {
         self.require_stopped(id)?;
         store.arm_reset(id)?;
+        tracing::info!(target: logging::SESSION, "Session {id}: the next Logon resets both sequence numbers to 1");
         self.workers.remove(&id);
         Ok(())
     }
@@ -437,19 +440,23 @@ impl Sessions {
     ) -> Result<SequenceNumbers> {
         self.require_stopped(id)?;
         let seq = store.set_sequences(id, outbound, inbound)?;
+        tracing::info!(target: logging::SESSION, "Session {id}: the operator set the next sequence numbers to TX {} and RX {}", seq.next_sender, seq.next_target);
         self.workers.remove(&id);
         Ok(seq)
     }
 
     /// Removes stored timeline messages for a profile without resetting sequence numbers.
     pub fn clear_history(&self, store: &Store, id: i64) -> Result<usize> {
-        store.clear_history(id)
+        let removed = store.clear_history(id)?;
+        tracing::info!(target: logging::SESSION, "Session {id}: history cleared ({removed} messages)");
+        Ok(removed)
     }
 
     /// The operator checked that the peer applied an unconfirmed reset.
     pub fn keep_reset_numbers(&mut self, store: &Store, id: i64) -> Result<()> {
         self.require_stopped(id)?;
         store.keep_reset_numbers(id)?;
+        tracing::info!(target: logging::SESSION, "Session {id}: the operator confirmed the sequence reset");
         self.workers.remove(&id);
         Ok(())
     }
@@ -563,10 +570,7 @@ fn run_worker(
     listener: Option<&TcpListener>,
 ) {
     let id = saved.id;
-    crate::log_event(format_args!(
-        "Session {id} starting ({:?})",
-        saved.profile.role
-    ));
+    tracing::info!(target: logging::SESSION, "Session {id} starting ({:?})", saved.profile.role);
     let result = open().and_then(|mut store| match listener {
         Some(listener) => listen(listener, &mut store, saved, control),
         None => run_initiator(&mut store, saved, control),
@@ -574,10 +578,10 @@ fn run_worker(
     control.update(|status| {
         status.phase = Phase::Stopped;
         if let Err(error) = result {
-            crate::log_event(format_args!("Session {id} failed: {error}"));
+            tracing::error!(target: logging::SESSION, "Session {id} failed: {error}");
             status.notice = error.to_string();
         } else {
-            crate::log_event(format_args!("Session {id} stopped"));
+            tracing::info!(target: logging::SESSION, "Session {id} stopped");
         }
     });
 }
@@ -590,6 +594,7 @@ fn run_initiator(store: &mut Store, saved: &SavedProfile, control: &Control) -> 
         if control.stopping() {
             return Ok(());
         }
+        tracing::info!(target: logging::SESSION, "Session {} connected to {}", saved.id, saved.profile.address);
         match peer::connect(stream, store, saved, control, prior_matched_outbound)? {
             peer::ConnectOutcome::Done => return Ok(()),
             peer::ConnectOutcome::RetryWithSender(expected) => {
@@ -600,6 +605,7 @@ fn run_initiator(store: &mut Store, saved: &SavedProfile, control: &Control) -> 
                     )));
                 }
                 prior_matched_outbound = Some(expected);
+                tracing::warn!(target: logging::SESSION, "Session {}: the peer expects sequence number {expected}; connecting again with it", saved.id);
                 control.update(|status| {
                     status.notice =
                         format!("Auto-matching outbound seq to {expected}; reconnecting…");
@@ -627,7 +633,8 @@ fn listen(
     while !control.stopping() {
         control.update(|status| status.phase = Phase::Listening);
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok((stream, from)) => {
+                tracing::info!(target: logging::SESSION, "Session {} accepted a connection from {from}", saved.id);
                 let result = peer::connect(stream, store, saved, control, prior_matched_outbound);
                 if matches!(result, Err(crate::Error::Database(_))) {
                     return result.map(|_| ());
@@ -639,8 +646,12 @@ fn listen(
                 control.update(|status| {
                     status.phase = Phase::Listening;
                     match &result {
-                        Err(error) => status.notice = error.to_string(),
+                        Err(error) => {
+                            tracing::warn!(target: logging::SESSION, "Session {} lost its connection and listens again: {error}", saved.id);
+                            status.notice = error.to_string();
+                        }
                         Ok(peer::ConnectOutcome::RetryWithSender(expected)) => {
+                            tracing::warn!(target: logging::SESSION, "Session {}: the peer expects sequence number {expected}; waiting for it to connect again", saved.id);
                             status.notice = format!(
                                 "Auto-matched outbound seq to {expected}; waiting for peer reconnect."
                             );

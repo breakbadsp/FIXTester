@@ -222,3 +222,30 @@ fn a_stopped_run_drains_and_is_judged_on_the_orders_it_sent() {
     assert_eq!(engine.load_status().phase, "Complete");
     engine.shutdown();
 }
+
+/// `line` is `<UTC time> <level> <area>: <message>`.
+fn is_log_line(line: &str, level: &str, area: &str, message: &str) -> bool {
+    let Some((time, rest)) = line.split_once(' ') else {
+        return false;
+    };
+    time.len() == "2026-12-23T18:00:00.000000Z".len()
+        && time.as_bytes()[10] == b'T'
+        && time.ends_with('Z')
+        && rest.trim_start() == format!("{level} {area}: {message}")
+}
+
+#[test]
+fn a_load_run_logs_lines_with_a_time_a_level_and_an_area() {
+    let (output, _) = run_cli(|_| {}, "report.json");
+    let log = stderr(&output);
+    for message in [
+        "Load test starting (1 initiators, 1 acceptors)",
+        "Load test finished: Passed, 20 orders sent, 20 acknowledged, 0 rejected",
+    ] {
+        assert!(
+            log.lines()
+                .any(|line| is_log_line(line, "INFO", "fixtester::load", message)),
+            "no log line for {message:?} in:\n{log}"
+        );
+    }
+}

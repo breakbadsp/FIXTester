@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::now;
 use crate::store::{SavedProfile, Store};
-use crate::{Result, invalid};
+use crate::{Result, invalid, logging};
 
 pub use config::{
     BatchingConfig, BrokerCancelPolicy, BrokerReplacePolicy, CaptureMode, FastBrokerConfig,
@@ -71,6 +71,23 @@ pub struct LoadSessionSnapshot {
     pub next_sender: u64,
     pub next_target: u64,
     pub error: Option<String>,
+}
+
+impl LoadSessionSnapshot {
+    /// One line when the session becomes active or stops being active. A retry each second while
+    /// the peer is down stays at `debug`.
+    fn log_change(&self, state: &str, active: bool, error: Option<&str>) {
+        let (id, address, error) = (self.profile_id, &self.address, error.unwrap_or("no error"));
+        if active && !self.active {
+            tracing::info!(target: logging::LOAD, "Load session {id} logged on ({address})");
+        } else if self.active && !active && error == "no error" {
+            tracing::info!(target: logging::LOAD, "Load session {id} disconnected");
+        } else if self.active && !active {
+            tracing::warn!(target: logging::LOAD, "Load session {id} lost its connection: {error}");
+        } else if self.state != state {
+            tracing::debug!(target: logging::LOAD, "Load session {id}: {state}, {error}");
+        }
+    }
 }
 
 /// Per-symbol outcome from a manual Smoke Test / warm-up run.
@@ -438,6 +455,23 @@ pub struct LoadCoordinator {
     active: Option<ActiveRun>,
     pool: Option<PersistentPool>,
     result: Arc<Mutex<SharedResult>>,
+}
+
+fn log_verdict(state: &str, report: &BenchmarkReport) {
+    let (verdict, funnel) = (&report.status, &report.funnel);
+    let (sent, acked, rejected) = (funnel.orders_sent, funnel.acked, funnel.rejected);
+    for step in &report.capacity_ladder {
+        tracing::debug!(
+            target: logging::LOAD,
+            "Step {}: target {}/s, achieved {:.0}/s, {} orders sent, {} rejected, p99 {} us",
+            step.step_index, step.target_rate, step.achieved_rate, step.orders_sent, step.rejects, step.p99_us
+        );
+    }
+    if report.succeeded() || state == "aborted" {
+        tracing::info!(target: logging::LOAD, "Load test {state}: {verdict}, {sent} orders sent, {acked} acknowledged, {rejected} rejected");
+    } else {
+        tracing::warn!(target: logging::LOAD, "Load test {state}: {verdict}, {sent} orders sent, {acked} acknowledged, {rejected} rejected");
+    }
 }
 
 impl LoadCoordinator {
@@ -817,12 +851,13 @@ impl LoadCoordinator {
         let handle = thread::Builder::new()
             .name("fix-smoke-coord".into())
             .spawn(move || {
-                crate::log_event(format_args!(
+                tracing::info!(
+                    target: logging::LOAD,
                     "Smoke test starting ({} symbols, {} initiators, {} acceptors)",
                     unique_symbols.len(),
                     init_dispatch.len(),
                     broker_dispatch.len()
-                ));
+                );
                 let outcome = execute_persistent_smoke_run(
                     connector,
                     &run,
@@ -838,16 +873,16 @@ impl LoadCoordinator {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 match outcome {
                     Ok(report) => {
-                        crate::log_event(format_args!(
-                            "Smoke test {}: {}",
-                            if report.passed { "passed" } else { "failed" },
-                            report.summary
-                        ));
+                        if report.passed {
+                            tracing::info!(target: logging::LOAD, "Smoke test passed: {} orders sent", report.orders_sent);
+                        } else {
+                            tracing::warn!(target: logging::LOAD, "Smoke test did not pass: {} orders sent, {} acknowledged, {} filled", report.orders_sent, report.acked, report.filled);
+                        }
                         res.latest_smoke = Some(report);
                         res.last_error = None;
                     }
                     Err(err) => {
-                        crate::log_event(format_args!("Smoke test failed: {err}"));
+                        tracing::error!(target: logging::LOAD, "Smoke test failed: {err}");
                         res.last_error = Some(err.to_string());
                     }
                 }
@@ -981,11 +1016,12 @@ impl LoadCoordinator {
         let handle = thread::Builder::new()
             .name("fix-load-coord".into())
             .spawn(move || {
-                crate::log_event(format_args!(
+                tracing::info!(
+                    target: logging::LOAD,
                     "Load test starting ({} initiators, {} acceptors)",
                     init_pairs.len(),
                     acc_pairs.len()
-                ));
+                );
                 let outcome = execute_coordinated_run(
                     connector, &run, &config, init_pairs, acc_pairs, &live_c, &stop_c, &abort_c,
                 );
@@ -999,12 +1035,12 @@ impl LoadCoordinator {
                         } else {
                             "finished"
                         };
-                        crate::log_event(format_args!("Load test {state}"));
+                        log_verdict(state, &report);
                         res.latest_report = Some(report);
                         res.last_error = None;
                     }
                     Err(err) => {
-                        crate::log_event(format_args!("Load test failed: {err}"));
+                        tracing::error!(target: logging::LOAD, "Load test failed: {err}");
                         res.last_error = Some(err.to_string());
                     }
                 }
@@ -1078,11 +1114,12 @@ impl LoadCoordinator {
         let handle = thread::Builder::new()
             .name("fix-load-pcoord".into())
             .spawn(move || {
-                crate::log_event(format_args!(
+                tracing::info!(
+                    target: logging::LOAD,
                     "Load test starting on persistent sessions ({} initiators, {} acceptors)",
                     init_dispatch.len(),
                     broker_dispatch.len()
-                ));
+                );
                 let outcome = execute_persistent_run(
                     connector,
                     &run,
@@ -1103,12 +1140,12 @@ impl LoadCoordinator {
                         } else {
                             "finished"
                         };
-                        crate::log_event(format_args!("Load test {state}"));
+                        log_verdict(state, &report);
                         res.latest_report = Some(report);
                         res.last_error = None;
                     }
                     Err(err) => {
-                        crate::log_event(format_args!("Load test failed: {err}"));
+                        tracing::error!(target: logging::LOAD, "Load test failed: {err}");
                         res.last_error = Some(err.to_string());
                     }
                 }

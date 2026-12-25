@@ -26,7 +26,7 @@ use crate::model::multileg::MultilegAction;
 use crate::model::raw::RawFixAnalysis;
 use crate::model::templates::LastOrderDraft;
 use crate::store::{Categories, Direction, Filter};
-use crate::{Error, invalid};
+use crate::{Error, invalid, logging};
 
 use super::WebState;
 
@@ -53,10 +53,13 @@ impl From<Error> for ApiError {
                 status: StatusCode::BAD_REQUEST,
                 message,
             },
-            Error::Io(_) | Error::Database(_) => Self {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                message: err.to_string(),
-            },
+            Error::Io(_) | Error::Database(_) => {
+                tracing::error!(target: logging::WEB, "A web request failed: {err}");
+                Self {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    message: err.to_string(),
+                }
+            }
         }
     }
 }
