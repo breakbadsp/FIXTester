@@ -152,6 +152,23 @@ enum Tab {
     Timeline,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveChoice {
+    Single(Scenario),
+    AllSafe,
+    All,
+}
+
+impl ActiveChoice {
+    fn label(self) -> String {
+        match self {
+            Self::Single(s) => format!("{s:?}"),
+            Self::AllSafe => "All safe scenarios".into(),
+            Self::All => "All scenarios · incl. isolated".into(),
+        }
+    }
+}
+
 pub(super) struct Panel {
     tab: Tab,
     path: String,
@@ -173,7 +190,7 @@ pub(super) struct Panel {
     severity: Option<Severity>,
     direction: Option<Direction>,
     kind: Option<String>,
-    scenario: Scenario,
+    scenario: ActiveChoice,
     deadline: u64,
     preview: Option<Preview>,
     notice: String,
@@ -288,7 +305,7 @@ impl Default for Panel {
             severity: None,
             direction: None,
             kind: None,
-            scenario: Scenario::TestRequest,
+            scenario: ActiveChoice::Single(Scenario::TestRequest),
             deadline: 2000,
             preview: None,
             notice: String::new(),
@@ -311,6 +328,40 @@ impl Workspace {
             self.view = WorkspaceView::Tests;
             self.tests.focus = focus.and_then(|v| u64::try_from(v).ok());
             self.test_command(Command::History { profile, focus });
+        }
+    }
+
+    pub(super) fn analyze_dma_history(&mut self) {
+        self.view = WorkspaceView::Tests;
+        let selected_role = self.selected().map(|p| (p.id, p.profile.role));
+        if self.tests.oms.client.is_none() {
+            self.tests.oms.client = selected_role
+                .filter(|(_, r)| *r == Role::Initiator)
+                .map(|(id, _)| id)
+                .or_else(|| {
+                    self.profiles
+                        .iter()
+                        .find(|p| p.profile.role == Role::Initiator)
+                        .map(|p| p.id)
+                });
+        }
+        if self.tests.oms.venue.is_none() {
+            self.tests.oms.venue = selected_role
+                .filter(|(_, r)| *r == Role::Acceptor)
+                .map(|(id, _)| id)
+                .or_else(|| {
+                    self.profiles
+                        .iter()
+                        .find(|p| p.profile.role == Role::Acceptor)
+                        .map(|p| p.id)
+                });
+        }
+        if let Some((client, venue)) = self.tests.oms.client.zip(self.tests.oms.venue) {
+            self.test_command(Command::DmaHistory { client, venue });
+        } else {
+            self.tests.oms.open = true;
+            self.tests.notice =
+                "Select a client initiator and a venue acceptor session for DMA history.".into();
         }
     }
 
@@ -349,6 +400,9 @@ impl Workspace {
                         if ui.button("Observe live session").clicked() {
                             self.test_command(Command::Observe { profile });
                         }
+                    }
+                    if ui.button("Analyze DMA history").clicked() {
+                        self.analyze_dma_history();
                     }
                     self.test_files(ui, status.generation);
                     ui.separator();
@@ -451,25 +505,45 @@ impl Workspace {
                 });
         }
         form.terms(ui, &pal);
-        if ui.button("Run OMS regression").clicked() {
-            match form.config() {
-                Some(config) => self.test_command(Command::Suite(config)),
+        let config = form.config();
+        let pair = form.client.zip(form.venue);
+        ui.horizontal(|ui| {
+            let command = if ui.button("Run OMS regression").clicked() {
+                config.map(Command::Suite)
+            } else if ui.button("Analyze DMA pair").clicked() {
+                pair.map(|(client, venue)| Command::DmaHistory { client, venue })
+            } else {
+                return;
+            };
+            match command {
+                Some(command) => self.test_command(command),
                 None => self.tests.notice = "Select a client and a venue session.".into(),
             }
-        }
+        });
     }
 
+    #[allow(clippy::too_many_lines)] // One panel, top to bottom.
     fn test_preview(&mut self, ui: &mut Ui, id: i64) {
         let panel = &mut self.tests;
         ui.label("Dedicated initiator only. Fresh TCP connection at sequence 1. The peer sequence can change.");
         let old = (panel.scenario, panel.deadline);
         ComboBox::from_id_salt("scenario")
-            .selected_text(format!("{:?}", panel.scenario))
+            .selected_text(panel.scenario.label())
             .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut panel.scenario,
+                    ActiveChoice::AllSafe,
+                    "All safe scenarios · Active",
+                );
+                ui.selectable_value(
+                    &mut panel.scenario,
+                    ActiveChoice::All,
+                    "All scenarios · incl. Isolated",
+                );
                 for spec in fixreagent::catalogue().filter(|s| s.mode != Mode::Observe) {
                     ui.selectable_value(
                         &mut panel.scenario,
-                        spec.scenario,
+                        ActiveChoice::Single(spec.scenario),
                         format!("{:?} · {:?}", spec.scenario, spec.mode),
                     );
                 }
@@ -483,7 +557,12 @@ impl Workspace {
             panel.preview = None;
         }
         if ui.button("Preview test").clicked() {
-            panel.preview = match self.store.preview_test(id, panel.scenario, panel.deadline) {
+            let preview = match panel.scenario {
+                ActiveChoice::Single(s) => self.store.preview_test(id, s, panel.deadline),
+                ActiveChoice::AllSafe => self.store.preview_all(id, false, panel.deadline),
+                ActiveChoice::All => self.store.preview_all(id, true, panel.deadline),
+            };
+            panel.preview = match preview {
                 Ok(p) => {
                     panel.notice.clear();
                     Some(p)
@@ -504,11 +583,19 @@ impl Workspace {
                 ui.add(egui::Label::new(RichText::new(frame).monospace()).wrap());
             }
             if ui.button("Run test").clicked() {
-                let command = Command::Run {
-                    profile: id,
-                    target: p.target.clone(),
-                    scenario: p.scenario,
-                    reply_ms: p.reply_ms,
+                let command = match p.scenario {
+                    Some(scenario) => Command::Run {
+                        profile: id,
+                        target: p.target.clone(),
+                        scenario,
+                        reply_ms: p.reply_ms,
+                    },
+                    None => Command::RunAll {
+                        profile: id,
+                        include_isolated: p.include_isolated,
+                        target: p.target.clone(),
+                        reply_ms: p.reply_ms,
+                    },
                 };
                 panel.preview = None;
                 self.test_command(command);
@@ -734,7 +821,7 @@ impl Panel {
                     .clicked()
             {
                 self.prepare = true;
-                self.scenario = c.spec.scenario;
+                self.scenario = ActiveChoice::Single(c.spec.scenario);
                 self.preview = None;
             }
         }

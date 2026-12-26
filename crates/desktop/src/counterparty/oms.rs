@@ -11,9 +11,9 @@ pub use drive::{Config, Line, Outcome, ScenarioResult, SuiteReport};
 pub(crate) use drive::{Legs, run_suite};
 pub use script::{Entry, Scenario};
 
-use crate::model::execution::{format_qty, parse_qty};
+use crate::model::execution::{Action, format_qty, parse_qty};
 use fix_dict::Version;
-use order::{Order, Pending, Report, SCALE};
+use order::{Order, Pending, Report, SCALE, Special};
 use script::{Request, Step};
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -24,7 +24,9 @@ pub const SETTLE_MS: u64 = 500;
 /// Session messages that the suite leaves to the session engine.
 const ADMIN: [&str; 6] = ["0", "1", "2", "4", "5", "A"];
 /// Tags that the suite sets on client requests.
-pub const MANAGED: [u32; 8] = [11, 38, 40, 41, 44, 54, 55, 60];
+pub const MANAGED: [u32; 16] = [
+    11, 38, 40, 41, 44, 54, 55, 59, 60, 99, 432, 530, 555, 600, 623, 624,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -146,6 +148,8 @@ enum Wait {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verdict {
     pub pass: bool,
+    /// The OMS refused a request itself, so the venue steps never ran.
+    pub declined: bool,
     pub reason: String,
     pub notes: Vec<String>,
 }
@@ -165,17 +169,24 @@ pub struct Run<'a> {
     end: Option<u64>,
     serial: u32,
     client_execs: Vec<String>,
+    /// The ClOrdID of the last client request.
+    asked: String,
+    declined: Option<String>,
 }
 
 impl<'a> Run<'a> {
     /// `options` must pass [`Options::check`].
     pub fn new(options: &'a Options, scenario: Scenario, index: usize) -> Self {
         let price = parse_qty(&options.price).unwrap_or(SCALE);
+        let spec = scenario.spec();
+        let expire_date = (spec.tif == "6").then(|| utc_date(options.utc_ms));
         let order = Order::new(
             options.symbol.trim(),
             &options.side,
             options.qty,
             price,
+            spec,
+            expire_date,
             format!("{}-{index}-V", options.prefix),
         );
         Self {
@@ -191,13 +202,28 @@ impl<'a> Run<'a> {
             end: None,
             serial: 0,
             client_execs: Vec::new(),
+            asked: String::new(),
+            declined: None,
         }
     }
 
     pub fn received(&mut self, leg: Leg, msg: Msg) {
-        if !ADMIN.contains(&msg.kind.as_str()) {
-            self.inbox[leg.index()].push_back(msg);
+        if ADMIN.contains(&msg.kind.as_str()) {
+            return;
         }
+        let scripted = self.steps.contains(&Step::Client(Request::Status));
+        let known = msg
+            .get(11)
+            .is_some_and(|id| self.order.venue.used.iter().any(|used| used == id));
+        if leg == Leg::Venue && msg.kind == "H" && known && !scripted {
+            // An OMS can ask for the state of its own order, for example after a timeout.
+            self.notes.push(format!(
+                "The OMS asked the venue for the order status: {}",
+                msg.summary()
+            ));
+            return;
+        }
+        self.inbox[leg.index()].push_back(msg);
     }
 
     pub fn done(&self, now: u64) -> bool {
@@ -206,16 +232,19 @@ impl<'a> Run<'a> {
 
     pub fn verdict(&self) -> Verdict {
         Verdict {
-            pass: self.failure.is_none(),
+            pass: self.failure.is_none() && self.declined.is_none(),
+            declined: self.failure.is_none() && self.declined.is_some(),
             reason: self
                 .failure
                 .clone()
+                .or_else(|| self.declined.clone())
                 .unwrap_or_else(|| "Each request and reply was relayed once.".into()),
             notes: self.notes.clone(),
         }
     }
 
     /// Advance the scenario. Call after each received message and at least every few ms.
+    #[allow(clippy::too_many_lines)] // One flat arm for each state.
     pub fn poll(&mut self, now: u64) -> Vec<Out> {
         let mut out = Vec::new();
         loop {
@@ -235,12 +264,18 @@ impl<'a> Run<'a> {
                         }
                     }
                     Taken::Unexpected(reason) => self.fail(now, reason),
+                    Taken::Empty if self.own_answer(&wait, now) => {}
                     Taken::Empty if now >= deadline => {
-                        let reason = format!(
+                        let mut reason = format!(
                             "No {} within {} ms.",
-                            describe(&wait, self.options),
+                            describe(&wait, self.options, self.order.spec.multileg),
                             self.options.reply_ms
                         );
+                        if matches!(wait, Wait::Venue(_))
+                            && let Some(msg) = self.inbox[Leg::Client.index()].back()
+                        {
+                            let _ = write!(reason, " The client received {}.", msg.summary());
+                        }
                         self.fail(now, reason);
                     }
                     Taken::Empty => {
@@ -287,6 +322,59 @@ impl<'a> Run<'a> {
         }
     }
 
+    /// Handle an answer that the OMS gave the client itself instead of forwarding the request.
+    /// Call only when the venue leg has nothing to read.
+    fn own_answer(&mut self, wait: &Wait, now: u64) -> bool {
+        let Wait::Venue(request) = wait else {
+            return false;
+        };
+        let version = self.options.client;
+        let inbox = &mut self.inbox[Leg::Client.index()];
+        let status = |m: &Msg| {
+            m.kind == "8"
+                && match version {
+                    Version::Fix42 => m.get(20) == Some("3"),
+                    Version::Fix43 | Version::Fix44 => m.get(150) == Some("I"),
+                }
+        };
+        if *request == Request::Status
+            && let Some(at) = inbox
+                .iter()
+                .position(|m| status(m) && m.get(11) == Some(&self.asked))
+            && let Some(msg) = inbox.remove(at)
+        {
+            self.notes
+                .push("The OMS answered the status request itself.".into());
+            let report = self.order.apply(script::Reply::StatusReport);
+            // The venue's scripted status reply has no request to answer.
+            self.step += 1;
+            if let Err(reason) = self.check_client(&report, &msg) {
+                self.fail(now, reason);
+            }
+            return true;
+        }
+        let refusal = inbox.iter().position(|m| match m.kind.as_str() {
+            "8" => m.get(150) == Some("8") && m.get(11) == Some(&self.asked),
+            "9" => m.get(11) == Some(&self.asked),
+            "j" => m.get(379).map_or_else(
+                || m.get(372) == Some(venue_kind(*request, self.order.spec.multileg)),
+                |id| id == self.asked,
+            ),
+            _ => false,
+        });
+        let Some(msg) = refusal.and_then(|at| inbox.remove(at)) else {
+            return false;
+        };
+        self.declined = Some(format!(
+            "The OMS refused the {} itself, so the venue steps did not run: {} {}",
+            kind_name(venue_kind(*request, self.order.spec.multileg)),
+            msg.summary(),
+            msg.get(58).unwrap_or("(no text)")
+        ));
+        self.end = Some(now + SETTLE_MS);
+        true
+    }
+
     fn fail(&mut self, now: u64, reason: String) {
         self.failure = Some(reason);
         self.waiting = None;
@@ -311,8 +399,45 @@ impl<'a> Run<'a> {
     }
 
     fn request(&mut self, request: Request, now: u64) -> Out {
+        let kind = venue_kind(request, self.order.spec.multileg);
+        let mut fields = self.request_fields(request, kind, now);
+        self.asked = fields
+            .iter()
+            .find(|(tag, _)| *tag == 11)
+            .map_or_else(String::new, |(_, id)| id.clone());
+        self.append_extra(kind, &mut fields);
+        Out {
+            leg: Leg::Client,
+            kind,
+            fields,
+        }
+    }
+
+    fn request_fields(
+        &mut self,
+        request: Request,
+        kind: &'static str,
+        now: u64,
+    ) -> Vec<(u32, String)> {
+        if request == Request::Status {
+            return vec![
+                (11, self.order.client.current.clone()),
+                (55, self.order.symbol.clone()),
+                (54, self.order.side.clone()),
+            ];
+        }
         let id = self.next_id("C");
-        let (qty, price) = self.order.terms(request);
+        if request == Request::MassCancel {
+            self.order.client.start(&id);
+            // Only this symbol: type 7 would cancel every open order that the OMS holds.
+            return vec![
+                (11, id),
+                (530, "1".into()),
+                (55, self.order.symbol.clone()),
+                (60, self.time(now)),
+            ];
+        }
+        let (qty, price, stop_px) = self.order.terms(request);
         let mut fields = vec![(11, id.clone())];
         if request == Request::New {
             self.order.client.start(&id);
@@ -320,11 +445,6 @@ impl<'a> Run<'a> {
             fields.push((41, self.order.client.current.clone()));
             self.order.client.propose(&id);
         }
-        let kind = match request {
-            Request::New => "D",
-            Request::Cancel => "F",
-            Request::ReplaceQty | Request::ReplacePrice => "G",
-        };
         if kind != "F" {
             fields.push((21, "1".into()));
         }
@@ -335,8 +455,34 @@ impl<'a> Run<'a> {
             (38, qty.to_string()),
         ]);
         if kind != "F" {
-            fields.extend([(40, "2".into()), (44, format_qty(price)), (59, "0".into())]);
+            fields.push((40, self.order.spec.ord_type.to_owned()));
+            if self.order.has_limit_price() {
+                fields.push((44, format_qty(price)));
+            }
+            if let Some(stop) = stop_px {
+                fields.push((99, format_qty(stop)));
+            }
+            fields.push((59, self.order.spec.tif.to_owned()));
+            if let Some(date) = &self.order.expire_date {
+                fields.push((432, date.clone()));
+            }
         }
+        if matches!(kind, "AB" | "AC") {
+            let sym = &self.order.symbol;
+            fields.extend([
+                (555, "2".into()),
+                (600, format!("{sym}-L1")),
+                (623, "1".into()),
+                (624, "1".into()),
+                (600, format!("{sym}-L2")),
+                (623, "1".into()),
+                (624, "2".into()),
+            ]);
+        }
+        fields
+    }
+
+    fn append_extra(&self, kind: &'static str, fields: &mut Vec<(u32, String)>) {
         let dict = self.options.client.dictionary();
         let defines = |tag: u32| {
             dict.field(tag).is_none()
@@ -351,11 +497,6 @@ impl<'a> Run<'a> {
                 fields.push((*tag, value.clone()));
             }
         }
-        Out {
-            leg: Leg::Client,
-            kind,
-            fields,
-        }
     }
 
     fn take(&mut self, wait: &Wait) -> Taken {
@@ -365,16 +506,32 @@ impl<'a> Run<'a> {
         };
         while let Some(msg) = self.inbox[leg.index()].pop_front() {
             let matched = match wait {
-                Wait::Venue(request) => msg.kind == venue_kind(*request),
+                Wait::Venue(request) => msg.kind == venue_kind(*request, self.order.spec.multileg),
                 Wait::Client(report) => {
                     msg.kind == report.kind()
-                        && (report.kind() == "9"
-                            || msg.get(150)
-                                == Some(&report.exec_type(self.options.client, &self.order.fills)))
+                        && (report.kind() != "8"
+                            || (msg.get(150)
+                                == Some(&report.exec_type(self.options.client, &self.order.fills))
+                                && (self.options.client != Version::Fix42
+                                    || msg.get(20) == Some(report.action.transaction()))))
                 }
             };
-            if matched {
+            let translated = matches!(wait, Wait::Client(report)
+                if report.special == Special::BusinessReject)
+                && msg.kind == "8"
+                && msg.get(150) == Some("8");
+            if matched || translated {
                 return Taken::Match(msg);
+            }
+            if let Wait::Client(report) = wait
+                && self.implied_new(report, &msg)
+            {
+                self.client_execs.extend(msg.get(17).map(str::to_owned));
+                self.notes.push(format!(
+                    "The OMS acknowledged the order itself before the fill: {}",
+                    msg.summary()
+                ));
+                continue;
             }
             if leg == Leg::Client && msg.local_pending() {
                 self.notes.push(format!(
@@ -387,10 +544,23 @@ impl<'a> Run<'a> {
                 "Unexpected {} on the {} leg while waiting for {}.",
                 msg.summary(),
                 leg_name(leg),
-                describe(wait, self.options)
+                describe(wait, self.options, self.order.spec.multileg)
             ));
         }
         Taken::Empty
+    }
+
+    /// A venue can fill an order without an acknowledgement. An OMS can then report New first.
+    fn implied_new(&self, report: &Report, msg: &Msg) -> bool {
+        !self.steps[..self.step].contains(&Step::Venue(script::Reply::Ack))
+            && self.client_execs.is_empty()
+            && report.action.has_trade_values()
+            && msg.kind == "8"
+            && [(150, "0"), (39, "0"), (14, "0")]
+                .iter()
+                .all(|&(tag, value)| msg.get(tag) == Some(value))
+            && msg.get(11) == Some(&report.client.0)
+            && msg.get(17).is_some_and(|id| !id.is_empty())
     }
 
     /// A pending report that reached the client before a venue reply was sent cannot relay that
@@ -441,10 +611,25 @@ impl<'a> Run<'a> {
 
     fn check_venue(&mut self, request: Request, msg: &Msg) -> Result<(), String> {
         let version = self.options.venue;
-        let (qty, price) = self.order.terms(request);
         let mut fields = Expect::new(msg, version, "venue");
+        if request == Request::MassCancel {
+            let id = msg.get(11).unwrap_or_default();
+            if !self.order.venue.fresh(id) {
+                return Err(format!(
+                    "The venue {} reuses or omits ClOrdID (11): {id:?}.",
+                    kind_name(&msg.kind)
+                ));
+            }
+            fields.text(530, "1")?;
+            fields.text(55, &self.order.symbol)?;
+            self.order.venue.start(id);
+            return Ok(());
+        }
         fields.text(55, &self.order.symbol)?;
         fields.text(54, &self.order.side)?;
+        if request == Request::Status {
+            return fields.text(11, &self.order.venue.current);
+        }
         let id = msg.get(11).unwrap_or_default();
         if !self.order.venue.fresh(id) {
             return Err(format!(
@@ -458,28 +643,75 @@ impl<'a> Run<'a> {
             self.order.pending = Some(Pending::Cancel);
             return Ok(());
         }
+        let (qty, price, stop_px) = self.order.terms(request);
         fields.number(38, u128::from(qty) * SCALE)?;
-        fields.text(40, "2")?;
-        fields.number(44, price)?;
+        fields.text(40, self.order.spec.ord_type)?;
+        if self.order.has_limit_price() {
+            fields.number(44, price)?;
+        }
+        if let Some(stop) = stop_px {
+            fields.number(99, stop)?;
+        }
+        if self.order.spec.tif != "0" {
+            fields.text(59, self.order.spec.tif)?;
+        }
+        if let Some(date) = &self.order.expire_date {
+            fields.text(432, date)?;
+        }
+        if self.order.spec.multileg {
+            fields.text(555, "2")?;
+        }
         if request == Request::New {
             self.order.venue.start(id);
         } else {
             fields.text(41, &self.order.venue.current)?;
             self.order.venue.propose(id);
-            self.order.pending = Some(Pending::Replace { qty, price });
+            self.order.pending = Some(Pending::Replace {
+                qty,
+                price,
+                stop_px,
+            });
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)] // One rule after another.
     fn check_client(&mut self, report: &Report, msg: &Msg) -> Result<(), String> {
         let version = self.options.client;
         let mut fields = Expect::new(msg, version, "client");
         let (id, orig) = &report.client;
+        if report.special == Special::BusinessReject && msg.kind == "8" {
+            self.notes
+                .push("The OMS turned the business reject into an order reject.".into());
+            fields.text(11, id)?;
+            fields.text(39, "8")?;
+            fields.number(14, 0)?;
+            return fields.number(151, 0);
+        }
+        if report.special == Special::BusinessReject {
+            let expected_ref = if self.order.spec.multileg { "AB" } else { "D" };
+            fields.text(372, expected_ref)?;
+            fields.text(380, "0")?;
+            if msg.get(379).is_some() {
+                fields.text(379, id)?;
+            }
+            return Ok(());
+        }
+        if report.special == Special::MassCancelAck {
+            fields.text(11, id)?;
+            fields.text(530, "1")?;
+            return fields.text(531, "1");
+        }
         fields.text(11, id)?;
         if let Some(orig) = orig {
             fields.text(41, orig)?;
         }
-        fields.text(39, report.ord_status(version))?;
+        let status = report.ord_status(version);
+        // Some systems report the fill that completes an order as Filled, also with a request open.
+        let filled = report.leaves == 0 && matches!(status, "6" | "E") && msg.get(39) == Some("2");
+        if !filled {
+            fields.text(39, status)?;
+        }
         if report.kind() == "9" {
             return fields.text(434, report.response_to());
         }
@@ -506,12 +738,15 @@ impl<'a> Run<'a> {
             fields.text(19, &expected)?;
         }
         let exec = msg.get(17).unwrap_or_default();
-        if exec.is_empty() || self.client_execs.iter().any(|seen| seen == exec) {
+        let allow_zero = report.action == Action::Status && exec == "0";
+        if !allow_zero && (exec.is_empty() || self.client_execs.iter().any(|seen| seen == exec)) {
             return Err(format!(
                 "The client report reuses or omits ExecID (17): {exec:?}. A repeated ExecID is a duplicate execution."
             ));
         }
-        self.client_execs.push(exec.to_owned());
+        if !allow_zero {
+            self.client_execs.push(exec.to_owned());
+        }
         if report.action.has_trade_values()
             && report.reference.is_none()
             && let Some(fill) = self.order.fills.last_mut()
@@ -520,6 +755,12 @@ impl<'a> Run<'a> {
         }
         Ok(())
     }
+}
+
+fn utc_date(utc_ms: u64) -> String {
+    let mut buffer = [0; 21];
+    let text = fix_codec::write_utc_timestamp(fix_codec::UtcMillis(utc_ms), &mut buffer);
+    String::from_utf8_lossy(&text[..8]).into_owned()
 }
 
 enum Taken {
@@ -576,11 +817,27 @@ impl<'m> Expect<'m> {
     }
 }
 
-fn venue_kind(request: Request) -> &'static str {
+fn venue_kind(request: Request, multileg: bool) -> &'static str {
     match request {
+        Request::New if multileg => "AB",
         Request::New => "D",
         Request::Cancel => "F",
-        Request::ReplaceQty | Request::ReplacePrice => "G",
+        Request::ReplaceQty
+        | Request::ReplaceQtyDown
+        | Request::ReplaceQtyToCum
+        | Request::ReplacePrice
+        | Request::ReplacePriceAndQty
+            if multileg =>
+        {
+            "AC"
+        }
+        Request::ReplaceQty
+        | Request::ReplaceQtyDown
+        | Request::ReplaceQtyToCum
+        | Request::ReplacePrice
+        | Request::ReplacePriceAndQty => "G",
+        Request::Status => "H",
+        Request::MassCancel => "q",
     }
 }
 
@@ -589,6 +846,12 @@ fn kind_name(kind: &str) -> &'static str {
         "D" => "NewOrderSingle",
         "F" => "OrderCancelRequest",
         "G" => "OrderCancelReplaceRequest",
+        "H" => "OrderStatusRequest",
+        "q" => "OrderMassCancelRequest",
+        "r" => "OrderMassCancelReport",
+        "j" => "BusinessMessageReject",
+        "AB" => "NewOrderMultileg",
+        "AC" => "MultilegOrderCancelReplace",
         "8" => "ExecutionReport",
         "9" => "OrderCancelReject",
         _ => "Message",
@@ -602,11 +865,22 @@ fn leg_name(leg: Leg) -> &'static str {
     }
 }
 
-fn describe(wait: &Wait, options: &Options) -> String {
+fn describe(wait: &Wait, options: &Options, multileg: bool) -> String {
     match wait {
-        Wait::Venue(request) => format!("{} on the venue leg", kind_name(venue_kind(*request))),
+        Wait::Venue(request) => {
+            format!(
+                "{} on the venue leg",
+                kind_name(venue_kind(*request, multileg))
+            )
+        }
         Wait::Client(report) if report.kind() == "9" => {
             "OrderCancelReject on the client leg".into()
+        }
+        Wait::Client(report) if report.kind() == "j" => {
+            "BusinessMessageReject on the client leg".into()
+        }
+        Wait::Client(report) if report.kind() == "r" => {
+            "OrderMassCancelReport on the client leg".into()
         }
         Wait::Client(report) => format!(
             "ExecutionReport {} (150={} 39={}) on the client leg",

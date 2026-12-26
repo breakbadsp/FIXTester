@@ -1,5 +1,6 @@
 //! Offline evidence and peer verdicts are independent of the session engine.
 mod active;
+mod dma;
 pub(crate) mod live;
 pub mod oms;
 mod runner;
@@ -23,6 +24,8 @@ pub const REVISION: &str = "c98a1650d290cceee67bf7b526ae8093ad8e0073";
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 pub enum Source {
     History,
+    DmaHistory,
+    OmsSuite,
     Import,
     Live,
     Active,
@@ -58,11 +61,17 @@ pub struct Row {
 pub struct Results {
     pub source: Source,
     pub revision: &'static str,
-    pub version: &'static str,
+    pub version: String,
     pub digest: String,
     pub custom_tags: String,
     #[serde(skip)]
     profile: Profile,
+    #[serde(skip)]
+    secondary: Option<(Profile, Recording)>,
+    #[serde(skip)]
+    extra_problems: Vec<Problem>,
+    #[serde(skip)]
+    dma: Option<dma::Scope>,
     pub reply_ms: u64,
     pub end_ms: u64,
     pub limits: Vec<&'static str>,
@@ -167,23 +176,32 @@ impl Results {
         }
     }
 
-    fn message(&self, id: u64) -> Result<&RecordedMessage> {
-        let event = self
-            .recording
-            .events
-            .iter()
-            .find(|e| e.id.0 == id)
-            .ok_or_else(|| invalid("Unknown event"))?;
-        if let EventKind::WriteResult { attempt, .. } = event.kind {
-            return self
-                .recording
-                .events
-                .iter()
-                .find(|e| e.id == attempt)
-                .and_then(|e| msg(&e.kind))
-                .ok_or_else(|| invalid("Missing attempt"));
+    fn message(&self, id: u64) -> Result<(&Profile, &RecordedMessage)> {
+        if let Some(m) = find_message(&self.recording, id)? {
+            return Ok((&self.profile, m));
         }
-        msg(&event.kind).ok_or_else(|| invalid("This event has no FIX frame."))
+        if let Some((profile, rec)) = &self.secondary
+            && let Some(m) = find_message(rec, id)?
+        {
+            return Ok((profile, m));
+        }
+        Err(invalid("Unknown event"))
+    }
+
+    pub(super) fn export_recording(&self) -> Result<Vec<u8>> {
+        let mut data = vec![];
+        if let Some((_, secondary)) = &self.secondary
+            && self.recording.header.version == secondary.header.version
+        {
+            let mut merged = self.recording.clone();
+            merged.events.extend(secondary.events.iter().cloned());
+            merged.events.sort_by_key(|e| (e.elapsed_ms, e.id.0));
+            merged.header.end_ms = merged.header.end_ms.max(secondary.header.end_ms);
+            merged.write(&mut data)?;
+            return Ok(data);
+        }
+        self.recording.write(&mut data)?;
+        Ok(data)
     }
 
     pub fn row(&self, id: u64) -> Option<&Row> {
@@ -203,11 +221,11 @@ impl Results {
     }
 
     pub fn inspect(&self, id: u64, base: Option<u64>, view: View) -> Result<Detail> {
-        let p = &self.profile;
-        let m = self.message(id)?;
+        let (p, m) = self.message(id)?;
         let a = p.validate(m.input());
         let diff = if let Some(other) = base.filter(|&v| v != id) {
-            let b = p.validate(self.message(other)?.input());
+            let (bp, bm) = self.message(other)?;
+            let b = bp.validate(bm.input());
             fixreagent::compare(&b, &a, &fixreagent::CompareOptions::default())
         } else {
             vec![]
@@ -246,19 +264,56 @@ impl Results {
     }
 }
 
+fn find_message(recording: &Recording, id: u64) -> Result<Option<&RecordedMessage>> {
+    let Some(event) = recording.events.iter().find(|e| e.id.0 == id) else {
+        return Ok(None);
+    };
+    if let EventKind::WriteResult { attempt, .. } = event.kind {
+        return recording
+            .events
+            .iter()
+            .find(|e| e.id == attempt)
+            .and_then(|e| msg(&e.kind))
+            .map(Some)
+            .ok_or_else(|| invalid("Missing attempt"));
+    }
+    msg(&event.kind)
+        .map(Some)
+        .ok_or_else(|| invalid("This event has no FIX frame."))
+}
+
 pub fn analyze(recording: Recording, source: Source) -> Result<Results> {
     let p = Profile::standard(recording.header.version);
     analyze_with(recording, source, p, String::new())
 }
 
-fn analyze_with(
-    mut recording: Recording,
+#[allow(clippy::too_many_arguments)]
+pub(super) fn analyze_pair(
+    client_rec: Recording,
+    venue_rec: Recording,
     source: Source,
-    p: Profile,
-    custom_tags: String,
+    extra_problems: Vec<Problem>,
+    dma: Option<dma::Scope>,
 ) -> Result<Results> {
-    // Only a previously verified recording can be re-scored. Keep its original
-    // dictionary identity for export, including after a custom replay.
+    let cp = Profile::standard(client_rec.header.version);
+    let vp = Profile::standard(venue_rec.header.version);
+    analyze_pair_with(
+        client_rec,
+        venue_rec,
+        source,
+        cp,
+        vp,
+        String::new(),
+        extra_problems,
+        dma,
+    )
+}
+
+fn analyze_leg(
+    recording: &mut Recording,
+    p: &Profile,
+    custom_tags: &str,
+) -> Result<(Vec<Problem>, Vec<Case>, Vec<Row>)> {
     let original = if custom_tags.is_empty() {
         None
     } else {
@@ -267,49 +322,65 @@ fn analyze_with(
             p.digest().into(),
         ))
     };
-    let mut checks = recording.replay(&p).map_err(invalid)?.checks;
+    let mut checks = recording.replay(p).map_err(invalid)?.checks;
     for c in &mut checks {
         if c.finding.rule == "session.test_request" {
             c.finding.tag = Some(112);
         }
     }
-    let cases = cases_for(&recording, &p)?;
-    let rows = timeline(&recording, &p);
-    let problems = problem::problems(&checks, &cases, &rows, &p);
-    let summary = problem::summary(&problems, &rows);
+    let cases = cases_for(recording, p)?;
+    let rows = timeline(recording, p);
+    let problems = problem::problems(&checks, &cases, &rows, p);
     if let Some(original) = original {
         recording.header.profile = original;
     }
-    let header = &recording.header;
+    Ok((problems, cases, rows))
+}
+
+fn collect_limits(recordings: &[&Recording]) -> Vec<&'static str> {
     let mut limits = vec![];
-    if recording
-        .events
+    if recordings
         .iter()
-        .any(|e| e.session.starts_with("history/"))
+        .any(|r| r.events.iter().any(|e| e.session.starts_with("history/")))
     {
         limits.push("Up to 20,000 rows or 6 MiB. Saved rows lack connection IDs and completed-write times. Each row is checked separately. No peer timeout can be established.");
     }
-    if recording
-        .events
-        .iter()
-        .any(|e| msg(&e.kind).is_some_and(|m| m.flow == fixreagent::Flow::Unknown))
-    {
+    if recordings.iter().any(|r| {
+        r.events
+            .iter()
+            .any(|e| msg(&e.kind).is_some_and(|m| m.flow == fixreagent::Flow::Unknown))
+    }) {
         limits.push("Unknown direction. Message diagnostics only for these frames. Text cannot establish wire checksum or length.");
     }
-    if recording
-        .events
+    if recordings
         .iter()
-        .any(|e| matches!(e.kind, EventKind::Gap))
+        .any(|r| r.events.iter().any(|e| matches!(e.kind, EventKind::Gap)))
     {
         limits.push("Capture gap. Silence across this interval cannot prove a timeout.");
     }
+    limits
+}
+
+fn analyze_with(
+    mut recording: Recording,
+    source: Source,
+    p: Profile,
+    custom_tags: String,
+) -> Result<Results> {
+    let (problems, cases, rows) = analyze_leg(&mut recording, &p, &custom_tags)?;
+    let summary = problem::summary(&problems, &rows);
+    let limits = collect_limits(&[&recording]);
+    let header = &recording.header;
     Ok(Results {
         source,
         revision: REVISION,
-        version: p.version().begin_string(),
+        version: p.version().begin_string().into(),
         digest: p.digest().into(),
         custom_tags,
         profile: p,
+        secondary: None,
+        extra_problems: vec![],
+        dma: None,
         reply_ms: header.policy.reply_ms,
         end_ms: header.end_ms,
         limits,
@@ -319,6 +390,99 @@ fn analyze_with(
         rows,
         recording,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_pair_with(
+    mut client_rec: Recording,
+    mut venue_rec: Recording,
+    source: Source,
+    cp: Profile,
+    vp: Profile,
+    custom_tags: String,
+    extra_problems: Vec<Problem>,
+    dma: Option<dma::Scope>,
+) -> Result<Results> {
+    let (c_probs, c_cases, c_rows) = analyze_leg(&mut client_rec, &cp, &custom_tags)?;
+    let (v_probs, v_cases, v_rows) = analyze_leg(&mut venue_rec, &vp, &custom_tags)?;
+    let mut rows = c_rows;
+    rows.extend(v_rows);
+    rows.sort_by_key(|r| (r.utc_ms.unwrap_or(i64::MAX), r.ms, r.id));
+
+    let mut problems = c_probs;
+    problems.extend(v_probs);
+    problems.extend(extra_problems.iter().cloned());
+    if let Some(scope) = dma {
+        problems.extend(dma::correlate(&client_rec, &venue_rec, scope));
+    }
+    problems.sort_by_key(|p| {
+        (
+            p.severity,
+            !p.fix_first,
+            std::cmp::Reverse(p.hits.len()),
+            p.hits.first().map(|h| h.id),
+        )
+    });
+
+    let cases = merge_cases(c_cases, v_cases);
+    let summary = problem::summary(&problems, &rows);
+    let mut limits = collect_limits(&[&client_rec, &venue_rec]);
+    if cp.version() != vp.version() {
+        limits.push("The legs use different FIX versions. A recording holds one version, so Save recording keeps only the client leg.");
+    }
+    let version = if cp.version() == vp.version() {
+        cp.version().begin_string().into()
+    } else {
+        format!(
+            "{} -> {}",
+            cp.version().begin_string(),
+            vp.version().begin_string()
+        )
+    };
+    let end_ms = client_rec.header.end_ms.max(venue_rec.header.end_ms);
+    let reply_ms = client_rec
+        .header
+        .policy
+        .reply_ms
+        .max(venue_rec.header.policy.reply_ms);
+    Ok(Results {
+        source,
+        revision: REVISION,
+        version,
+        digest: cp.digest().into(),
+        custom_tags,
+        profile: cp,
+        secondary: Some((vp, venue_rec)),
+        extra_problems,
+        dma,
+        reply_ms,
+        end_ms,
+        limits,
+        cases,
+        summary,
+        problems,
+        rows,
+        recording: client_rec,
+    })
+}
+
+fn merge_cases(primary: Vec<Case>, secondary: Vec<Case>) -> Vec<Case> {
+    let mut map: std::collections::BTreeMap<fixreagent::Scenario, Case> =
+        primary.into_iter().map(|c| (c.spec.scenario, c)).collect();
+    for other in secondary {
+        if let Some(existing) = map.get_mut(&other.spec.scenario) {
+            if priority(other.outcome) < priority(existing.outcome) {
+                existing.outcome = other.outcome;
+            }
+            existing.suggested |= other.suggested;
+            existing.evidence.extend(other.evidence);
+        } else {
+            map.insert(other.spec.scenario, other);
+        }
+    }
+    let mut out: Vec<Case> = map.into_values().collect();
+    out.sort_by_key(|c| priority(c.outcome));
+    out
 }
 
 fn priority(o: Outcome) -> u8 {

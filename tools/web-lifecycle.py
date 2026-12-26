@@ -1783,6 +1783,12 @@ def check_conformance_tools(page):
     expect(page.locator("#ct-oms-summary")).to_contain_text("1 pass · 0 fail", timeout=15000)
     expect(page.locator("#ct-oms-results")).to_contain_text(case.text_content())
     expect(page.locator("#ct-oms-results pre")).to_contain_text("35=D")
+    expect(page.locator("#ct-overview")).to_contain_text("OmsSuite · FIX.4.4")
+    page.locator("#nav-workstation").click()
+    page.locator("#f-more").click()
+    page.locator("#tests-dma-history").click()
+    expect(page.locator("#ct-overview")).to_contain_text("DmaHistory · FIX.4.4")
+    expect(page.locator("#ct-status")).to_have_text("Saved DMA history · offline")
     for pid in pair.values():
         post_retry(page, f"/api/sessions/{pid}/stop", {})
 

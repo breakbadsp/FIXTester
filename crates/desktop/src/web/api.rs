@@ -858,7 +858,7 @@ pub async fn tests_detail(
 #[derive(Deserialize)]
 pub struct PreviewQuery {
     profile: i64,
-    scenario: fixreagent::Scenario,
+    scenario: String,
     reply_ms: u64,
 }
 
@@ -866,8 +866,15 @@ pub async fn tests_preview(
     State(s): State<WebState>,
     Query(q): Query<PreviewQuery>,
 ) -> Result<Json<crate::counterparty::Preview>, ApiError> {
-    run_blocking(&s.engine, move |e| {
-        e.preview_test(q.profile, q.scenario, q.reply_ms).map(Json)
+    run_blocking(&s.engine, move |e| match q.scenario.as_str() {
+        "all_safe" => e.preview_all(q.profile, false, q.reply_ms).map(Json),
+        "all" => e.preview_all(q.profile, true, q.reply_ms).map(Json),
+        other => {
+            let scenario: fixreagent::Scenario =
+                serde_json::from_value(serde_json::Value::String(other.to_owned()))
+                    .map_err(|_| invalid("Unknown test scenario."))?;
+            e.preview_test(q.profile, scenario, q.reply_ms).map(Json)
+        }
     })
     .await
 }

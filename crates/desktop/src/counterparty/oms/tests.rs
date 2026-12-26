@@ -125,6 +125,17 @@ impl Oms {
         let mut sent = Vec::new();
         let mut fields = out.fields.clone();
         let client_id = get(&fields, 11).unwrap_or_default().to_owned();
+        if out.kind == "H" {
+            let mapped = self.out.get(&client_id).cloned().unwrap_or_default();
+            set(&mut fields, 11, &mapped);
+            return vec![(
+                Leg::Venue,
+                Msg {
+                    kind: out.kind.into(),
+                    fields,
+                },
+            )];
+        }
         let venue_id = match get(&out.fields, 41) {
             Some(orig) if self.fault == Fault::ReusedVenueId => {
                 self.out.get(orig).cloned().unwrap_or_default()
@@ -197,13 +208,14 @@ impl Oms {
         sent
     }
 
-    /// A version-neutral execution type: a trade, a bust, a correction, or another code.
+    /// A version-neutral execution type: a trade, a bust, a correction, a status, or another code.
     fn meaning(&self, fields: &[(u32, String)]) -> &'static str {
         let exec_type = get(fields, 150).unwrap_or_default();
         if self.venue == Version::Fix42 {
             match get(fields, 20) {
                 Some("1") => return "bust",
                 Some("2") => return "correct",
+                Some("3") => return "status",
                 _ if matches!(exec_type, "1" | "2") => return "trade",
                 _ => {}
             }
@@ -212,6 +224,7 @@ impl Oms {
             "F" => "trade",
             "H" => "bust",
             "G" => "correct",
+            "I" => "status",
             _ => "other",
         }
     }
@@ -219,6 +232,20 @@ impl Oms {
     #[allow(clippy::too_many_lines)] // One relay rule after another, as an OMS applies them.
     fn reply(&mut self, out: &Out) -> Vec<(Leg, Msg)> {
         let mut fields = out.fields.clone();
+        if out.kind == "j" {
+            if let Some(vref) = get(&out.fields, 379).map(str::to_owned)
+                && let Some(cref) = self.back.get(&vref).cloned()
+            {
+                set(&mut fields, 379, &cref);
+            }
+            return vec![(
+                Leg::Client,
+                Msg {
+                    kind: "j".into(),
+                    fields,
+                },
+            )];
+        }
         let venue_id = get(&fields, 11).unwrap_or_default().to_owned();
         let mut client_id = self.back.get(&venue_id).cloned().unwrap_or_default();
         if self.fault == Fault::StaleIdAfterReplace && get(&fields, 41).is_none() {
@@ -234,6 +261,15 @@ impl Oms {
             set(&mut fields, 41, &mapped);
         }
         set(&mut fields, 37, "OMS-ORDER");
+        if out.kind == "r" {
+            return vec![(
+                Leg::Client,
+                Msg {
+                    kind: "r".into(),
+                    fields,
+                },
+            )];
+        }
         if out.kind == "9" {
             if self.fault == Fault::SwallowCancelReject {
                 return vec![];
@@ -263,6 +299,8 @@ impl Oms {
                 .map_or_else(String::new, |(_, t)| t.clone()),
             ("bust", _) => "H".into(),
             ("correct", _) => "G".into(),
+            ("status", Version::Fix42) => get(&fields, 39).unwrap_or_default().to_owned(),
+            ("status", _) => "I".into(),
             _ => get(&fields, 150).unwrap_or_default().to_owned(),
         };
         if self.fault == Fault::LocalPendingDropRelay && matches!(exec_type.as_str(), "6" | "E") {
@@ -273,6 +311,7 @@ impl Oms {
             let transaction = match meaning {
                 "bust" => "1",
                 "correct" => "2",
+                "status" => "3",
                 _ => "0",
             };
             set(&mut fields, 20, transaction);
@@ -367,8 +406,22 @@ fn simulate(
     options: &Options,
     scenario: Scenario,
     fault: Fault,
-    mut delays: impl FnMut() -> u64,
+    delays: impl FnMut() -> u64,
 ) -> (Verdict, Vec<Out>) {
+    let (verdict, sent, _) = simulate_wire(options, scenario, fault, delays);
+    (verdict, sent)
+}
+
+/// One message at FIXTester: its time, its leg, whether FIXTester sent it, and its content.
+type Wire = (u64, Leg, bool, Msg);
+
+fn simulate_wire(
+    options: &Options,
+    scenario: Scenario,
+    fault: Fault,
+    mut delays: impl FnMut() -> u64,
+) -> (Verdict, Vec<Out>, Vec<Wire>) {
+    let mut wire = Vec::new();
     let mut oms = Oms::new(options.client, options.venue, fault);
     let mut run = Run::new(options, scenario, 0);
     let mut queue: Vec<(u64, usize, Leg, Msg)> = Vec::new();
@@ -378,6 +431,11 @@ fn simulate(
     let mut now = 0;
     while !run.done(now) {
         for out in run.poll(now) {
+            let msg = Msg {
+                kind: out.kind.into(),
+                fields: out.fields.clone(),
+            };
+            wire.push((now, out.leg, true, msg));
             for (leg, msg) in oms.handle(&out) {
                 let at = (now + 1 + delays()).max(last[leg.index()]);
                 last[leg.index()] = at;
@@ -389,6 +447,7 @@ fn simulate(
         queue.sort_by_key(|(at, order, ..)| (*at, *order));
         while queue.first().is_some_and(|(at, ..)| *at <= now) {
             let (_, _, leg, msg) = queue.remove(0);
+            wire.push((now, leg, false, msg.clone()));
             run.received(leg, msg);
         }
         if run.done(now) {
@@ -397,7 +456,7 @@ fn simulate(
         now += 1;
         assert!(now < 100_000, "{scenario:?} did not finish");
     }
-    (run.verdict(), sent)
+    (run.verdict(), sent, wire)
 }
 
 fn verdict(client: Version, venue: Version, scenario: Scenario, fault: Fault) -> Verdict {
@@ -409,6 +468,11 @@ fn faithful_dma_relay_passes_every_scenario_in_every_version_pair() {
     for client in VERSIONS {
         for venue in VERSIONS {
             for scenario in Scenario::ALL {
+                if scenario.requires_fix43()
+                    && (client == Version::Fix42 || venue == Version::Fix42)
+                {
+                    continue;
+                }
                 let v = verdict(client, venue, scenario, Fault::None);
                 assert!(v.pass, "{client:?}/{venue:?} {scenario:?}: {}", v.reason);
                 assert!(v.notes.is_empty(), "{scenario:?}: {:?}", v.notes);
@@ -603,6 +667,11 @@ fn suite_messages_are_valid_fix_in_every_version() {
         for venue in VERSIONS {
             let options = options(client, venue);
             for scenario in Scenario::ALL {
+                if scenario.requires_fix43()
+                    && (client == Version::Fix42 || venue == Version::Fix42)
+                {
+                    continue;
+                }
                 for out in simulate(&options, scenario, Fault::None, || 0).1 {
                     let version = match out.leg {
                         Leg::Client => client,
@@ -908,7 +977,15 @@ fn fix42_venue_reports_use_fill_types_transactions_and_replace_status() {
 
 #[test]
 fn fix42_bust_of_a_completing_fill_reports_a_full_fill_type() {
-    let mut order = order::Order::new("ACME", "1", 100, 10 * SCALE, "V".into());
+    let mut order = order::Order::new(
+        "ACME",
+        "1",
+        100,
+        10 * SCALE,
+        Scenario::NewAck.spec(),
+        None,
+        "V".into(),
+    );
     order.apply(script::Reply::Ack);
     order.apply(script::Reply::Fill(script::Part::Rest));
     let bust = order.apply(script::Reply::Bust);
@@ -1076,5 +1153,358 @@ fn a_local_pending_ack_never_stands_in_for_a_dropped_relay() {
         );
         assert!(!v.pass, "{scenario:?} passed");
         assert!(v.reason.starts_with(awaited), "{scenario:?}: {}", v.reason);
+    }
+}
+
+/// The two recordings that Workstation would hold after one scenario.
+fn correlate_scenario(
+    client: Version,
+    venue: Version,
+    scenario: Scenario,
+    fault: Fault,
+) -> Vec<crate::counterparty::Problem> {
+    use fixreagent::{Flow, Policy, Profile, RecordedMessage, Recording};
+    let (_, _, wire) = simulate_wire(&options(client, venue), scenario, fault, || 0);
+    let of = |version: Version| match version {
+        Version::Fix42 => fixreagent::Version::Fix42,
+        Version::Fix43 => fixreagent::Version::Fix43,
+        Version::Fix44 => fixreagent::Version::Fix44,
+    };
+    let mut legs = [client, venue]
+        .map(|v| Recording::new(&Profile::standard(of(v)), Policy::default(), 0, vec![]));
+    for (at, leg, sent, msg) in wire {
+        let mut body = format!("35={}\x01", msg.kind);
+        for (tag, value) in &msg.fields {
+            let _ = write!(body, "{tag}={value}\x01");
+        }
+        let version = if leg == Leg::Client { client } else { venue };
+        let raw = format!("8={}\x019={}\x01{body}", version.begin_string(), body.len());
+        let sum = raw.bytes().fold(0u8, u8::wrapping_add);
+        let flow = if sent { Flow::Sent } else { Flow::Received };
+        let bytes = format!("{raw}10={sum:03}\x01").into_bytes();
+        legs[leg.index()]
+            .push_message(at, RecordedMessage::wire(flow, bytes))
+            .unwrap();
+    }
+    let scope = crate::counterparty::dma::Scope {
+        client,
+        venue,
+        cut: None,
+    };
+    crate::counterparty::dma::correlate(&legs[0], &legs[1], scope)
+}
+
+#[test]
+fn saved_history_of_a_faithful_relay_has_no_dma_problems() {
+    for client in VERSIONS {
+        for venue in VERSIONS {
+            for scenario in Scenario::ALL {
+                if scenario.requires_fix43() && [client, venue].contains(&Version::Fix42) {
+                    continue;
+                }
+                let found = correlate_scenario(client, venue, scenario, Fault::None);
+                assert!(
+                    found.is_empty(),
+                    "{client:?}/{venue:?} {scenario:?}: {found:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // One row for each fault.
+fn saved_history_shows_every_relay_fault() {
+    for (fault, scenario, rule) in [
+        (
+            Fault::DropFill,
+            Scenario::PartialFills,
+            "dma.unrelayed_reply",
+        ),
+        (
+            Fault::WrongCum,
+            Scenario::PartialFills,
+            "dma.state_mismatch",
+        ),
+        (
+            Fault::DuplicateFill,
+            Scenario::FullFill,
+            "dma.duplicate_relay",
+        ),
+        (
+            Fault::ReusedExecId,
+            Scenario::FullFill,
+            "dma.duplicate_relay",
+        ),
+        (
+            Fault::NoCancelForward,
+            Scenario::Cancel,
+            "dma.unforwarded_request",
+        ),
+        (
+            Fault::BrokenVenueChain,
+            Scenario::Replace,
+            "dma.clordid_chain",
+        ),
+        (
+            Fault::WrongClientOrig,
+            Scenario::CancelReject,
+            "dma.clordid_chain",
+        ),
+        (Fault::ReusedVenueId, Scenario::Cancel, "dma.clordid_chain"),
+        (
+            Fault::VenuePending,
+            Scenario::NewAck,
+            "dma.unsolicited_venue_request",
+        ),
+        (
+            Fault::StaleIdAfterReplace,
+            Scenario::ReplaceAfterPartial,
+            "dma.clordid_chain",
+        ),
+        (
+            Fault::WrongBustRef,
+            Scenario::TradeBust,
+            "dma.state_mismatch",
+        ),
+        (
+            Fault::SwallowCancelReject,
+            Scenario::CancelReject,
+            "dma.unrelayed_reply",
+        ),
+        (Fault::ExtraReport, Scenario::NewAck, "dma.duplicate_relay"),
+        (Fault::WrongAvgPx, Scenario::FullFill, "dma.state_mismatch"),
+        (
+            Fault::WrongLeavesAfterRestate,
+            Scenario::Restate,
+            "dma.state_mismatch",
+        ),
+        (Fault::LocalPending, Scenario::Cancel, "dma.local_pending"),
+    ] {
+        for client in [Version::Fix44, Version::Fix42] {
+            let found = correlate_scenario(client, Version::Fix44, scenario, fault);
+            assert!(
+                found.iter().any(|p| p.rule == rule),
+                "{fault:?} {client:?}: {found:?}"
+            );
+        }
+    }
+}
+
+/// Plays one scenario against scripted OMS output: each reply names the FIXTester message
+/// kind that triggers it, its leg, and its content.
+fn scripted(
+    scenario: Scenario,
+    mut oms: impl FnMut(&Out) -> Vec<(Leg, &'static str, Vec<(u32, String)>)>,
+) -> Verdict {
+    let options = options(Version::Fix44, Version::Fix44);
+    let mut run = Run::new(&options, scenario, 0);
+    let mut now = 0;
+    while !run.done(now) {
+        for out in run.poll(now) {
+            for (leg, kind, fields) in oms(&out) {
+                let kind = kind.into();
+                run.received(leg, Msg { kind, fields });
+            }
+        }
+        now += 1;
+    }
+    run.verdict()
+}
+
+fn with(out: &Out, changes: &[(u32, &str)]) -> Vec<(u32, String)> {
+    let mut fields = out.fields.clone();
+    for (tag, value) in changes {
+        set(&mut fields, *tag, value);
+    }
+    fields
+}
+
+#[test]
+fn a_request_that_the_oms_refuses_is_declined_with_its_text() {
+    for (kind, fields) in [
+        ("j", vec![(372, "D".into()), (58, "No tag 59".into())]),
+        (
+            "8",
+            vec![
+                (11, "T-0-C1".into()),
+                (150, "8".into()),
+                (58, "No tag 59".into()),
+            ],
+        ),
+    ] {
+        let v = scripted(Scenario::FokFill, |_| {
+            vec![(Leg::Client, kind, fields.clone())]
+        });
+        assert!(v.declined && !v.pass, "{v:?}");
+        assert!(v.reason.contains("No tag 59"), "{}", v.reason);
+    }
+    // A reject of another order is no answer, and the timeout says what the client got.
+    let v = scripted(Scenario::FokFill, |_| {
+        vec![(
+            Leg::Client,
+            "j",
+            vec![(372, "D".into()), (379, "OTHER".into())],
+        )]
+    });
+    assert!(!v.declined && !v.pass);
+    assert!(
+        v.reason.contains("The client received 35=j"),
+        "{}",
+        v.reason
+    );
+    // An order that reaches the venue as well was not refused.
+    let v = scripted(Scenario::FokFill, |out| {
+        if out.leg == Leg::Venue {
+            return vec![];
+        }
+        vec![
+            (Leg::Venue, "D", with(out, &[(11, "V1")])),
+            (Leg::Client, "j", vec![(372, "D".into())]),
+        ]
+    });
+    assert!(!v.declined && !v.pass, "{v:?}");
+}
+
+#[test]
+fn an_oms_can_report_new_before_an_immediate_fill() {
+    let relay = |cum: &'static str| {
+        move |out: &Out| {
+            if out.leg == Leg::Client {
+                return vec![(Leg::Venue, "D", with(out, &[(11, "V1")]))];
+            }
+            let new = [(11, "T-0-C1"), (17, "N1"), (150, "0"), (39, "0"), (14, cum)];
+            vec![
+                (Leg::Client, "8", with(out, &new)),
+                (Leg::Client, "8", with(out, &[(11, "T-0-C1"), (17, "X1")])),
+            ]
+        }
+    };
+    let v = scripted(Scenario::DirectFill, relay("0"));
+    assert!(v.pass && v.notes.len() == 1, "{v:?}");
+    assert!(!scripted(Scenario::DirectFill, relay("5")).pass);
+}
+
+#[test]
+fn an_oms_can_turn_a_business_reject_into_an_order_reject() {
+    let relay = |status: &'static str| {
+        move |out: &Out| {
+            if out.leg == Leg::Client {
+                return vec![(Leg::Venue, "D", with(out, &[(11, "V1")]))];
+            }
+            let reject = [
+                (11, "T-0-C1"),
+                (150, "8"),
+                (39, status),
+                (14, "0"),
+                (151, "0"),
+            ];
+            vec![(Leg::Client, "8", with(out, &reject))]
+        }
+    };
+    let v = scripted(Scenario::BusinessReject, relay("8"));
+    assert!(v.pass && v.notes.len() == 1, "{v:?}");
+    assert!(!scripted(Scenario::BusinessReject, relay("0")).pass);
+}
+
+#[test]
+fn an_oms_can_answer_a_status_request_with_the_right_state() {
+    let relay = |cum: &'static str| {
+        let mut fill = Vec::new();
+        move |out: &Out| match (out.leg, out.kind) {
+            (Leg::Client, "H") => {
+                let mut status = fill.clone();
+                for (tag, value) in [(150, "I"), (17, "0"), (14, cum)] {
+                    set(&mut status, tag, value);
+                }
+                vec![(Leg::Client, "8", status)]
+            }
+            (Leg::Client, _) => vec![(Leg::Venue, "D", with(out, &[(11, "V1")]))],
+            (Leg::Venue, _) => {
+                let exec = format!("X{}", get(&out.fields, 17).unwrap());
+                fill = with(out, &[(11, "T-0-C1"), (17, &exec)]);
+                vec![(Leg::Client, "8", fill.clone())]
+            }
+        }
+    };
+    let v = scripted(Scenario::OrderStatus, relay("40"));
+    assert!(v.pass && v.notes.len() == 1, "{v:?}");
+    assert!(!scripted(Scenario::OrderStatus, relay("0")).pass);
+}
+
+#[test]
+fn an_oms_status_query_of_its_own_order_is_a_note() {
+    let relay = |id: &'static str| {
+        move |out: &Out| {
+            if out.leg == Leg::Client {
+                return vec![(Leg::Venue, "D", with(out, &[(11, "V1")]))];
+            }
+            vec![
+                (Leg::Venue, "H", vec![(11, id.into())]),
+                (Leg::Client, "8", with(out, &[(11, "T-0-C1"), (17, "X1")])),
+            ]
+        }
+    };
+    let v = scripted(Scenario::NewAck, relay("V1"));
+    assert!(v.pass && v.notes.len() == 1, "{v:?}");
+    assert!(!scripted(Scenario::NewAck, relay("UNKNOWN")).pass);
+}
+
+#[test]
+fn a_completing_fill_with_an_open_cancel_can_be_pending_or_filled() {
+    let relay = |status: &'static str| {
+        move |out: &Out| {
+            let venue = format!("V{}", get(&out.fields, 11).unwrap());
+            if out.leg == Leg::Client {
+                let mut fields = with(out, &[(11, &venue)]);
+                if get(&fields, 41).is_some() {
+                    set(&mut fields, 41, "VT-0-C1");
+                }
+                return vec![(Leg::Venue, out.kind, fields)];
+            }
+            let mut fields = out.fields.clone();
+            for tag in [11, 41] {
+                if let Some(id) = get(&out.fields, tag) {
+                    let id = id.trim_start_matches('V').to_owned();
+                    set(&mut fields, tag, &id);
+                }
+            }
+            if get(&fields, 150) == Some("F") {
+                assert_eq!(
+                    get(&fields, 39),
+                    Some("6"),
+                    "the venue follows the FIX ranking"
+                );
+                set(&mut fields, 39, status);
+            }
+            vec![(Leg::Client, out.kind, fields)]
+        }
+    };
+    for status in ["6", "2"] {
+        let v = scripted(Scenario::FullFillWhileCancelPending, relay(status));
+        assert!(v.pass, "{status}: {}", v.reason);
+    }
+    assert!(!scripted(Scenario::FullFillWhileCancelPending, relay("1")).pass);
+}
+
+#[test]
+fn an_additional_tag_cannot_replace_a_scripted_term() {
+    // HandlInst has no scripted meaning, so an OMS can need another value.
+    let free = [21];
+    let options = Options {
+        extra: vec![],
+        ..options(Version::Fix44, Version::Fix44)
+    };
+    for scenario in Scenario::ALL {
+        for out in simulate(&options, scenario, Fault::None, || 0).1 {
+            if out.leg == Leg::Client {
+                for (tag, _) in &out.fields {
+                    assert!(
+                        MANAGED.contains(tag) || free.contains(tag),
+                        "{scenario:?} sets {tag}"
+                    );
+                }
+            }
+        }
     }
 }

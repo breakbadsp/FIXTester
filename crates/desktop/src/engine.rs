@@ -1307,6 +1307,16 @@ impl Engine {
     ) -> Result<crate::counterparty::Preview> {
         self.lock().store.preview_test(id, scenario, reply_ms)
     }
+    pub fn preview_all(
+        &self,
+        id: i64,
+        include_isolated: bool,
+        reply_ms: u64,
+    ) -> Result<crate::counterparty::Preview> {
+        self.lock()
+            .store
+            .preview_all(id, include_isolated, reply_ms)
+    }
 }
 
 #[cfg(test)]

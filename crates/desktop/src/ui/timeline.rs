@@ -106,6 +106,13 @@ impl Workspace {
             self.analyze_history(self.selected_row);
         }
         if ui
+            .button("Analyze DMA history")
+            .on_hover_text("Analyze client and venue legs together in FIX Conformance")
+            .clicked()
+        {
+            self.analyze_dma_history();
+        }
+        if ui
             .add_enabled(self.exporting.is_none(), egui::Button::new("Export…"))
             .clicked()
         {

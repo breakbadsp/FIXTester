@@ -45,6 +45,8 @@ PRAGMA user_version=3;
 const TRIM_ROWS: usize = 256;
 const MIGRATION_TRIM_ROWS: usize = 8;
 const MIB: usize = 1024 * 1024;
+/// The most raw bytes that one evidence read returns.
+pub(crate) const EVIDENCE_BYTES: usize = 6 * MIB;
 
 #[derive(Debug, Clone, Copy)]
 struct HistoryLimits {
@@ -903,7 +905,7 @@ impl Store {
         for row in stmt.query_map(params![profile, focus, limit], read_entry)? {
             let row = row?;
             bytes += row.raw.len();
-            if bytes > 6 * MIB {
+            if bytes > EVIDENCE_BYTES {
                 break;
             }
             rows.push(row);

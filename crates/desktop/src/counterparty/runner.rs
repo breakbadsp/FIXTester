@@ -19,12 +19,23 @@ pub enum Command {
         profile: i64,
         focus: Option<i64>,
     },
+    DmaHistory {
+        client: i64,
+        venue: i64,
+    },
     Observe {
         profile: i64,
     },
     Run {
         profile: i64,
         scenario: Scenario,
+        target: String,
+        reply_ms: u64,
+    },
+    RunAll {
+        profile: i64,
+        #[serde(default)]
+        include_isolated: bool,
         target: String,
         reply_ms: u64,
     },
@@ -139,10 +150,7 @@ impl Lab {
         r.ok_or_else(|| invalid("No recording."))
     }
     pub fn save(&self, generation: u64) -> Result<Vec<u8>> {
-        let r = self.report_at(generation)?;
-        let mut data = vec![];
-        r.recording.write(&mut data)?;
-        Ok(data)
+        self.report_at(generation)?.export_recording()
     }
     pub fn import(&self, data: Vec<u8>, version: Version) -> Result<()> {
         self.start(Source::Import, None, move |_| {
@@ -153,6 +161,13 @@ impl Lab {
         let report = self.report_at(generation)?;
         let tags = tags.unwrap_or(&report.custom_tags);
         let (profile, custom_tags) = agreed_profile(report.recording.header.version, tags)?;
+        let secondary = match &report.secondary {
+            Some((_, venue_rec)) => {
+                let (vp, _) = agreed_profile(venue_rec.header.version, tags)?;
+                Some((vp, venue_rec.clone()))
+            }
+            None => None,
+        };
         self.spawn(
             None,
             "Replaying offline".into(),
@@ -161,12 +176,25 @@ impl Lab {
                 if lab.status().generation != generation {
                     return "The recording changed. Select it again.".into();
                 }
-                match super::analyze_with(
-                    report.recording.clone(),
-                    Source::Replay,
-                    profile,
-                    custom_tags,
-                ) {
+                let result = match secondary {
+                    Some((vp, venue_rec)) => super::analyze_pair_with(
+                        report.recording.clone(),
+                        venue_rec,
+                        Source::Replay,
+                        profile,
+                        vp,
+                        custom_tags,
+                        report.extra_problems.clone(),
+                        report.dma,
+                    ),
+                    None => super::analyze_with(
+                        report.recording.clone(),
+                        Source::Replay,
+                        profile,
+                        custom_tags,
+                    ),
+                };
+                match result {
                     Ok(result) => {
                         lab.publish(result);
                         "Replayed offline".into()
@@ -220,17 +248,58 @@ impl Lab {
         )
     }
 
+    fn start_pair(
+        &self,
+        source: Source,
+        work: impl FnOnce(&Self) -> Result<(Results, String)> + Send + 'static,
+    ) -> Result<()> {
+        let reset = |s: &mut State| {
+            s.report = None;
+            s.status.generation += 1;
+            s.status.comparison.clear();
+        };
+        self.spawn(
+            None,
+            format!("{source:?} in progress"),
+            reset,
+            move |lab| match work(lab) {
+                Ok((report, message)) => {
+                    lab.publish(report);
+                    message
+                }
+                Err(e) => format!("Test error · {e}"),
+            },
+        )
+    }
+
     fn start_suite(
         &self,
         legs: oms::Legs,
         options: oms::Options,
         scenarios: Vec<oms::Scenario>,
     ) -> Result<()> {
-        let reset = |s: &mut State| s.suite = None;
+        let reset = |s: &mut State| {
+            s.suite = None;
+            s.report = None;
+            s.status.generation += 1;
+            s.status.comparison.clear();
+        };
         self.spawn(None, "OMS regression starting".into(), reset, move |lab| {
-            let report = oms::run_suite(lab, &legs, &options, &scenarios);
-            let message = report.summary();
-            lab.state().suite = Some(Arc::new(report));
+            let output = oms::run_suite(lab, &legs, &options, &scenarios);
+            let mut message = output.report.summary();
+            lab.state().suite = Some(Arc::new(output.report));
+            if !output.client_rec.events.is_empty() || !output.venue_rec.events.is_empty() {
+                match super::analyze_pair(
+                    output.client_rec,
+                    output.venue_rec,
+                    Source::OmsSuite,
+                    output.problems,
+                    None,
+                ) {
+                    Ok(results) => lab.publish(results),
+                    Err(e) => message = format!("{message} · Messages not analyzed · {e}"),
+                }
+            }
             message
         })
     }
@@ -340,6 +409,14 @@ impl Store {
     ) -> Result<active::Preview> {
         active::preview(self, &profile(self, id)?, scenario, reply_ms)
     }
+    pub fn preview_all(
+        &self,
+        id: i64,
+        include_isolated: bool,
+        reply_ms: u64,
+    ) -> Result<active::Preview> {
+        active::preview_all(self, &profile(self, id)?, include_isolated, reply_ms)
+    }
     fn suite(&self, sessions: &Sessions, config: &oms::Config) -> Result<()> {
         if config.client == config.venue {
             return Err(invalid("Choose two different sessions."));
@@ -359,6 +436,7 @@ impl Store {
         self.lab.start_suite(legs, options, config.scenarios())
     }
 
+    #[allow(clippy::too_many_lines)] // One arm for each command.
     pub fn counterparty(
         &self,
         sessions: &Sessions,
@@ -375,6 +453,30 @@ impl Store {
                         input::history(&open()?, &saved, focus)?,
                         "Saved history · offline".into(),
                     ))
+                })
+            }
+            Command::DmaHistory { client, venue } => {
+                if client == venue {
+                    return Err(invalid("Choose two different sessions."));
+                }
+                let client_saved = profile(self, client)?;
+                let venue_saved = profile(self, venue)?;
+                let open = self.connector();
+                lab.start_pair(Source::DmaHistory, move |_| {
+                    let (client_rec, venue_rec, cut) =
+                        input::history_pair(&open()?, &client_saved, &venue_saved)?;
+                    let results = super::analyze_pair(
+                        client_rec,
+                        venue_rec,
+                        Source::DmaHistory,
+                        vec![],
+                        Some(super::dma::Scope {
+                            client: client_saved.profile.version,
+                            venue: venue_saved.profile.version,
+                            cut,
+                        }),
+                    )?;
+                    Ok((results, "Saved DMA history · offline".into()))
                 })
             }
             Command::Observe { profile: id } => {
@@ -401,7 +503,25 @@ impl Store {
                     return Err(invalid("Profile changed. Preview the test again."));
                 }
                 lab.start(Source::Active, Some(id), move |lab| {
-                    active::run(lab, &saved, scenario, reply_ms)
+                    active::run(lab, &saved, scenario, reply_ms).map(|(log, end)| (log, end.text))
+                })
+            }
+            Command::RunAll {
+                profile: id,
+                include_isolated,
+                target,
+                reply_ms,
+            } => {
+                let saved = profile(self, id)?;
+                sessions.require_stopped(id)?;
+                if load.uses_profile(id) {
+                    return Err(invalid("Stop the load test first."));
+                }
+                if active::preview_all(self, &saved, include_isolated, reply_ms)?.target != target {
+                    return Err(invalid("Profile changed. Preview the test again."));
+                }
+                lab.start(Source::Active, Some(id), move |lab| {
+                    active::run_all(lab, &saved, include_isolated, reply_ms)
                 })
             }
             Command::Replay {
