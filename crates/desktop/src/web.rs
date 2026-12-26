@@ -1266,7 +1266,10 @@ mod tests {
         let (status, text) = call(&app, "GET", "/api/tests/oms", String::new()).await;
         assert_eq!(status, StatusCode::OK);
         let oms: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(oms["catalogue"].as_array().unwrap().len(), 19);
+        assert_eq!(
+            oms["catalogue"].as_array().unwrap().len(),
+            crate::counterparty::oms::Scenario::ALL.len()
+        );
         assert_eq!(oms["catalogue"][0]["scenario"], "new_ack");
         assert!(oms["report"].is_null());
 

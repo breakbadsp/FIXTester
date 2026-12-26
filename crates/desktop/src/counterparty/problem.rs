@@ -127,13 +127,13 @@ pub(super) fn summary(problems: &[Problem], rows: &[Row]) -> Summary {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Hit {
     pub id: u64,
     pub observed: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Problem {
     pub severity: Severity,
     /// Later results can depend on this problem.

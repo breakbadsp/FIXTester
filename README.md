@@ -426,6 +426,10 @@ Review the endpoint and templates in **Preview test**. Isolated scenarios
 can send invalid frames and change peer sequences. The runner closes its
 connection at the end. It does not reset the peer or update Workstation
 sequence numbers. Coordinate a fresh peer session before repeating a test.
+**All safe scenarios** and **All scenarios** run the list in one go, with a new
+connection at sequence 1 for each scenario. Use them only with a peer that
+resets its sequence numbers on each connection; any other peer refuses every
+Logon after the first.
 
 A new analysis replaces the current in-memory recording. Web clients on the
 same host share it. **Save recording** includes original bytes, even in
@@ -435,10 +439,17 @@ Private mode. Protect the file as you would a FIX session log.
 
 **OMS regression (DMA)** checks the order state machine of a DMA OMS from
 both sides. FIXTester is the client on the OMS inbound leg and the venue on
-its outbound leg. It runs 19 scenarios, one order each: acknowledgement,
-fills, venue reject, cancel and replace with their pending states and
-rejects, fills while a cancel or replace is pending, unsolicited cancel,
-done for day, expiry, restatement, trade bust, and trade correction.
+its outbound leg. It runs 49 scenarios, one order each: acknowledgement,
+fills, venue and business rejects, order types (market, stop, stop limit),
+TimeInForce (IOC, FOK, GTC, GTD), cancel and replace with their pending states
+and rejects, fills while a cancel or replace is pending, unsolicited venue
+changes, trade bust and correction, order status, mass cancel, and multileg
+orders. Mass cancel and multileg need FIX 4.3 or 4.4 on both legs and are
+skipped otherwise.
+
+The list covers each order state change once, not every combination of order
+type, TimeInForce and event. It leaves out quotes, market data, allocations,
+lists and crosses.
 
 1. Save an initiator profile that connects to the OMS inbound port and an
    acceptor profile for the OMS outbound session.
@@ -455,7 +466,16 @@ reply to the client exactly once with the same ExecType, OrdStatus,
 quantities, AvgPx and last fill, the client's ClOrdID chain, and an
 ExecRefID that names the client's ExecID. The two legs can use different FIX
 versions. The suite compares meaning, for example FIX 4.4 `150=F` against
-FIX 4.2 `150=1`/`2` with `20=0`.
+FIX 4.2 `150=1`/`2` with `20=0`. The run also fills **Problems**: failed
+scenarios next to the dictionary and session checks of both legs.
+
+**Analyze DMA history** gives the same relay check for orders that you trade by
+hand. Trade through the OMS with both sessions in Workstation, then select it
+in the Timeline or in this panel. It sends no messages. Saved history does not
+say which venue order belongs to which client order, so FIXTester pairs them by
+ID, then by order terms and arrival order. An OMS that rejects or answers a
+request itself passes. Two orders with the same terms sent close together can
+be paired the wrong way round when the OMS drops one of them.
 
 Constraints:
 
@@ -467,6 +487,17 @@ Constraints:
   cannot count as its relay. If the OMS's own ack arrives after that reply,
   the two copies look the same, so a missing relay of a pending report can
   go unseen in that case.
+- When the OMS refuses a request itself, for example an order type that it does
+  not support, the scenario is inconclusive and shows the refusal text. A valid
+  service of the OMS's own is a note: New before an immediate fill, a status
+  answer with the right state, an order reject in place of a business reject,
+  or a status query to the venue.
+- A person or program that answers cancels and replaces in the OMS must act
+  within the reply deadline.
+- Late messages about the order of an earlier scenario are ignored and counted
+  in a note.
+- Mass cancel uses `530=1` for the chosen symbol, so it can cancel other open
+  orders in that symbol.
 - The quantity must be a multiple of 10, so each expected AvgPx is an exact
   decimal.
 - Session sequence numbers stay with the Workstation sessions. A failed

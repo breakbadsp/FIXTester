@@ -1,6 +1,6 @@
 use super::*;
-use fixtester_desktop::counterparty::Command;
 use fixtester_desktop::counterparty::oms::{Config, Outcome, Scenario};
+use fixtester_desktop::counterparty::{Command, Severity, Source, import};
 use fixtester_desktop::load::LoadCoordinator;
 use fixtester_desktop::model::execution::automation::{Response, Rule, Settings};
 use std::sync::Arc;
@@ -72,9 +72,14 @@ impl Lab {
         &self,
         only: Option<Scenario>,
     ) -> Arc<fixtester_desktop::counterparty::oms::SuiteReport> {
+        self.command(Command::Suite(self.config(only)));
+        self.store.lab.suite().expect("suite report")
+    }
+
+    fn command(&self, command: Command) {
         let load = LoadCoordinator::default();
         self.store
-            .counterparty(&self.sessions, &load, Command::Suite(self.config(only)))
+            .counterparty(&self.sessions, &load, command)
             .unwrap();
         let start = Instant::now();
         while self.store.lab.status().busy {
@@ -84,7 +89,23 @@ impl Lab {
             );
             thread::sleep(Duration::from_millis(20));
         }
-        self.store.lab.suite().expect("suite report")
+    }
+
+    /// The rules of the problems that need a fix, from the published results.
+    fn must_fix(&self) -> Vec<String> {
+        let report = self.store.lab.report().expect("results");
+        let problems = report.problems.iter();
+        problems
+            .filter(|p| p.severity == Severity::MustFix)
+            .map(|p| p.rule.clone())
+            .collect()
+    }
+
+    fn dma_history(&self) {
+        self.command(Command::DmaHistory {
+            client: self.client.id,
+            venue: self.venue.id,
+        });
     }
 }
 
@@ -126,6 +147,21 @@ fn oms_suite_over_tcp_passes_a_relay_and_catches_a_dropped_fill() {
         order.contains("|35=D|") && order.contains("|1=ACC-1|") && order.contains("|100=XNAS|"),
         "{order}"
     );
+    // The same run fills Problems, and saved history of both legs gives the same verdict.
+    let results = lab.store.lab.report().expect("results");
+    assert_eq!(results.source, Source::OmsSuite);
+    assert_eq!(lab.must_fix(), Vec::<String>::new());
+    lab.dma_history();
+    let results = lab.store.lab.report().expect("results");
+    assert_eq!(results.source, Source::DmaHistory);
+    assert_eq!(lab.must_fix(), Vec::<String>::new());
+    let saved = lab
+        .store
+        .lab
+        .save(lab.store.lab.status().generation)
+        .unwrap();
+    let events = import(&saved, fixreagent::Version::Fix44).unwrap().events;
+    assert_eq!(events.len(), results.rows.len());
     drop(lab);
 
     let faulty = Lab::start(true);
@@ -137,6 +173,13 @@ fn oms_suite_over_tcp_passes_a_relay_and_catches_a_dropped_fill() {
         result.reason.starts_with("No ExecutionReport Full fill"),
         "{}",
         result.reason
+    );
+    assert!(faulty.must_fix().contains(&"oms.full_fill".to_owned()));
+    faulty.dma_history();
+    assert!(
+        faulty
+            .must_fix()
+            .contains(&"dma.unrelayed_reply".to_owned())
     );
 }
 

@@ -564,6 +564,55 @@ fn all_active_scenarios_run_on_fresh_loopback_connections_and_replay() {
 }
 
 #[test]
+fn run_all_uses_one_connection_per_scenario_and_scores_them_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&dir.path().join("all.db")).unwrap();
+    let lab = engine.counterparty_lab();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let profile = test_profile(&engine, &listener);
+    let list: Vec<Scenario> = fixreagent::catalogue()
+        .filter(|s| s.mode != fixreagent::Mode::Observe)
+        .map(|s| s.scenario)
+        .collect();
+    let safe = engine.preview_all(profile, false, 2000).unwrap();
+    let all = engine.preview_all(profile, true, 2000).unwrap();
+    assert!(safe.frames.len() < all.frames.len() && !safe.isolated && all.isolated);
+    let run = |target: String| Command::RunAll {
+        profile,
+        include_isolated: true,
+        target,
+        reply_ms: 2000,
+    };
+    // The safe preview does not approve the isolated scenarios.
+    assert!(engine.counterparty(run(safe.target)).is_err());
+    engine.counterparty(run(all.target)).unwrap();
+    for &scenario in &list {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        assert!(stimulus(&mut stream).contains("34=1\x01"));
+        stream
+            .write_all(&frame(
+                "35=A|49=BROKER|56=CLIENT|34=1|52=20261213-10:00:00|98=0|108=30|",
+            ))
+            .unwrap();
+        if scenario != Scenario::Logon {
+            reply_to(&mut stream, scenario);
+        }
+        // Hold the connection until the runner closes it.
+        let _ = stream.read_to_end(&mut Vec::new());
+    }
+    wait(|| !lab.status().busy);
+    let report = lab.report().unwrap();
+    for scenario in list {
+        let case = report.cases.iter().find(|c| c.spec.scenario == scenario);
+        assert_eq!(case.unwrap().outcome, Outcome::Pass, "{scenario:?}");
+    }
+    assert!(!report.cases.iter().any(|c| c.outcome == Outcome::Fail));
+}
+
+#[test]
 fn lost_evidence_never_establishes_a_peer_timeout() {
     let mut log = ping();
     log.events[1].kind = fixreagent::EventKind::Gap;

@@ -68,7 +68,7 @@ async function refreshTests() {
     ct('comparison').textContent = status.comparison;
     ct('stop').hidden = !status.busy;
     await refreshOms(status);
-    for (const id of ['history', 'live', 'import', 'preview', 'run', 'clear', 'replay'])
+    for (const id of ['history', 'dma-history', 'oms-analyze', 'live', 'import', 'preview', 'run', 'clear', 'replay'])
       ct(id).disabled = status.busy;
     if (status.generation !== tests.generation) {
       const data = await api('/api/tests/results');
@@ -88,13 +88,16 @@ async function refreshTests() {
       tests.detailRequest = (tests.detailRequest || 0) + 1;
       for (const id of ['explain', 'links', 'inspect']) ct(id).replaceChildren();
       if (!ct('case').options.length)
-        ct('case').innerHTML = data.catalogue
-          .filter((s) => s.mode !== 'Observe')
-          .map(
-            (s) =>
-              `<option value="${s.scenario}">${s.mode === 'Isolated' ? 'Isolated · ' : ''}${testLabel(s.scenario)}</option>`,
-          )
-          .join('');
+        ct('case').innerHTML =
+          '<option value="all_safe">All safe scenarios</option>' +
+          '<option value="all">Isolated · All scenarios (incl. disruptive)</option>' +
+          data.catalogue
+            .filter((s) => s.mode !== 'Observe')
+            .map(
+              (s) =>
+                `<option value="${s.scenario}">${s.mode === 'Isolated' ? 'Isolated · ' : ''}${testLabel(s.scenario)}</option>`,
+            )
+            .join('');
       const r = tests.result;
       ct('overview').innerHTML = r
         ? `${verdictHtml(r)}<strong>${r.source} · ${r.version}</strong> · ${r.rows.length} events · ${r.end_ms} ms<br>
@@ -214,14 +217,15 @@ function renderProblems(list, q) {
 }
 function problemCard(p, i) {
   const open = tests.open === i;
-  const first = testRow(p.hits[0].id),
-    last = testRow(p.hits.at(-1).id);
+  const first = p.hits.length ? testRow(p.hits[0].id) : null,
+    last = p.hits.length ? testRow(p.hits.at(-1).id) : null;
   const limit = tests.all[i] ? p.hits.length : 5;
   const hidden = tests.private && !p.public;
   const rows = p.hits
     .slice(0, limit)
     .map((h) => {
       const row = testRow(h.id);
+      if (!row) return '';
       const more = (tests.byMessage.get(h.id) || []).length - 1;
       return `<tr class="pick ${tests.selected === h.id && tests.focusProblem === i ? 'chosen' : ''}" data-msg="${h.id}" data-problem="${i}">
         <td class="mono">#${h.id}</td><td class="mono">${row.time}</td><td>${dirLabel(row.direction)}</td><td class="mono">${row.kind ? '35=' + esc(row.kind) : esc(row.flow)}</td><td class="mono">${esc(row.seq)}</td>
@@ -232,7 +236,7 @@ function problemCard(p, i) {
     <button class="problem-head" data-open="${i}">
       <div class="row">${sevPill(p.severity)}${p.fix_first ? '<span class="pill sell">Fix first</span>' : ''}<span class="muted">${p.area} · ${dirLabel(p.direction)}</span><span class="count">${plural(p.hits.length, 'message')}</span></div>
       <div class="title">${esc(p.title)}</div>
-      <div class="muted">First #${first.id} at ${first.time}${p.hits.length > 1 ? ` · last #${last.id} at ${last.time}` : ''}</div>
+      ${first ? `<div class="muted">First #${first.id} at ${first.time}${p.hits.length > 1 && last ? ` · last #${last.id} at ${last.time}` : ''}</div>` : ''}
     </button>
     ${
       open
@@ -387,13 +391,39 @@ async function testsCommand(op, extra = {}) {
   await refreshTests();
 }
 const testProfile = () => Number(ct('profile').value);
+function pickDmaPair() {
+  omsProfiles();
+  const list = S.snap?.profiles || [];
+  let client = Number(ct('oms-client').value) || null;
+  let venue = Number(ct('oms-venue').value) || null;
+  const sel = list.find((p) => p.id === S.selectedProfile);
+  if (!client) client = (sel?.role === 'initiator' ? sel.id : list.find((p) => p.role === 'initiator')?.id) || null;
+  if (!venue) venue = (sel?.role === 'acceptor' ? sel.id : list.find((p) => p.role === 'acceptor')?.id) || null;
+  if (client) ct('oms-client').value = String(client);
+  if (venue) ct('oms-venue').value = String(venue);
+  return { client, venue };
+}
+async function runDmaHistory() {
+  const { client, venue } = pickDmaPair();
+  if (!client || !venue) {
+    ct('oms').open = true;
+    throw new Error('Select a client initiator and a venue acceptor session for DMA history.');
+  }
+  await testsCommand('dma_history', { client, venue });
+}
 ct('history').onclick = testAction(() => testsCommand('history', { profile: testProfile() }));
+ct('dma-history').onclick = testAction(runDmaHistory);
+ct('oms-analyze').onclick = testAction(runDmaHistory);
 ct('live').onclick = testAction(() => testsCommand('observe', { profile: testProfile() }));
 $('tests-history').onclick = testAction(async () => {
   setView('tests');
   ct('profile').value = S.selectedProfile;
   tests.focus = S.selectedEntry;
   await testsCommand('history', { profile: S.selectedProfile, focus: S.selectedEntry });
+});
+$('tests-dma-history').onclick = testAction(async () => {
+  setView('tests');
+  await runDmaHistory();
 });
 ct('replay').onclick = testAction(() =>
   testsCommand('replay', { generation: tests.generation, custom_tags: ct('custom-tags').value }),
@@ -439,7 +469,17 @@ ct('preview').onclick = testAction(async () => {
 ct('run').onclick = testAction(async () => {
   const plan = tests.plan;
   forgetPlan();
-  if (plan) await testsCommand('run', plan);
+  if (!plan) return;
+  if (plan.scenario === 'all_safe' || plan.scenario === 'all') {
+    await testsCommand('run_all', {
+      profile: plan.profile,
+      include_isolated: plan.scenario === 'all',
+      target: plan.target,
+      reply_ms: plan.reply_ms,
+    });
+  } else {
+    await testsCommand('run', plan);
+  }
 });
 function omsProfiles() {
   const list = S.snap?.profiles || [];
