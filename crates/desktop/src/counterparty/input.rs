@@ -1,7 +1,7 @@
 use crate::{
     Result, invalid,
     model::MESSAGE_MAX,
-    store::{Direction, EVIDENCE_BYTES, SavedProfile, Store},
+    store::{Direction, EVIDENCE_BYTES, Entry, SavedProfile, Store},
 };
 use fixreagent::{
     Capture, ConnectionId, Event, EventId, EventKind, Flow, Policy, Profile, RecordedMessage,
@@ -59,24 +59,11 @@ pub(super) fn history_pair(
     store: &Store,
     client: &SavedProfile,
     venue: &SavedProfile,
-) -> Result<(Recording, Recording)> {
+) -> Result<(Recording, Recording, Option<i64>)> {
     let limit = MAX_EVENTS / 2;
     let mut client_rows = store.evidence_rows(client.id, None, limit)?;
     let mut venue_rows = store.evidence_rows(venue.id, None, limit)?;
-    // A leg cut by a limit starts later than the other leg. Compare only the shared window,
-    // or every message in the longer leg's lead looks like a drop.
-    let start = [&client_rows, &venue_rows]
-        .into_iter()
-        .filter(|rows| {
-            rows.len() == limit
-                || rows.iter().map(|r| r.raw.len()).sum::<usize>() > EVIDENCE_BYTES - MESSAGE_MAX
-        })
-        .filter_map(|rows| rows.first())
-        .map(|r| r.time.0)
-        .max()
-        .unwrap_or(0);
-    client_rows.retain(|r| r.time.0 >= start);
-    venue_rows.retain(|r| r.time.0 >= start);
+    let cut = shared_window(&mut client_rows, &mut venue_rows, limit);
     if client_rows.is_empty() && venue_rows.is_empty() {
         return Err(invalid("No saved messages for either session."));
     }
@@ -88,12 +75,29 @@ pub(super) fn history_pair(
         .unwrap_or(0);
     let client_log = build_history(client, &client_rows, first, "history/client")?;
     let venue_log = build_history(venue, &venue_rows, first, "history/venue")?;
-    Ok((client_log, venue_log))
+    Ok((client_log, venue_log, cut))
+}
+
+/// A leg cut by a limit starts later than the other leg. Keep only the window that both legs
+/// cover, or every message in the longer leg's lead looks like a drop. Returns the cut in UTC ms.
+fn shared_window(client: &mut Vec<Entry>, venue: &mut Vec<Entry>, limit: usize) -> Option<i64> {
+    let start = [&*client, &*venue]
+        .into_iter()
+        .filter(|rows| {
+            rows.len() == limit
+                || rows.iter().map(|r| r.raw.len()).sum::<usize>() > EVIDENCE_BYTES - MESSAGE_MAX
+        })
+        .filter_map(|rows| rows.first())
+        .map(|r| r.time.0)
+        .max()?;
+    client.retain(|r| r.time.0 >= start);
+    venue.retain(|r| r.time.0 >= start);
+    i64::try_from(start).ok()
 }
 
 fn build_history(
     saved: &SavedProfile,
-    rows: &[crate::store::Entry],
+    rows: &[Entry],
     first: u64,
     prefix: &str,
 ) -> Result<Recording> {
@@ -199,4 +203,35 @@ pub fn import(data: &[u8], version: Version) -> Result<Recording> {
         return Err(invalid("Empty recording."));
     }
     Ok(log)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(times: impl IntoIterator<Item = u64>) -> Vec<Entry> {
+        let row = |time| Entry {
+            id: 0,
+            time: fix_codec::UtcMillis(time),
+            direction: Direction::Sent,
+            kind: String::new(),
+            seq: String::new(),
+            summary: String::new(),
+            status: String::new(),
+            transferred: 0,
+            raw: vec![],
+        };
+        times.into_iter().map(row).collect()
+    }
+
+    #[test]
+    fn a_full_leg_cuts_both_legs_at_its_first_row() {
+        let (mut client, mut venue) = (rows(10..20), rows([5, 9, 10, 30]));
+        assert_eq!(shared_window(&mut client, &mut venue, 10), Some(10));
+        assert_eq!((client.len(), venue.len()), (10, 2));
+        // Neither leg reached the limit, so both keep every row.
+        let (mut client, mut venue) = (rows(10..20), rows([5, 30]));
+        assert_eq!(shared_window(&mut client, &mut venue, 11), None);
+        assert_eq!((client.len(), venue.len()), (10, 2));
+    }
 }

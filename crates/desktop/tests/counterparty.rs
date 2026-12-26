@@ -605,11 +605,43 @@ fn run_all_uses_one_connection_per_scenario_and_scores_them_together() {
     }
     wait(|| !lab.status().busy);
     let report = lab.report().unwrap();
+    let count = list.len();
     for scenario in list {
         let case = report.cases.iter().find(|c| c.spec.scenario == scenario);
         assert_eq!(case.unwrap().outcome, Outcome::Pass, "{scenario:?}");
     }
     assert!(!report.cases.iter().any(|c| c.outcome == Outcome::Fail));
+    let message = lab.status().message;
+    let expected = format!("{count}/{count} scenarios completed");
+    assert!(message.ends_with(&expected), "{message}");
+}
+
+#[test]
+fn run_all_counts_a_closed_connection_as_inconclusive() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&dir.path().join("closed.db")).unwrap();
+    let lab = engine.counterparty_lab();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let profile = test_profile(&engine, &listener);
+    let target = engine.preview_all(profile, false, 500).unwrap().target;
+    engine
+        .counterparty(Command::RunAll {
+            profile,
+            include_isolated: false,
+            target,
+            reply_ms: 500,
+        })
+        .unwrap();
+    let safe = fixreagent::catalogue().filter(|s| s.mode == fixreagent::Mode::Active);
+    let count = safe.count();
+    for _ in 0..count {
+        let (mut stream, _) = listener.accept().unwrap();
+        assert!(stimulus(&mut stream).contains("35=A\x01"));
+    }
+    wait(|| !lab.status().busy);
+    let message = lab.status().message;
+    let expected = format!("0/{count} scenarios completed · {count} inconclusive");
+    assert!(message.ends_with(&expected), "{message}");
 }
 
 #[test]

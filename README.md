@@ -429,7 +429,8 @@ sequence numbers. Coordinate a fresh peer session before repeating a test.
 **All safe scenarios** and **All scenarios** run the list in one go, with a new
 connection at sequence 1 for each scenario. Use them only with a peer that
 resets its sequence numbers on each connection; any other peer refuses every
-Logon after the first.
+Logon after the first. The summary counts a scenario as completed only when it
+passed or failed.
 
 A new analysis replaces the current in-memory recording. Web clients on the
 same host share it. **Save recording** includes original bytes, even in
@@ -458,7 +459,9 @@ lists and crosses.
 3. Open the panel, select both sessions, and enter the symbol, side,
    quantity, limit price and any tags the OMS needs for routing, for example
    `1=ACCOUNT;100=XNAS`. A standard tag goes only on requests whose FIX
-   dictionary defines it. A custom tag goes on every request.
+   dictionary defines it. A custom tag goes on every request. The suite sets the
+   order terms itself (for example TimeInForce and StopPx), so it refuses those
+   tags here.
 
 A scenario passes when the OMS forwards each request to the venue with the
 same terms and a linked ClOrdID/OrigClOrdID chain, and relays each venue
@@ -475,7 +478,10 @@ in the Timeline or in this panel. It sends no messages. Saved history does not
 say which venue order belongs to which client order, so FIXTester pairs them by
 ID, then by order terms and arrival order. An OMS that rejects or answers a
 request itself passes. Two orders with the same terms sent close together can
-be paired the wrong way round when the OMS drops one of them.
+be paired the wrong way round when the OMS drops one of them. When a session
+reaches the storage limit, both legs start at the same time. For 60 seconds after
+that time, a venue request or client report without a partner is **Could not
+check**, because its partner can be older.
 
 Constraints:
 

@@ -6,6 +6,10 @@ const V44: Version = Version::Fix44;
 /// Messages in time order: `(ms, leg, fields)`. A leg is `C>` (FIXTester sends as the
 /// client), `C<`, `V>` or `V<`.
 fn check(messages: &[(u64, &str, &str)]) -> Vec<Problem> {
+    check_cut(messages, None)
+}
+
+fn check_cut(messages: &[(u64, &str, &str)], cut: Option<i64>) -> Vec<Problem> {
     let profile = Profile::standard(fixreagent::Version::Fix44);
     let mut legs = [0, 1].map(|_| Recording::new(&profile, Policy::default(), 0, vec![]));
     for (at, leg, body) in messages {
@@ -24,7 +28,12 @@ fn check(messages: &[(u64, &str, &str)]) -> Vec<Problem> {
             )
             .unwrap();
     }
-    correlate(&legs[0], V44, &legs[1], V44)
+    let scope = Scope {
+        client: V44,
+        venue: V44,
+        cut,
+    };
+    correlate(&legs[0], &legs[1], scope)
 }
 
 /// `rule/tag` of each problem.
@@ -229,6 +238,7 @@ fn an_oms_can_report_new_before_a_fill_and_query_its_own_order() {
         (0, "C>", NEW),
         (1, "V<", FORWARD),
         (2, "V<", "35=H|11=V1|55=ACME|54=1"),
+        (3, "V>", &exec("V1", "e0", "I", "0", 0, 0)),
         (3, "V>", &exec("V1", "e1", "F", "2", 100, 100)),
         (4, "C<", &exec("C1", "x0", "0", "0", 0, 0)),
         (5, "C<", &exec("C1", "x1", "F", "2", 100, 100)),
@@ -253,4 +263,107 @@ fn an_oms_can_reject_a_cancel_of_a_filled_order_before_the_venue_does() {
     };
     assert_eq!(rules(&run("2")), Vec::<String>::new());
     assert_eq!(rules(&run("0")), ["dma.state_mismatch/39"]);
+}
+
+#[test]
+fn a_status_report_that_no_query_asked_for_must_be_relayed() {
+    let answer = exec("V1", "e0", "I", "0", 0, 0);
+    let problems = check(&[
+        (0, "C>", NEW),
+        (1, "V<", FORWARD),
+        (2, "V<", "35=H|11=V1|55=ACME|54=1"),
+        (3, "V>", &answer),
+        (4, "V>", &answer.replace("e0", "e1")),
+    ]);
+    assert_eq!(rules(&problems), ["dma.unrelayed_reply/11"]);
+    assert_eq!(problems[0].hits.len(), 1);
+}
+
+#[test]
+fn a_report_with_a_wrong_side_symbol_or_reject_reference_is_named() {
+    for (from, to, tag) in [("54=1", "54=2", 54), ("55=ACME", "55=ACMF", 55)] {
+        let relayed = exec("C1", "x1", "F", "2", 100, 100).replace(from, to);
+        let problems = check(&[
+            (0, "C>", NEW),
+            (1, "V<", FORWARD),
+            (2, "V>", &exec("V1", "e1", "F", "2", 100, 100)),
+            (3, "C<", &relayed),
+        ]);
+        assert_eq!(rules(&problems), [format!("dma.state_mismatch/{tag}")]);
+    }
+    let problems = check(&[
+        (0, "C>", NEW),
+        (1, "V<", FORWARD),
+        (2, "V>", "35=j|45=2|379=V1|372=D|380=0"),
+        (3, "C<", "35=j|45=2|379=C9|372=D|380=0"),
+    ]);
+    assert_eq!(rules(&problems), ["dma.clordid_chain/379"]);
+}
+
+#[test]
+fn an_altered_order_that_the_venue_rejects_is_still_an_altered_order() {
+    for (from, to, tag) in [("38=100", "38=10", 38), ("55=ACME", "55=ACMF", 55)] {
+        let alter = |text: &str| text.replace(from, to);
+        let problems = check(&[
+            (0, "C>", NEW),
+            (1, "V<", &alter(FORWARD)),
+            (2, "V>", &exec("V1", "e1", "8", "8", 0, 0)),
+            (3, "C<", &exec("C1", "x1", "8", "8", 0, 0)),
+        ]);
+        assert_eq!(rules(&problems), [format!("dma.terms_mismatch/{tag}")]);
+    }
+}
+
+#[test]
+fn terms_that_the_oms_adds_are_named() {
+    let run = |new: &str, forward: &str| rules(&check(&[(0, "C>", new), (1, "V<", forward)]));
+    let day = NEW.replace("|59=0", "");
+    assert_eq!(run(&day, FORWARD), Vec::<String>::new());
+    let gtc = FORWARD.replace("59=0", "59=1");
+    assert_eq!(run(&day, &gtc), ["dma.terms_mismatch/59"]);
+    let stop = format!("{FORWARD}|99=9");
+    assert_eq!(run(NEW, &stop), ["dma.terms_mismatch/99"]);
+}
+
+#[test]
+fn a_mass_cancel_excuses_only_later_cancels_in_its_scope() {
+    let run = |symbol: &str, cancel_at: u64, target: &str| {
+        let mass = format!("35=q|34=4|11=C2|530=1|55={symbol}");
+        let cancel = format!("35=F|11=V2|41={target}|55=ACME|54=1|38=100");
+        let mut messages = vec![
+            (0, "C>", NEW),
+            (1, "V<", FORWARD),
+            (4, "C>", mass.as_str()),
+            (5, "C<", "35=r|11=C2|530=1|531=1"),
+            (cancel_at, "V<", cancel.as_str()),
+        ];
+        messages.sort_by_key(|m| m.0);
+        rules(&check(&messages))
+    };
+    assert_eq!(run("ACME", 6, "V1"), Vec::<String>::new());
+    for (symbol, at, target) in [("ACME", 3, "V1"), ("OTHER", 6, "V1"), ("ACME", 6, "V9")] {
+        assert_eq!(
+            run(symbol, at, target),
+            ["dma.unsolicited_venue_request/11"],
+            "{symbol} {at} {target}"
+        );
+    }
+}
+
+#[test]
+fn a_message_whose_other_half_can_lie_before_the_cut_is_not_a_fault() {
+    let fill = exec("C1", "x1", "F", "2", 100, 100);
+    let late = u64::try_from(CUT_MARGIN_MS).unwrap() + 1;
+    let severities = |at: u64, cut: Option<i64>| -> Vec<Severity> {
+        check_cut(&[(at, "V<", FORWARD), (at, "C<", &fill)], cut)
+            .iter()
+            .map(|p| p.severity)
+            .collect()
+    };
+    assert_eq!(severities(1, Some(0)), [Severity::CouldNotCheck; 2]);
+    assert_eq!(severities(1, None), [Severity::MustFix; 2]);
+    assert_eq!(severities(late, Some(0)), [Severity::MustFix; 2]);
+    // A request that the client sent after the cut has no excuse.
+    let dropped = check_cut(&[(1, "C>", NEW)], Some(0));
+    assert_eq!(dropped[0].severity, Severity::MustFix);
 }

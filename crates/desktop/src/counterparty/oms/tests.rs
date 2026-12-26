@@ -1186,7 +1186,12 @@ fn correlate_scenario(
             .push_message(at, RecordedMessage::wire(flow, bytes))
             .unwrap();
     }
-    crate::counterparty::dma::correlate(&legs[0], client, &legs[1], venue)
+    let scope = crate::counterparty::dma::Scope {
+        client,
+        venue,
+        cut: None,
+    };
+    crate::counterparty::dma::correlate(&legs[0], &legs[1], scope)
 }
 
 #[test]
@@ -1480,4 +1485,26 @@ fn a_completing_fill_with_an_open_cancel_can_be_pending_or_filled() {
         assert!(v.pass, "{status}: {}", v.reason);
     }
     assert!(!scripted(Scenario::FullFillWhileCancelPending, relay("1")).pass);
+}
+
+#[test]
+fn an_additional_tag_cannot_replace_a_scripted_term() {
+    // HandlInst has no scripted meaning, so an OMS can need another value.
+    let free = [21];
+    let options = Options {
+        extra: vec![],
+        ..options(Version::Fix44, Version::Fix44)
+    };
+    for scenario in Scenario::ALL {
+        for out in simulate(&options, scenario, Fault::None, || 0).1 {
+            if out.leg == Leg::Client {
+                for (tag, _) in &out.fields {
+                    assert!(
+                        MANAGED.contains(tag) || free.contains(tag),
+                        "{scenario:?} sets {tag}"
+                    );
+                }
+            }
+        }
+    }
 }

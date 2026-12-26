@@ -185,7 +185,7 @@ impl Lab {
                         vp,
                         custom_tags,
                         report.extra_problems.clone(),
-                        report.dma_versions,
+                        report.dma,
                     ),
                     None => super::analyze_with(
                         report.recording.clone(),
@@ -291,12 +291,10 @@ impl Lab {
             if !output.client_rec.events.is_empty() || !output.venue_rec.events.is_empty() {
                 match super::analyze_pair(
                     output.client_rec,
-                    options.client,
                     output.venue_rec,
-                    options.venue,
                     Source::OmsSuite,
                     output.problems,
-                    false,
+                    None,
                 ) {
                     Ok(results) => lab.publish(results),
                     Err(e) => message = format!("{message} · Messages not analyzed · {e}"),
@@ -465,16 +463,18 @@ impl Store {
                 let venue_saved = profile(self, venue)?;
                 let open = self.connector();
                 lab.start_pair(Source::DmaHistory, move |_| {
-                    let (client_rec, venue_rec) =
+                    let (client_rec, venue_rec, cut) =
                         input::history_pair(&open()?, &client_saved, &venue_saved)?;
                     let results = super::analyze_pair(
                         client_rec,
-                        client_saved.profile.version,
                         venue_rec,
-                        venue_saved.profile.version,
                         Source::DmaHistory,
                         vec![],
-                        true,
+                        Some(super::dma::Scope {
+                            client: client_saved.profile.version,
+                            venue: venue_saved.profile.version,
+                            cut,
+                        }),
                     )?;
                     Ok((results, "Saved DMA history · offline".into()))
                 })
@@ -503,7 +503,7 @@ impl Store {
                     return Err(invalid("Profile changed. Preview the test again."));
                 }
                 lab.start(Source::Active, Some(id), move |lab| {
-                    active::run(lab, &saved, scenario, reply_ms)
+                    active::run(lab, &saved, scenario, reply_ms).map(|(log, end)| (log, end.text))
                 })
             }
             Command::RunAll {

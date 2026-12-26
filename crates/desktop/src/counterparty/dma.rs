@@ -92,12 +92,23 @@ struct Order {
     relayed: Vec<(ExecMeaning, String, String)>,
 }
 
+/// What the correlator must know about a pair of recordings.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Scope {
+    pub client: Version,
+    pub venue: Version,
+    /// The UTC time in ms at which a storage limit cut both legs.
+    pub cut: Option<i64>,
+}
+
+/// After a cut, the other half of a message can be missing for this long.
+const CUT_MARGIN_MS: i64 = 60_000;
+
 /// Correlate client and venue recordings across an OMS and return DMA relay problems.
 pub(super) fn correlate(
     client_rec: &Recording,
-    client_ver: Version,
     venue_rec: &Recording,
-    venue_ver: Version,
+    scope: Scope,
 ) -> Vec<Problem> {
     let client = extract(client_rec);
     let venue = extract(venue_rec);
@@ -112,8 +123,9 @@ pub(super) fn correlate(
     // A session Reject belongs to its own leg. It answers a request but is never relayed.
     let venue_reps = pick(&venue, true, &REPLY_KINDS[..4]);
     let mut state = State {
-        client_ver,
-        venue_ver,
+        client_ver: scope.client,
+        venue_ver: scope.venue,
+        cut: scope.cut,
         // A venue never receives order replies, so any that arrive stay unmatched.
         venue_reqs: pick(
             &venue,
@@ -256,8 +268,12 @@ struct State {
     by_venue: HashMap<String, usize>,
     /// Venue ClOrdID to client ClOrdID for each mass cancel.
     mass_cancels: HashMap<String, String>,
-    /// The OMS answered a mass cancel itself, so it can cancel each order at the venue.
-    split_mass_cancel: bool,
+    /// Mass cancels that the OMS answered itself. It can then cancel each order at the venue.
+    split_cancels: Vec<Frame>,
+    /// Status requests that the OMS sent for its own use. Their answers stop at the OMS.
+    own_queries: Vec<Frame>,
+    /// The saved window was cut at this time.
+    cut: Option<i64>,
     venue_ids: HashSet<String>,
     issues: Vec<Issue>,
 }
@@ -275,7 +291,9 @@ impl Default for State {
             by_client: HashMap::new(),
             by_venue: HashMap::new(),
             mass_cancels: HashMap::new(),
-            split_mass_cancel: false,
+            split_cancels: Vec::new(),
+            own_queries: Vec::new(),
+            cut: None,
             venue_ids: HashSet::new(),
             issues: Vec::new(),
         }
@@ -291,8 +309,20 @@ impl State {
         at: &Frame,
         observed: String,
     ) {
+        // The other half of a received message can lie before the cut.
+        let unmatched = matches!(
+            rule,
+            "dma.unsolicited_venue_request" | "dma.extra_client_report"
+        );
+        let at_cut = self
+            .cut
+            .is_some_and(|cut| at.time_ms <= cut.saturating_add(CUT_MARGIN_MS));
         self.issues.push(Issue {
-            severity: Severity::MustFix,
+            severity: if unmatched && at_cut {
+                Severity::CouldNotCheck
+            } else {
+                Severity::MustFix
+            },
             direction,
             rule,
             tag,
@@ -402,7 +432,9 @@ impl State {
                         + usize::from(c.same_number(v, 38))
                         >= shared_terms
                 });
-                if self.rejected_first(c, found) {
+                // Without an exact forward, the last pass must look for an altered one before
+                // a reject can count as the OMS's own.
+                if (found.is_some() || shared_terms == 2) && self.rejected_first(c, found) {
                     return false;
                 }
                 found.is_none_or(|i| {
@@ -433,7 +465,7 @@ impl State {
         let Some(index) = found else {
             if let Some(reply) = self.find_reply(c, |r| r.kind() == "r" && r.get(11) == id) {
                 self.used_reps[reply] = true;
-                self.split_mass_cancel = true;
+                self.split_cancels.push(c.clone());
             } else if !self.rejected_first(c, None) {
                 self.dropped(c);
             }
@@ -532,26 +564,59 @@ impl State {
 
     fn check_terms(&mut self, c: &Frame, v: &Frame) {
         for tag in [55, 54, 40, 59, 432, 555, 38, 44, 99] {
-            let Some(expected) = c.msg.get(tag) else {
+            // An absent TimeInForce means Day. A cancel has no such terms.
+            let default = (tag == 59).then_some("0");
+            let sent = c.msg.get(tag).or(default);
+            let forwarded = v.msg.get(tag).or(default);
+            let added = matches!(tag, 44 | 59 | 99 | 432) && c.kind() != "F";
+            if sent.is_none() && !added {
                 continue;
-            };
+            }
             let same = match tag {
-                38 | 44 | 99 => c.same_number(v, tag),
-                // An absent TimeInForce means Day.
-                59 => v.msg.get(tag).unwrap_or("0") == expected,
-                _ => c.same(v, tag),
+                38 | 44 | 99 => qty_equal(sent, forwarded),
+                _ => sent == forwarded,
             };
             if !same {
-                self.differs("dma.terms_mismatch", tag, v, expected);
+                self.differs("dma.terms_mismatch", tag, v, sent.unwrap_or("missing"));
             }
         }
+    }
+
+    /// Whether `v` cancels one known order for an earlier mass cancel with that scope.
+    fn is_split_cancel(&self, v: &Frame) -> bool {
+        v.kind() == "F"
+            && self.by_venue.contains_key(v.get(41))
+            && self.split_cancels.iter().any(|c| {
+                v.time_ms >= c.time_ms
+                    && [55, 54]
+                        .iter()
+                        .all(|&tag| c.msg.get(tag).is_none() || c.same(v, tag))
+            })
+    }
+
+    /// Whether `v` answers a status request that the OMS sent for its own use.
+    fn answers_own_query(&mut self, v: &Frame) -> bool {
+        if v.kind() != "8" || exec_meaning(&v.msg, self.venue_ver) != ExecMeaning::Status {
+            return false;
+        }
+        let query = self
+            .own_queries
+            .iter()
+            .position(|q| q.time_ms <= v.time_ms && q.same(v, 11));
+        query.is_some_and(|at| {
+            self.own_queries.remove(at);
+            true
+        })
     }
 
     fn report_unmatched_requests(&mut self) {
         for (i, v) in self.venue_reqs.clone().iter().enumerate() {
             // An OMS can ask for the state of an order that it forwarded.
-            let own_query = v.kind() == "H" && self.by_venue.contains_key(v.get(11));
-            if self.used_reqs[i] || own_query || (self.split_mass_cancel && v.kind() == "F") {
+            if self.used_reqs[i] || self.is_split_cancel(v) {
+                continue;
+            }
+            if v.kind() == "H" && self.by_venue.contains_key(v.get(11)) {
+                self.own_queries.push(v.clone());
                 continue;
             }
             let observed = format!("ClOrdID {} has no matching client request", v.get(11));
@@ -582,7 +647,7 @@ impl State {
             if let Some(index) = pair {
                 let c = self.client_reps[index].clone();
                 self.check_reply(v, &c);
-            } else {
+            } else if !self.answers_own_query(v) {
                 let observed = format!("{} was never relayed to the client", v.shown(11));
                 self.issue(Direction::Sent, "dma.unrelayed_reply", 11, v, observed);
             }
@@ -664,6 +729,11 @@ impl State {
             if !v.same(c, 380) {
                 self.differs("dma.state_mismatch", 380, c, v.get(380));
             }
+            if let Some(expected) = self.client_id(v, 379).map(str::to_owned)
+                && c.msg.get(379).is_some_and(|id| id != expected)
+            {
+                self.differs("dma.clordid_chain", 379, c, &expected);
+            }
             return;
         }
         for tag in [11, 41] {
@@ -704,8 +774,10 @@ impl State {
             self.differs("dma.state_mismatch", 39, c, v.get(39));
         }
         self.check_state(v, c, &[14, 151, 6]);
-        if v.msg.get(38).is_some() && c.msg.get(38).is_some() {
-            self.check_state(v, c, &[38]);
+        for tag in [38, 54, 55] {
+            if v.msg.get(tag).is_some() && (tag != 38 || c.msg.get(tag).is_some()) {
+                self.check_state(v, c, &[tag]);
+            }
         }
         if matches!(meaning, ExecMeaning::Trade | ExecMeaning::Correct) {
             self.check_state(v, c, &[32, 31]);

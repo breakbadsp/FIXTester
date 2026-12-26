@@ -24,7 +24,9 @@ pub const SETTLE_MS: u64 = 500;
 /// Session messages that the suite leaves to the session engine.
 const ADMIN: [&str; 6] = ["0", "1", "2", "4", "5", "A"];
 /// Tags that the suite sets on client requests.
-pub const MANAGED: [u32; 8] = [11, 38, 40, 41, 44, 54, 55, 60];
+pub const MANAGED: [u32; 16] = [
+    11, 38, 40, 41, 44, 54, 55, 59, 60, 99, 432, 530, 555, 600, 623, 624,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

@@ -71,7 +71,7 @@ pub struct Results {
     #[serde(skip)]
     extra_problems: Vec<Problem>,
     #[serde(skip)]
-    dma_versions: Option<(fix_dict::Version, fix_dict::Version)>,
+    dma: Option<dma::Scope>,
     pub reply_ms: u64,
     pub end_ms: u64,
     pub limits: Vec<&'static str>,
@@ -290,16 +290,13 @@ pub fn analyze(recording: Recording, source: Source) -> Result<Results> {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn analyze_pair(
     client_rec: Recording,
-    client_ver: fix_dict::Version,
     venue_rec: Recording,
-    venue_ver: fix_dict::Version,
     source: Source,
     extra_problems: Vec<Problem>,
-    run_correlator: bool,
+    dma: Option<dma::Scope>,
 ) -> Result<Results> {
     let cp = Profile::standard(client_rec.header.version);
     let vp = Profile::standard(venue_rec.header.version);
-    let dma_versions = run_correlator.then_some((client_ver, venue_ver));
     analyze_pair_with(
         client_rec,
         venue_rec,
@@ -308,7 +305,7 @@ pub(super) fn analyze_pair(
         vp,
         String::new(),
         extra_problems,
-        dma_versions,
+        dma,
     )
 }
 
@@ -383,7 +380,7 @@ fn analyze_with(
         profile: p,
         secondary: None,
         extra_problems: vec![],
-        dma_versions: None,
+        dma: None,
         reply_ms: header.policy.reply_ms,
         end_ms: header.end_ms,
         limits,
@@ -404,7 +401,7 @@ fn analyze_pair_with(
     vp: Profile,
     custom_tags: String,
     extra_problems: Vec<Problem>,
-    dma_versions: Option<(fix_dict::Version, fix_dict::Version)>,
+    dma: Option<dma::Scope>,
 ) -> Result<Results> {
     let (c_probs, c_cases, c_rows) = analyze_leg(&mut client_rec, &cp, &custom_tags)?;
     let (v_probs, v_cases, v_rows) = analyze_leg(&mut venue_rec, &vp, &custom_tags)?;
@@ -415,8 +412,8 @@ fn analyze_pair_with(
     let mut problems = c_probs;
     problems.extend(v_probs);
     problems.extend(extra_problems.iter().cloned());
-    if let Some((cv, vv)) = dma_versions {
-        problems.extend(dma::correlate(&client_rec, cv, &venue_rec, vv));
+    if let Some(scope) = dma {
+        problems.extend(dma::correlate(&client_rec, &venue_rec, scope));
     }
     problems.sort_by_key(|p| {
         (
@@ -457,7 +454,7 @@ fn analyze_pair_with(
         profile: cp,
         secondary: Some((vp, venue_rec)),
         extra_problems,
-        dma_versions,
+        dma,
         reply_ms,
         end_ms,
         limits,

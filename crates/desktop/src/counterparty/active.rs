@@ -5,11 +5,12 @@ use crate::{
     store::{Reset, SavedProfile, Store},
 };
 use fixreagent::{
-    Action, ConnectionId, Event, EventId, EventKind, Flow, Mode, Plan, PlanOptions, Profile,
-    RecordedMessage, Recording, Scenario,
+    Action, ConnectionId, Event, EventId, EventKind, Flow, Mode, Outcome, Plan, PlanOptions,
+    Profile, RecordedMessage, Recording, Scenario,
 };
 use serde::Serialize;
 use std::{
+    fmt::Write as _,
     io::{ErrorKind, Read, Write},
     net::TcpStream,
     time::{Duration, Instant},
@@ -147,6 +148,22 @@ pub fn preview_all(
     })
 }
 
+/// How one scenario ended.
+pub(super) struct End {
+    /// The plan reached a pass or a fail.
+    scored: bool,
+    pub text: String,
+}
+
+impl End {
+    fn early(text: impl Into<String>) -> Self {
+        Self {
+            scored: false,
+            text: text.into(),
+        }
+    }
+}
+
 struct Exchange {
     stream: TcpStream,
     start: Instant,
@@ -242,18 +259,18 @@ impl Exchange {
         profile: &Profile,
         plan: &Plan,
         scenario: Scenario,
-    ) -> Result<String> {
+    ) -> Result<End> {
         loop {
             if lab.stopped() {
-                return Ok("Stopped. Observation ended early.".into());
+                return Ok(End::early("Stopped. Observation ended early."));
             }
             if self.log.events.len() >= 512 {
-                return Ok("Inconclusive. Reply limit reached.".into());
+                return Ok(End::early("Inconclusive. Reply limit reached."));
             }
             match plan.next(profile, &self.log).map_err(invalid)? {
                 Action::Send { message } => {
                     if lab.stopped() {
-                        return Ok("Stopped before send.".into());
+                        return Ok(End::early("Stopped before send."));
                     }
                     self.send(message)?;
                 }
@@ -263,10 +280,15 @@ impl Exchange {
                 } => {
                     lab.progress(&format!("Waiting for {step:?} · deadline {deadline_ms} ms"));
                     if let Some(reason) = self.receive(deadline_ms, lab)? {
-                        return Ok(reason.into());
+                        return Ok(End::early(reason));
                     }
                 }
-                Action::Done { outcome } => return Ok(format!("{scenario:?} plan · {outcome:?}")),
+                Action::Done { outcome } => {
+                    return Ok(End {
+                        scored: matches!(outcome, Outcome::Pass | Outcome::Fail),
+                        text: format!("{scenario:?} plan · {outcome:?}"),
+                    });
+                }
             }
         }
     }
@@ -306,7 +328,7 @@ pub(super) fn run(
     saved: &SavedProfile,
     scenario: Scenario,
     reply_ms: u64,
-) -> Result<(Recording, String)> {
+) -> Result<(Recording, End)> {
     lab.progress("Connecting to test initiator target");
     if lab.stopped() {
         return Err(invalid("Stopped before connecting."));
@@ -323,10 +345,10 @@ pub(super) fn run(
         utc: vec![],
         log: plan.recording(),
     };
-    let status = exchange
+    let end = exchange
         .drive(lab, &profile, &plan, scenario)
-        .unwrap_or_else(|e| format!("Test error · {e}"));
-    Ok((exchange.finish(saved.id)?, status))
+        .unwrap_or_else(|e| End::early(format!("Test error · {e}")));
+    Ok((exchange.finish(saved.id)?, end))
 }
 
 pub(super) fn run_all(
@@ -341,6 +363,7 @@ pub(super) fn run_all(
     let mut next_id = 1_u64;
     let mut offset_ms = 0_u64;
     let mut ran = 0_usize;
+    let mut unscored = 0_usize;
     let mut errors = 0_usize;
     let mut last_error: Option<crate::Error> = None;
 
@@ -354,8 +377,12 @@ pub(super) fn run_all(
             list.len()
         ));
         match run(lab, saved, scenario, reply_ms) {
-            Ok((log, _)) => {
-                ran += 1;
+            Ok((log, end)) => {
+                if end.scored {
+                    ran += 1;
+                } else {
+                    unscored += 1;
+                }
                 let conn = ConnectionId(index as u64 + 1);
                 let session = format!("test/{}", saved.id);
                 for mut event in log.events {
@@ -388,16 +415,17 @@ pub(super) fn run_all(
     if combined.events.is_empty() {
         return Err(last_error.unwrap_or_else(|| invalid("No active tests ran.")));
     }
-    let summary = if errors > 0 {
-        format!(
-            "Active regression · {ran}/{} completed · {errors} connection error(s)",
-            list.len()
-        )
-    } else {
-        format!(
-            "Active regression · {ran}/{} scenarios completed",
-            list.len()
-        )
-    };
+    let mut summary = format!(
+        "Active regression · {ran}/{} scenarios completed",
+        list.len()
+    );
+    for (count, label) in [(unscored, "inconclusive"), (errors, "connection error(s)")] {
+        if count > 0 {
+            let _ = write!(summary, " · {count} {label}");
+        }
+    }
+    if lab.stopped() {
+        summary.push_str(" · stopped");
+    }
     Ok((combined, summary))
 }
