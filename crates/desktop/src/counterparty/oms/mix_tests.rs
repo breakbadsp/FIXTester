@@ -28,6 +28,8 @@ enum Fault {
     RequestOnOtherOrder,
     /// Two orders have the same venue ClOrdID.
     SharedVenueId,
+    /// Not a mix-up: each new order has a wrong price at the venue.
+    WrongPrice,
     /// Not a fault: the OMS itself refuses the first cancel.
     OwnRefusal,
     /// Not a fault: a business reject names the request by its MsgSeqNum only.
@@ -199,6 +201,7 @@ impl Fleet {
                 let seq = self.live[index][0].clone();
                 set(&mut msg.fields, 45, &seq);
             }
+            Fault::WrongPrice if new_order => set(&mut msg.fields, 44, "1"),
             Fault::SharedVenueId if new_order => {
                 self.owner.insert("OMS-SAME".into(), index);
                 set(&mut msg.fields, 11, "OMS-SAME");
@@ -222,7 +225,7 @@ struct Played {
     verdicts: Vec<Verdict>,
     /// Each sent message as leg, type and quantity-independent key, in the order of sending.
     sent: Vec<(Leg, String)>,
-    /// Venue orders that got no last report.
+    /// New orders that reached the venue and got no last report.
     open: usize,
 }
 
@@ -244,6 +247,7 @@ fn play(
     let mut inbound: [VecDeque<Out>; 2] = Default::default();
     let mut outbound: [VecDeque<Msg>; 2] = Default::default();
     let mut sent = Vec::new();
+    let mut placed = 0;
     let mut ended = HashSet::new();
     let mut now = 0;
     while !mix.done(now) {
@@ -292,15 +296,11 @@ fn play(
             }
             Move::Deliver(leg) => {
                 let msg = outbound[leg.index()].pop_front().unwrap();
+                placed += usize::from(leg == Leg::Venue && matches!(msg.kind.as_str(), "D" | "AB"));
                 mix.received(leg, msg, now);
             }
         }
     }
-    let placed = mix
-        .runs
-        .iter()
-        .filter(|r| !r.order.venue.current.is_empty())
-        .count();
     Played {
         verdicts: (0..scenarios.len()).map(|i| mix.verdict(i)).collect(),
         sent,
@@ -383,6 +383,7 @@ fn an_oms_that_mixes_up_two_orders_fails_and_names_both() {
             for seed in 0..40 {
                 let mut fleet = Fleet::new([client, venue], Single::None, fault);
                 let played = play(&all, &scenarios, &mut fleet, seed, picker(seed));
+                assert_eq!(played.open, 0, "{client:?}/{venue:?} {fault:?} seed {seed}");
                 let failed: Vec<_> = played.verdicts.iter().filter(|v| !v.pass).collect();
                 let one_time = matches!(
                     fault,
@@ -483,6 +484,72 @@ fn a_fault_of_one_order_fails_that_order_only() {
             assert_eq!(passed, [false, true, true], "{:#?}", played.verdicts);
             assert_eq!(played.open, 0);
         }
+    }
+}
+
+/// The venue received these orders, so it must close them, also if a check stops their scenario
+/// before the first reply.
+#[test]
+fn a_new_order_that_fails_its_checks_does_not_stay_open() {
+    for (client, venue) in pairs() {
+        let all = set_up(client, venue, 3);
+        for seed in 0..10 {
+            let mut fleet = Fleet::new([client, venue], Single::None, Fault::WrongPrice);
+            let scenarios = [Scenario::FullFill, Scenario::Cancel, Scenario::Expire];
+            let played = play(&all, &scenarios, &mut fleet, seed, picker(seed));
+            assert_eq!(played.open, 0, "{client:?}/{venue:?} seed {seed}");
+            for verdict in played.verdicts {
+                assert!(verdict.reason.contains("Price (44)"), "{}", verdict.reason);
+                assert_eq!(verdict.notes, Vec::<String>::new());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_new_order_that_comes_too_late_is_canceled_with_its_own_terms() {
+    for (client, venue) in pairs() {
+        let all = set_up(client, venue, 2);
+        let runs = [Scenario::FullFill, Scenario::Cancel];
+        let runs = runs.iter().zip(&all).enumerate();
+        let runs = runs.map(|(index, (scenario, options))| Run::new(options, *scenario, index));
+        let mut mix = Mix::new(runs.collect(), &mut Rng::new(1, 1), String::new());
+        let sent = mix.poll(0);
+        let new = sent.iter().find(|out| out.kind == "D").unwrap();
+        assert_eq!(
+            mix.poll(1_000)
+                .iter()
+                .filter(|o| o.leg == Leg::Venue)
+                .count(),
+            0
+        );
+        let verdicts = |mix: &Mix<'_>| [mix.verdict(0), mix.verdict(1)];
+        let never = |v: &Verdict| {
+            v.notes
+                .iter()
+                .any(|n| n.contains("never reached the venue"))
+        };
+        assert!(verdicts(&mix).iter().any(|v| !v.pass && never(v)));
+
+        let mut fields = new.fields.clone();
+        set(&mut fields, 11, "LATE-1");
+        let kind = "D".into();
+        mix.received(Leg::Venue, Msg { kind, fields }, 1_100);
+        let out = mix.poll(1_100);
+        let canceled = out.iter().find(|out| out.leg == Leg::Venue).unwrap();
+        let get = |tag| get(&canceled.fields, tag);
+        assert_eq!(
+            (canceled.kind, get(39), get(151)),
+            ("8", Some("4"), Some("0"))
+        );
+        assert_eq!((get(11), get(55)), (Some("LATE-1"), Some("ACME")));
+        assert_eq!(get(38), super::tests::get(&new.fields, 38));
+        let on_wire = Msg {
+            kind: "8".into(),
+            fields: canceled.fields.clone(),
+        };
+        let owner = mix.sender(Leg::Venue, &on_wire);
+        assert!(!verdicts(&mix)[owner].pass && !never(&verdicts(&mix)[owner]));
     }
 }
 

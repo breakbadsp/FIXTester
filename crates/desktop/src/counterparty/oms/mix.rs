@@ -2,8 +2,8 @@
 //! the requests and the venue replies go out, and each received message goes to the order that
 //! it belongs to. A message that fits one order but carries the ID of another names both.
 use super::{
-    Key, Leg, Msg, Options, Out, Request, Run, SCALE, Step, Taken, Verdict, Wait, Want, kind_name,
-    leg_name, parse_qty, profile, script,
+    Key, Leg, Msg, Options, Order, Out, Request, Run, SCALE, Step, Taken, Verdict, Wait, Want,
+    kind_name, leg_name, parse_qty, profile, script,
 };
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
@@ -108,6 +108,11 @@ pub(super) struct Mix<'a> {
     /// MsgSeqNum on the client leg of each request, for a business reject that names no order.
     requests: HashMap<String, usize>,
     crossed: Vec<Crossed>,
+    /// Each new order that reached the venue, by its ClOrdID there, and the run that answers for
+    /// it.
+    arrived: Vec<(String, usize)>,
+    /// Cancels of the new orders that no run took over.
+    refused: Vec<Out>,
     /// The venue canceled what a failed run left open.
     tidied: Vec<bool>,
     place: String,
@@ -124,6 +129,8 @@ impl<'a> Mix<'a> {
             ids: HashMap::new(),
             requests: HashMap::new(),
             crossed: Vec::new(),
+            arrived: Vec::new(),
+            refused: Vec::new(),
             place: String::new(),
         }
     }
@@ -145,6 +152,8 @@ impl<'a> Mix<'a> {
             ids: HashMap::new(),
             requests: HashMap::new(),
             crossed: Vec::new(),
+            arrived: Vec::new(),
+            refused: Vec::new(),
             place,
         }
     }
@@ -156,7 +165,7 @@ impl<'a> Mix<'a> {
     /// Advances every run. The seed alone decides the order of the messages to send: a turn waits
     /// for the turns before it, also when the OMS answers another order first.
     pub fn poll(&mut self, now: u64) -> Vec<Out> {
-        let mut out = Vec::new();
+        let mut out = std::mem::take(&mut self.refused);
         loop {
             for index in 0..self.runs.len() {
                 out.extend(self.runs[index].poll(now));
@@ -184,27 +193,39 @@ impl<'a> Mix<'a> {
             return None;
         }
         if !run.order.open() {
-            if run.order.venue.current.is_empty() && !run.asked.is_empty() && run.failure.is_some()
-            {
-                run.notes.push(
-                    "The order never reached the venue, so it can still be open in the OMS.".into(),
-                );
-            }
             return None;
         }
         run.ignore_rest = true;
-        let report = run.order.apply(script::Reply::UnsolicitedCancel);
-        let exec_id = run.next_id("E");
-        let time = run.time(now);
-        let mut fields = run
-            .order
-            .venue_report(&report, run.options.venue, &exec_id, &time);
-        run.append_venue_extra(report.kind(), &mut fields);
-        Some(Out {
-            leg: Leg::Venue,
-            kind: report.kind(),
-            fields,
-        })
+        let mut order = run.order.clone();
+        let out = cancel(run, &mut order, now);
+        run.order = order;
+        Some(out)
+    }
+
+    /// The venue cancels a new order that no run took over: one with a wrong field, a second one,
+    /// or one that came too late. Nothing else would close it.
+    fn refuse(&mut self, index: usize, msg: &Msg, now: u64) {
+        let run = &mut self.runs[index];
+        let order_id = run.next_id("V");
+        let mut order = Order::new(
+            run.options,
+            run.order.price,
+            run.order.spec,
+            run.order.expire_date.clone(),
+            order_id,
+        );
+        order.venue.start(msg.get(11).unwrap_or_default());
+        for (tag, own) in [(55, &mut order.venue_symbol), (54, &mut order.side)] {
+            if let Some(value) = msg.get(tag) {
+                value.clone_into(own);
+            }
+        }
+        let qty = msg.get(38).and_then(parse_qty).map(|qty| qty / SCALE);
+        if let Some(qty) = qty.and_then(|qty| u64::try_from(qty).ok()) {
+            order.qty = qty;
+        }
+        let out = cancel(run, &mut order, now);
+        self.refused.push(out);
     }
 
     /// The run that sent this message, by the IDs on it.
@@ -247,6 +268,11 @@ impl<'a> Mix<'a> {
                     .flatten()
                     .copied()
             })
+            .or_else(|| {
+                let id = msg.get(11).filter(|_| leg == Leg::Venue)?;
+                let mut arrived = self.arrived.iter();
+                arrived.find(|(own, _)| own == id).map(|(_, run)| *run)
+            })
     }
 
     /// Gives a received message to its order. Returns the runs that it concerns, the owner first.
@@ -255,8 +281,26 @@ impl<'a> Mix<'a> {
             self.runs[0].received(leg, msg);
             return vec![0];
         }
+        if leg == Leg::Client || !matches!(msg.kind.as_str(), "D" | "AB") {
+            return self.deliver(leg, msg, false, now);
+        }
+        let placed = |mix: &Self| {
+            let runs = mix.runs.iter();
+            runs.filter(|run| !run.order.venue.current.is_empty())
+                .count()
+        };
+        let before = placed(self);
+        let concerned = self.deliver(leg, msg.clone(), true, now);
+        let id = msg.get(11).unwrap_or_default().to_owned();
+        self.arrived.push((id, concerned[0]));
+        if placed(self) == before {
+            self.refuse(concerned[0], &msg, now);
+        }
+        concerned
+    }
+
+    fn deliver(&mut self, leg: Leg, msg: Msg, new_order: bool, now: u64) -> Vec<usize> {
         let text = msg.summary();
-        let new_order = leg == Leg::Venue && matches!(msg.kind.as_str(), "D" | "AB");
         let owner = if new_order {
             self.by_terms(&msg)
         } else {
@@ -271,7 +315,9 @@ impl<'a> Mix<'a> {
                 self.fit(owner, leg, &msg, now)
             }
         });
-        let meant = if fit == Fit::Yes {
+        // The first new order of a run is its own, also with a wrong field.
+        let first = new_order && owner.is_some_and(|owner| self.awaits_new(owner));
+        let meant = if fit == Fit::Yes || first {
             None
         } else {
             self.meant(owner, leg, &msg, new_order, now)
@@ -336,14 +382,16 @@ impl<'a> Mix<'a> {
             .filter(|&index| Some(index) != owner)
             .find(|&index| {
                 if new_order {
-                    return matches!(
-                        self.runs[index].waiting,
-                        Some((Wait::Venue(Request::New), _))
-                    );
+                    return self.awaits_new(index);
                 }
                 let own = self.with_ids_of(index, leg, msg);
                 self.fit(index, leg, &own, now) == Fit::Yes
             })
+    }
+
+    fn awaits_new(&self, index: usize) -> bool {
+        let waiting = &self.runs[index].waiting;
+        matches!(waiting, Some((Wait::Venue(Request::New), _)))
     }
 
     fn stop(&mut self, index: usize, now: u64, reason: String) {
@@ -518,9 +566,16 @@ impl<'a> Mix<'a> {
     }
 
     pub fn verdict(&self, index: usize) -> Verdict {
-        let mut verdict = self.runs[index].verdict();
+        let run = &self.runs[index];
+        let mut verdict = run.verdict();
         if self.alone || verdict.pass {
             return verdict;
+        }
+        let arrived = self.arrived.iter().any(|(_, owner)| *owner == index);
+        if !arrived && !run.asked.is_empty() && run.failure.is_some() {
+            verdict.notes.push(
+                "The order never reached the venue, so it can still be open in the OMS.".into(),
+            );
         }
         for crossed in &self.crossed {
             let lost = &self.runs[crossed.fits];
@@ -552,6 +607,20 @@ impl<'a> Mix<'a> {
             let _ = write!(verdict.reason, " At the same time: {}.", others.join(", "));
         }
         verdict
+    }
+}
+
+/// The venue cancels an order of this run without a request.
+fn cancel(run: &mut Run<'_>, order: &mut Order, now: u64) -> Out {
+    let report = order.apply(script::Reply::UnsolicitedCancel);
+    let exec_id = run.next_id("E");
+    let time = run.time(now);
+    let mut fields = order.venue_report(&report, run.options.venue, &exec_id, &time);
+    run.append_venue_extra(report.kind(), &mut fields);
+    Out {
+        leg: Leg::Venue,
+        kind: report.kind(),
+        fields,
     }
 }
 
