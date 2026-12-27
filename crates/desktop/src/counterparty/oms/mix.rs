@@ -78,7 +78,7 @@ pub(super) fn check<'o>(mut options: impl Iterator<Item = &'o Options>) -> crate
 
 /// How one message fits what an order waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Fit {
+pub(super) enum Fit {
     /// The order waits for exactly this message.
     Yes,
     /// The order can take it without a fault, for example an answer of the OMS's own.
@@ -113,8 +113,6 @@ pub(super) struct Mix<'a> {
     arrived: Vec<(String, usize)>,
     /// Cancels of the new orders that no run took over.
     refused: Vec<Out>,
-    /// The venue canceled what a failed run left open.
-    tidied: Vec<bool>,
     place: String,
 }
 
@@ -122,7 +120,6 @@ impl<'a> Mix<'a> {
     /// One scenario on its own. Each message belongs to it.
     pub fn alone(run: Run<'a>) -> Self {
         Self {
-            tidied: vec![false],
             runs: vec![run],
             turns: VecDeque::new(),
             alone: true,
@@ -145,7 +142,6 @@ impl<'a> Mix<'a> {
         }
         rng.shuffle(&mut turns);
         Self {
-            tidied: vec![false; runs.len()],
             runs,
             turns: turns.into(),
             alone: false,
@@ -189,10 +185,7 @@ impl<'a> Mix<'a> {
     fn tidy(&mut self, index: usize, now: u64) -> Option<Out> {
         let run = &mut self.runs[index];
         let stopped = run.failure.is_some() || run.declined.is_some();
-        if self.alone || !stopped || std::mem::replace(&mut self.tidied[index], true) {
-            return None;
-        }
-        if !run.order.open() {
+        if self.alone || !stopped || !run.order.open() {
             return None;
         }
         run.ignore_rest = true;
@@ -415,7 +408,7 @@ impl<'a> Mix<'a> {
 
     /// The order that must answer for a message which fits none: the first that waits on this
     /// leg, or the first that is not over.
-    fn stray(&self, leg: Leg) -> usize {
+    pub fn stray(&self, leg: Leg) -> usize {
         let waits = |run: &Run<'_>| match &run.waiting {
             Some((Wait::Venue(_), _)) => leg == Leg::Venue,
             Some((Wait::Client(_), _)) => leg == Leg::Client,
@@ -429,7 +422,7 @@ impl<'a> Mix<'a> {
     }
 
     /// Tries the message on a copy of the run.
-    fn fit(&self, index: usize, leg: Leg, msg: &Msg, now: u64) -> Fit {
+    pub fn fit(&self, index: usize, leg: Leg, msg: &Msg, now: u64) -> Fit {
         let mut run = self.runs[index].clone();
         let unread = run.inbox[leg.index()].len();
         run.received(leg, msg.clone());
@@ -490,7 +483,7 @@ impl<'a> Mix<'a> {
 
     /// Two orders cannot share an OrderID or an ExecID on the client leg, or a ClOrdID on the
     /// venue leg.
-    fn shared_id(&mut self, index: usize, leg: Leg, msg: &Msg) -> Option<(usize, String)> {
+    pub fn shared_id(&mut self, index: usize, leg: Leg, msg: &Msg) -> Option<(usize, String)> {
         let (tag, name) = match (leg, msg.kind.as_str()) {
             // A rejected order can have a placeholder in place of an OrderID.
             (Leg::Client, "8") if msg.get(150) != Some("8") && msg.get(39) != Some("8") => {
@@ -531,7 +524,7 @@ impl<'a> Mix<'a> {
     }
 
     /// Says that a wrong CumQty is the CumQty of other orders, or includes it.
-    fn sums(&self, index: usize, leg: Leg, msg: &Msg) -> Option<String> {
+    pub fn sums(&self, index: usize, leg: Leg, msg: &Msg) -> Option<String> {
         if leg != Leg::Client || msg.kind != "8" {
             return None;
         }

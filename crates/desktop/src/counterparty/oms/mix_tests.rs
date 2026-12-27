@@ -1,5 +1,5 @@
 //! A fake OMS that holds several orders at the same time, and one that mixes them up.
-use super::mix::{self, Mix, Rng};
+use super::mix::{self, Fit, Mix, Rng};
 use super::tests::{Fault as Single, Oms, VERSIONS, get, options, set};
 use super::*;
 use std::collections::{HashMap, HashSet};
@@ -377,6 +377,7 @@ fn a_correct_oms_passes_every_mix_in_every_version_pair_and_no_order_stays_open(
                         "{scenario:?}: {:?}",
                         verdict.notes
                     );
+                    assert_eq!(verdict.reason, "Each request and reply was relayed once.");
                 }
                 assert_eq!(
                     played.open, 0,
@@ -748,4 +749,201 @@ fn every_interleaving_of_two_orders_gives_the_right_verdict() {
     }
     println!("{cases} interleavings");
     assert!(cases > 1_000, "{cases}");
+}
+
+/// A mix whose orders all wait for their acknowledgement on the client leg, and that message for
+/// each of them.
+fn waiting_for_new(all: &[Options]) -> (Mix<'_>, Vec<Msg>) {
+    let mut acks = Vec::new();
+    let runs = all.iter().enumerate().map(|(index, options)| {
+        let mut run = Run::new(options, Scenario::Cancel, index);
+        run.order.client.start(&format!("C{index}"));
+        run.order.venue.start(&format!("V{index}"));
+        let report = run.order.apply(script::Reply::Ack);
+        let mut fields = run.order.venue_report(
+            &report,
+            options.client,
+            &format!("E{index}"),
+            "20260101-00:00:00.000",
+        );
+        set(&mut fields, 11, &format!("C{index}"));
+        set(&mut fields, 37, &format!("OMS-{index}"));
+        let kind = report.kind().into();
+        acks.push(Msg { kind, fields });
+        run.waiting = Some((Wait::Client(Box::new(report)), 60_000));
+        run
+    });
+    let mix = Mix::new(runs.collect(), &mut Rng::new(1, 1), "Round 1 of 1.".into());
+    (mix, acks)
+}
+
+fn own_words(verdict: &Verdict) -> &str {
+    verdict.reason.split("At the same time").next().unwrap()
+}
+
+#[test]
+fn a_message_with_the_id_of_another_order_names_both_and_blames_neither_twice() {
+    for client in VERSIONS {
+        let all = set_up(client, Version::Fix44, 3);
+        let (mix, acks) = waiting_for_new(&all);
+        for (index, ack) in acks.iter().enumerate() {
+            assert_eq!(mix.fit(index, Leg::Client, ack, 0), Fit::Yes);
+        }
+        // The acknowledgement of order 1 has the ClOrdID of order 0.
+        let mut wrong = acks[1].clone();
+        set(&mut wrong.fields, 11, "C0");
+
+        let (mut mix, _) = waiting_for_new(&all);
+        assert_eq!(mix.received(Leg::Client, wrong.clone(), 0), [0, 1]);
+        let blamed = mix.verdict(0);
+        let own = own_words(&blamed);
+        assert!(
+            own.contains("has the ID of this order, but it fits the order for 110"),
+            "{own}"
+        );
+        assert!(
+            blamed
+                .reason
+                .contains(" At the same time: the order for 110 (")
+        );
+        assert!(!blamed.reason.contains("the order for 100"));
+        // The order that then misses the message says where it went, but only for this message.
+        mix.runs[1].failure = Some("Nothing came.".into());
+        let lost = "fits this order but has the ID of the order for 100";
+        assert!(own_words(&mix.verdict(1)).contains(lost));
+        assert!(!mix.verdict(0).reason.contains("which did not get it"));
+        mix.runs[1].step += 1;
+        assert!(!mix.verdict(1).reason.contains(lost));
+
+        // An ID that no order has: the order that the message fits answers for it.
+        let mut unknown = acks[1].clone();
+        set(&mut unknown.fields, 11, "?");
+        let (mut mix, _) = waiting_for_new(&all);
+        assert_eq!(mix.received(Leg::Client, unknown, 0), [1]);
+        assert!(!own_words(&mix.verdict(1)).contains("fits"));
+
+        // What still arrives for a stopped order is no mix-up.
+        for declined in [false, true] {
+            let (mut mix, _) = waiting_for_new(&all);
+            let reason = Some("Stopped.".to_owned());
+            if declined {
+                mix.runs[0].declined = reason;
+            } else {
+                mix.runs[0].failure = reason;
+            }
+            mix.runs[0].waiting = None;
+            mix.runs[0].end = Some(60_000);
+            mix.runs[0].ignore_rest = true;
+            assert_eq!(mix.received(Leg::Client, wrong.clone(), 0), [0]);
+            assert_eq!(own_words(&mix.verdict(0)).trim(), "Stopped. Round 1 of 1.");
+        }
+    }
+}
+
+#[test]
+fn a_wrong_cum_qty_names_the_orders_that_it_counts() {
+    let all = set_up(Version::Fix44, Version::Fix44, 3);
+    let (mut mix, _) = waiting_for_new(&all);
+    let mut sums = |cum: [u64; 3], leg, kind: &str, actual: &str| {
+        for (run, cum) in mix.runs.iter_mut().zip(cum) {
+            run.order.cum = cum;
+        }
+        let fields = vec![(14, actual.to_owned())];
+        let kind = kind.into();
+        mix.sums(0, leg, &Msg { kind, fields })
+    };
+    let one = "the order for 110 (Client cancels an open order)";
+    let two = "the order for 120 (Client cancels an open order)";
+    let is = |name| Some(format!("This is the CumQty of {name}."));
+    let includes = |name: &str| Some(format!("This CumQty includes {name}."));
+    let mut client = |cum, actual| sums(cum, Leg::Client, "8", actual);
+    assert_eq!(client([10, 20, 40], "20"), is(one));
+    assert_eq!(client([10, 20, 40], "40"), is(two));
+    assert_eq!(client([10, 20, 40], "30"), includes(one));
+    assert_eq!(client([10, 20, 40], "50"), includes(two));
+    assert_eq!(
+        client([10, 20, 40], "70"),
+        includes(&format!("{one}, {two}"))
+    );
+    // Its own CumQty, a sum of nothing, and a number that no order explains.
+    for (cum, actual) in [
+        ([10, 20, 40], "10"),
+        ([20, 20, 0], "20"),
+        ([10, 0, 0], "10"),
+        ([10, 0, 0], "20"),
+        ([10, 20, 40], "45"),
+    ] {
+        assert_eq!(client(cum, actual), None, "{cum:?} {actual}");
+    }
+    assert_eq!(sums([10, 20, 40], Leg::Venue, "8", "20"), None);
+    assert_eq!(sums([10, 20, 40], Leg::Client, "9", "20"), None);
+}
+
+#[test]
+fn a_message_that_fits_no_order_goes_to_the_first_that_waits_on_its_leg() {
+    let all = set_up(Version::Fix44, Version::Fix44, 3);
+    let (mut mix, _) = waiting_for_new(&all);
+    mix.runs[0].waiting = Some((Wait::Venue(Request::Cancel), 60_000));
+    assert_eq!(mix.stray(Leg::Venue), 0);
+    assert_eq!(mix.stray(Leg::Client), 1);
+    for run in &mut mix.runs {
+        run.waiting = None;
+        run.end = Some(1);
+    }
+    mix.runs[2].end = None;
+    assert_eq!(mix.stray(Leg::Client), 2);
+}
+
+/// The OMS can tell the client on its own that a request is pending. Nothing else may come while
+/// the order waits for the venue leg or for its turn.
+#[test]
+fn only_an_own_pending_report_is_allowed_out_of_turn() {
+    let all = set_up(Version::Fix44, Version::Fix44, 2);
+    let (mut mix, acks) = waiting_for_new(&all);
+    let mut pending = acks[0].clone();
+    set(&mut pending.fields, 150, "6");
+    set(&mut pending.fields, 39, "6");
+    let client_wait = mix.runs[0].waiting.take();
+    for waiting in [None, Some((Wait::Venue(Request::Cancel), 60_000))] {
+        mix.runs[0].waiting = waiting;
+        assert_eq!(mix.fit(0, Leg::Client, &pending, 0), Fit::Allowed);
+        assert_eq!(mix.fit(0, Leg::Client, &acks[0], 0), Fit::No);
+    }
+    for waiting in [None, client_wait] {
+        mix.runs[0].waiting = waiting;
+        assert_eq!(mix.fit(0, Leg::Venue, &pending, 0), Fit::No);
+    }
+}
+
+/// A rejected order can have a placeholder that the next rejected order has too.
+#[test]
+fn rejected_orders_can_share_an_order_id() {
+    let all = set_up(Version::Fix44, Version::Fix44, 2);
+    for (exec_type, status, shared) in [
+        ("0", "0", true),
+        ("8", "8", false),
+        ("8", "0", false),
+        ("0", "8", false),
+    ] {
+        let (mut mix, _) = waiting_for_new(&all);
+        let mut report = |index: usize| {
+            let own = format!("E{index}");
+            let fields = [(150, exec_type), (39, status), (37, "REJ"), (17, &own)];
+            let fields = fields.map(|(tag, value)| (tag, value.to_owned())).to_vec();
+            let kind = "8".into();
+            mix.shared_id(index, Leg::Client, &Msg { kind, fields })
+        };
+        assert_eq!(report(0), None);
+        let other = report(1).map(|(other, _)| other);
+        assert_eq!(other, shared.then_some(0), "150={exec_type} 39={status}");
+    }
+}
+
+#[test]
+fn only_a_mass_cancel_needs_the_symbol_for_itself() {
+    let all = Scenario::ALL.iter().copied();
+    let alone: Vec<_> = all
+        .filter(|one| mix::needs_the_symbol(one.steps()))
+        .collect();
+    assert_eq!(alone, [Scenario::OrderMassCancel]);
 }
