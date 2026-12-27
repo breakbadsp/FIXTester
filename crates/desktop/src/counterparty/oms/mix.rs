@@ -2,8 +2,8 @@
 //! the requests and the venue replies go out, and each received message goes to the order that
 //! it belongs to. A message that fits one order but carries the ID of another names both.
 use super::{
-    Key, Leg, Msg, Options, Order, Out, Request, Run, SCALE, Step, Taken, Verdict, Wait, Want,
-    kind_name, leg_name, parse_qty, profile, script,
+    Key, Leg, Msg, Options, Order, Out, Request, Run, SCALE, Scenario, Step, Taken, Verdict, Wait,
+    Want, kind_name, leg_name, parse_qty, profile, script,
 };
 use crate::model::sendable;
 use std::collections::{HashMap, VecDeque};
@@ -419,7 +419,7 @@ impl<'a> Mix<'a> {
     pub fn stray(&self, leg: Leg) -> usize {
         let waits = |run: &Run<'_>| match &run.waiting {
             Some((Wait::Venue(_), _)) => leg == Leg::Venue,
-            Some((Wait::Client(_), _)) => leg == Leg::Client,
+            Some((Wait::Client(_) | Wait::Refusal(_), _)) => leg == Leg::Client,
             None => false,
         };
         let runs = &self.runs;
@@ -446,7 +446,7 @@ impl<'a> Mix<'a> {
         };
         let here = match wait {
             Wait::Venue(_) => Leg::Venue,
-            Wait::Client(_) => Leg::Client,
+            Wait::Client(_) | Wait::Refusal(_) => Leg::Client,
         };
         if here != leg {
             let allowed = leg == Leg::Client && (msg.local_pending() || run.own_answer(&wait, now));
@@ -625,7 +625,16 @@ fn cancel(run: &mut Run<'_>, order: &mut Order, now: u64) -> Out {
     }
 }
 
-/// The scenario cannot share its symbol with another open order.
-pub(super) fn needs_the_symbol(steps: &[Step]) -> bool {
-    steps.contains(&Step::Client(Request::MassCancel))
+/// FIXTester sends a wrong message in this scenario. The message can lack the field that names its
+/// order, and the scenario judges and closes the order itself.
+pub(super) fn judges_itself(scenario: Scenario) -> bool {
+    scenario.steps().iter().any(|step| step.is_faulty())
+}
+
+/// The scenario cannot run beside another order. A mass cancel closes each order in the symbol.
+pub(super) fn runs_alone(scenario: Scenario) -> bool {
+    judges_itself(scenario)
+        || scenario
+            .steps()
+            .contains(&Step::Client(Request::MassCancel))
 }

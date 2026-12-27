@@ -145,6 +145,24 @@ impl Application {
     }
 }
 
+impl Application {
+    /// As [`Self::new`], but the fields can start with PossResend (97). It belongs to the header,
+    /// and the session writes these fields directly after its own header fields.
+    pub(crate) fn scripted(
+        version: Version,
+        kind: &str,
+        mut fields: Vec<(u32, String)>,
+    ) -> Result<Self> {
+        let flag = fields
+            .first()
+            .is_some_and(|(number, value)| *number == tag::POSS_RESEND && value == "Y")
+            .then(|| fields.remove(0));
+        let mut message = Self::new(version, kind, fields)?;
+        message.fields.splice(0..0, flag);
+        Ok(message)
+    }
+}
+
 fn reserved(dict: &Dictionary, number: u32) -> bool {
     number == 0
         || dict.header.contains(number)
@@ -666,6 +684,21 @@ mod tests {
 
     /// Ticket numbers read the decimal form of `decimal_parts`: a missing whole or fraction
     /// part is allowed; an exponent, a comma, or a sign is not.
+    #[test]
+    fn a_script_can_set_poss_resend_as_its_first_field_only() {
+        let (flag, side) = ((97, "Y".to_owned()), (54, "1".to_owned()));
+        let send =
+            |fields: &[(u32, String)]| Application::scripted(Version::Fix44, "D", fields.to_vec());
+        let both = [flag.clone(), side.clone()];
+        let message = send(&both).unwrap();
+        assert_eq!(message.fields, both);
+        let plain = [side.clone()];
+        assert_eq!(send(&plain).unwrap().fields, plain);
+        assert!(send(&[side.clone(), flag.clone()]).is_err());
+        assert!(send(&[(97, "N".to_owned()), side.clone()]).is_err());
+        assert!(Application::new(Version::Fix44, "D", vec![flag, side]).is_err());
+    }
+
     #[test]
     fn number_fields_accept_a_missing_whole_or_fraction_and_reject_exponents_and_commas() {
         for ok in ["5", "0.5", ".5", "5.", "10.25", "007"] {

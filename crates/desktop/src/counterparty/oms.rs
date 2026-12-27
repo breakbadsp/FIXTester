@@ -1,7 +1,11 @@
 //! OMS regression suite for a DMA OMS. FIXTester is the client on the OMS inbound leg and the
 //! venue on its outbound leg. Each scenario drives one order and checks that the OMS forwards
-//! each client request and relays each venue reply exactly once with the same order state.
+//! each client request and relays each venue reply exactly once with the same order state. In the
+//! faulty groups FIXTester sends wrong messages, and [`faulty`] judges the reaction.
 mod drive;
+#[cfg(test)]
+mod error_tests;
+mod faulty;
 #[cfg(test)]
 mod field_tests;
 mod mix;
@@ -122,6 +126,10 @@ pub struct Options {
     pub lot: u64,
     pub extra: Vec<TagValue>,
     pub venue_extra: Vec<TagValue>,
+    /// The instrument of the faulty order, if the scenario has one of its own.
+    pub faulty_instrument: Option<faulty::Instrument>,
+    /// Whether the OMS itself must refuse a faulty request. `None` leaves it to the scenario.
+    pub oms_refuses: Option<bool>,
     /// What each leg must receive, by [`Leg`].
     pub rules: [Vec<Rule>; 2],
     pub reply_ms: u64,
@@ -165,6 +173,8 @@ impl Options {
 enum Wait {
     Venue(Request),
     Client(Box<Report>),
+    /// A faulty request needs a refusal.
+    Refusal(Box<faulty::BadRequest>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,6 +243,7 @@ pub struct Run<'a> {
     declined: Option<String>,
     /// The script stopped, and the OMS still answers the client on its own.
     ignore_rest: bool,
+    faulty: faulty::Faulty,
     /// How many more steps a mix lets this run start. `None` for a run on its own.
     turns: Option<usize>,
     /// The script is over, and the venue cancels what it left open. Only a mix does this.
@@ -273,6 +284,7 @@ impl<'a> Run<'a> {
             asked: String::new(),
             declined: None,
             ignore_rest: false,
+            faulty: faulty::Faulty::new(scenario),
             turns: None,
             closing: false,
         }
@@ -283,6 +295,8 @@ impl<'a> Run<'a> {
     pub fn preflight(options: &'a Options, scenario: Scenario, index: usize) -> Self {
         Self {
             steps: Scenario::Expire.steps(),
+            // The setup check sends no faulty message, also for a faulty scenario.
+            faulty: faulty::Faulty::default(),
             ..Self::new(options, scenario, index)
         }
     }
@@ -303,11 +317,17 @@ impl<'a> Run<'a> {
             ));
             return;
         }
+        if self.told_the_venue(leg, &msg) {
+            return;
+        }
+        if self.faulty.closes && leg == Leg::Venue && matches!(msg.kind.as_str(), "D" | "AB") {
+            self.faulty.at_venue.push(msg.clone());
+        }
         self.inbox[leg.index()].push_back(msg);
     }
 
     pub fn done(&self, now: u64) -> bool {
-        self.end.is_some_and(|end| now >= end)
+        self.end.is_some_and(|end| now >= end) && self.faulty.closes == self.faulty.closed
     }
 
     pub fn verdict(&self) -> Verdict {
@@ -318,7 +338,13 @@ impl<'a> Run<'a> {
                 .failure
                 .clone()
                 .or_else(|| self.declined.clone())
-                .unwrap_or_else(|| "Each request and reply was relayed once.".into()),
+                .unwrap_or_else(|| {
+                    if self.faulty.said.is_empty() {
+                        "Each request and reply was relayed once.".into()
+                    } else {
+                        self.faulty.said.join(" ")
+                    }
+                }),
             notes: self.notes.clone(),
             differences: self.differences.clone(),
         }
@@ -329,12 +355,19 @@ impl<'a> Run<'a> {
     pub fn poll(&mut self, now: u64) -> Vec<Out> {
         let mut out = Vec::new();
         loop {
-            if self.end.is_some() {
+            if let Some(end) = self.end {
+                if self.faulty.closes && self.faulty.closed {
+                    // FIXTester closes the orders of a failed script. The reports are no test.
+                    return out;
+                }
                 if self.failure.is_none()
                     && !self.ignore_rest
                     && let Err(reason) = self.sweep()
                 {
                     self.failure = Some(reason);
+                }
+                if self.faulty.closes && now >= end {
+                    self.finish_faulty(now, &mut out);
                 }
                 return out;
             }
@@ -342,6 +375,15 @@ impl<'a> Run<'a> {
                 if self.split_mass_cancel(&wait, now) {
                     continue;
                 }
+                let wait = match wait {
+                    Wait::Refusal(request) => {
+                        if self.poll_refusal(request, deadline, now, &mut out) {
+                            continue;
+                        }
+                        return out;
+                    }
+                    wait => wait,
+                };
                 match self.take(&wait) {
                     Taken::Match(msg) => {
                         if let Err(reason) = self.check(&wait, &msg) {
@@ -389,10 +431,24 @@ impl<'a> Run<'a> {
             };
             self.turns = self.turns.map(|turns| turns - 1);
             self.step += 1;
+            self.faulty.sent |= step.is_faulty();
             let deadline = now + self.options.reply_ms;
             match step {
-                Step::Client(request) => {
-                    let request_out = self.request(request, now);
+                Step::Client(_) | Step::ResentNew => {
+                    let request = match step {
+                        Step::Client(request) => request,
+                        _ => Request::New,
+                    };
+                    if request == Request::New {
+                        self.client_order = None;
+                    }
+                    let request_out = match step {
+                        Step::ResentNew => self.resend_new(false, now),
+                        _ => self.request(request, now),
+                    };
+                    if request == Request::New {
+                        self.faulty.last_new.clone_from(&request_out.fields);
+                    }
                     self.sent.clone_from(&request_out.fields);
                     out.push(request_out);
                     let wait = Wait::Venue(request);
@@ -405,29 +461,51 @@ impl<'a> Run<'a> {
                 Step::Venue(reply) => {
                     self.settle_local_pending();
                     let report = self.order.apply(reply);
-                    let exec_id = self.next_id("E");
-                    if report.action.has_trade_values()
-                        && report.reference.is_none()
-                        && let Some(fill) = self.order.fills.last_mut()
-                    {
-                        exec_id.clone_into(&mut fill.venue_exec);
+                    let reply_out = self.venue_out(&report, now);
+                    if report.last.is_some() {
+                        self.faulty.last_fill.clone_from(&reply_out.fields);
                     }
-                    let mut fields = self.order.venue_report(
-                        &report,
-                        self.options.venue,
-                        &exec_id,
-                        &self.time(now),
-                    );
-                    self.append_venue_extra(report.kind(), &mut fields);
-                    self.sent.clone_from(&fields);
-                    out.push(Out {
-                        leg: Leg::Venue,
-                        kind: report.kind(),
-                        fields,
-                    });
+                    self.sent.clone_from(&reply_out.fields);
+                    if report.reference.is_none() {
+                        let exec = value_of(&self.sent, Key::Tag(17)).map(str::to_owned);
+                        self.faulty.correct.extend(exec);
+                    }
+                    out.push(reply_out);
                     self.waiting = Some((Wait::Client(Box::new(report)), deadline));
                 }
+                Step::ResendNew => out.push(self.resend_new(true, now)),
+                Step::Bad(bad) => {
+                    let (request_out, request) = self.bad_request(bad, now);
+                    out.push(request_out);
+                    let deadline = self.refusal_deadline(&request, now);
+                    self.waiting = Some((Wait::Refusal(request), deadline));
+                }
+                Step::Answer => self.answer_held(now),
+                Step::Odd(odd) => {
+                    self.settle_local_pending();
+                    out.push(self.odd_report(odd, now));
+                }
+                Step::Fresh => self.start_fresh(),
             }
+        }
+    }
+
+    fn venue_out(&mut self, report: &Report, now: u64) -> Out {
+        let exec_id = self.next_id("E");
+        if report.action.has_trade_values()
+            && report.reference.is_none()
+            && let Some(fill) = self.order.fills.last_mut()
+        {
+            exec_id.clone_into(&mut fill.venue_exec);
+        }
+        let mut fields =
+            self.order
+                .venue_report(report, self.options.venue, &exec_id, &self.time(now));
+        self.append_venue_extra(report.kind(), &mut fields);
+        Out {
+            leg: Leg::Venue,
+            kind: report.kind(),
+            fields: faulty::can_send(fields),
         }
     }
 
@@ -536,8 +614,14 @@ impl<'a> Run<'a> {
             self.end = Some(now + SETTLE_MS);
             return;
         }
-        self.failure = Some(reason);
         self.waiting = None;
+        if self.faulty.closes && !self.faulty.sent {
+            // Another scenario judges the correct steps before the fault.
+            let text =
+                "The order did not get as far as the faulty message, so this is no test of it";
+            return self.decline(now, format!("{text}: {reason}"));
+        }
+        self.failure = Some(reason);
         self.end = Some(now + SETTLE_MS);
     }
 
@@ -703,10 +787,23 @@ impl<'a> Run<'a> {
     fn take(&mut self, wait: &Wait) -> Taken {
         let leg = match wait {
             Wait::Venue(_) => Leg::Venue,
-            Wait::Client(_) => Leg::Client,
+            Wait::Client(_) | Wait::Refusal(_) => Leg::Client,
         };
         while let Some(msg) = self.inbox[leg.index()].pop_front() {
+            if let Wait::Client(report) = wait {
+                if self.keeps_early(&msg) {
+                    continue;
+                }
+                match self.reaction(Some(report), &msg) {
+                    Some(Ok(())) => continue,
+                    Some(Err(reason)) => return Taken::Unexpected(reason),
+                    None => {}
+                }
+            } else if let Some(reason) = self.sent_copy(&msg) {
+                return Taken::Unexpected(reason);
+            }
             let matched = match wait {
+                Wait::Refusal(_) => false,
                 Wait::Venue(request) => msg.kind == venue_kind(*request, self.order.spec.multileg),
                 Wait::Client(report) => {
                     msg.kind == report.kind()
@@ -792,6 +889,14 @@ impl<'a> Run<'a> {
                         "Extra pending report on the client leg: {}",
                         msg.summary()
                     ));
+                } else if leg == Leg::Client
+                    && let Some(result) = self.reaction(None, &msg)
+                {
+                    result?;
+                } else if leg == Leg::Venue
+                    && let Some(reason) = self.leaked(&msg)
+                {
+                    return Err(reason);
                 } else {
                     return Err(format!(
                         "Unexpected {} on the {} leg after the last step.",
@@ -808,6 +913,7 @@ impl<'a> Run<'a> {
         match wait {
             Wait::Venue(request) => self.check_venue(*request, msg),
             Wait::Client(report) => self.check_client(report, msg),
+            Wait::Refusal(_) => Ok(()),
         }
     }
 
@@ -997,7 +1103,9 @@ impl<'a> Run<'a> {
         let status = report.ord_status(version);
         // Some systems report the fill that completes an order as Filled, also with a request open.
         let filled = report.leaves == 0 && matches!(status, "6" | "E") && msg.get(39) == Some("2");
-        if !filled {
+        // The OMS can hold a second request that the venue does not know.
+        let held = self.held_status().is_some() && self.held_status() == msg.get(39);
+        if !filled && !held {
             fields.text(39, status)?;
         }
         if report.kind() == "9" {
@@ -1510,6 +1618,7 @@ fn venue_kind(request: Request, multileg: bool) -> &'static str {
         Request::ReplaceQty
         | Request::ReplaceQtyDown
         | Request::ReplaceQtyToCum
+        | Request::ReplaceQtyBelowCum
         | Request::ReplacePrice
         | Request::ReplacePriceAndQty
             if multileg =>
@@ -1519,6 +1628,7 @@ fn venue_kind(request: Request, multileg: bool) -> &'static str {
         Request::ReplaceQty
         | Request::ReplaceQtyDown
         | Request::ReplaceQtyToCum
+        | Request::ReplaceQtyBelowCum
         | Request::ReplacePrice
         | Request::ReplacePriceAndQty => "G",
         Request::Status => "H",
@@ -1539,6 +1649,7 @@ fn kind_name(kind: &str) -> &'static str {
         "AC" => "MultilegOrderCancelReplace",
         "8" => "ExecutionReport",
         "9" => "OrderCancelReject",
+        "3" => "Reject",
         _ => "Message",
     }
 }
@@ -1558,6 +1669,7 @@ fn describe(wait: &Wait, options: &Options, multileg: bool) -> String {
                 kind_name(venue_kind(*request, multileg))
             )
         }
+        Wait::Refusal(_) => "the refusal of a faulty request".into(),
         Wait::Client(report) if report.kind() == "9" => {
             "OrderCancelReject on the client leg".into()
         }

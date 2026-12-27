@@ -22,6 +22,7 @@ use fixreagent::{
     Difference, EventKind, Evidence, Outcome, Profile, RecordedMessage, Recording, Specification,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 pub const REVISION: &str = "c98a1650d290cceee67bf7b526ae8093ad8e0073";
 
@@ -80,6 +81,9 @@ pub struct Results {
     /// Each sent message is a deliberate fault or setup for one.
     #[serde(skip)]
     faults: bool,
+    /// The messages of suite scenarios in which FIXTester is wrong on purpose.
+    #[serde(skip)]
+    deliberate: BTreeSet<u64>,
     pub reply_ms: u64,
     pub end_ms: u64,
     pub limits: Vec<&'static str>,
@@ -210,6 +214,48 @@ impl Results {
         }
         self.recording.write(&mut data)?;
         Ok(data)
+    }
+
+    /// Drops the findings that the faults of FIXTester cause: about its own wrong messages, about
+    /// the totals that follow an overfill, and doubts about a correct refusal. The scenario of
+    /// the suite judges those reports and refusals.
+    pub(super) fn without_deliberate(mut self, ids: BTreeSet<u64>) -> Self {
+        use fixreagent::Scenario::{OrderProgress, OrderQuantities};
+        let totals = |scenario| matches!(scenario, OrderProgress | OrderQuantities);
+        for case in &mut self.cases {
+            let all = case.evidence.len();
+            case.evidence.retain(|evidence| {
+                let ours = evidence.events.iter().any(|id| ids.contains(&id.0));
+                let doubt = !matches!(evidence.outcome, Outcome::Pass | Outcome::Fail);
+                !ours || !doubt && !totals(case.spec.scenario)
+            });
+            if case.evidence.len() < all {
+                let left = case.evidence.iter().map(|evidence| evidence.outcome);
+                let worst = left.min_by_key(|outcome| priority(*outcome));
+                case.outcome = worst.unwrap_or(Outcome::Skipped);
+            }
+        }
+        let totals: Vec<_> = fixreagent::catalogue()
+            .filter(|spec| totals(spec.scenario))
+            .map(|spec| spec.reference)
+            .collect();
+        self.problems.retain_mut(|problem| {
+            let rule = problem.rule.as_str();
+            let ours = if rule == "session.reject" || problem.area == Area::Scenario {
+                let doubt = problem.severity != Severity::MustFix && !rule.starts_with("oms.");
+                doubt || totals.contains(&rule)
+            } else {
+                problem.direction == Direction::Sent
+            };
+            if !ours || problem.hits.is_empty() {
+                return true;
+            }
+            problem.hits.retain(|hit| !ids.contains(&hit.id));
+            !problem.hits.is_empty()
+        });
+        self.summary = problem::summary(&self.problems, &self.rows);
+        self.deliberate = ids;
+        self
     }
 
     pub fn row(&self, id: u64) -> Option<&Row> {
@@ -390,6 +436,7 @@ fn analyze_with(
         extra_problems: vec![],
         dma: None,
         faults: false,
+        deliberate: BTreeSet::new(),
         reply_ms: header.policy.reply_ms,
         end_ms: header.end_ms,
         limits,
@@ -465,6 +512,7 @@ fn analyze_pair_with(
         extra_problems,
         dma,
         faults: false,
+        deliberate: BTreeSet::new(),
         reply_ms,
         end_ms,
         limits,

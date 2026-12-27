@@ -499,12 +499,12 @@ Constraints:
 
 **OMS regression (DMA)** checks the order state machine of a DMA OMS from
 both sides. FIXTester is the client on the OMS inbound leg and the venue on
-its outbound leg. It runs 49 scenarios, one order each: acknowledgement,
+its outbound leg. It runs 84 scenarios, one or two orders each: acknowledgement,
 fills, venue and business rejects, order types (market, stop, stop limit),
 TimeInForce (IOC, FOK, GTC, GTD), cancel and replace with their pending states
 and rejects, fills while a cancel or replace is pending, unsolicited venue
 changes, trade bust and correction, order status, mass cancel, and multileg
-orders. Mass cancel and multileg need FIX 4.3 or 4.4 on both legs and are
+orders. In 35 of them FIXTester is a faulty client or a faulty venue. Mass cancel and multileg need FIX 4.3 or 4.4 on both legs and are
 skipped otherwise.
 
 The list covers each order state change once, not every combination of order
@@ -529,6 +529,42 @@ versions. The suite compares meaning, for example FIX 4.4 `150=F` against
 FIX 4.2 `150=1`/`2` with `20=0`. The run also fills **Problems**: failed
 scenarios next to the dictionary and session checks of both legs.
 
+#### Faulty client requests and faulty venue reports
+
+In these two groups FIXTester sends a wrong message on purpose, and then goes on
+with the order. The next correct step shows whether the order state survived.
+
+- **Client faults** must get a refusal: a used ClOrdID, a missing or undefined
+  value, a price or quantity off the tick or the lot, an instrument that the
+  OMS must refuse, a cancel or replace of an unknown or closed order, one while
+  another request is open, and a replace below CumQty. Any refusal message is
+  right: an order reject (`35=8`), `35=9`, `35=j` or `35=3`. A PossResend
+  order (`97=Y`) must go to the venue once.
+- **Venue faults** must not change the order: a repeated ExecID, a late
+  acknowledgement, a bust or correction of a fill that is unknown or already busted,
+  and a report for an unknown order. A real trade that does not fit (an overfill, a fill
+  after a cancel, reject or expiry, a fill with wrong totals) can go to the client
+  with the right totals, or stay with the OMS. The latter is a note.
+
+FIX often allows more than one reaction. The suite accepts each of them, and the
+reason of a pass says which one happened.
+
+An OMS can leave the tick, the lot and the state of an order to the venue. FIXTester
+then rejects the request as the venue, and the client must get that reject. The
+other faulty orders must stop at the OMS. **Who refuses a faulty request** in the
+test profile changes this for a group or a scenario: `oms` means that nothing may
+reach the venue, `venue` means that it may.
+
+If a correct step fails before the fault, the scenario is inconclusive, because another
+scenario judges that step. FIXTester closes the orders of a failed faulty scenario. The
+faulty messages are not listed in **Problems**, but **Analyze DMA history** does not know
+that they were sent on purpose.
+
+To keep these messages away from a shared test system, set **Reason to skip** for
+the two groups. The restricted and the unknown instrument scenarios run only if the
+profile names those instruments. PossDup (`43=Y`) needs an old sequence number, so
+**Session faults** covers it.
+
 #### Several orders at the same time
 
 **Orders at the same time** (2 to 10) runs that many scenarios together on the
@@ -543,7 +579,9 @@ both orders.
   other one adds 10 lots. The quantity pairs a venue order with its client order,
   so the profile cannot expect another OrderQty (38) on a new order.
 - One scenario runs as that many copies. Mass cancel runs alone, because it applies
-  to every order in the symbol.
+  to every order in the symbol. The faulty scenarios, and the cancel or
+  replace of a filled order, also run alone: a faulty message can lack the field that
+  names its order.
 - The venue cancels each order that a script leaves open. If the OMS does not
   relay that cancel, the scenario still passes and has a note.
 - An OMS that refuses similar orders in a short time makes a scenario inconclusive.
@@ -567,6 +605,8 @@ up, and the last entry for a tag wins.
 | Instruments, multileg legs | `AAPL`, or tags such as `55=AAPL;167=OPT;200=202612;201=1;202=150` |
 | Client and venue tags | `100=XNAS;D,G:9001=DESK`. `D,G:` limits a tag to those message types. `9001=` removes the tag of a higher level. |
 | Order types, TimeInForce | The codes that the OMS supports. Scenarios that need another code are skipped. |
+| Restricted and unknown instrument | One that the OMS must refuse, and one that it does not know. Blank skips the scenario. |
+| Who refuses a faulty request | Blank as described above, the OMS, or the OMS or the venue |
 | Person's deadline | Set it if a person answers cancels and replaces. A request that nobody answers is then inconclusive, not failed. |
 | Expected at venue, at client | What the OMS does to a field: `1=ACC01`, `(same)`, `(present)`, `(dropped)` or `(any)`, for example `account=STREET;customer=(same);9001=(dropped)` |
 | Allowed tags and values | More custom tags and values for the dictionary check |
@@ -635,7 +675,7 @@ Constraints:
 - The quantity must be a multiple of 10 lots, and the price a multiple of the
   tick, so each expected AvgPx is an exact decimal.
 - Session sequence numbers stay with the Workstation sessions. A failed
-  scenario can leave its order open in the OMS.
+  scenario of the other groups can leave its order open in the OMS.
 
 #### Run it from the command line
 
@@ -685,8 +725,8 @@ A signal ends the run without a Logout or a report, with the shell's code for
 that signal.
 
 - Without a baseline, only a pass is expected. An inconclusive or skipped
-  scenario also gives 1. On FIX 4.2, or with a test profile that skips scenarios,
-  the skipped ones need a baseline.
+  scenario also gives 1. On FIX 4.2, or with a test profile that skips scenarios or
+  names no restricted or unknown instrument, the skipped ones need a baseline.
 - With a baseline, a known result does not fail the run. From best to worst the
   order is pass, skipped, inconclusive, fail. A worse result, and a scenario that
   the baseline does not have and that does not pass, gives 1.
