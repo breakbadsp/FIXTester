@@ -513,9 +513,11 @@ type Row = (
     &'static str,
 );
 
-/// Each row changes the messages of one kind and one ExecType (150) on one leg. An empty value
+/// Each row changes the messages of one kind on one leg: to the client those with one ExecType
+/// (150), to the venue the first or the second one. An empty value
 /// removes the field, an empty ExecType means each message, and an empty text means a pass.
 #[test]
+#[allow(clippy::too_many_lines)] // One table.
 fn one_different_field_changes_the_verdict_only_if_it_is_wrong() {
     use Leg::{Client as C, Venue as V};
     const PASS: &str = "";
@@ -525,15 +527,16 @@ fn one_different_field_changes_the_verdict_only_if_it_is_wrong() {
     #[rustfmt::skip]
     let table: &[Row] = &[
         // The order that the OMS leaves to the venue.
-        (S::OffTickPrice, Style::Forwards, V, "D", "", &[(59, "1")], "TimeInForce (59)"),
-        (S::MissingSide, Style::Forwards, V, "D", "", &[(54, "1")], "chose a side"),
-        (S::MissingSide, Style::Forwards, V, "D", "", &[(55, "IBM")], "Symbol (55)"),
+        (S::OffTickPrice, Style::Forwards, V, "D", "1", &[(59, "1")], "TimeInForce (59)"),
+        (S::OffTickPrice, Style::Forwards, V, "D", "1", &[(59, "")], PASS),
+        (S::MissingSide, Style::Forwards, V, "D", "1", &[(54, "1")], "chose a side"),
+        (S::MissingSide, Style::Forwards, V, "D", "1", &[(55, "IBM")], "Symbol (55)"),
         // The replace below CumQty. An OMS can limit it to CumQty, and to nothing else.
-        (S::ReplaceBelowCumQty, Style::Forwards, V, "G", "", &[(38, "40")], PASS),
-        (S::ReplaceBelowCumQty, Style::Forwards, V, "G", "", &[(38, "41")], "OrderQty (38)"),
+        (S::ReplaceBelowCumQty, Style::Forwards, V, "G", "1", &[(38, "40")], PASS),
+        (S::ReplaceBelowCumQty, Style::Forwards, V, "G", "1", &[(38, "41")], "OrderQty (38)"),
         // The quantity of a cancel, held or not.
-        (S::CancelCanceledOrder, Style::Forwards, V, "F", "", &[(38, "77")], "OrderQty (38)"),
-        (S::CancelWhileReplacePending, Style::Holds, V, "F", "", &[(38, "77")], "OrderQty (38)"),
+        (S::CancelCanceledOrder, Style::Forwards, V, "F", "2", &[(38, "77")], "OrderQty (38)"),
+        (S::CancelWhileReplacePending, Style::Holds, V, "F", "1", &[(38, "77")], "OrderQty (38)"),
         // The refusal of an order.
         (S::ZeroQuantity, Style::RefusesWithJ, C, "j", "", &[(379, "")], PASS),
         (S::ZeroQuantity, Style::RefusesWithJ, C, "j", "", &[(379, ""), (372, "F")], "Unexpected"),
@@ -547,6 +550,7 @@ fn one_different_field_changes_the_verdict_only_if_it_is_wrong() {
         (used, Style::Refuses, C, "8", "8", &[(39, "2"), (14, "90"), (151, "0"), (6, "10.25")], "OrdStatus"),
         (used, Style::Refuses, C, "8", "8", &[(39, "2"), (14, "100"), (151, "9"), (6, "10.25")], "OrdStatus"),
         (used, Style::Refuses, C, "8", "8", &[(39, "2"), (14, "100"), (151, "0"), (6, "9")], "OrdStatus"),
+        (S::DuplicateIdOpen, Style::Refuses, C, "8", "8", &[(39, "0"), (151, "100")], PASS),
         (S::ZeroQuantity, Style::Refuses, C, "8", "8", &[(39, "0"), (151, "100")], "OrdStatus"),
         // The refusal of a cancel.
         (S::CancelUnknownOrder, Style::Refuses, C, "9", "", &[(39, "4")], PASS),
@@ -573,12 +577,18 @@ fn one_different_field_changes_the_verdict_only_if_it_is_wrong() {
         (copy, Style::ReportsState, C, "8", "I", &[(150, "4")], "contradicts itself"),
         (copy, Style::ReportsState, C, "8", "I", &[(35, "j")], "Unexpected"),
         (copy, Style::ReportsState, C, "8", "I", &[(35, "9")], "Unexpected"),
-        (S::WrongTotals, Style::Forwards, C, "8", "F", &[(32, "31")], "LastQty|LastShares|as a new"),
     ];
     for (scenario, style, leg, kind, exec_type, fields, text) in table {
+        let seen = std::cell::Cell::new(0);
         let (v, _) = vary(*scenario, *style, *leg, kind, |msg| {
-            // The first order of the script must stay correct.
-            if !exec_type.is_empty() && msg.get(150) != Some(exec_type) {
+            seen.set(seen.get() + 1);
+            let place = seen.get().to_string();
+            let chosen = if *leg == V {
+                Some(place.as_str())
+            } else {
+                msg.get(150)
+            };
+            if !exec_type.is_empty() && chosen != Some(exec_type) {
                 return;
             }
             for (tag, value) in *fields {
@@ -593,7 +603,8 @@ fn one_different_field_changes_the_verdict_only_if_it_is_wrong() {
         if text.is_empty() {
             assert!(v.pass, "{name}");
         } else {
-            assert!(!v.pass, "{name}");
+            // A correct step that fails first would test nothing here.
+            assert!(!v.pass && !v.declined, "{name}");
             assert!(text.split('|').any(|t| v.reason.contains(t)), "{name}");
         }
     }

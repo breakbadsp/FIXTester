@@ -81,7 +81,7 @@ pub enum Style {
     Parks,
     /// Answers a copy and a late report with the state of the order.
     ReportsState,
-    /// Answers a copy after it has read the next venue report.
+    /// Answers a copy or a repeated fill after it has read the next venue report.
     ReportsStateLater,
     /// Passes the first report on again for a repeated one.
     RepeatsReport,
@@ -172,8 +172,8 @@ pub struct Desk {
     /// The bust of this trade has no meaning for the client.
     parked: Vec<String>,
     last_trade: Option<Msg>,
-    /// The order whose state the desk reports after the next venue report.
-    later: Option<usize>,
+    /// The order whose state the desk reports after this many more venue reports.
+    later: Option<(usize, u8)>,
     /// Refusals that wait for the next venue report.
     late: Vec<(Leg, Msg)>,
     twice: bool,
@@ -259,7 +259,7 @@ impl Desk {
             return Decision::Done(match self.style {
                 Style::ReportsState => vec![self.state(at, "I")],
                 Style::ReportsStateLater => {
-                    self.later = Some(at);
+                    self.later = Some((at, 1));
                     vec![]
                 }
                 Style::RepeatsReport => {
@@ -577,6 +577,10 @@ impl Desk {
             return Decision::Done(match (self.style, self.last_trade.clone()) {
                 (Style::RepeatsReport, Some(trade)) => vec![(Leg::Client, trade)],
                 (Style::ReportsState, _) => vec![self.state(at, "I")],
+                (Style::ReportsStateLater, _) => {
+                    self.later = Some((at, 2));
+                    vec![]
+                }
                 (Style::RefusesWithJ, _) => vec![(Leg::Venue, msg("j", vec![(372, "8".into())]))],
                 (Style::RefusesWith3, _) => vec![(Leg::Venue, msg("3", vec![(372, "8".into())]))],
                 _ => vec![],
@@ -726,9 +730,13 @@ impl Desk {
             self.last_trade = trade.map(|(_, msg)| msg.clone()).or(self.last_trade.take());
         }
         if !meaning.is_empty()
-            && let Some(at) = self.later.take()
+            && let Some((at, left)) = self.later.take()
         {
-            sent.push(self.state(at, "I"));
+            if left == 1 {
+                sent.push(self.state(at, "I"));
+            } else {
+                self.later = Some((at, left - 1));
+            }
         }
     }
 }

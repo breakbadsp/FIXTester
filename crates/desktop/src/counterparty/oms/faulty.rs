@@ -1036,14 +1036,14 @@ impl Run<'_> {
                 msg.summary()
             ));
         }
-        // The copy and the next fill use two sessions, so the OMS can read either one first.
+        // The OMS can send the state later, or read the copy of an order after the next fill.
         let later = [Some(self.state_report()), self.faulty.old_state.clone()];
         let is_right = later.iter().flatten().any(|state| {
             state.client.0 == report.client.0
                 && msg.get(11) == Some(&state.client.0)
                 && Self::has_state(msg, state)
         });
-        if sent.odd == Odd::OrderCopy && is_right {
+        if is_right {
             return self.right_state(what);
         }
         let mut fields = self.expect(msg, Leg::Client);
