@@ -4,7 +4,7 @@ use super::{Leg, Options, SCALE, Scenario, ScenarioGroup};
 use crate::load::LoadGlobals;
 use crate::model::execution::parse_qty;
 use crate::{Result, invalid};
-use fix_codec::Member;
+use fix_codec::{GroupDef, Member};
 use fix_dict::Version;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -362,9 +362,10 @@ pub(crate) fn carries(version: Version, kind: &str, key: Key) -> bool {
         .message(kind)
         .map(|message| message.body);
     let has = |tag: u32| body.is_some_and(|body| body.contains(tag));
+    let grouped = |tag| body.is_some_and(|body| body.groups.iter().any(|g| in_group(g, tag)));
     let parties = body.is_some_and(|body| body.group(453).is_some());
     match key {
-        Key::Tag(tag) => custom(tag) || has(tag) || leg_field(version, kind, tag),
+        Key::Tag(tag) => custom(tag) || has(tag) || grouped(tag),
         Key::Customer => has(109) || parties,
         Key::Trader => parties,
     }
@@ -374,6 +375,23 @@ pub(crate) fn carries(version: Version, kind: &str, key: Key) -> bool {
 pub(crate) fn writable(version: Version, kind: &str, tag: u32, value: &str) -> bool {
     let field = version.dictionary().field(tag);
     carries(version, kind, Key::Tag(tag)) && field.is_none_or(|field| field.accepts_value(value))
+}
+
+/// The FIX version has a place for this value of the field in this message type.
+pub(crate) fn states(version: Version, kind: &str, key: Key, value: &str) -> bool {
+    match key {
+        Key::Tag(tag) => writable(version, kind, tag, value),
+        Key::Customer | Key::Trader => carries(version, kind, key),
+    }
+}
+
+/// The tag is the group's count tag or a member, also in a nested group.
+pub(crate) fn in_group(group: &GroupDef<'_>, tag: u32) -> bool {
+    group.count_tag == tag
+        || group.members.iter().any(|member| match member {
+            Member::Field(field) => *field == tag,
+            Member::Group(group) => in_group(group, tag),
+        })
 }
 
 /// The field belongs to one leg of a multileg order, and not to a group inside the leg.
@@ -392,11 +410,28 @@ pub(super) fn applies(kinds: &[String], kind: &str) -> bool {
 }
 
 /// The tags to add to one message. Tags for all message types go only where the FIX version
-/// defines them.
+/// defines them. A group field also needs the group's count tag in the list.
 pub(super) fn tags_for(tags: &[TagValue], version: Version, kind: &str) -> Vec<(u32, String)> {
+    let body = version
+        .dictionary()
+        .message(kind)
+        .map(|message| message.body);
+    let listed = |count: u32| {
+        let last = tags
+            .iter()
+            .rfind(|entry| entry.tag == count && applies(&entry.kinds, kind));
+        last.is_some_and(|entry| !entry.value.is_empty())
+    };
+    let placed = |tag: u32| {
+        custom(tag)
+            || body.is_some_and(|body| {
+                let mut groups = body.groups.iter();
+                body.contains(tag) || groups.any(|g| listed(g.count_tag) && in_group(g, tag))
+            })
+    };
     let mut out: Vec<(u32, String)> = Vec::new();
     for entry in tags.iter().filter(|entry| applies(&entry.kinds, kind)) {
-        if entry.kinds.is_empty() && !carries(version, kind, Key::Tag(entry.tag)) {
+        if entry.kinds.is_empty() && !placed(entry.tag) {
             continue;
         }
         out.retain(|(tag, _)| *tag != entry.tag);

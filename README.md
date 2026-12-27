@@ -545,8 +545,9 @@ up, and the last entry for a tag wins.
 | Allowed tags and values | More custom tags and values for the dictionary check |
 
 A tag or an expected value without message types applies to each message whose
-FIX version defines the field, and a custom tag to every message. To expect a
-route only on new orders, write `D:100=XLON`. The suite
+FIX version defines the field, and a custom tag to every message. A tag inside a
+repeating group also needs the count tag, for example `78=1;79=ACC01;80=100`. To
+expect a route only on new orders, write `D:100=XLON`. The suite
 sets the order terms itself (for example TimeInForce and StopPx), so it refuses
 those tags.
 
@@ -559,10 +560,12 @@ scenario. **Problems** lists them as notes:
 - a new OrderID to the client after a replace
 - a lost security identifier or exchange (for example 48, 22 and 207)
 - an option field that the venue's FIX version writes in another field, when that
-  field is missing too: the maturity day in 205 or 541, and the option type in
-  201 or CFICode (461)
+  field is missing too: the maturity day in 205 or 541, the security type in 167
+  or CFICode (461), and call or put in 201 or CFICode (461)
 
-An expected value turns such a note into a pass or a failure. Quantities,
+An expected value turns such a note into a pass or a failure. If the OMS writes
+an option field in another tag, name the tag that the venue receives, for example
+`541=20261219`. Quantities,
 prices, order type, TimeInForce, instrument and leg fields always fail when they
 change, unless the profile expects it. So do missing leg fields and the fields that
 name an option. The ID chain and the order state

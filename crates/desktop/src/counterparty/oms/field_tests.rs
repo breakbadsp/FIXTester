@@ -87,6 +87,8 @@ fn cases() -> Vec<Case> {
         case!("cancel reject reason", client ["9"], |f, _| set(f, 102, "3"), CancelReject, Fail("CxlRejReason (102)"), "dma.state_mismatch"),
         case!("reject text dropped", client ["9"], |f, _| remove(f, 58), CancelReject, Note("58"), "dma.changed_tag"),
         case!("order reject text dropped", client ["8"], |f, _| remove(f, 58), VenueReject, Note("58"), "dma.changed_tag"),
+        case!("group field dropped", venue ["D"], |f, _| remove(f, 79), NewAck, Note("79"), "dma.changed_tag"),
+        case!("group field wrong", venue ["D"], |f, _| set(f, 79, "WRONG"), NewAck, Note("79"), "dma.changed_tag"),
         case!("transaction time", client ["8"], |f, _| set(f, 60, "20200101-00:00:00"), NewAck, Note("60"), "dma.changed_tag"),
     ]
 }
@@ -94,6 +96,8 @@ fn cases() -> Vec<Case> {
 fn with_custom_tag(client: Version, venue: Version) -> Options {
     let mut options = options(client, venue);
     options.extra.push(TagValue::new(9001, "DESK-7"));
+    let allocation = profile::parse_tags("D:78=1;D:79=ACC;D:80=100").unwrap();
+    options.extra.extend(allocation);
     options.instrument = profile::parse_tags("48=US0378331005;22=4").unwrap();
     options.customer = "CUST".into();
     if client != Version::Fix42 {
@@ -266,7 +270,7 @@ fn a_profile_that_describes_the_mapping_passes_only_that_mapping() {
             "all": {
                 "qty": "100", "price": "10.25", "trader": "TR-1",
                 "client_tags": "9001=DESK", "venue_tags": "8:9100=VENUE",
-                "venue_expect": venue_expect, "client_expect": "9100=(dropped)",
+                "venue_expect": venue_expect, "client_expect": "9100=(dropped);55=(same)",
             },
         }))
     };
@@ -419,7 +423,9 @@ fn convert(version: Version, msg: &mut Msg) {
     let has = |tag| carries(version, &kind, Key::Tag(tag));
     let read = |key| value_of(&msg.fields, key).map(str::to_owned);
     let (customer, trader) = (read(Key::Customer), read(Key::Trader));
-    let date = maturity_date(&msg.fields);
+    let date = [541, 205]
+        .iter()
+        .find_map(|tag| contract_fact(*tag, &[], &msg.fields));
     let call = read(Key::Tag(201)).is_some() || read(Key::Tag(461)).is_some();
     let fields = &mut msg.fields;
     if !has(461) {
@@ -534,20 +540,20 @@ fn an_option_that_another_fix_version_writes_wrong_or_not_at_all_is_found() {
     );
     let no_day = run(to_44, |_, msg, _| remove(&mut msg.fields, 541));
     assert!(no_day.pass, "{}", no_day.reason);
-    assert_eq!(no_day.differences[0].key, "205");
+    assert_eq!(no_day.differences[0].key, "541");
     let put = run(to_43, |leg, msg, _| {
         if venue(leg, msg, &["D"]) {
             set(&mut msg.fields, 461, "OPXXXX");
         }
     });
-    assert!(!put.pass && put.reason.contains("(201)"), "{put:?}");
+    assert!(!put.pass && put.reason.contains("a call"), "{put:?}");
     let future = run(to_43, |leg, msg, _| {
         if venue(leg, msg, &["D"]) {
             set(&mut msg.fields, 461, "FCXXXX");
         }
     });
     assert!(
-        !future.pass && future.reason.contains("(167)"),
+        !future.pass && future.reason.contains("an option"),
         "{future:?}"
     );
     let no_strike = run(to_44, |leg, msg, _| {
@@ -559,6 +565,300 @@ fn an_option_that_another_fix_version_writes_wrong_or_not_at_all_is_found() {
         !no_strike.pass && no_strike.reason.contains("StrikePrice (202)"),
         "{no_strike:?}"
     );
+}
+
+/// Runs one order with this instrument, expected values at the venue, and relay.
+fn run_contract(
+    pair: [Version; 2],
+    normal: &str,
+    expect: &str,
+    relay: impl Fn(Leg, &mut Msg, usize),
+) -> super::Verdict {
+    let group = group(serde_json::json!({
+        "system": { "normal": normal },
+        "all": { "qty": "100", "price": "10", "venue_expect": expect },
+    }));
+    let options = resolve(&group, Scenario::NewAck, pair).unwrap().unwrap();
+    simulate_change(&options, Scenario::NewAck, Fault::None, || 0, relay).0
+}
+
+/// Relays the instrument with `at_venue` in place of the fields that state the contract.
+fn mapped_to(at_venue: &str) -> impl Fn(Leg, &mut Msg, usize) {
+    let fields = profile::parse_tags(at_venue).unwrap();
+    move |leg, msg, _| {
+        for tag in [167, 200, 201, 205, 461, 541] {
+            remove(&mut msg.fields, tag);
+        }
+        if leg == Leg::Venue {
+            for field in &fields {
+                set(&mut msg.fields, field.tag, &field.value);
+            }
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // One table.
+fn a_contract_that_the_client_states_in_another_field_is_compared() {
+    use Version::{Fix42, Fix43, Fix44};
+    let cfi = "55=ACME;461=OCXXXX;200=202612;202=150";
+    let date = "55=ACME;461=OCXXXX;541=20261218;202=150";
+    let named = "55=ACME;167=OPT;200=202612;205=18;201=1;202=150";
+    // The last item is the text of the failure, or the fields that the notes name.
+    for (pair, normal, at_venue, result) in [
+        ([Fix43, Fix42], cfi, "167=OPT;200=202612;201=1", Ok(vec![])),
+        (
+            [Fix43, Fix42],
+            cfi,
+            "167=OPT;200=202612;201=0",
+            Err("(201)"),
+        ),
+        (
+            [Fix43, Fix42],
+            cfi,
+            "167=FUT;200=202612;201=1",
+            Err("(167)"),
+        ),
+        ([Fix43, Fix42], cfi, "167=CS;200=202612;201=1", Err("(167)")),
+        ([Fix43, Fix42], cfi, "200=202612;201=1", Ok(vec!["167"])),
+        ([Fix43, Fix42], cfi, "167=OPT;200=202612", Ok(vec!["201"])),
+        ([Fix43, Fix42], cfi, "200=202612", Ok(vec!["167", "201"])),
+        (
+            [Fix44, Fix42],
+            cfi,
+            "167=OPT;200=202612;201=0",
+            Err("(201)"),
+        ),
+        ([Fix44, Fix44], cfi, "200=202612;201=0", Err("(201)")),
+        ([Fix44, Fix44], cfi, "200=202612;201=1", Ok(vec!["461"])),
+        (
+            [Fix44, Fix42],
+            date,
+            "167=OPT;201=1;200=202612;205=18",
+            Ok(vec![]),
+        ),
+        (
+            [Fix44, Fix42],
+            date,
+            "167=OPT;201=1;200=202612;205=19",
+            Err("(205)"),
+        ),
+        (
+            [Fix44, Fix42],
+            date,
+            "167=OPT;201=1;200=202612",
+            Ok(vec!["205"]),
+        ),
+        (
+            [Fix44, Fix42],
+            date,
+            "167=OPT;201=1;200=202701",
+            Err("(200)"),
+        ),
+        (
+            [Fix42, Fix43],
+            named,
+            "461=OXXXXX;200=202612;541=20261218",
+            Ok(vec!["461"]),
+        ),
+        (
+            [Fix42, Fix43],
+            named,
+            "461=ESXXXX;200=202612;541=20261218",
+            Err("(461)"),
+        ),
+        (
+            [Fix43, Fix42],
+            "55=ACME;461=FXXXXX",
+            "167=FOR",
+            Err("(167)"),
+        ),
+        ([Fix43, Fix42], "55=ACME;461=ESXXXX", "", Ok(vec![])),
+        ([Fix43, Fix42], "55=ACME;461=ESXXXX", "167=CS", Ok(vec![])),
+        (
+            [Fix43, Fix42],
+            "55=ACME;461=ESXXXX",
+            "167=OPT",
+            Err("(167)"),
+        ),
+    ] {
+        let name = format!("{pair:?} {normal} as {at_venue}");
+        let v = run_contract(pair, normal, "", mapped_to(at_venue));
+        match result {
+            Ok(notes) => {
+                assert!(v.pass, "{name}: {}", v.reason);
+                let keys: Vec<_> = v.differences.iter().map(|d| d.key.as_str()).collect();
+                assert_eq!(keys, notes, "{name}");
+            }
+            Err(text) => assert!(!v.pass && v.reason.contains(text), "{name}: {v:?}"),
+        }
+    }
+}
+
+#[test]
+fn an_expected_value_decides_on_the_field_that_the_venue_receives() {
+    use Version::{Fix42, Fix43, Fix44};
+    let named = "55=ACME;167=OPT;200=202612;205=18;201=1;202=150";
+    let date = "55=ACME;167=OPT;200=202612;541=20261218;201=1;202=150";
+    let day = "167=OPT;201=1;200=202612;541=20261219";
+    let put = "461=OPXXXX;200=202612;541=20261218";
+    let next = "167=OPT;201=1;200=202612;205=19";
+    let month = "167=OPT;201=1;200=202701;205=18";
+    let moved = "167=OPT;201=1;200=202701;541=20270118";
+    let month_and_day = "167=OPT;201=1;200=202701;205=19";
+    for (pair, normal, at_venue, expect, pass) in [
+        ([Fix42, Fix44], named, day, "541=20261219", true),
+        ([Fix42, Fix44], named, day, "541=(any)", true),
+        ([Fix42, Fix44], named, day, "541=(same)", false),
+        ([Fix42, Fix44], named, day, "541=20261218", false),
+        ([Fix42, Fix43], named, put, "461=OPXXXX", true),
+        ([Fix42, Fix43], named, put, "461=(any)", true),
+        ([Fix42, Fix43], named, put, "461=OCXXXX", false),
+        ([Fix44, Fix42], date, next, "205=19", true),
+        ([Fix44, Fix42], date, next, "205=18", false),
+        ([Fix44, Fix42], date, month, "200=202701", true),
+        ([Fix44, Fix42], date, month_and_day, "200=202701", false),
+        // The rule on 200 does not cover 541.
+        ([Fix42, Fix44], named, moved, "200=202701", false),
+        // A lost field is a note without a rule. A rule decides on it.
+        (
+            [Fix42, Fix43],
+            named,
+            "200=202612;541=20261218",
+            "461=(dropped)",
+            true,
+        ),
+        (
+            [Fix42, Fix43],
+            named,
+            "200=202612;541=20261218",
+            "461=(same)",
+            false,
+        ),
+        (
+            [Fix42, Fix43],
+            named,
+            "200=202612;541=20261218",
+            "461=(present)",
+            false,
+        ),
+        // The rule on the lost field does not cover the one that replaces it.
+        (
+            [Fix44, Fix44],
+            "55=ACME;461=OCXXXX;200=202612",
+            "200=202612;201=0",
+            "461=(dropped)",
+            false,
+        ),
+    ] {
+        let name = format!("{pair:?} {normal} as {at_venue} with {expect}");
+        let v = run_contract(pair, normal, expect, mapped_to(at_venue));
+        assert_eq!(v.pass, pass, "{name}: {}", v.reason);
+        assert!(v.differences.is_empty(), "{name}: {:?}", v.differences);
+    }
+}
+
+#[test]
+fn a_client_report_cannot_change_the_contract_in_another_field() {
+    let pair = [Version::Fix44; 2];
+    let normal = "55=ACME;461=OCXXXX;200=202612;202=150";
+    for (value, pass) in [("1", true), ("0", false)] {
+        let v = run_contract(pair, normal, "", |leg, msg, _| {
+            if client(leg, msg, &["8"]) {
+                set(&mut msg.fields, 201, value);
+            }
+        });
+        assert_eq!(v.pass, pass, "{}", v.reason);
+    }
+}
+
+#[test]
+fn the_venue_reports_the_contract_in_the_fields_that_it_received() {
+    let reported = std::cell::RefCell::new(None);
+    let map = mapped_to("167=OPT;200=202612;201=1");
+    let v = run_contract(
+        [Version::Fix43, Version::Fix42],
+        "55=ACME;461=OCXXXX;200=202612;202=150",
+        "",
+        |leg, msg: &mut Msg, number| {
+            if client(leg, msg, &["8"]) {
+                *reported.borrow_mut() = get(&msg.fields, 201).map(str::to_owned);
+            }
+            map(leg, msg, number);
+        },
+    );
+    assert!(v.pass, "{}", v.reason);
+    assert_eq!(reported.borrow().as_deref(), Some("1"));
+}
+
+/// FIX 4.2 has no tag 543, and the profile sends it by naming the message type.
+#[test]
+fn a_tag_of_another_fix_version_is_compared() {
+    for (venue_version, value, notes) in [
+        (Version::Fix42, None, 1),
+        (Version::Fix42, Some("WRONG"), 1),
+        (Version::Fix42, Some("X"), 0),
+        (Version::Fix44, None, 1),
+    ] {
+        let mut options = options(Version::Fix42, venue_version);
+        options.extra = profile::parse_tags("D:543=X").unwrap();
+        let change = |leg, msg: &mut Msg, _| {
+            if venue(leg, msg, &["D"]) {
+                remove(&mut msg.fields, 543);
+                if let Some(value) = value {
+                    set(&mut msg.fields, 543, value);
+                }
+            }
+        };
+        let (v, _, wire) = simulate_change(&options, Scenario::NewAck, Fault::None, || 0, change);
+        assert!(v.pass, "{}", v.reason);
+        assert_eq!(v.differences.len(), notes, "{value:?}: {:?}", v.differences);
+        let found = correlate_wire(Version::Fix42, venue_version, wire);
+        assert_eq!(found.len(), notes, "{value:?}: {found:?}");
+    }
+}
+
+#[test]
+fn the_history_check_does_not_compare_a_tag_that_the_venue_repeats() {
+    let options = with_custom_tag(Version::Fix44, Version::Fix44);
+    let split = |leg, msg: &mut Msg, _| {
+        if venue(leg, msg, &["D"]) {
+            let at = msg.fields.iter().position(|(tag, _)| *tag == 79).unwrap();
+            msg.fields.insert(at, (79, "OTHER".into()));
+        }
+    };
+    let (.., wire) = simulate_change(&options, Scenario::NewAck, Fault::None, || 0, split);
+    let found = correlate_wire(Version::Fix44, Version::Fix44, wire);
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn a_tag_that_the_venue_version_has_no_place_for_can_be_dropped() {
+    let mut options = options(Version::Fix44, Version::Fix42);
+    options.extra = profile::parse_tags("D:543=X").unwrap();
+    let change = |leg, msg: &mut Msg, _| {
+        if venue(leg, msg, &["D"]) {
+            remove(&mut msg.fields, 543);
+        }
+    };
+    let (v, ..) = simulate_change(&options, Scenario::NewAck, Fault::None, || 0, change);
+    assert!(v.pass && v.differences.is_empty(), "{v:?}");
+}
+
+#[test]
+fn a_group_field_goes_only_where_its_group_goes() {
+    let tags = |text: &str, kind: &str| {
+        let tags = profile::parse_tags(text).unwrap();
+        let sent = profile::tags_for(&tags, Version::Fix44, kind);
+        sent.into_iter().map(|(tag, _)| tag).collect::<Vec<_>>()
+    };
+    assert_eq!(tags("78=1;79=ACC;80=100", "D"), [78, 79, 80]);
+    assert_eq!(tags("78=1;79=ACC;80=100", "F"), [0; 0]);
+    assert_eq!(tags("79=ACC", "D"), [0; 0]);
+    assert_eq!(tags("78=1;79=ACC;78=", "D"), [0; 0]);
+    let rules = profile::parse_rules("79=STREET").unwrap();
+    let rule = |kind| profile::rule(&rules, Version::Fix44, kind, Key::Tag(79)).is_some();
+    assert!(rule("D") && !rule("F"));
 }
 
 #[test]

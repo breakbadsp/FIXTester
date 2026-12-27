@@ -2,10 +2,9 @@
 //! The recordings hold no OMS state, so every pairing here is inferred: exact IDs first,
 //! then order terms and arrival order. An OMS may reject or answer a request on its own,
 //! so only a request with neither a forward nor an answer is a drop.
-use super::oms::{Key, Msg, carries, leg_field, legs, same_time, value_of, writable};
+use super::oms::{Key, Msg, carries, in_group, leg_field, legs, same_time, value_of, writable};
 use super::problem::{Area, Direction, Hit, Problem, Severity};
 use crate::model::execution::parse_qty;
-use fix_codec::{GroupDef, Member};
 use fix_dict::Version;
 use fixreagent::{EventKind, Flow, Recording};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -607,16 +606,26 @@ impl State {
     /// An account, a route or a custom tag can have another value at the venue for a good reason.
     fn note_changed_tags(&mut self, c: &Frame, v: &Frame) {
         let dict = self.client_ver.dictionary();
-        // The first value of a tag inside a group does not identify its entry.
+        // Other checks cover the legs and the parties.
         let groups = dict.message(c.kind()).map_or(&[][..], |m| m.body.groups);
+        let covered = groups.iter().filter(|g| matches!(g.count_tag, 453 | 555));
+        // The first value of a repeated tag does not identify its group entry.
+        let repeats = |frame: &Frame, tag: u32| {
+            let same = frame.msg.fields.iter().filter(|(t, _)| *t == tag);
+            same.count() > 1
+        };
         let venue = self.venue_ver;
         for (tag, sent) in &c.msg.fields {
             let own = matches!(tag, 11 | 21 | 37 | 41 | 60 | 109)
                 || TERMS.contains(tag)
-                || groups.iter().any(|group| in_group(group, *tag))
+                || covered.clone().any(|group| in_group(group, *tag))
+                || repeats(c, *tag)
+                || repeats(v, *tag)
                 // A session field, or one that the venue's FIX version cannot write.
                 || dict.field(*tag).is_some() && !carries(venue, v.kind(), Key::Tag(*tag))
-                || v.msg.get(*tag).is_none() && !writable(venue, v.kind(), *tag, sent);
+                || v.msg.get(*tag).is_none()
+                    && !writable(venue, v.kind(), *tag, sent)
+                    && writable(self.client_ver, c.kind(), *tag, sent);
             if !own && v.msg.get(*tag) != Some(sent) {
                 self.note(Direction::Received, "dma.changed_tag", *tag, v, c);
             }
@@ -999,14 +1008,6 @@ impl State {
             self.issue(Direction::Received, rule, tag, c, observed);
         }
     }
-}
-
-fn in_group(group: &GroupDef<'_>, tag: u32) -> bool {
-    group.count_tag == tag
-        || group.members.iter().any(|member| match member {
-            Member::Field(field) => *field == tag,
-            Member::Group(group) => in_group(group, tag),
-        })
 }
 
 fn kind_label(kind: &str) -> String {

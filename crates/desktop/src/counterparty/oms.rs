@@ -13,7 +13,7 @@ mod tests;
 pub use drive::{Config, Line, Outcome, ScenarioResult, SuiteReport};
 pub(crate) use drive::{Legs, Plan, run_suite};
 pub use profile::{Input, Layer, Level, SuiteProfile, System, TagValue};
-pub(crate) use profile::{Key, carries, leg_field, writable};
+pub(crate) use profile::{Key, carries, in_group, leg_field, writable};
 pub use script::{Entry, Scenario, ScenarioGroup};
 
 use crate::model::execution::{Action, format_qty, parse_qty};
@@ -775,14 +775,15 @@ impl<'a> Run<'a> {
 
     /// Compares one received message with the message that it relays.
     fn expect<'m>(&'m self, msg: &'m Msg, leg: Leg) -> Expect<'m> {
-        let version = match leg {
-            Leg::Client => self.options.client,
-            Leg::Venue => self.options.venue,
+        let (version, sender) = match leg {
+            Leg::Client => (self.options.client, self.options.venue),
+            Leg::Venue => (self.options.venue, self.options.client),
         };
         Expect {
             msg,
             sent: &self.sent,
             version,
+            sender,
             leg,
             rules: profile::rules_of(self.options, leg),
             judged: BTreeSet::new(),
@@ -869,11 +870,14 @@ impl<'a> Run<'a> {
                     .unwrap_or(&self.order.symbol)
                     .to_owned()
                     .clone_into(&mut self.order.venue_symbol);
-                self.venue_instrument = self
-                    .options
-                    .instrument
-                    .iter()
-                    .filter_map(|entry| Some(TagValue::new(entry.tag, msg.get(entry.tag)?)))
+                // The OMS can state the contract in other fields than the client did.
+                let sent = self.options.instrument.iter().map(|entry| entry.tag);
+                let tags: BTreeSet<_> = sent
+                    .chain(CONTRACT.into_iter().flatten().copied())
+                    .collect();
+                self.venue_instrument = tags
+                    .into_iter()
+                    .filter_map(|tag| Some(TagValue::new(tag, msg.get(tag)?)))
                     .collect();
             }
             Request::Cancel => {
@@ -981,11 +985,14 @@ impl<'a> Run<'a> {
                 fields.text(tag, expected)?;
             }
         }
-        for (tag, value) in profile::tags_for(&self.options.instrument, version, "8") {
-            if msg.get(tag).is_some() {
-                fields.text(tag, &value)?;
+        let instrument = profile::tags_for(&self.options.instrument, version, "8");
+        for (tag, value) in &instrument {
+            if msg.get(*tag).is_some() {
+                fields.text(*tag, value)?;
             }
         }
+        // A report can leave the contract out.
+        fields.contract(&instrument)?;
         if version == Version::Fix42 {
             fields.text(20, report.action.transaction())?;
         }
@@ -1074,6 +1081,8 @@ struct Expect<'m> {
     /// The message that FIXTester sent on the other leg.
     sent: &'m [(u32, String)],
     version: Version,
+    /// The FIX version of the other leg.
+    sender: Version,
     leg: Leg,
     rules: &'m [Rule],
     judged: BTreeSet<Key>,
@@ -1233,9 +1242,16 @@ impl Expect<'_> {
                 result?;
                 continue;
             }
-            let Some(sent) = sent.filter(|_| profile::carries(self.version, kind, key)) else {
+            let Some(sent) = sent else {
                 continue;
             };
+            // The message had a place for the field on the other leg, and has none here.
+            if actual.is_none()
+                && !profile::states(self.version, kind, key, sent)
+                && profile::states(self.sender, kind, key, sent)
+            {
+                continue;
+            }
             let kept = match (key, actual) {
                 (Key::Tag(60), Some(actual)) => same_time(actual, sent),
                 // The dictionary check reports a missing time where the message needs one.
@@ -1267,52 +1283,121 @@ impl Expect<'_> {
     }
 
     /// The instrument at the venue. A tag that tells one derivative from another must be there,
-    /// in the form of the venue's FIX version. Any other identifier is a difference if it is
+    /// if the venue's FIX version can write it. Any other identifier is a difference if it is
     /// missing, which [`Self::finish`] finds.
     fn instrument(&mut self, tags: &[(u32, String)]) -> Result<(), String> {
         for (tag, value) in tags {
-            let key = Key::Tag(*tag);
-            let kind = &self.msg.kind;
             let needed = matches!(tag, 167 | 200 | 201 | 202 | 205 | 541)
-                && profile::writable(self.version, kind, *tag, value);
+                && profile::writable(self.version, &self.msg.kind, *tag, value);
             if needed || self.msg.get(*tag).is_some() {
                 self.text(*tag, value)?;
-                continue;
             }
-            if profile::rule(self.rules, self.version, kind, key).is_some() {
+        }
+        for (forms, lost) in self.contract(tags)? {
+            let kind = &self.msg.kind;
+            let carried = |tag: &&u32| profile::carries(self.version, kind, Key::Tag(**tag));
+            let Some(tag) = forms.iter().find(carried) else {
                 continue;
-            }
-            // The other versions write the same fact in another field. CFICode (461) starts with
-            // the category and, for an option, C or P.
-            let code = self.msg.get(461);
-            let part = |at: usize| code.and_then(|code| code.get(at..=at)).map(str::to_owned);
-            let (sent, received) = match (tag, value.as_str()) {
-                (205 | 541, _) => (maturity_date(tags), maturity_date(&self.msg.fields)),
-                (167, "OPT") => (Some("O".into()), part(0)),
-                (167, "FUT") => (Some("F".into()), part(0)),
-                (201, "1") => (Some("C".into()), part(1)),
-                (201, _) => (Some("P".into()), part(1)),
-                _ => continue,
             };
-            self.judged.insert(key);
-            if received.is_none() {
-                self.differ(key, value.clone(), None);
-            } else if sent.is_some() && sent != received {
-                return Err(self.differs(key, received.as_deref(), &sent.unwrap_or_default()));
+            let key = Key::Tag(*tag);
+            let actual = self.msg.get(*tag);
+            match profile::rule(self.rules, self.version, kind, key) {
+                None => self.differ(key, lost, actual.map(str::to_owned)),
+                Some(Want::Same) => return Err(self.differs(key, actual, &lost)),
+                Some(_) => {}
             }
         }
         Ok(())
     }
+
+    /// FIX versions write the same fact about a derivative in different fields. Compares each
+    /// field that states such a fact with `sent`, also if `sent` states it in another field.
+    /// Returns the facts that the FIX version can only write in another field, and that the
+    /// message does not state.
+    fn contract(&self, sent: &[(u32, String)]) -> Result<Vec<(&'static [u32], String)>, String> {
+        let kind = &self.msg.kind;
+        // `(same)` asks for this comparison. Another rule replaces it.
+        let decided = |tag: u32| {
+            let want = profile::rule(self.rules, self.version, kind, Key::Tag(tag));
+            want.is_some_and(|want| *want != Want::Same)
+        };
+        let mut lost = Vec::new();
+        for forms in CONTRACT {
+            let stated: Vec<_> = forms
+                .iter()
+                .filter_map(|tag| Some((*tag, contract_fact(*tag, forms, sent)?)))
+                .collect();
+            let Some((_, first)) = stated.first() else {
+                continue;
+            };
+            let mut found = false;
+            for tag in forms {
+                let Some(actual) = contract_fact(*tag, forms, &self.msg.fields) else {
+                    continue;
+                };
+                found = true;
+                // A rule on the month leaves the day under test.
+                let from = if *tag == 205 && decided(200) { 6 } else { 0 };
+                let same = |(_, fact): &(u32, String)| fact.get(from..) == actual.get(from..);
+                if !decided(*tag) && !stated.iter().any(same) {
+                    return Err(self.differs(Key::Tag(*tag), self.msg.get(*tag), first));
+                }
+            }
+            let writable = |(tag, _): &(u32, String)| {
+                value_of(sent, Key::Tag(*tag))
+                    .is_some_and(|value| profile::writable(self.version, kind, *tag, value))
+            };
+            if !found && first != OTHER_SECURITY && !stated.iter().any(writable) {
+                lost.push((forms, first.clone()));
+            }
+        }
+        // FIX 4.2 has no MaturityDate. Its month must be right even if the day is lost.
+        if let Some(month) = value_of(sent, Key::Tag(541)).and_then(|date| date.get(..6))
+            && value_of(sent, Key::Tag(200)).is_none()
+            && !profile::carries(self.version, kind, Key::Tag(541))
+            && let Some(actual) = self.msg.get(200)
+            && actual != month
+            && !decided(200)
+        {
+            return Err(self.differs(Key::Tag(200), Some(actual), month));
+        }
+        Ok(lost)
+    }
 }
 
-/// MaturityDate (541), or MaturityMonthYear (200) with MaturityDay (205).
-fn maturity_date(fields: &[(u32, String)]) -> Option<String> {
-    let get = |wanted: u32| fields.iter().find(|(tag, _)| *tag == wanted);
-    if let Some((_, date)) = get(541) {
-        return Some(date.clone());
-    }
-    let ((_, month), (_, day)) = get(200).zip(get(205))?;
-    Some(format!("{month}{day:0>2}"))
+/// The fields that state one fact: the kind of security, a call or a put, and the last day.
+const CONTRACT: [&[u32]; 3] = [&[461, 167], &[461, 201], &[541, 205]];
+const OTHER_SECURITY: &str = "another security type";
+
+/// What `tag` says about the fact of these `forms`. CFICode (461) starts with the category and,
+/// for an option, C or P.
+fn contract_fact(tag: u32, forms: &[u32], fields: &[(u32, String)]) -> Option<String> {
+    let value = value_of(fields, Key::Tag(tag))?;
+    let fact = match tag {
+        541 => return Some(value.to_owned()),
+        205 => {
+            let month = value_of(fields, Key::Tag(200))?;
+            return Some(format!("{month}{value:0>2}"));
+        }
+        167 => match value {
+            "OPT" => "an option",
+            "FUT" => "a future",
+            _ => OTHER_SECURITY,
+        },
+        201 if value == "1" => "a call",
+        201 => "a put",
+        _ if forms.contains(&201) => match value.get(..2)? {
+            "OC" => "a call",
+            "OP" => "a put",
+            _ => return None,
+        },
+        _ => match value.get(..1)? {
+            "O" => "an option",
+            "F" => "a future",
+            _ => OTHER_SECURITY,
+        },
+    };
+    Some(fact.to_owned())
 }
 
 /// PartyRole (452) of the customer and of the trader who sent the order.
