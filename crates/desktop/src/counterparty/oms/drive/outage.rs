@@ -10,7 +10,7 @@ use crate::model::Application;
 use crate::transport::{Handle, Line};
 use fix_dict::Version;
 use fixreagent::{EventKind, Flow};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -128,6 +128,7 @@ pub(super) fn run(lab: &Lab, legs: &Legs, plan: &Plan, outages: &Outages) -> Sui
         client_rec: capture.client_rec,
         venue_rec: capture.venue_rec,
         problems,
+        deliberate: BTreeSet::new(),
     }
 }
 

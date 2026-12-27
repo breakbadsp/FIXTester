@@ -98,6 +98,9 @@ inputs! {
         venue_tags "Venue tags" "8:9100=X1" &[];
         venue_expect "Expected at venue" "1=ACC01;9001=(same)" &[];
         client_expect "Expected at client" "58=(same);60=(any)" &[];
+        refusal "Who refuses a faulty request" "Blank = as the scenario needs" &[
+            ("oms", "The OMS"), ("venue", "The OMS or the venue"),
+        ];
         skip "Reason to skip" "(run) runs it again at a lower level" &[];
     }
 }
@@ -632,6 +635,18 @@ pub(super) fn resolve(
     if let Some(reason) = system.unsupported(scenario) {
         return Ok(Err(reason));
     }
+    let faulty = match scenario {
+        Scenario::RestrictedInstrument => Some(("restricted", &system.restricted)),
+        Scenario::UnknownInstrument => Some(("unknown", &system.unknown)),
+        _ => None,
+    };
+    let faulty_instrument = match faulty {
+        Some((name, text)) if text.trim().is_empty() => {
+            return Ok(Err(format!("The test profile has no {name} instrument.")));
+        }
+        Some((_, text)) => Some(instrument(text)?),
+        None => None,
+    };
     let chosen = match layer.instrument.as_str() {
         "option" => &system.option,
         "restricted" => &system.restricted,
@@ -677,6 +692,12 @@ pub(super) fn resolve(
         trader: layer.trader,
         extra,
         venue_extra: parse_tags(&layer.venue_tags)?,
+        faulty_instrument,
+        oms_refuses: match layer.refusal.as_str() {
+            "oms" => Some(true),
+            "venue" => Some(false),
+            _ => None,
+        },
         rules: [
             parse_rules(&layer.client_expect)?,
             parse_rules(&layer.venue_expect)?,
@@ -694,7 +715,9 @@ pub(super) fn resolve(
 
 /// Refuses tags that the suite or the session engine sets.
 pub(super) fn check_tags(options: &Options) -> Result<()> {
+    let faulty = options.faulty_instrument.iter();
     let sent = options.instrument.iter().chain(&options.extra);
+    let sent = sent.chain(faulty.clone().flat_map(|(_, tags)| tags));
     for entry in sent {
         // A blank value removes the tag, so it cannot replace a term.
         if super::MANAGED.contains(&entry.tag) && !entry.value.is_empty() {
@@ -711,6 +734,7 @@ pub(super) fn check_tags(options: &Options) -> Result<()> {
         (109, &options.trader),
     ];
     let values = values.into_iter().map(|(tag, value)| (tag, value.as_str()));
+    let values = values.chain(faulty.map(|(symbol, _)| (55, symbol.as_str())));
     let legs = options.legs.iter().flatten();
     for (tag, value) in values.chain(legs.map(|(tag, value)| (*tag, value.as_str()))) {
         sendable(options.client, &TagValue::new(tag, value))?;

@@ -346,7 +346,7 @@ fn runnable(client: Version, venue: Version) -> Vec<usize> {
         .filter(|&i| {
             let scenario = Scenario::ALL[i];
             let known = ![client, venue].contains(&Version::Fix42) || !scenario.requires_fix43();
-            known && !mix::needs_the_symbol(scenario.steps())
+            known && !mix::runs_alone(scenario)
         })
         .collect()
 }
@@ -958,10 +958,14 @@ fn rejected_orders_can_share_an_order_id() {
 }
 
 #[test]
-fn only_a_mass_cancel_needs_the_symbol_for_itself() {
+fn only_a_mass_cancel_and_the_faulty_scenarios_run_alone() {
     let all = Scenario::ALL.iter().copied();
     let alone: Vec<_> = all
-        .filter(|one| mix::needs_the_symbol(one.steps()))
+        .filter(|&one| mix::runs_alone(one) && !one.is_faulty())
         .collect();
-    assert_eq!(alone, [Scenario::OrderMassCancel]);
+    let too_late = [Scenario::CancelTooLate, Scenario::ReplaceTooLate];
+    assert_eq!(alone[..2], too_late);
+    assert_eq!(alone[2..], [Scenario::OrderMassCancel]);
+    let mut faulty = Scenario::ALL.iter().filter(|one| one.is_faulty());
+    assert!(faulty.all(|&one| mix::runs_alone(one)));
 }

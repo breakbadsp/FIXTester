@@ -198,7 +198,8 @@ impl Lab {
                         custom_tags,
                         report.extra_problems.clone(),
                         report.dma,
-                    ),
+                    )
+                    .map(|results| results.without_deliberate(report.deliberate.clone())),
                     None => super::analyze_with(
                         report.recording.clone(),
                         Source::Replay,
@@ -312,7 +313,7 @@ impl Lab {
                     output.problems,
                     None,
                 ) {
-                    Ok(results) => lab.publish(results),
+                    Ok(results) => lab.publish(results.without_deliberate(output.deliberate)),
                     Err(e) => message = format!("{message} · Messages not analyzed · {e}"),
                 }
             }

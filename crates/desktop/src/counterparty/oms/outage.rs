@@ -665,9 +665,12 @@ impl<'a> Case<'a> {
                 ));
                 true
             }
-            // A cancel with a known ClOrdID is no new one of the OMS. It is a request sent twice.
+            // One with a known ClOrdID is a request sent twice, and each one needs a ClOrdID.
             (Leg::Venue, "F")
-                if self.phase != Phase::Before && !repeated && !awaits_cancel(run) =>
+                if self.phase != Phase::Before
+                    && !repeated
+                    && !id(11).is_empty()
+                    && !awaits_cancel(run) =>
             {
                 self.canceled_by_oms(index, id(11), now);
                 true

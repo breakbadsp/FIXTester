@@ -313,7 +313,12 @@ fn only_a_repeat_with_poss_resend_is_lawful() {
 fn only_a_cancel_with_a_new_id_is_one_of_the_oms() {
     let all = set_up();
     for over in [false, true] {
-        for (id, own) in [("NEW", true), ("V1-C", false)] {
+        for (id, own) in [
+            ("NEW", true),
+            ("\u{fffd}", true),
+            ("V1-C", false),
+            ("", false),
+        ] {
             let mut case = case(Break::VenueLeg, &all);
             case.phase = Phase::After;
             let run = &mut case.mix.runs[1];
@@ -322,6 +327,11 @@ fn only_a_cancel_with_a_new_id_is_one_of_the_oms() {
             let cancel = msg("F", &[(11, id), (41, "V1"), (55, "ACME"), (54, "1")]);
             assert_eq!(case.lawful(Leg::Venue, &cancel, 0), own, "{id} {over}");
             assert_eq!(case.held[1].len(), usize::from(own));
+            // The live run stops when a message cannot be sent.
+            for out in &case.held[1] {
+                let fields = out.fields.clone();
+                crate::model::Application::new(Version::Fix44, out.kind, fields).unwrap();
+            }
         }
     }
 }

@@ -314,11 +314,11 @@ fn the_whole_suite_runs_and_one_failure_fails_it() {
     let _oms = bench.oms(true);
     bench
         .run(&bench.config(None), &["--suite-junit-out", "all.xml"])
-        .expect(1, "48 passed · 1 failed · 0 inconclusive · 0 skipped");
+        .expect(1, "81 passed · 1 failed · 0 inconclusive · 2 skipped");
     assert!(
         bench
             .text("all.xml")
-            .contains("tests=\"49\" failures=\"1\"")
+            .contains("tests=\"84\" failures=\"1\"")
     );
 }
 
@@ -339,8 +339,8 @@ fn a_run_that_loses_a_session_is_cut_short_and_is_no_baseline() {
     let suite = &bench.json("cut.json")["suites"][0];
     assert!(suite["halted"].is_string());
     let results = suite["results"].as_array().unwrap();
-    assert_eq!(results.len(), 49);
-    assert_eq!(results[48]["outcome"], "Skipped");
+    assert_eq!(results.len(), 84);
+    assert_eq!(results[83]["outcome"], "Skipped");
     assert!(bench.text("c.xml").contains("name=\"complete_run\"><error"));
     bench
         .run(&bench.config(None), &["--suite-baseline", "cut.json"])

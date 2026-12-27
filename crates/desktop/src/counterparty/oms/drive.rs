@@ -15,7 +15,7 @@ use fix_dict::Version;
 use fix_session::Role;
 use fixreagent::{ConnectionId, Event, EventId, EventKind, Flow, Recording};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -76,6 +76,11 @@ impl PartialEq<Scenario> for CaseId {
 }
 
 impl CaseId {
+    /// FIXTester sends wrong messages on purpose.
+    pub fn is_faulty(self) -> bool {
+        matches!(self, Self::Scenario(scenario) if scenario.is_faulty())
+    }
+
     fn title(self) -> &'static str {
         match self {
             Self::Scenario(scenario) => scenario.title(),
@@ -237,7 +242,7 @@ impl Config {
     /// The scenarios of the run, in order.
     fn scenarios(&self, mixed: Option<Mixed>) -> Vec<Scenario> {
         match (self.only, mixed) {
-            (Some(scenario), Some(mixed)) if !mix::needs_the_symbol(scenario.steps()) => {
+            (Some(scenario), Some(mixed)) if !mix::runs_alone(scenario) => {
                 vec![scenario; mixed.together]
             }
             (Some(scenario), _) => vec![scenario],
@@ -466,6 +471,8 @@ pub(crate) struct SuiteOutput {
     pub client_rec: Recording,
     pub venue_rec: Recording,
     pub problems: Vec<Problem>,
+    /// The messages of the scenarios in which FIXTester is wrong on purpose.
+    pub deliberate: BTreeSet<u64>,
 }
 
 struct CaptureLog {
@@ -536,7 +543,7 @@ impl Plan {
             return all.map(|index| vec![index]).collect();
         };
         let (single, shared): (Vec<_>, Vec<_>) =
-            all.partition(|&index| mix::needs_the_symbol(self.cases[index].0.steps()));
+            all.partition(|&index| mix::runs_alone(self.cases[index].0));
         let mut rounds = mix::rounds(shared, mixed.together, mixed.seed);
         rounds.extend(single.into_iter().map(|index| vec![index]));
         rounds
@@ -562,11 +569,11 @@ impl Plan {
             })
             .collect();
         match self.mixed {
-            None => Mix::alone(runs.remove(0)),
-            Some(mixed) => {
+            Some(mixed) if !mix::judges_itself(self.cases[cases[0]].0) => {
                 let place = format!("Round {} of {rounds}, seed {}.", round + 1, mixed.seed);
                 Mix::new(runs, &mut Rng::new(mixed.seed, round + 1), place)
             }
+            _ => Mix::alone(runs.remove(0)),
         }
     }
 
@@ -636,9 +643,13 @@ impl Plan {
 }
 
 pub(crate) fn run_suite(lab: &Lab, legs: &Legs, plan: &Plan) -> SuiteOutput {
-    if let Some(outages) = &plan.outage {
-        return outage::run(lab, legs, plan, outages);
+    match &plan.outage {
+        Some(outages) => outage::run(lab, legs, plan, outages),
+        None => run_scenarios(lab, legs, plan),
     }
+}
+
+fn run_scenarios(lab: &Lab, legs: &Legs, plan: &Plan) -> SuiteOutput {
     let client = &legs.client.0;
     let venue = &legs.venue.0;
     let mut report = plan.report(client, venue);
@@ -648,6 +659,7 @@ pub(crate) fn run_suite(lab: &Lab, legs: &Legs, plan: &Plan) -> SuiteOutput {
     });
     let mut capture = CaptureLog::new(client, venue, deadlines.max().unwrap_or_default());
     let mut problems = Vec::new();
+    let mut deliberate = BTreeSet::new();
     let mut fields = BTreeMap::new();
     let rx = lab.tap.attach([client.id, venue.id]);
     let mut halted: Option<String> = None;
@@ -686,6 +698,9 @@ pub(crate) fn run_suite(lab: &Lab, legs: &Legs, plan: &Plan) -> SuiteOutput {
                 ));
             }
             problems.extend(result_problem(result, &trace.events));
+            if result.scenario.is_faulty() {
+                deliberate.extend(&trace.events);
+            }
             for difference in &result.differences {
                 field_problem(&mut fields, difference, &trace.received);
             }
@@ -702,6 +717,7 @@ pub(crate) fn run_suite(lab: &Lab, legs: &Legs, plan: &Plan) -> SuiteOutput {
         client_rec: capture.client_rec,
         venue_rec: capture.venue_rec,
         problems,
+        deliberate,
     }
 }
 
@@ -851,7 +867,7 @@ fn drive(
         }
         let mut bursts: [Vec<Application>; 2] = Default::default();
         for out in mix.poll(now) {
-            match Application::new(versions[out.leg.index()], out.kind, out.fields) {
+            match Application::scripted(versions[out.leg.index()], out.kind, out.fields) {
                 Ok(message) => bursts[out.leg.index()].push(message),
                 Err(error) => return Some(format!("FIXTester could not send: {error}")),
             }
