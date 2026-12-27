@@ -26,6 +26,8 @@ enum Habit {
     NeverAsks,
     /// Forwards the last new order again under a new ClOrdID.
     OrderTwice,
+    /// Forwards the first cancel again, under the same ClOrdID and a new MsgSeqNum.
+    CancelTwice,
     /// Forwards no cancel after the outage.
     DropsCancels,
     /// Refuses each cancel after the outage.
@@ -51,7 +53,7 @@ enum Habit {
     Resets,
 }
 
-const FAULTS: [Habit; 11] = [
+const FAULTS: [Habit; 12] = [
     Habit::LosesMissed,
     Habit::NoPossDup,
     Habit::NoOrigTime,
@@ -60,6 +62,7 @@ const FAULTS: [Habit; 11] = [
     Habit::SequenceGoesBack,
     Habit::NeverAsks,
     Habit::OrderTwice,
+    Habit::CancelTwice,
     Habit::DropsCancels,
     Habit::RefusesCancels,
     Habit::WrongCum,
@@ -380,6 +383,13 @@ impl World {
                 }
                 self.oms_sends(leg, &msg);
             }
+            Habit::CancelTwice if leg == Leg::Venue && once => {
+                self.fired = true;
+                self.shown = true;
+                let mut got = self.wires[1].oms_sent.iter();
+                let msg = got.find(|(_, msg)| msg.kind == "F").unwrap().1.clone();
+                self.oms_sends(leg, &msg);
+            }
             Habit::ReportsStatus if leg == Leg::Client => {
                 for (index, mut msg) in self.reports.clone() {
                     let (tag, value) = if self.fleet.versions[0] == Version::Fix42 {
@@ -547,9 +557,11 @@ fn needs(habit: Habit) -> Option<Leg> {
         | Habit::NoOrigTime
         | Habit::SendsMissedAsNew
         | Habit::SequenceGoesBack => Some(Leg::Client),
-        Habit::NeverAsks | Habit::OrderTwice | Habit::OrderTwiceWithFlag | Habit::AsksStatus => {
-            Some(Leg::Venue)
-        }
+        Habit::NeverAsks
+        | Habit::OrderTwice
+        | Habit::CancelTwice
+        | Habit::OrderTwiceWithFlag
+        | Habit::AsksStatus => Some(Leg::Venue),
         _ => None,
     }
 }

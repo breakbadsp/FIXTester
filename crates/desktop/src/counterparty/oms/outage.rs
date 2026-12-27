@@ -25,6 +25,9 @@ const QUIET_MS: u64 = 500;
 const RECOVERY_MS: u64 = 5_000;
 /// How long a run with a sequence fault tries to close its orders.
 const TIDY_MS: u64 = 2_000;
+/// How often a leg can drop again after it came back. Each drop starts the deadlines again, so
+/// without a limit an OMS that restarts all the time would never get a result.
+const DROPS_MAX: u32 = 5;
 
 /// The outages that a run asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -360,6 +363,8 @@ pub(super) struct Case<'a> {
     stopped: Option<String>,
     /// When a leg dropped again after the reconnect.
     lost: Option<u64>,
+    /// How often that occurred.
+    drops: u32,
     notes: Vec<String>,
 }
 
@@ -400,6 +405,7 @@ impl<'a> Case<'a> {
             fault: None,
             stopped: None,
             lost: None,
+            drops: 0,
             notes: Vec::new(),
         }
     }
@@ -487,16 +493,26 @@ impl<'a> Case<'a> {
                 self.lost = None;
                 self.send(now, links, &mut acts);
             }
-            Phase::Recovering(..) | Phase::After => {
-                // The OMS can close a new connection and open the next one.
-                let since = *self.lost.get_or_insert(now);
-                self.extend(now);
-                if now >= since + self.limits.reconnect_ms {
-                    self.stop("The OMS dropped a leg again and did not come back.");
-                }
-            }
+            Phase::Recovering(..) | Phase::After => self.dropped_again(now),
         }
         acts
+    }
+
+    /// The OMS can close a new connection and open the next one.
+    fn dropped_again(&mut self, now: u64) {
+        if self.lost.is_none() {
+            self.drops += 1;
+        }
+        let since = *self.lost.get_or_insert(now);
+        self.extend(now);
+        if self.drops > DROPS_MAX {
+            self.stop(&format!(
+                "The OMS dropped a leg {} times after it came back.",
+                self.drops
+            ));
+        } else if now >= since + self.limits.reconnect_ms {
+            self.stop("The OMS dropped a leg again and did not come back.");
+        }
     }
 
     /// Drops the legs when each order is in its place. An order that cannot get there ends it.
@@ -635,6 +651,7 @@ impl<'a> Case<'a> {
         let name = self.mix.name(index);
         let again = msg.get(97) == Some("Y");
         let id = |tag| msg.get(tag).unwrap_or_default();
+        let repeated = run.order.venue.used.iter().any(|used| used == id(11));
         match (leg, msg.kind.as_str()) {
             (Leg::Venue, "H") => {
                 self.notes
@@ -642,15 +659,16 @@ impl<'a> Case<'a> {
                 self.reply(index, Reply::StatusReport, now);
                 true
             }
-            (Leg::Venue, "D" | "F" | "G")
-                if again && run.order.venue.used.iter().any(|used| used == id(11)) =>
-            {
+            (Leg::Venue, "D" | "F" | "G") if again && repeated => {
                 self.notes.push(format!(
                     "The OMS sent a request for {name} again with PossResend (97=Y)."
                 ));
                 true
             }
-            (Leg::Venue, "F") if self.phase != Phase::Before && !awaits_cancel(run) => {
+            // A cancel with a known ClOrdID is no new one of the OMS. It is a request sent twice.
+            (Leg::Venue, "F")
+                if self.phase != Phase::Before && !repeated && !awaits_cancel(run) =>
+            {
                 self.canceled_by_oms(index, id(11), now);
                 true
             }

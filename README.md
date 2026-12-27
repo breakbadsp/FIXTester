@@ -596,6 +596,8 @@ while a leg is down. After the logon and the resend:
   inconclusive, and the reason names it.
 - A request that was on its way when the leg dropped can be refused with a note. A
   cancel that the OMS refuses after the reconnect is a failure.
+- An OMS that drops a leg more than 5 times after it came back stops the test, and
+  the result is inconclusive.
 - A stopped test can leave its orders open in the OMS. The reason says so.
 
 On the command line, add `"outage"` to `oms`: `"client"`, `"venue"`, `"both"`,

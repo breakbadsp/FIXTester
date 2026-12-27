@@ -207,6 +207,19 @@ fn a_leg_that_does_not_return_stops_the_test() {
     }
     assert_eq!((back.stopped(), back.lost), (None, Some(6_100)));
 
+    // An OMS that restarts again and again is never away for that long.
+    let mut flaps = case(Break::ClientLeg, &all);
+    flaps.phase = Phase::After;
+    for drop in 1..=u64::from(DROPS_MAX) {
+        for (at, links) in [(0, CLIENT_LOST), (50, CLIENT_LOST), (100, UP)] {
+            flaps.poll(drop * 1_000 + at, links);
+        }
+        assert_eq!(flaps.stopped(), None, "{drop}");
+    }
+    flaps.poll(9_000, VENUE_LOST);
+    let stopped = flaps.stopped().unwrap();
+    assert!(stopped.contains("dropped a leg 6 times"), "{stopped}");
+
     let mut early = case(Break::ClientLeg, &all);
     early.poll(0, VENUE_LOST);
     let stopped = early.stopped().unwrap();
@@ -292,6 +305,25 @@ fn only_a_repeat_with_poss_resend_is_lawful() {
     assert!(lawful(client, "8", &[(11, "C1"), (17, "E2"), (97, "Y")]));
     assert!(!lawful(client, "8", &[(11, "C1"), (17, "E3"), (97, "Y")]));
     assert!(!lawful(client, "8", &[(11, "C1"), (17, "E2")]));
+}
+
+/// The OMS can cancel an order on its own after the drop, but a cancel that the venue already
+/// has is a request sent twice, also for an order that is over.
+#[test]
+fn only_a_cancel_with_a_new_id_is_one_of_the_oms() {
+    let all = set_up();
+    for over in [false, true] {
+        for (id, own) in [("NEW", true), ("V1-C", false)] {
+            let mut case = case(Break::VenueLeg, &all);
+            case.phase = Phase::After;
+            let run = &mut case.mix.runs[1];
+            run.order.venue.propose("V1-C");
+            run.end = over.then_some(1);
+            let cancel = msg("F", &[(11, id), (41, "V1"), (55, "ACME"), (54, "1")]);
+            assert_eq!(case.lawful(Leg::Venue, &cancel, 0), own, "{id} {over}");
+            assert_eq!(case.held[1].len(), usize::from(own));
+        }
+    }
 }
 
 /// An old state in a status report would hide that the OMS lost an execution.
