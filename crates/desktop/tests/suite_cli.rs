@@ -315,6 +315,7 @@ fn a_run_that_loses_a_session_is_cut_short_and_is_no_baseline() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // One table of refusals.
 fn a_run_that_cannot_start_exits_with_2_and_writes_no_report() {
     let bench = Bench::new();
     let out = ["--suite-report-out", "out.json"];
