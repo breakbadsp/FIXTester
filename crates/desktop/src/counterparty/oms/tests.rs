@@ -495,6 +495,14 @@ pub(super) fn simulate_oms(
     let mut now = 0;
     while !run.done(now) {
         for out in run.poll(now) {
+            let version = [options.client, options.venue][out.leg.index()];
+            // A message that FIXTester cannot send stops the whole run.
+            let message = Application::scripted(version, out.kind, out.fields.clone());
+            assert!(
+                message.is_ok(),
+                "{scenario:?}: {:?} {message:?}",
+                out.fields
+            );
             let msg = Msg {
                 kind: out.kind.into(),
                 fields: out.fields.clone(),

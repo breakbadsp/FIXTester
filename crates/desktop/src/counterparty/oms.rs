@@ -501,7 +501,7 @@ impl<'a> Run<'a> {
         Out {
             leg: Leg::Venue,
             kind: report.kind(),
-            fields,
+            fields: faulty::can_send(fields),
         }
     }
 

@@ -702,3 +702,31 @@ fn a_faulty_report_has_the_venue_tags_of_the_profile() {
         }
     }
 }
+
+/// The venue must close an order that it cannot name, and a message that FIXTester cannot send
+/// would stop the whole run.
+#[test]
+fn an_order_with_an_id_that_fixtester_cannot_send_back_is_closed() {
+    let of = |wire: &[Wire], sent, test: fn(&Msg) -> bool| {
+        let msgs = wire.iter().filter(|w| w.1 == Leg::Venue && w.2 == sent);
+        msgs.filter(|w| test(&w.3)).count()
+    };
+    for scenario in judged() {
+        for style in [Style::Forwards, Style::Refuses] {
+            for tag in [11, 54, 55] {
+                for value in [None, Some("caf\u{e9}")] {
+                    let change = |msg: &mut Msg| match value {
+                        Some(value) => set(&mut msg.fields, tag, value.into()),
+                        None => msg.fields.retain(|(t, _)| *t != tag),
+                    };
+                    let (v, wire) = vary(scenario, style, Leg::Venue, "D", change);
+                    let case = format!("{scenario:?} {style:?} {tag}={value:?}: {}", v.reason);
+                    assert!(!v.pass, "{case}");
+                    let orders = of(&wire, false, |m| m.kind == "D");
+                    let closed = of(&wire, true, |m| m.kind == "8" && m.get(151) == Some("0"));
+                    assert!(closed >= orders, "{case}: {closed} of {orders}");
+                }
+            }
+        }
+    }
+}

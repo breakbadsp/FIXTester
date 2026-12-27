@@ -545,7 +545,7 @@ impl Desk {
             if client_id.is_some() {
                 return Decision::Relay(fields);
             }
-            let live = self.books.len() - 1;
+            let live = self.books.len().saturating_sub(1);
             return match self.slip {
                 Slip::RelaysUnknownOrder => {
                     let current = &self.books[live].current;

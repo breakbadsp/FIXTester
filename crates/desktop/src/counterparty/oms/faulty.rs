@@ -11,6 +11,13 @@ use std::fmt::Write as _;
 
 const POSS_RESEND: (u32, &str) = (97, "Y");
 
+/// Leaves out a value of the OMS that FIXTester cannot send back, for example a ClOrdID that is
+/// missing or not printable. The OrderID still names the order.
+pub(super) fn can_send(mut fields: Vec<(u32, String)>) -> Vec<(u32, String)> {
+    fields.retain(|(_, value)| crate::model::sendable(value));
+    fields
+}
+
 /// What a script knows about the faulty messages that it sent.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Faulty {
@@ -387,6 +394,7 @@ impl Run<'_> {
         if !matches!(odd, Odd::Repeat { .. }) {
             self.append_venue_extra(kind, &mut fields);
         }
+        let fields = can_send(fields);
         self.sent.clone_from(&fields);
         let cancel = self.order.client.used.last();
         let cancel = cancel.filter(|id| is_closed(report.status) && **id != report.client.0);
@@ -569,7 +577,7 @@ impl Run<'_> {
         Ok(Some(Out {
             leg: Leg::Venue,
             kind: "9",
-            fields: vec![
+            fields: can_send(vec![
                 (37, "NONE".into()),
                 (11, fresh),
                 (41, msg.get(41).unwrap_or("NONE").to_owned()),
@@ -577,7 +585,7 @@ impl Run<'_> {
                 (434, if msg.kind == "F" { "1" } else { "2" }.into()),
                 (102, "1".into()),
                 (58, "FIXTester venue does not know the order".into()),
-            ],
+            ]),
         }))
     }
 
@@ -642,7 +650,7 @@ impl Run<'_> {
         Ok(Out {
             leg: Leg::Venue,
             kind: "9",
-            fields: self.order.venue_report(&report, self.options.venue, "", ""),
+            fields: can_send(self.order.venue_report(&report, self.options.venue, "", "")),
         })
     }
 
@@ -671,7 +679,7 @@ impl Run<'_> {
         Out {
             leg: Leg::Venue,
             kind: "8",
-            fields,
+            fields: can_send(fields),
         }
     }
 
@@ -1142,7 +1150,9 @@ impl Run<'_> {
         let orders = std::mem::take(&mut self.faulty.at_venue);
         for order in orders {
             let id = order.get(11).unwrap_or_default().to_owned();
-            if self.order.venue.used.contains(&id) || self.faulty.done.contains(&id) {
+            let known = self.order.venue.used.contains(&id) || self.faulty.done.contains(&id);
+            // An order without a ClOrdID is never the one that is already closed.
+            if known && !id.is_empty() {
                 continue;
             }
             self.faulty.done.push(id);
