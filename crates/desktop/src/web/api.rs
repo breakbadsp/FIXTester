@@ -834,6 +834,23 @@ pub async fn tests_oms(State(s): State<WebState>) -> Json<serde_json::Value> {
     }))
 }
 
+pub async fn tests_faults(State(s): State<WebState>) -> Json<serde_json::Value> {
+    use crate::counterparty::session_faults::Scenario;
+    let report = s.engine.counterparty_lab().faults();
+    Json(serde_json::json!({
+        "catalogue": Scenario::catalogue().collect::<Vec<_>>(),
+        "report": report.as_deref(),
+    }))
+}
+
+/// A POST, because the settings hold the Logon password.
+pub async fn tests_faults_preview(
+    State(s): State<WebState>,
+    Json(config): Json<crate::counterparty::session_faults::Config>,
+) -> Result<Json<crate::counterparty::session_faults::Preview>, ApiError> {
+    run_blocking(&s.engine, move |e| e.preview_faults(&config).map(Json)).await
+}
+
 #[derive(Deserialize)]
 pub struct EvidenceQuery {
     id: u64,

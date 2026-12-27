@@ -61,6 +61,7 @@ const RUST_EXEMPT: &[&str] = &["theme.rs", "tests.rs", "verification.rs"];
 const WEB_FILES: &[&str] = &[
     "src/web/app.html",
     "src/web/dock.js",
+    "src/web/faults.js",
     "src/web/tests.html",
     "src/web/tests.js",
 ];

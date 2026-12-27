@@ -4,6 +4,7 @@ mod dma;
 pub(crate) mod live;
 pub mod oms;
 mod runner;
+pub mod session_faults;
 pub use active::Preview;
 pub(crate) use live::Connection;
 use live::Tap;
@@ -26,6 +27,7 @@ pub enum Source {
     History,
     DmaHistory,
     OmsSuite,
+    SessionFaults,
     Import,
     Live,
     Active,
@@ -72,6 +74,9 @@ pub struct Results {
     extra_problems: Vec<Problem>,
     #[serde(skip)]
     dma: Option<dma::Scope>,
+    /// Each sent message is a deliberate fault or setup for one.
+    #[serde(skip)]
+    faults: bool,
     pub reply_ms: u64,
     pub end_ms: u64,
     pub limits: Vec<&'static str>,
@@ -381,6 +386,7 @@ fn analyze_with(
         secondary: None,
         extra_problems: vec![],
         dma: None,
+        faults: false,
         reply_ms: header.policy.reply_ms,
         end_ms: header.end_ms,
         limits,
@@ -455,6 +461,7 @@ fn analyze_pair_with(
         secondary: Some((vp, venue_rec)),
         extra_problems,
         dma,
+        faults: false,
         reply_ms,
         end_ms,
         limits,
@@ -464,6 +471,32 @@ fn analyze_pair_with(
         rows,
         recording: client_rec,
     })
+}
+
+/// Analyzes a session fault recording. The faults that FIXTester sent are not problems, and the
+/// verdicts of the suite replace the FIXReagent scenarios, which know only one reaction for each.
+/// The unsure session checks go too: they cannot tell a deliberate fault from a lost message.
+fn analyze_faults(
+    recording: Recording,
+    source: Source,
+    p: Profile,
+    custom_tags: String,
+    extra_problems: Vec<Problem>,
+) -> Result<Results> {
+    let mut results = analyze_with(recording, source, p, custom_tags)?;
+    results.problems.retain(|p| {
+        p.direction != Direction::Sent
+            && p.area != Area::Scenario
+            && (p.area != Area::Session || p.severity == Severity::MustFix)
+    });
+    results
+        .problems
+        .splice(0..0, extra_problems.iter().cloned());
+    results.problems.sort_by_key(|p| p.severity);
+    results.summary = problem::summary(&results.problems, &results.rows);
+    results.extra_problems = extra_problems;
+    results.faults = true;
+    Ok(results)
 }
 
 fn merge_cases(primary: Vec<Case>, secondary: Vec<Case>) -> Vec<Case> {

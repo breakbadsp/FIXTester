@@ -1307,6 +1307,12 @@ impl Engine {
     ) -> Result<crate::counterparty::Preview> {
         self.lock().store.preview_test(id, scenario, reply_ms)
     }
+    pub fn preview_faults(
+        &self,
+        config: &crate::counterparty::session_faults::Config,
+    ) -> Result<crate::counterparty::session_faults::Preview> {
+        self.lock().store.preview_faults(config)
+    }
     pub fn preview_all(
         &self,
         id: i64,
