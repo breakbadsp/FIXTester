@@ -833,6 +833,24 @@ fn the_history_check_does_not_compare_a_tag_that_the_venue_repeats() {
 }
 
 #[test]
+fn the_history_check_names_a_changed_customer_once() {
+    let mut options = options(Version::Fix44, Version::Fix44);
+    options.customer = "CUST".into();
+    let change = |leg, msg: &mut Msg, _| {
+        if venue(leg, msg, &["D"]) {
+            set_party(&mut msg.fields, "3", "WRONG");
+        }
+    };
+    let (.., wire) = simulate_change(&options, Scenario::NewAck, Fault::None, || 0, change);
+    let found = correlate_wire(Version::Fix44, Version::Fix44, wire);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        format!("{found:?}").contains("Customer is WRONG"),
+        "{found:?}"
+    );
+}
+
+#[test]
 fn a_tag_that_the_venue_version_has_no_place_for_can_be_dropped() {
     let mut options = options(Version::Fix44, Version::Fix42);
     options.extra = profile::parse_tags("D:543=X").unwrap();
