@@ -2,7 +2,7 @@
 //! The recordings hold no OMS state, so every pairing here is inferred: exact IDs first,
 //! then order terms and arrival order. An OMS may reject or answer a request on its own,
 //! so only a request with neither a forward nor an answer is a drop.
-use super::oms::{Msg, leg_field, legs, same_time};
+use super::oms::{Key, Msg, carries, leg_field, legs, same_time, value_of, writable};
 use super::problem::{Area, Direction, Hit, Problem, Severity};
 use crate::model::execution::parse_qty;
 use fix_codec::{GroupDef, Member};
@@ -586,7 +586,11 @@ impl State {
             }
         }
         for (sent, forwarded) in legs(&c.msg.fields).into_iter().zip(legs(&v.msg.fields)) {
-            for (tag, value) in sent.iter().filter(|(tag, _)| leg_field(*tag)) {
+            let venue = self.venue_ver;
+            for (tag, value) in sent
+                .iter()
+                .filter(|(tag, _)| leg_field(venue, v.kind(), *tag))
+            {
                 let actual = forwarded.iter().find(|(t, _)| t == tag).map(|(_, a)| a);
                 if actual != Some(value) && !qty_equal(actual.map(String::as_str), Some(value)) {
                     let observed = format!(
@@ -605,18 +609,37 @@ impl State {
         let dict = self.client_ver.dictionary();
         // The first value of a tag inside a group does not identify its entry.
         let groups = dict.message(c.kind()).map_or(&[][..], |m| m.body.groups);
-        let venue_dict = self.venue_ver.dictionary();
-        let venue_body = venue_dict.message(v.kind());
+        let venue = self.venue_ver;
         for (tag, sent) in &c.msg.fields {
-            let own = matches!(tag, 11 | 21 | 37 | 41 | 60)
+            let own = matches!(tag, 11 | 21 | 37 | 41 | 60 | 109)
                 || TERMS.contains(tag)
-                || leg_field(*tag)
                 || groups.iter().any(|group| in_group(group, *tag))
-                // A session field, or one that the venue's FIX version does not have.
-                || dict.field(*tag).is_some()
-                    && venue_body.is_none_or(|m| !m.body.contains(*tag));
+                // A session field, or one that the venue's FIX version cannot write.
+                || dict.field(*tag).is_some() && !carries(venue, v.kind(), Key::Tag(*tag))
+                || v.msg.get(*tag).is_none() && !writable(venue, v.kind(), *tag, sent);
             if !own && v.msg.get(*tag) != Some(sent) {
                 self.note(Direction::Received, "dma.changed_tag", *tag, v, c);
+            }
+        }
+        for (key, name) in [(Key::Customer, "Customer"), (Key::Trader, "Trader")] {
+            let Some(sent) = value_of(&c.msg.fields, key) else {
+                continue;
+            };
+            let got = value_of(&v.msg.fields, key);
+            if got != Some(sent) && carries(self.venue_ver, v.kind(), key) {
+                self.issues.push(Issue {
+                    severity: Severity::Note,
+                    direction: Direction::Received,
+                    rule: "dma.changed_tag",
+                    tag: if self.venue_ver == Version::Fix42 {
+                        109
+                    } else {
+                        448
+                    },
+                    kind: v.kind().to_owned(),
+                    id: v.id,
+                    observed: format!("{name} is {}, sent {sent}", got.unwrap_or("missing")),
+                });
             }
         }
     }

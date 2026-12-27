@@ -328,11 +328,63 @@ pub struct Rule {
     want: Option<Want>,
 }
 
-pub(super) fn rule<'r>(rules: &'r [Rule], kind: &str, key: Key) -> Option<&'r Want> {
+/// The last rule for `key`. A rule without message types covers only the messages that can carry
+/// the field, so `100=XLON` does not ask for a route on a cancel.
+pub(super) fn rule<'r>(
+    rules: &'r [Rule],
+    version: Version,
+    kind: &str,
+    key: Key,
+) -> Option<&'r Want> {
     rules
         .iter()
-        .rfind(|rule| rule.key == key && applies(&rule.kinds, kind))
+        .rfind(|rule| {
+            rule.key == key
+                && applies(&rule.kinds, kind)
+                && (!rule.kinds.is_empty() || carries(version, kind, key))
+        })
         .and_then(|rule| rule.want.as_ref())
+}
+
+/// No FIX version defines the tag. A tag of a later version is not custom in an earlier one.
+fn custom(tag: u32) -> bool {
+    let versions = [Version::Fix42, Version::Fix43, Version::Fix44];
+    versions
+        .iter()
+        .all(|version| version.dictionary().field(tag).is_none())
+}
+
+/// The FIX version has a place for the field in this message type. Any message can carry a
+/// custom tag.
+pub(crate) fn carries(version: Version, kind: &str, key: Key) -> bool {
+    let body = version
+        .dictionary()
+        .message(kind)
+        .map(|message| message.body);
+    let has = |tag: u32| body.is_some_and(|body| body.contains(tag));
+    let parties = body.is_some_and(|body| body.group(453).is_some());
+    match key {
+        Key::Tag(tag) => custom(tag) || has(tag) || leg_field(version, kind, tag),
+        Key::Customer => has(109) || parties,
+        Key::Trader => parties,
+    }
+}
+
+/// The FIX version can also write this value in the field. FIX 4.3 has no SecurityType `OPT`.
+pub(crate) fn writable(version: Version, kind: &str, tag: u32, value: &str) -> bool {
+    let field = version.dictionary().field(tag);
+    carries(version, kind, Key::Tag(tag)) && field.is_none_or(|field| field.accepts_value(value))
+}
+
+/// The field belongs to one leg of a multileg order, and not to a group inside the leg.
+pub(crate) fn leg_field(version: Version, kind: &str, tag: u32) -> bool {
+    let message = version.dictionary().message(kind);
+    message
+        .and_then(|message| message.body.group(555))
+        .is_some_and(|group| {
+            let mut members = group.members.iter();
+            members.any(|member| matches!(member, Member::Field(field) if *field == tag))
+        })
 }
 
 pub(super) fn applies(kinds: &[String], kind: &str) -> bool {
@@ -342,15 +394,9 @@ pub(super) fn applies(kinds: &[String], kind: &str) -> bool {
 /// The tags to add to one message. Tags for all message types go only where the FIX version
 /// defines them.
 pub(super) fn tags_for(tags: &[TagValue], version: Version, kind: &str) -> Vec<(u32, String)> {
-    let dict = version.dictionary();
     let mut out: Vec<(u32, String)> = Vec::new();
     for entry in tags.iter().filter(|entry| applies(&entry.kinds, kind)) {
-        let defined = !entry.kinds.is_empty()
-            || dict.field(entry.tag).is_none()
-            || dict
-                .message(kind)
-                .is_some_and(|message| message.body.contains(entry.tag));
-        if !defined {
+        if entry.kinds.is_empty() && !carries(version, kind, Key::Tag(entry.tag)) {
             continue;
         }
         out.retain(|(tag, _)| *tag != entry.tag);
@@ -466,6 +512,12 @@ fn legs(text: &str) -> Result<Vec<Vec<(u32, String)>>> {
         for entry in parse_tags(line)? {
             let at = place(entry.tag)
                 .ok_or_else(|| invalid(format!("Tag {} is not a leg field.", entry.tag)))?;
+            if entry.value.is_empty() {
+                return Err(invalid(format!(
+                    "Enter a value for leg field {}.",
+                    entry.tag
+                )));
+            }
             leg.push((at, (entry.tag, entry.value)));
         }
         leg.sort_by_key(|(at, _)| *at);
@@ -562,7 +614,13 @@ pub(super) fn resolve(
     let options = Options {
         symbol,
         instrument,
-        legs: legs(&system.legs)?,
+        legs: legs(&system.legs)?
+            .into_iter()
+            .map(|mut leg| {
+                leg.retain(|(tag, _)| leg_field(session.client, "AB", *tag));
+                leg
+            })
+            .collect(),
         side: layer.side,
         qty: if qty.is_empty() {
             0
@@ -604,6 +662,16 @@ pub(super) fn check_tags(options: &Options) -> Result<()> {
             )));
         }
         sendable(options.client, entry)?;
+    }
+    let values = [
+        (55, &options.symbol),
+        (109, &options.customer),
+        (109, &options.trader),
+    ];
+    let values = values.into_iter().map(|(tag, value)| (tag, value.as_str()));
+    let legs = options.legs.iter().flatten();
+    for (tag, value) in values.chain(legs.map(|(tag, value)| (*tag, value.as_str()))) {
+        sendable(options.client, &TagValue::new(tag, value))?;
     }
     for entry in &options.venue_extra {
         if VENUE_MANAGED.contains(&entry.tag) {
@@ -675,17 +743,19 @@ pub(super) fn allowed(group: &LoadGlobals, direct: &Layer, version: Version) -> 
     let sent = lists
         .iter()
         .filter_map(|text| parse_tags(text).ok())
-        .flatten();
+        .flatten()
+        .map(|entry| (entry.tag, entry.kinds.is_empty()));
     let wanted = expected
         .iter()
         .filter_map(|text| parse_rules(text).ok())
         .flatten()
         .filter_map(|rule| match rule.key {
-            Key::Tag(tag) => Some(tag),
+            Key::Tag(tag) => Some((tag, rule.kinds.is_empty())),
             Key::Customer | Key::Trader => None,
         });
-    for tag in sent.map(|entry| entry.tag).chain(wanted) {
-        if dict.field(tag).is_none() {
+    for (tag, every_type) in sent.chain(wanted) {
+        // Only an entry with message types puts a tag of another FIX version on this leg.
+        if dict.field(tag).is_none() && (custom(tag) || !every_type) {
             items.insert(tag.to_string());
         }
     }

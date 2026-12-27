@@ -68,6 +68,19 @@ fn cases() -> Vec<Case> {
             let at = f.iter().position(|(tag, _)| *tag == 623).unwrap();
             f.remove(at);
         }, MultilegNewAck, Fail("Leg 1."), "dma.terms_mismatch"),
+        case!("leg currency changed", venue ["AB"], |f, _| {
+            let currency = f.iter_mut().rfind(|(tag, _)| *tag == 942).unwrap();
+            currency.1 = "EUR".into();
+        }, MultilegNewAck, Fail("Leg 2. NewOrderMultileg on the venue leg: LegStrikeCurrency (942)"), "dma.terms_mismatch"),
+        case!("identifier dropped", venue ["D"], |f, _| remove(f, 48), NewAck, Note("48"), "dma.changed_tag"),
+        case!("identifier wrong", venue ["D"], |f, _| set(f, 48, "WRONG"), NewAck, Fail("SecurityID (48)"), "dma.changed_tag"),
+        case!("customer wrong", venue ["D"], |f, _| {
+            set_party(f, "3", "WRONG");
+            if get(f, 109).is_some() {
+                set(f, 109, "WRONG");
+            }
+        }, NewAck, Note("customer"), "dma.changed_tag"),
+        case!("trader wrong", venue ["AB"], |f, _| set_party(f, "11", "WRONG"), MultilegNewAck, Note("trader"), "dma.changed_tag"),
         case!("client OrderID changes", client ["8"], |f, n| set(f, 37, &format!("O{n}")), FullFill, Fail("OrderID (37) changed"), "dma.state_mismatch"),
         case!("client price", client ["8"], |f, _| set(f, 44, "1.11"), NewAck, Fail("Price (44)"), "dma.state_mismatch"),
         case!("client order type", client ["8"], |f, _| set(f, 40, "1"), NewAck, Fail("OrdType (40)"), "dma.state_mismatch"),
@@ -81,7 +94,34 @@ fn cases() -> Vec<Case> {
 fn with_custom_tag(client: Version, venue: Version) -> Options {
     let mut options = options(client, venue);
     options.extra.push(TagValue::new(9001, "DESK-7"));
+    options.instrument = profile::parse_tags("48=US0378331005;22=4").unwrap();
+    options.customer = "CUST".into();
+    if client != Version::Fix42 {
+        options.trader = "TRADER".into();
+    }
+    options.legs = ["1", "2"]
+        .map(|side| {
+            vec![
+                (600, "ACME".into()),
+                (623, "1".into()),
+                (624, side.into()),
+                (942, "USD".into()),
+            ]
+        })
+        .to_vec();
     options
+}
+
+/// Gives the party with this role another ID.
+fn set_party(fields: &mut [(u32, String)], role: &str, id: &str) {
+    let mut at = None;
+    for index in 0..fields.len() {
+        match (fields[index].0, fields[index].1.as_str()) {
+            (448, _) => at = Some(index),
+            (452, found) if found == role => id.clone_into(&mut fields[at.unwrap()].1),
+            _ => {}
+        }
+    }
 }
 
 #[test]
@@ -287,68 +327,191 @@ fn a_profile_that_describes_the_mapping_passes_only_that_mapping() {
 
 #[test]
 fn a_full_profile_sends_valid_fix_and_a_faithful_relay_passes_in_every_version_pair() {
-    for client in super::tests::VERSIONS {
-        for venue in super::tests::VERSIONS {
-            let trader = if client == Version::Fix42 { "" } else { "TR-1" };
-            let group = group(serde_json::json!({
-                "system": {
-                    "normal": "55=ACME;48=US0378331005;22=4;207=XNAS",
-                    "legs": "623=1;600=ACME;624=1\n600=IBM;623=2;624=2",
-                },
-                "all": {
-                    "qty": "200", "price": "10.25", "trader": trader, "side": "5",
-                    "venue_expect": "account=(same);customer=(same);100=(same)",
-                },
-            }));
+    let versions = super::tests::VERSIONS;
+    let share = "55=ACME;48=US0378331005;22=4;207=XNAS";
+    for pair in versions.iter().flat_map(|c| versions.map(|v| [*c, v])) {
+        // FIX 4.3 describes an option only with CFICode.
+        let option = if pair[0] == Version::Fix43 {
+            "55=ACME;461=OCXXXX;200=202612;541=20261218;202=150"
+        } else {
+            "55=ACME;167=OPT;200=202612;205=18;541=20261218;201=1;202=150"
+        };
+        for (instrument, mapped) in [(share, false), (option, false), (share, true)] {
             for scenario in Scenario::ALL {
-                if scenario.requires_fix43() && [client, venue].contains(&Version::Fix42) {
-                    continue;
-                }
-                let options = resolve(&group, scenario, [client, venue]).unwrap().unwrap();
-                // Another FIX version can lack a tag, so an OMS cannot relay it there.
-                let keep = |leg, msg: &mut Msg, _| {
-                    let version = if leg == Leg::Client { client } else { venue };
-                    let customer = value_of(&msg.fields, Key::Customer).map(str::to_owned);
-                    let trader = value_of(&msg.fields, Key::Trader).map(str::to_owned);
-                    if leg == Leg::Venue && client != venue {
-                        msg.fields
-                            .retain(|(t, _)| !matches!(t, 109 | 447 | 448 | 452 | 453));
-                        let (Some(id), kind) = (customer, msg.kind.as_str()) else {
-                            return;
-                        };
-                        if version == Version::Fix42 {
-                            msg.fields.push((109, id));
-                        } else if kind != "q" {
-                            msg.fields.push((453, "1".into()));
-                            msg.fields
-                                .extend([(448, id), (447, "D".into()), (452, "3".into())]);
-                        }
-                        if let Some(id) = trader {
-                            msg.fields
-                                .extend([(448, id), (447, "D".into()), (452, "11".into())]);
-                        }
-                    }
-                };
-                let name = format!("{client:?}/{venue:?} {scenario:?}");
-                let (v, sent, wire) = simulate_change(&options, scenario, Fault::None, || 0, keep);
-                let found = correlate_wire(client, venue, wire);
-                assert!(found.is_empty(), "{name}: {found:?}");
-                assert!(v.pass, "{name}: {}", v.reason);
-                assert!(
-                    v.notes.is_empty() && v.differences.is_empty(),
-                    "{name}: {v:?}"
-                );
-                for out in sent {
-                    let version = if out.leg == Leg::Client {
-                        client
-                    } else {
-                        venue
-                    };
-                    super::tests::assert_valid_fix(version, &out, &name);
+                if !(scenario.requires_fix43() && pair.contains(&Version::Fix42)) {
+                    relay_faithfully(pair, instrument, mapped, scenario);
                 }
             }
         }
     }
+}
+
+/// Relays one scenario as a correct OMS does. `mapped` gives the venue other values, which the
+/// profile expects.
+fn relay_faithfully(pair: [Version; 2], instrument: &str, mapped: bool, scenario: Scenario) {
+    let [client, venue] = pair;
+    let trader = if client == Version::Fix42 { "" } else { "TR-1" };
+    let (venue_expect, client_expect) = if mapped {
+        ("account=STREET;customer=BLOCK;100=XLON", "account=DESK")
+    } else {
+        ("account=(same);customer=(same);100=(same)", "")
+    };
+    let group = group(serde_json::json!({
+        "system": {
+            "normal": instrument,
+            "legs": "623=1;600=ACME;624=1;942=USD\n600=IBM;623=2;624=2",
+        },
+        "all": {
+            "qty": "200", "price": "10.25", "trader": trader, "side": "5",
+            "venue_expect": venue_expect, "client_expect": client_expect,
+        },
+    }));
+    let options = resolve(&group, scenario, pair).unwrap().unwrap();
+    let relay = |leg, msg: &mut Msg, _| {
+        let version = if leg == Leg::Client { client } else { venue };
+        convert(version, msg);
+        let kind = msg.kind.clone();
+        let mut map = |key, tag, value| {
+            if mapped && carries(version, &kind, key) {
+                set(&mut msg.fields, tag, value);
+            }
+        };
+        if leg == Leg::Client {
+            map(Key::Tag(1), 1, "DESK");
+            return;
+        }
+        map(Key::Tag(1), 1, "STREET");
+        map(Key::Tag(100), 100, "XLON");
+        if version == Version::Fix42 {
+            map(Key::Customer, 109, "BLOCK");
+        } else if mapped && carries(version, &kind, Key::Customer) {
+            if value_of(&msg.fields, Key::Customer).is_none() {
+                msg.fields.extend([(448, String::new()), (452, "3".into())]);
+            }
+            set_party(&mut msg.fields, "3", "BLOCK");
+        }
+    };
+    let name = format!("{client:?}/{venue:?} {scenario:?} {instrument} {mapped}");
+    let (v, sent, wire) = simulate_change(&options, scenario, Fault::None, || 0, relay);
+    assert!(v.pass, "{name}: {}", v.reason);
+    let quiet = v.notes.is_empty() && v.differences.is_empty();
+    assert!(quiet, "{name}: {v:?}");
+    if !mapped {
+        let found = correlate_wire(client, venue, wire);
+        assert!(found.is_empty(), "{name}: {found:?}");
+    }
+    for out in sent {
+        let version = if out.leg == Leg::Client {
+            client
+        } else {
+            venue
+        };
+        super::tests::assert_valid_fix(version, &out, &name);
+    }
+}
+
+/// Writes each fact in the form of the receiving FIX version.
+fn convert(version: Version, msg: &mut Msg) {
+    let kind = msg.kind.clone();
+    let has = |tag| carries(version, &kind, Key::Tag(tag));
+    let read = |key| value_of(&msg.fields, key).map(str::to_owned);
+    let (customer, trader) = (read(Key::Customer), read(Key::Trader));
+    let date = maturity_date(&msg.fields);
+    let call = read(Key::Tag(201)).is_some() || read(Key::Tag(461)).is_some();
+    let fields = &mut msg.fields;
+    if !has(461) {
+        remove(fields, 461);
+    }
+    fields.retain(|(tag, _)| {
+        !matches!(tag, 109 | 447 | 448 | 452 | 453)
+            && (!matches!(tag, 201 | 205 | 541) || has(*tag))
+    });
+    if let Some(date) = date {
+        for (tag, value) in [(541, date.as_str()), (205, &date[6..])] {
+            if has(tag) {
+                set(fields, tag, value);
+            }
+        }
+    }
+    if call && version == Version::Fix43 {
+        remove(fields, 167);
+        set(fields, 461, "OCXXXX");
+    } else if call && has(201) {
+        set(fields, 167, "OPT");
+        set(fields, 201, "1");
+    }
+    if !carries(version, &kind, Key::Customer) {
+        return;
+    }
+    if version == Version::Fix42 {
+        fields.extend(customer.map(|id| (109, id)));
+        return;
+    }
+    let parties = [(customer, "3"), (trader, "11")];
+    let parties: Vec<_> = parties
+        .into_iter()
+        .filter_map(|(id, role)| Some((id?, role)))
+        .collect();
+    if !parties.is_empty() {
+        fields.push((453, parties.len().to_string()));
+    }
+    for (id, role) in parties {
+        fields.extend([(448, id), (447, "D".into()), (452, role.into())]);
+    }
+}
+
+#[test]
+fn an_option_that_another_fix_version_writes_wrong_or_not_at_all_is_found() {
+    let run = |pair: [Version; 2], change: Change| {
+        let group = group(serde_json::json!({
+            "system": { "normal": "55=ACME;167=OPT;200=202612;205=18;541=20261218;201=1;202=150" },
+            "all": { "qty": "100", "price": "10" },
+        }));
+        let options = resolve(&group, Scenario::NewAck, pair).unwrap().unwrap();
+        let relay = |leg, msg: &mut Msg, number| {
+            convert(if leg == Leg::Client { pair[0] } else { pair[1] }, msg);
+            change(leg, msg, number);
+        };
+        simulate_change(&options, Scenario::NewAck, Fault::None, || 0, relay).0
+    };
+    let to_44 = [Version::Fix42, Version::Fix44];
+    let to_43 = [Version::Fix44, Version::Fix43];
+    let wrong_day = run(to_44, |leg, msg, _| {
+        if venue(leg, msg, &["D"]) {
+            set(&mut msg.fields, 541, "20261225");
+        }
+    });
+    assert!(
+        !wrong_day.pass && wrong_day.reason.contains("20261218"),
+        "{wrong_day:?}"
+    );
+    let no_day = run(to_44, |_, msg, _| remove(&mut msg.fields, 541));
+    assert!(no_day.pass, "{}", no_day.reason);
+    assert_eq!(no_day.differences[0].key, "205");
+    let put = run(to_43, |leg, msg, _| {
+        if venue(leg, msg, &["D"]) {
+            set(&mut msg.fields, 461, "OPXXXX");
+        }
+    });
+    assert!(!put.pass && put.reason.contains("(201)"), "{put:?}");
+    let future = run(to_43, |leg, msg, _| {
+        if venue(leg, msg, &["D"]) {
+            set(&mut msg.fields, 461, "FCXXXX");
+        }
+    });
+    assert!(
+        !future.pass && future.reason.contains("(167)"),
+        "{future:?}"
+    );
+    let no_strike = run(to_44, |leg, msg, _| {
+        if leg == Leg::Venue {
+            remove(&mut msg.fields, 202);
+        }
+    });
+    assert!(
+        !no_strike.pass && no_strike.reason.contains("StrikePrice (202)"),
+        "{no_strike:?}"
+    );
 }
 
 #[test]
@@ -445,6 +608,27 @@ fn a_wrong_setting_is_refused_before_anything_is_sent() {
         (
             serde_json::json!({"system": {"tick": "0"}}),
             "at most 5 decimals",
+        ),
+        (
+            serde_json::json!({"system": {"legs": "600=A;612=\n600=B"}}),
+            "Enter a value for leg field 612",
+        ),
+        (
+            serde_json::json!({"system": {"legs": "600=A;618=3;619=abc\n600=B"}}),
+            "Tag 618",
+        ),
+        (
+            serde_json::json!({"system": {"legs": "600=A\n600=B\u{e9}"}}),
+            "ASCII",
+        ),
+        (serde_json::json!({"all": {"trader": "Ren\u{e9}"}}), "ASCII"),
+        (
+            serde_json::json!({"all": {"customer": "Ren\u{e9}"}}),
+            "ASCII",
+        ),
+        (
+            serde_json::json!({"system": {"normal": "Ren\u{e9}"}}),
+            "ASCII",
         ),
         (
             serde_json::json!({"system": {"legs": "600=A"}}),
@@ -726,12 +910,12 @@ fn a_rule_for_a_leg_field_applies_to_each_leg() {
 fn agreed_tags_follow_the_profile_and_the_version_of_each_leg() {
     let group = group(serde_json::json!({
         "system": { "allowed": "447=N, 5001" },
-        "all": { "client_tags": "9001=A;100=X", "venue_expect": "9200=(present)" },
+        "all": { "client_tags": "9001=A;100=X;541=20261218", "venue_expect": "9200=(present);D:543=X" },
         "scenarios": { "cancel": { "venue_tags": "9100=B" } }
     }));
     let allowed = |version| profile::allowed(&group, &Layer::default(), version);
     assert_eq!(allowed(Version::Fix44), "447=N, 5001, 9001, 9100, 9200");
-    assert_eq!(allowed(Version::Fix42), "5001, 9001, 9100, 9200");
+    assert_eq!(allowed(Version::Fix42), "5001, 543, 9001, 9100, 9200");
 }
 
 #[test]
@@ -777,4 +961,38 @@ fn a_form_shows_the_value_that_a_blank_setting_takes() {
     let suite = group.suite.as_ref().unwrap();
     assert!(suite.has(Level::All) && suite.has(cancels) && suite.has(one));
     assert!(!suite.has(Level::Scenario(Scenario::NewAck)));
+}
+
+#[test]
+fn the_longest_wait_of_a_run_covers_the_deadlines_of_the_profile() {
+    let saved = |id, role| crate::store::SavedProfile {
+        id,
+        profile: crate::model::Profile {
+            name: format!("S{id}"),
+            version: Version::Fix44,
+            role,
+            sender: format!("S{id}"),
+            target: format!("T{id}"),
+            address: "127.0.0.1:9876".parse().unwrap(),
+            heartbeat: 30,
+        },
+    };
+    let wait = |suite: serde_json::Value| {
+        let config = Config {
+            client: 1,
+            venue: 2,
+            profile: Some(serde_json::json!({ "symbols": "ACME", "suite": suite })),
+            ..Config::default()
+        };
+        let client = saved(1, fix_session::Role::Initiator);
+        let venue = saved(2, fix_session::Role::Acceptor);
+        let plan = config.plan(&client, &venue, |_| Ok(None)).unwrap();
+        plan.longest_wait_ms()
+    };
+    let all = serde_json::json!({ "qty": "100", "price": "10" });
+    assert_eq!(wait(serde_json::json!({ "all": all })), 5_000);
+    let one = serde_json::json!({ "all": all, "scenarios": { "cancel": { "reply_ms": "90000" } } });
+    assert_eq!(wait(one), 90_000);
+    let person = serde_json::json!({ "all": all, "system": { "people_ms": "3600000" } });
+    assert_eq!(wait(person), 3_600_000);
 }

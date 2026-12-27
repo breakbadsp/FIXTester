@@ -266,7 +266,7 @@ fn run_suite(engine: &Engine, config: &Config) -> Result<Report> {
     let suite: oms::Config = serde_json::from_value(value.into())
         .map_err(|e| invalid(format!("Invalid suite config: oms: {e}")))?;
     // Find a bad setting before the OMS sees a Logon.
-    suite.plan(&client, &venue, |label| {
+    let plan = suite.plan(&client, &venue, |label| {
         Ok(engine.load_globals()?.group(label).cloned())
     })?;
 
@@ -282,7 +282,7 @@ fn run_suite(engine: &Engine, config: &Config) -> Result<Report> {
 
     let started = now().0;
     let clock = Instant::now();
-    let quiet = Duration::from_millis(suite.reply_ms.max(60_000).saturating_mul(30));
+    let quiet = Duration::from_millis(plan.longest_wait_ms().max(60_000).saturating_mul(30));
     engine.counterparty(Command::Suite(suite))?;
     wait_done(engine, quiet)?;
     let lab = engine.counterparty_lab();

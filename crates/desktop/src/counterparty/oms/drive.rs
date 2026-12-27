@@ -56,6 +56,20 @@ pub(crate) struct Plan {
     pub allowed: [String; 2],
 }
 
+impl Plan {
+    /// The longest time that one step of the run can wait for the OMS.
+    pub fn longest_wait_ms(&self) -> u64 {
+        let options = self
+            .cases
+            .iter()
+            .filter_map(|(_, options)| options.as_ref().ok());
+        options
+            .map(|options| options.reply_ms.max(options.people_ms.unwrap_or_default()))
+            .max()
+            .unwrap_or_default()
+    }
+}
+
 impl Config {
     /// The test profile of the run, with the operator's own symbol on top.
     fn group(

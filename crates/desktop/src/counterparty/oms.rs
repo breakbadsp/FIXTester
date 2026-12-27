@@ -13,12 +13,13 @@ mod tests;
 pub use drive::{Config, Line, Outcome, ScenarioResult, SuiteReport};
 pub(crate) use drive::{Legs, Plan, run_suite};
 pub use profile::{Input, Layer, Level, SuiteProfile, System, TagValue};
+pub(crate) use profile::{Key, carries, leg_field, writable};
 pub use script::{Entry, Scenario, ScenarioGroup};
 
 use crate::model::execution::{Action, format_qty, parse_qty};
 use fix_dict::Version;
 use order::{Order, Pending, Report, SCALE, Special};
-use profile::{Key, Rule, Want};
+use profile::{Rule, Want};
 use script::{Request, Step};
 use serde::Serialize;
 use std::collections::{BTreeSet, VecDeque};
@@ -852,17 +853,11 @@ impl<'a> Run<'a> {
             }
         }
         let kind = venue_kind(request, self.order.spec.multileg);
-        for (tag, value) in profile::tags_for(&self.options.instrument, self.options.client, kind) {
-            // These tell one derivative from another. Other identifiers can be left out.
-            if matches!(tag, 167 | 200 | 201 | 202 | 205 | 541) || msg.get(tag).is_some() {
-                fields.text(tag, &value)?;
-            }
-        }
-        fields.finish(&profile::tags_for(
-            &self.options.extra,
-            self.options.client,
-            kind,
-        ))?;
+        let version = self.options.client;
+        let mut added = profile::tags_for(&self.options.instrument, version, kind);
+        fields.instrument(&added)?;
+        added.extend(profile::tags_for(&self.options.extra, version, kind));
+        fields.finish(&added)?;
         let differences = fields.differences;
         self.note(differences);
         match request {
@@ -1015,7 +1010,7 @@ impl<'a> Run<'a> {
         };
         let rules = profile::rules_of(self.options, Leg::Client);
         let free = matches!(
-            profile::rule(rules, &msg.kind, Key::Tag(37)),
+            profile::rule(rules, self.options.client, &msg.kind, Key::Tag(37)),
             Some(Want::Any)
         );
         let old = self.client_order.replace(id.to_owned());
@@ -1117,7 +1112,7 @@ impl Expect<'_> {
         actual: Option<&str>,
         original: Option<&str>,
     ) -> Option<Result<(), String>> {
-        let want = profile::rule(self.rules, &self.msg.kind, key)?;
+        let want = profile::rule(self.rules, self.version, &self.msg.kind, key)?;
         let equal = |expected: &str| {
             actual.is_some_and(|value| {
                 value == expected
@@ -1189,7 +1184,11 @@ impl Expect<'_> {
         }
         for (number, (sent, received)) in sent.into_iter().zip(received).enumerate() {
             // The last leg runs to the end of the message.
-            for (tag, value) in sent.iter().filter(|(tag, _)| leg_field(*tag)) {
+            let kind = &self.msg.kind;
+            for (tag, value) in sent
+                .iter()
+                .filter(|(t, _)| leg_field(self.version, kind, *t))
+            {
                 let actual = received.iter().find(|(t, _)| t == tag);
                 let actual = actual.map(|(_, v)| v.as_str());
                 let key = Key::Tag(*tag);
@@ -1218,12 +1217,14 @@ impl Expect<'_> {
             open.extend([58, 60, 102].map(Key::Tag));
         }
         let rules = self.rules.iter();
-        let set_by_profile =
-            rules.filter(|r| profile::rule(self.rules, &self.msg.kind, r.key).is_some());
+        let set_by_profile = rules
+            .filter(|r| profile::rule(self.rules, self.version, &self.msg.kind, r.key).is_some());
         open.extend(set_by_profile.map(|rule| rule.key));
         for key in open {
             // Leg fields repeat, and `check_order_id` handles OrderID.
-            if self.judged.contains(&key) || matches!(key, Key::Tag(tag) if leg_field(tag)) {
+            let kind = &self.msg.kind;
+            let on_leg = matches!(key, Key::Tag(tag) if leg_field(self.version, kind, tag));
+            if self.judged.contains(&key) || on_leg {
                 continue;
             }
             let sent = value_of(self.sent, key);
@@ -1232,7 +1233,7 @@ impl Expect<'_> {
                 result?;
                 continue;
             }
-            let Some(sent) = sent else {
+            let Some(sent) = sent.filter(|_| profile::carries(self.version, kind, key)) else {
                 continue;
             };
             let kept = match (key, actual) {
@@ -1244,22 +1245,74 @@ impl Expect<'_> {
                 (_, actual) => actual == Some(sent),
             };
             if !kept {
-                self.differences.push(Difference {
-                    leg: self.leg,
-                    field: self.name(key),
-                    key: match key {
-                        Key::Tag(tag) => tag.to_string(),
-                        Key::Customer => "customer".into(),
-                        Key::Trader => "trader".into(),
-                    },
-                    sent: sent.to_owned(),
-                    received: actual.map(str::to_owned),
-                    msg: self.msg.clone(),
-                });
+                self.differ(key, sent.to_owned(), actual.map(str::to_owned));
             }
         }
         Ok(())
     }
+
+    fn differ(&mut self, key: Key, sent: String, received: Option<String>) {
+        self.differences.push(Difference {
+            leg: self.leg,
+            field: self.name(key),
+            key: match key {
+                Key::Tag(tag) => tag.to_string(),
+                Key::Customer => "customer".into(),
+                Key::Trader => "trader".into(),
+            },
+            sent,
+            received,
+            msg: self.msg.clone(),
+        });
+    }
+
+    /// The instrument at the venue. A tag that tells one derivative from another must be there,
+    /// in the form of the venue's FIX version. Any other identifier is a difference if it is
+    /// missing, which [`Self::finish`] finds.
+    fn instrument(&mut self, tags: &[(u32, String)]) -> Result<(), String> {
+        for (tag, value) in tags {
+            let key = Key::Tag(*tag);
+            let kind = &self.msg.kind;
+            let needed = matches!(tag, 167 | 200 | 201 | 202 | 205 | 541)
+                && profile::writable(self.version, kind, *tag, value);
+            if needed || self.msg.get(*tag).is_some() {
+                self.text(*tag, value)?;
+                continue;
+            }
+            if profile::rule(self.rules, self.version, kind, key).is_some() {
+                continue;
+            }
+            // The other versions write the same fact in another field. CFICode (461) starts with
+            // the category and, for an option, C or P.
+            let code = self.msg.get(461);
+            let part = |at: usize| code.and_then(|code| code.get(at..=at)).map(str::to_owned);
+            let (sent, received) = match (tag, value.as_str()) {
+                (205 | 541, _) => (maturity_date(tags), maturity_date(&self.msg.fields)),
+                (167, "OPT") => (Some("O".into()), part(0)),
+                (167, "FUT") => (Some("F".into()), part(0)),
+                (201, "1") => (Some("C".into()), part(1)),
+                (201, _) => (Some("P".into()), part(1)),
+                _ => continue,
+            };
+            self.judged.insert(key);
+            if received.is_none() {
+                self.differ(key, value.clone(), None);
+            } else if sent.is_some() && sent != received {
+                return Err(self.differs(key, received.as_deref(), &sent.unwrap_or_default()));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// MaturityDate (541), or MaturityMonthYear (200) with MaturityDay (205).
+fn maturity_date(fields: &[(u32, String)]) -> Option<String> {
+    let get = |wanted: u32| fields.iter().find(|(tag, _)| *tag == wanted);
+    if let Some((_, date)) = get(541) {
+        return Some(date.clone());
+    }
+    let ((_, month), (_, day)) = get(200).zip(get(205))?;
+    Some(format!("{month}{day:0>2}"))
 }
 
 /// PartyRole (452) of the customer and of the trader who sent the order.
@@ -1278,7 +1331,7 @@ fn set(fields: &mut Vec<(u32, String)>, tag: u32, value: String) {
     }
 }
 
-fn value_of(fields: &[(u32, String)], key: Key) -> Option<&str> {
+pub(crate) fn value_of(fields: &[(u32, String)], key: Key) -> Option<&str> {
     let tag = |wanted: u32| {
         fields
             .iter()
@@ -1317,13 +1370,6 @@ pub(crate) fn legs(fields: &[(u32, String)]) -> Vec<&[(u32, String)]> {
         .zip(ends)
         .map(|(&a, b)| &fields[a..b])
         .collect()
-}
-
-pub(crate) fn leg_field(tag: u32) -> bool {
-    matches!(
-        tag,
-        556 | 564 | 565 | 566 | 587 | 588 | 600..=624 | 637 | 654 | 675 | 687 | 690
-    )
 }
 
 /// Compares two UTC timestamps to the precision that both have. FIX 4.2 systems often omit
