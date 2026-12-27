@@ -288,7 +288,7 @@ fn credentials_go_to_the_peer_and_to_no_report() {
     let id = profile(&tester, "initiator", "FIX.4.4", &address);
     let settings = Config {
         username: "desk".into(),
-        password: Secret("OPEN-SESAME".into()),
+        password: Secret("OPEN|SESAME".into()),
         ..config(id, Some(Scenario::Logout))
     };
     let preview = start(&tester, settings.clone());
@@ -298,7 +298,7 @@ fn credentials_go_to_the_peer_and_to_no_report() {
         .unwrap();
     let mut seen = String::new();
     let mut buffer = [0; 1024];
-    while !seen.contains("OPEN-SESAME") {
+    while !seen.contains("OPEN|SESAME") {
         let n = stream.read(&mut buffer).unwrap();
         assert!(n > 0, "{seen}");
         seen.push_str(&String::from_utf8_lossy(&buffer[..n]));
@@ -314,5 +314,6 @@ fn credentials_go_to_the_peer_and_to_no_report() {
         serde_json::to_string(&*lab.report().unwrap()).unwrap(),
         lab.status().message,
     );
-    assert!(!shown.contains("OPEN-SESAME"), "{shown}");
+    // A part of it is a leak too.
+    assert!(!shown.contains("SESAME"), "{shown}");
 }

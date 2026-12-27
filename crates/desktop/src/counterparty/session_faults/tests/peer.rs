@@ -420,7 +420,14 @@ impl Peer {
             .password
             .as_deref()
             .is_some_and(|p| get(fields, 554) != Some(p));
-        if kind != "A" || get(fields, 49) != Some("TESTER") || interval.is_none() || bad_password {
+        // A Logon with 141=Y has MsgSeqNum 1.
+        let bad_reset = reset && seq != 1;
+        if kind != "A"
+            || get(fields, 49) != Some("TESTER")
+            || interval.is_none()
+            || bad_password
+            || bad_reset
+        {
             self.logon_defect(fields, kind, seq);
             return;
         }

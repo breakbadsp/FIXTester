@@ -409,6 +409,35 @@ fn a_peer_with_other_sequence_numbers_is_matched_before_the_fault() {
 }
 
 #[test]
+fn a_peer_that_resets_on_each_logon_gets_no_invalid_logon_reply() {
+    every(|options, scenario| {
+        if options.side == Side::Client {
+            return;
+        }
+        let verdict = verdict_of(options, scenario, Action::Right, Quirk::ResetsOnLogon);
+        let expected = match scenario {
+            Scenario::LogonSeqTooLow | Scenario::LogonSeqTooHigh => Outcome::Inconclusive,
+            _ => Outcome::Pass,
+        };
+        assert_eq!(verdict.outcome, expected, "{scenario:?} {verdict:?}");
+    });
+}
+
+#[test]
+fn a_credential_with_separator_characters_stays_hidden() {
+    let mut options = options(Side::Client, Version::Fix44);
+    for password in ["ab|SECRET", r"ab\x01SECRET", "ab=SECRET", "|554=x|SECRET"] {
+        options.credentials = Some(("de|SECRET".into(), Secret(password.into())));
+        let logon = &Run::sample(&options, Scenario::LogonSeqTooHigh)[0];
+        assert!(String::from_utf8_lossy(logon).contains(password));
+        let text = masked(logon);
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(text.contains("|553=••••|554=••••|10="), "{text}");
+    }
+    assert_eq!(masked(b"\0\xffno|t FIX"), r"\x00\xFFno|t FIX");
+}
+
+#[test]
 fn the_suite_sends_no_orders_and_never_shows_the_password() {
     every(|options, scenario| {
         let played = play(options, scenario, FIRST, &mut peer_for(options));

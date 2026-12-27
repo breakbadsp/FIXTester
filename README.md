@@ -482,6 +482,8 @@ Constraints:
   **Show original bytes** include them.
 - **Wrong repeating group count** uses News (35=B). It is inconclusive when the
   peer does not support that message.
+- For an engine that resets its numbers on each Logon (141=Y), the two Logon
+  scenarios with a wrong MsgSeqNum are inconclusive on the venue side.
 - A stopped run closes the connection without a Logout.
 - The suite does not test NextExpectedMsgSeqNum (789), 141=Y inside a live
   session, a second connection with the same CompIDs, or encryption and signatures.

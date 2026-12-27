@@ -510,16 +510,14 @@ impl<'a> Run<'a> {
                 set(&mut fields, 554, None);
             }
             Scenario::LogonBadHeartbeat => set(&mut fields, 108, Some("-1")),
-            Scenario::LogonSeqTooLow => {
-                if reset {
-                    self.unproven(
-                        "The peer resets its numbers on each Logon, so none can be too low.",
-                    );
-                    self.close();
-                    return;
-                }
-                self.fault_seq = real.saturating_sub(1).max(1);
+            Scenario::LogonSeqTooLow | Scenario::LogonSeqTooHigh if reset => {
+                self.unproven(
+                    "The peer resets its numbers on each Logon (141=Y), so the reply must have 34=1.",
+                );
+                self.close();
+                return;
             }
+            Scenario::LogonSeqTooLow => self.fault_seq = real.saturating_sub(1).max(1),
             Scenario::LogonSeqTooHigh => self.fault_seq = real + SKIP,
             Scenario::LogonReset => {
                 if reset {

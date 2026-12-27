@@ -208,15 +208,21 @@ fn list_name(config: &Config, list: &[Scenario]) -> Option<String> {
     })
 }
 
-/// A frame as text, with credentials hidden.
+/// A frame as text, with credentials hidden. It splits the bytes, not the text: a value can hold
+/// the characters that show a separator.
 pub(crate) fn masked(bytes: &[u8]) -> String {
-    let text = crate::store::escape(bytes).replace("\\x01", "|");
-    text.split_inclusive('|')
+    bytes
+        .split_inclusive(|b| *b == 1)
         .map(|field| {
-            let tag = field.split('=').next().and_then(|t| t.parse().ok());
+            let (field, end) = match field.strip_suffix(&[1]) {
+                Some(field) => (field, "|"),
+                None => (field, ""),
+            };
+            let tag = field.split(|b| *b == b'=').next();
+            let tag = tag.and_then(|t| std::str::from_utf8(t).ok()?.parse().ok());
             match tag.filter(|t| super::credential(*t)) {
-                Some(tag) => format!("{tag}=••••|"),
-                None => field.to_owned(),
+                Some(tag) => format!("{tag}=••••{end}"),
+                None => format!("{}{end}", crate::store::escape(field)),
             }
         })
         .collect()
