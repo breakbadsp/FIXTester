@@ -711,7 +711,7 @@ fn an_order_with_an_id_that_fixtester_cannot_send_back_is_closed() {
         let msgs = wire.iter().filter(|w| w.1 == Leg::Venue && w.2 == sent);
         msgs.filter(|w| test(&w.3)).count()
     };
-    for scenario in judged() {
+    for scenario in faulty() {
         for style in [Style::Forwards, Style::Refuses] {
             for tag in [11, 54, 55] {
                 for value in [None, Some("caf\u{e9}")] {
