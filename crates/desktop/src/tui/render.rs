@@ -438,6 +438,9 @@ fn draw_modal(frame: &mut Frame<'_>, modal: &FormModal, area: Rect) {
     let mut lines = Vec::new();
     if modal.kind == ModalKind::Help {
         for help in [
+            crate::VERSION,
+            crate::ABOUT,
+            "",
             "Tab / Shift+Tab : Switch pane (Profiles / Blotter / Timeline / Inspector)",
             "j/k or Up/Down  : Move selection or scroll Inspector",
             "s or F5         : Connect / Listen / Stop selected profile",

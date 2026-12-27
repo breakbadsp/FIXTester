@@ -2388,10 +2388,8 @@ fn top_bar_controls_do_not_overlap_at_minimum_width() {
     ui.workspace.set_theme(ThemeId::MeadowJade);
     ui.workspace.apply_layout(builtin_layouts()[1].clone());
 
-    let min_width = 960.0_f64;
     let badge = format!("0/{}", fixtester_desktop::model::SESSIONS_MAX);
     let wanted = [
-        fixtester_desktop::VERSION,
         "Workstation",
         "Load & Benchmark",
         "FIX Conformance",
@@ -2399,13 +2397,20 @@ fn top_bar_controls_do_not_overlap_at_minimum_width() {
         "Light",
         "Meadow Jade",
         "Layout",
+        "Help",
         badge.as_str(),
     ];
-    for frame in 0..3 {
+    for (width, version, frame) in [
+        (960.0_f32, fixtester_desktop::RELEASE),
+        (1120.0, fixtester_desktop::VERSION),
+    ]
+    .into_iter()
+    .flat_map(|(width, version)| (0..3).map(move |frame| (width, version, frame)))
+    {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(960.0, 600.0),
+                egui::vec2(width, 600.0),
             )),
             ..Default::default()
         };
@@ -2414,7 +2419,7 @@ fn top_bar_controls_do_not_overlap_at_minimum_width() {
         ui.nodes = result.platform_output.accesskit_update.unwrap().nodes;
 
         let mut rects: Vec<(&str, accesskit::Rect)> = Vec::new();
-        for text in wanted {
+        for text in wanted.into_iter().chain([version]) {
             let rect = ui
                 .nodes
                 .iter()
@@ -2426,10 +2431,10 @@ fn top_bar_controls_do_not_overlap_at_minimum_width() {
                         .flatten()
                 })
                 .unwrap_or_else(|| {
-                    panic!("top-bar item {text:?} missing at 960 px (frame {frame})")
+                    panic!("top-bar item {text:?} missing at {width} px (frame {frame})")
                 });
             assert!(
-                rect.x0 >= 0.0 && rect.x1 <= min_width,
+                rect.x0 >= 0.0 && rect.x1 <= f64::from(width),
                 "top-bar item {text:?} out of bounds on frame {frame}: {rect:?}"
             );
             rects.push((text, rect));
@@ -2440,10 +2445,48 @@ fn top_bar_controls_do_not_overlap_at_minimum_width() {
             let (right_name, right) = pair[1];
             assert!(
                 left.x1 <= right.x0 + 0.5,
-                "top-bar overlap at 960 px (frame {frame}): {left_name:?} ({left:?}) overlaps {right_name:?} ({right:?})"
+                "top-bar overlap at {width} px (frame {frame}): {left_name:?} ({left:?}) overlaps {right_name:?} ({right:?})"
             );
         }
     }
+}
+
+#[test]
+fn help_opens_in_every_view_and_closes_before_the_dialog_under_it() {
+    use accesskit::Role::{Button, Label, Window};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut ui = Driver::new(&dir.path().join("help.db"));
+    for view in [
+        super::WorkspaceView::Workstation,
+        super::WorkspaceView::Load,
+        super::WorkspaceView::Tests,
+    ] {
+        ui.workspace.view = view;
+        ui.click("Help");
+        for text in [fixtester_desktop::ABOUT, "Main actions", "Shift+F5"] {
+            ui.wait_for(Label, text);
+        }
+        ui.key(Key::Escape, Modifiers::NONE);
+        assert!(!ui.workspace.help_open);
+    }
+
+    // The Help button takes the focus, and Enter activates it.
+    let button = ui.wait_for(Button, "Help");
+    ui.action(button, accesskit::Action::Focus);
+    ui.key(Key::Enter, Modifiers::NONE);
+    assert!(ui.workspace.help_open);
+    ui.key(Key::Escape, Modifiers::NONE);
+
+    ui.workspace.view = super::WorkspaceView::Workstation;
+    ui.click("Add profile");
+    ui.key(Key::F1, Modifiers::NONE);
+    ui.wait_for(Window, "FIXTester Help");
+    ui.key(Key::Escape, Modifiers::NONE);
+    assert!(!ui.workspace.help_open);
+    assert!(ui.workspace.dialog.is_some());
+    ui.key(Key::Escape, Modifiers::NONE);
+    assert!(ui.workspace.dialog.is_none());
 }
 
 #[test]
