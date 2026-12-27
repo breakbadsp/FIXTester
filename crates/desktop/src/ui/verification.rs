@@ -2853,6 +2853,10 @@ fn oms_regression_runs_from_the_conformance_tab_and_shows_each_verdict() {
         accesskit::Role::Label,
         "3 orders at a time, seed 7 · 3 passed · 0 failed",
     );
+    // The form takes no text while a run is busy, also when its result is already there.
+    ui.wait_until("the mix to finish", |workspace| {
+        !workspace.store.lab.status().busy
+    });
 
     ui.enter("Orders at the same time", "");
     ui.enter("Seed", "");
