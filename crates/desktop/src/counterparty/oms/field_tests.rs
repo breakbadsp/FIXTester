@@ -164,6 +164,9 @@ fn each_changed_field_fails_or_is_named() {
                 found.iter().any(|p| p.rule == case.history),
                 "{name}: {found:?}"
             );
+            if case.name == "customer wrong" {
+                assert_eq!(found[0].tag, Some(448), "{name}");
+            }
         }
     }
 }
@@ -458,6 +461,50 @@ fn convert(version: Version, msg: &mut Msg) {
     for (id, role) in parties {
         fields.extend([(448, id), (447, "D".into()), (452, role.into())]);
     }
+}
+
+#[test]
+fn a_put_and_a_future_are_read_from_cfi_code() {
+    for (normal, right, wrong) in [
+        (
+            "55=ACME;167=OPT;200=202612;201=0;202=150",
+            "OPXXXX",
+            "OCXXXX",
+        ),
+        ("55=ACME;167=FUT;200=202612", "FXXXXX", "OXXXXX"),
+    ] {
+        let group = group(serde_json::json!({
+            "system": { "normal": normal }, "all": { "qty": "100", "price": "10" },
+        }));
+        let pair = [Version::Fix44, Version::Fix43];
+        let options = resolve(&group, Scenario::NewAck, pair).unwrap().unwrap();
+        for (code, pass) in [(right, true), (wrong, false)] {
+            let relay = |leg, msg: &mut Msg, _| {
+                if leg == Leg::Venue {
+                    remove(&mut msg.fields, 167);
+                    remove(&mut msg.fields, 201);
+                    set(&mut msg.fields, 461, code);
+                }
+            };
+            let (v, ..) = simulate_change(&options, Scenario::NewAck, Fault::None, || 0, relay);
+            assert_eq!(v.pass, pass, "{normal} {code}: {}", v.reason);
+            assert!(v.differences.is_empty(), "{:?}", v.differences);
+        }
+    }
+}
+
+#[test]
+fn a_client_tag_can_carry_the_customer() {
+    let mut group = group(serde_json::json!({
+        "all": { "qty": "100", "price": "10", "client_tags": "109=DESK" },
+    }));
+    group.customer.clear();
+    let options = resolve(&group, Scenario::NewAck, [Version::Fix42; 2])
+        .unwrap()
+        .unwrap();
+    let (v, sent, _) = simulate_wire(&options, Scenario::NewAck, Fault::None, || 0);
+    assert!(v.pass, "{}", v.reason);
+    assert_eq!(get(&sent[0].fields, 109), Some("DESK"));
 }
 
 #[test]

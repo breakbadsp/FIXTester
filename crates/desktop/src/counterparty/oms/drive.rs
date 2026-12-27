@@ -713,4 +713,39 @@ mod tests {
             assert!(!ids.is_late(leg, &late, false), "{late:?}");
         }
     }
+
+    #[test]
+    fn the_settings_of_a_run_without_a_profile_reach_its_orders() {
+        let saved = |id, role| SavedProfile {
+            id,
+            profile: crate::model::Profile {
+                name: String::new(),
+                version: Version::Fix44,
+                role,
+                sender: "A".into(),
+                target: "B".into(),
+                address: "127.0.0.1:9876".parse().unwrap(),
+                heartbeat: 30,
+            },
+        };
+        let config: Config = serde_json::from_str(
+            r#"{"client":1,"venue":2,"symbol":"ACME","side":"2","qty":300,"price":"9.5",
+                "extra":"1=ACC","reply_ms":700,"only":"full_fill"}"#,
+        )
+        .unwrap();
+        let client = saved(1, Role::Initiator);
+        let plan = config.plan(&client, &saved(2, Role::Acceptor), |_| Ok(None));
+        let plan = plan.unwrap();
+        let [(scenario, Ok(options))] = plan.cases.as_slice() else {
+            panic!("{:?}", plan.cases);
+        };
+        assert_eq!(*scenario, Scenario::FullFill);
+        assert_eq!(
+            (options.symbol.as_str(), options.side.as_str()),
+            ("ACME", "2")
+        );
+        assert_eq!((options.qty, options.price.as_str()), (300, "9.5"));
+        assert_eq!(options.reply_ms, 700);
+        assert_eq!(options.extra, [profile::TagValue::new(1, "ACC")]);
+    }
 }
