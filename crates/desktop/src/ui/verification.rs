@@ -2799,6 +2799,81 @@ fn oms_regression_runs_from_the_conformance_tab_and_shows_each_verdict() {
 }
 
 #[test]
+fn session_faults_run_from_the_conformance_tab_and_show_each_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ui = Driver::new(&dir.path().join("faults.db"));
+    let address = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    // The peer is a Workstation acceptor in another FIXTester.
+    let peer = fixtester_desktop::engine::Engine::open(&dir.path().join("peer.db")).unwrap();
+    let peer_id = peer
+        .save_profile(&fixtester_desktop::engine::ProfileInput {
+            id: None,
+            name: "Peer".into(),
+            version: "FIX.4.4".into(),
+            sender: "VENUE".into(),
+            target: "CLIENT".into(),
+            role: "acceptor".into(),
+            address: address.to_string(),
+            heartbeat: 30,
+        })
+        .unwrap();
+    peer.start_session(peer_id, false).unwrap();
+    let profile = Profile {
+        name: "Fault client".into(),
+        version: Version::Fix44,
+        role: Role::Initiator,
+        sender: "CLIENT".into(),
+        target: "VENUE".into(),
+        address,
+        heartbeat: 30,
+    };
+    let id = ui.workspace.store.save_profile(None, &profile).unwrap();
+    ui.workspace.profiles = ui.workspace.store.profiles().unwrap();
+    ui.workspace.selected = Some(id);
+
+    ui.click("FIX Conformance");
+    ui.click("Session faults · sends FIX");
+    let choice = ui.wait_for(accesskit::Role::ComboBox, "All safe scenarios");
+    ui.click("Preview session faults");
+    ui.wait_for(accesskit::Role::Label, "All safe scenarios (3)");
+    assert!(ui.find(accesskit::Role::Label, "Disruptive · ").is_none());
+    // Another choice needs another preview.
+    ui.action(choice, accesskit::Action::Click);
+    ui.click("Disruptive · Tag that FIX does not define");
+    ui.wait_for(
+        accesskit::Role::ComboBox,
+        "Disruptive · Tag that FIX does not define",
+    );
+    assert!(
+        ui.find(accesskit::Role::Button, "Run session faults")
+            .is_none()
+    );
+    ui.click("Preview session faults");
+    ui.wait_for(
+        accesskit::Role::Label,
+        "Disruptive · dedicated test session only",
+    );
+    ui.click("Run session faults");
+    ui.wait_for(
+        accesskit::Role::Label,
+        "0 passed · 1 failed · 0 inconclusive",
+    );
+    let case = ui.wait_for(
+        accesskit::Role::DisclosureTriangle,
+        "Fail · Tag that FIX does not define",
+    );
+    ui.action(case, accesskit::Action::Click);
+    ui.wait_for(
+        accesskit::Role::Label,
+        "The peer handled the faulty message as valid.",
+    );
+    peer.force_stop_session(peer_id);
+}
+
+#[test]
 fn dma_toggle_clears_replace_and_cancel_and_smoke_test_keeps_sessions_connected() {
     let dir = tempfile::tempdir().unwrap();
     let mut ui = Driver::new(&dir.path().join("dma_smoke.db"));

@@ -1,4 +1,4 @@
-use super::{Results, Source, Tap, active, analyze, input, live, oms};
+use super::{Results, Source, Tap, active, analyze, input, live, oms, session_faults};
 use crate::{
     Result, invalid,
     load::{LoadCoordinator, globals::load_book},
@@ -47,6 +47,7 @@ pub enum Command {
         generation: u64,
     },
     Suite(oms::Config),
+    SessionFaults(session_faults::Config),
     Stop,
     Clear,
 }
@@ -67,6 +68,7 @@ struct State {
     report: Option<Arc<Results>>,
     baseline: Option<fixreagent::Coverage>,
     suite: Option<Arc<oms::SuiteReport>>,
+    faults: Option<Arc<session_faults::Report>>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -97,6 +99,9 @@ impl Lab {
     }
     pub fn suite(&self) -> Option<Arc<oms::SuiteReport>> {
         self.state().suite.clone()
+    }
+    pub fn faults(&self) -> Option<Arc<session_faults::Report>> {
+        self.state().faults.clone()
     }
     pub fn stop(&self) {
         self.state().stop = true;
@@ -177,6 +182,13 @@ impl Lab {
                     return "The recording changed. Select it again.".into();
                 }
                 let result = match secondary {
+                    None if report.faults => super::analyze_faults(
+                        report.recording.clone(),
+                        Source::Replay,
+                        profile,
+                        custom_tags,
+                        report.extra_problems.clone(),
+                    ),
                     Some((vp, venue_rec)) => super::analyze_pair_with(
                         report.recording.clone(),
                         venue_rec,
@@ -308,6 +320,55 @@ impl Lab {
         })
     }
 
+    fn start_faults(
+        &self,
+        saved: SavedProfile,
+        config: session_faults::Config,
+        options: session_faults::Options,
+        scenarios: Vec<session_faults::Scenario>,
+    ) -> Result<()> {
+        let reset = |s: &mut State| {
+            s.faults = None;
+            s.report = None;
+            s.status.generation += 1;
+            s.status.comparison.clear();
+        };
+        let id = saved.id;
+        self.spawn(
+            Some(id),
+            "Session faults starting".into(),
+            reset,
+            move |lab| {
+                let run =
+                    session_faults::drive::run_all(lab, &saved, &config, &options, &scenarios);
+                let output = match run {
+                    Ok(output) => output,
+                    Err(e) => return format!("Test error · {e}"),
+                };
+                let message = output.report.summary();
+                lab.state().faults = Some(Arc::new(output.report));
+                if output.recording.events.is_empty() {
+                    return message;
+                }
+                let profile = Profile::standard(output.recording.header.version);
+                let problems = output.problems;
+                match super::analyze_faults(
+                    output.recording,
+                    Source::SessionFaults,
+                    profile,
+                    String::new(),
+                    problems,
+                ) {
+                    Ok(results) => {
+                        lab.publish(results);
+                        message
+                    }
+                    Err(e) => format!("{message} · Messages not analyzed · {e}"),
+                }
+            },
+        )
+    }
+
     /// Runs one task on a background thread. `reset` runs under the state lock before the task
     /// can publish. The task returns the final status message.
     fn spawn(
@@ -420,6 +481,30 @@ impl Store {
         reply_ms: u64,
     ) -> Result<active::Preview> {
         active::preview_all(self, &profile(self, id)?, include_isolated, reply_ms)
+    }
+    pub fn preview_faults(
+        &self,
+        config: &session_faults::Config,
+    ) -> Result<session_faults::Preview> {
+        session_faults::preview(self, &profile(self, config.profile)?, config)
+    }
+    fn session_faults(
+        &self,
+        sessions: &Sessions,
+        load: &LoadCoordinator,
+        config: session_faults::Config,
+    ) -> Result<()> {
+        let saved = profile(self, config.profile)?;
+        sessions.require_stopped(saved.id)?;
+        if load.uses_profile(saved.id) {
+            return Err(invalid("Stop the load test first."));
+        }
+        if session_faults::preview(self, &saved, &config)?.target != config.target {
+            return Err(invalid("Profile changed. Preview the test again."));
+        }
+        let options = config.options(&saved)?;
+        let scenarios = config.scenarios(options.side)?;
+        self.lab.start_faults(saved, config, options, scenarios)
     }
     fn suite(&self, sessions: &Sessions, config: &oms::Config) -> Result<()> {
         if config.client == config.venue {
@@ -546,6 +631,7 @@ impl Store {
             } => lab.replay(generation, custom_tags.as_deref()),
             Command::Baseline { generation } => lab.baseline(generation),
             Command::Suite(config) => self.suite(sessions, &config),
+            Command::SessionFaults(config) => self.session_faults(sessions, load, config),
             Command::Stop => {
                 lab.stop();
                 Ok(())
@@ -556,6 +642,7 @@ impl Store {
                     return Err(invalid("Stop the current task first."));
                 }
                 s.report = None;
+                s.faults = None;
                 s.status.generation += 1;
                 s.status.message.clear();
                 s.baseline = None;

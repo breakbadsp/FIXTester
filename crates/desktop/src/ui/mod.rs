@@ -5,6 +5,7 @@ mod inspector;
 mod kit;
 mod load;
 mod session_controls;
+mod session_faults;
 mod sidebar;
 mod table;
 mod tests;

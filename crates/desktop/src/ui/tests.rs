@@ -210,9 +210,10 @@ pub(super) struct Panel {
     scenario: ActiveChoice,
     deadline: u64,
     preview: Option<Preview>,
-    notice: String,
+    pub(super) notice: String,
     prepare: bool,
     oms: suite::Form,
+    pub(super) faults: super::session_faults::Form,
 }
 
 impl Default for Panel {
@@ -244,12 +245,13 @@ impl Default for Panel {
             notice: String::new(),
             prepare: false,
             oms: suite::Form::default(),
+            faults: super::session_faults::Form::default(),
         }
     }
 }
 
 impl Workspace {
-    fn test_command(&mut self, c: Command) {
+    pub(super) fn test_command(&mut self, c: Command) {
         self.tests.notice = self
             .store
             .counterparty(&self.sessions, &self.load_panel.coordinator, c)
@@ -345,6 +347,8 @@ impl Workspace {
                     {
                         self.test_preview(ui, id);
                     }
+                    ui.separator();
+                    self.session_faults_panel(ui);
                     ui.separator();
                     ui.toggle_value(&mut self.tests.oms.open, "OMS regression (DMA) · sends FIX");
                     if self.tests.oms.open {
@@ -617,6 +621,7 @@ impl Panel {
             });
         });
         Self::oms_results(ui, lab);
+        super::session_faults::results(ui, lab, &pal);
         let Ok(r) = lab.report_at(self.generation) else {
             ui.label("Analyze history, import a recording or observe a running session. These actions send no FIX messages.");
             ui.label("Results stay in memory until replaced or cleared.");

@@ -1821,6 +1821,51 @@ def check_conformance_tools(page):
 
 
 @journey
+def check_session_faults(page):
+    """Preview, then run, against a Workstation acceptor of the same server."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        address = f"127.0.0.1:{probe.getsockname()[1]}"
+    ids = []
+    for name, role, sender, target in [
+        ("Fault peer", "acceptor", "VENUE", "FAULTS"), ("Fault client", "initiator", "FAULTS", "VENUE"),
+    ]:
+        ids.append(page.request.post(url + "/api/profiles", data={
+            "name": name, "version": "FIX.4.4", "sender": sender, "target": target,
+            "role": role, "heartbeat": 30, "address": address,
+        }).json()["id"])
+    peer, client = ids
+    post_retry(page, f"/api/sessions/{peer}/start", {"auto_match_once": False})
+    page.get_by_role("button", name="FIX Conformance").click()
+    page.locator("#ct-profile").select_option(str(peer))
+    if page.locator("#ct-faults").get_attribute("open") is None:
+        page.locator("#ct-faults summary").first.click()
+    # An acceptor profile plays the venue. It has no credentials to send.
+    refuse = page.locator('#ct-faults-case option[value="logon_refused"]')
+    expect(refuse).to_have_count(1)
+    expect(page.locator("#ct-faults-login")).to_be_hidden()
+    page.locator("#ct-profile").select_option(str(client))
+    expect(refuse).to_have_count(0)
+    expect(page.locator("#ct-faults-login")).to_be_visible()
+    page.locator("#ct-faults-preview").click()
+    expect(page.locator("#ct-faults-plan")).to_contain_text("All safe scenarios (3)")
+    page.locator("#ct-faults-case").select_option("unknown_tag")
+    expect(page.locator("#ct-faults-run")).to_be_hidden()
+    page.locator("#ct-faults-preview").click()
+    expect(page.locator("#ct-faults-plan")).to_contain_text("DISRUPTIVE · dedicated test session only")
+    page.locator("#ct-faults-run").click()
+    expect(page.locator("#ct-faults-summary")).to_contain_text("0 pass · 1 fail", timeout=15000)
+    page.locator("#ct-faults-results summary").first.click()
+    expect(page.locator("#ct-faults-results pre")).to_contain_text("35=1")
+    expect(page.locator("#ct-overview")).to_contain_text("SessionFaults · FIX.4.4")
+    page.locator("#ct-tabs [data-tab=findings]").click()
+    expect(page.locator(".problem-head").filter(has_text="Session fault · Tag that FIX does not define · failed")).to_have_count(1)
+    post_retry(page, f"/api/sessions/{peer}/stop", {})
+    page.locator("#ct-clear").click()
+    expect(page.locator("#ct-faults-results")).to_be_empty()
+
+
+@journey
 def check_web(directory):
     app = subprocess.Popen([binary, "--web", "--data-dir", directory], env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -1840,6 +1885,7 @@ def check_web(directory):
             check_load_studio(page)
             check_counterparty(page)
             check_conformance_tools(page)
+            check_session_faults(page)
             check_basic_trading_journey(page)
             check_main_flow_clicks(page)
             check_session_controls(page)
