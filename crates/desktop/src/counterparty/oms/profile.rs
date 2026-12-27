@@ -386,7 +386,7 @@ fn number(name: &str) -> Result<u32> {
         .map_err(|_| invalid(format!("Enter a numeric additional tag, not {name:?}.")))
 }
 
-fn parse_tags(text: &str) -> Result<Vec<TagValue>> {
+pub(super) fn parse_tags(text: &str) -> Result<Vec<TagValue>> {
     entries(text)?
         .into_iter()
         .map(|(kinds, name, value)| {

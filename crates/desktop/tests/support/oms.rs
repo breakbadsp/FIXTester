@@ -156,6 +156,12 @@ fn oms_suite_over_tcp_passes_a_relay_and_catches_a_dropped_fill() {
     let results = lab.store.lab.report().expect("results");
     assert_eq!(results.source, Source::DmaHistory);
     assert_eq!(lab.must_fix(), Vec::<String>::new());
+    // The session fields of the two legs differ, and that is no change by the OMS.
+    let changed = results
+        .problems
+        .iter()
+        .find(|p| p.rule == "dma.changed_tag");
+    assert!(changed.is_none(), "{:?}", changed.map(|p| &p.hits));
     let saved = lab
         .store
         .lab

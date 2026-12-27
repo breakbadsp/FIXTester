@@ -443,6 +443,10 @@ fn a_wrong_setting_is_refused_before_anything_is_sent() {
             "at most 5 decimals",
         ),
         (
+            serde_json::json!({"system": {"tick": "0"}}),
+            "at most 5 decimals",
+        ),
+        (
             serde_json::json!({"system": {"legs": "600=A"}}),
             "at least two legs",
         ),
@@ -525,7 +529,7 @@ fn a_request_that_a_person_answers_has_its_own_deadline_and_is_not_a_fault() {
 #[test]
 fn a_mass_cancel_that_the_oms_splits_is_not_a_fault_and_one_that_it_ignores_is() {
     let options = options(Version::Fix44, Version::Fix44);
-    let run_with = |split: bool| {
+    let run_with = |split: Option<&str>| {
         let mut oms = super::tests::Oms::new(Version::Fix44, Version::Fix44, Fault::None);
         let mut run = Run::new(&options, Scenario::OrderMassCancel, 0);
         let mut now = 0;
@@ -546,20 +550,22 @@ fn a_mass_cancel_that_the_oms_splits_is_not_a_fault_and_one_that_it_ignores_is()
                     Leg::Client,
                     msg("r", &[(11, asked), (530, "1"), (531, "1")]),
                 );
-                if split {
-                    run.received(Leg::Venue, msg("F", &[(11, "OMS-V9"), (41, "OMS-V1")]));
+                if let Some(orig) = split {
+                    run.received(Leg::Venue, msg("F", &[(11, "OMS-V9"), (41, orig)]));
                 }
             }
             now += 1;
         }
         run.verdict()
     };
-    let split = run_with(true);
+    let split = run_with(Some("OMS-V1"));
     assert!(
         split.declined && split.reason.contains("each open order itself"),
         "{split:?}"
     );
-    let ignored = run_with(false);
+    let wrong = run_with(Some("OTHER"));
+    assert!(!wrong.pass && !wrong.declined, "{wrong:?}");
+    let ignored = run_with(None);
     assert!(!ignored.pass && !ignored.declined, "{ignored:?}");
 }
 
@@ -648,6 +654,56 @@ fn an_order_id_rule_frees_a_change_only_when_it_allows_any_value() {
 }
 
 #[test]
+fn venue_reports_carry_the_received_instrument_and_the_tags_for_their_type() {
+    let mut options = options(Version::Fix44, Version::Fix44);
+    options.instrument = profile::parse_tags("48=OURS;22=4").unwrap();
+    options.venue_extra = profile::parse_tags("8:9100=REPORT;9:9200=REJECT;9300=BOTH").unwrap();
+    options.rules[Leg::Venue.index()] = profile::parse_rules("48=THEIRS").unwrap();
+    let map = |leg, msg: &mut Msg, _| {
+        if get(&msg.fields, 48).is_some() {
+            let own = if leg == Leg::Venue { "THEIRS" } else { "OURS" };
+            set(&mut msg.fields, 48, own);
+        }
+    };
+    let (v, sent, _) = simulate_change(&options, Scenario::CancelReject, Fault::None, || 0, map);
+    assert!(v.pass, "{}", v.reason);
+    let shown = |kind: &str| {
+        let out = sent.iter().find(|o| o.leg == Leg::Venue && o.kind == kind);
+        let fields = &out.unwrap().fields;
+        [48, 22, 9100, 9200, 9300].map(|tag| get(fields, tag))
+    };
+    let report = [
+        Some("THEIRS"),
+        Some("4"),
+        Some("REPORT"),
+        None,
+        Some("BOTH"),
+    ];
+    assert_eq!(shown("8"), report);
+    assert_eq!(shown("9"), [None, None, None, Some("REJECT"), Some("BOTH")]);
+}
+
+#[test]
+fn an_expected_number_ignores_its_format_and_an_expected_text_does_not() {
+    let run = |rules: &str, tag: u32, value: &'static str| {
+        let mut options = options(Version::Fix44, Version::Fix44);
+        options.rules[Leg::Venue.index()] = profile::parse_rules(rules).unwrap();
+        let change = |leg, msg: &mut Msg, _| {
+            if venue(leg, msg, &["D"]) {
+                set(&mut msg.fields, tag, value);
+            }
+        };
+        simulate_change(&options, Scenario::NewAck, Fault::None, || 0, change).0
+    };
+    assert!(run("44=10.30", 44, "10.3").pass);
+    assert!(!run("44=10.30", 44, "10.4").pass);
+    assert!(run("1=0010", 1, "0010").pass);
+    assert!(!run("1=0010", 1, "10").pass);
+    // An order without legs has nothing that a leg rule could check.
+    assert!(run("600=ANY", 1, "ACC").pass);
+}
+
+#[test]
 fn a_rule_for_a_leg_field_applies_to_each_leg() {
     let map = |leg, msg: &mut Msg, _| {
         if venue(leg, msg, &["AB"]) {
@@ -713,6 +769,7 @@ fn a_form_shows_the_value_that_a_blank_setting_takes() {
         )
     };
     assert_eq!(at(Level::All), shown("", "1", "100=XNAS"));
+    assert_eq!(group.inherited(Level::All).instrument, "normal");
     let cancels = Level::Group(ScenarioGroup::Cancel);
     assert_eq!(at(cancels), shown("100", "2", "100=XNAS"));
     let one = Level::Scenario(Scenario::Cancel);
