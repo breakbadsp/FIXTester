@@ -1,9 +1,12 @@
 //! Offline evidence and peer verdicts are independent of the session engine.
 mod active;
+mod baseline;
 mod dma;
+pub mod headless;
 pub(crate) mod live;
 pub mod oms;
 mod runner;
+pub mod suite_report;
 pub use active::Preview;
 pub(crate) use live::Connection;
 use live::Tap;

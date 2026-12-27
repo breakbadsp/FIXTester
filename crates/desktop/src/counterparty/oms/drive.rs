@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 /// The operator's suite settings. With a test profile, a blank value comes from the profile.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub client: i64,
     pub venue: i64,
@@ -65,8 +66,7 @@ impl Config {
             None => LoadGlobals::default(),
             Some(serde_json::Value::String(label)) => saved(label)?
                 .ok_or_else(|| invalid(format!("There is no test profile {label:?}.")))?,
-            Some(value) => serde_json::from_value(value.clone())
-                .map_err(|e| invalid(format!("The test profile is not valid: {e}")))?,
+            Some(value) => LoadGlobals::from_value(value.clone())?,
         };
         if let Some(suite) = &group.suite {
             suite.validate()?;
@@ -90,10 +90,22 @@ impl Config {
         if venue.profile.role != Role::Acceptor {
             return Err(invalid("Choose an acceptor session for the venue leg."));
         }
-        let group = self.group(saved)?;
-        if self.reply_ms == 0 && self.profile.is_none() {
-            return Err(invalid("Enter a reply deadline above 0 ms."));
+        // Only a profile can give a default. Without one, a forgotten side must not become Buy.
+        let blank = [
+            ("symbol", self.symbol.trim().is_empty()),
+            ("side", self.side.trim().is_empty()),
+            ("qty", self.qty == 0),
+            ("price", self.price.trim().is_empty()),
+            ("reply_ms", self.reply_ms == 0),
+        ];
+        if self.profile.is_none()
+            && let Some((name, _)) = blank.into_iter().find(|(_, blank)| *blank)
+        {
+            return Err(invalid(format!(
+                "Without a test profile, the suite is missing field `{name}`, or it is blank or 0."
+            )));
         }
+        let group = self.group(saved)?;
         let number = |value: u64| {
             if value == 0 {
                 String::new()
@@ -149,7 +161,7 @@ impl Config {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Outcome {
     Pass,
     Fail,
@@ -186,6 +198,8 @@ pub struct SuiteReport {
     pub venue_version: &'static str,
     /// The run sent one order to check the setup.
     pub preflight: bool,
+    /// Why the run ended before its last scenario finished, if it did.
+    pub halted: Option<String>,
     pub results: Vec<ScenarioResult>,
 }
 
@@ -329,6 +343,7 @@ pub(crate) fn run_suite(lab: &Lab, legs: &Legs, plan: &Plan) -> SuiteOutput {
         client_version: plan.versions[0].begin_string(),
         venue_version: plan.versions[1].begin_string(),
         preflight: plan.preflight,
+        halted: None,
         results: Vec::with_capacity(plan.cases.len()),
     };
     let deadlines = plan.cases.iter().filter_map(|(_, options)| {
@@ -388,6 +403,7 @@ pub(crate) fn run_suite(lab: &Lab, legs: &Legs, plan: &Plan) -> SuiteOutput {
                 result.outcome = Outcome::Inconclusive;
                 result.reason.clone_from(&reason);
                 halted = Some(format!("Not run. {reason}"));
+                report.halted = Some(reason);
             } else {
                 result.outcome = if verdict.pass {
                     Outcome::Pass

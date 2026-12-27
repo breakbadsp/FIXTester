@@ -30,8 +30,19 @@ pub struct LoadGlobals {
 }
 
 impl LoadGlobals {
-    /// Reads an exported group. An unknown setting is an error, so a typing mistake shows.
+    /// Reads an exported group.
     pub fn from_json(text: &str) -> Result<Self> {
+        let value = serde_json::from_str(text)
+            .map_err(|e| invalid(format!("The test profile is not valid: {e}")))?;
+        let mut group = Self::from_value(value)?;
+        group.normalize();
+        group.validate()?;
+        Ok(group)
+    }
+
+    /// Reads a group that a run uses once, so it needs no label. An unknown setting is an error,
+    /// so a typing mistake shows.
+    pub(crate) fn from_value(value: serde_json::Value) -> Result<Self> {
         const KEYS: [&str; 6] = [
             "label",
             "symbols",
@@ -40,8 +51,6 @@ impl LoadGlobals {
             "additional_tags",
             "suite",
         ];
-        let fail = |e: serde_json::Error| invalid(format!("The test profile is not valid: {e}"));
-        let value: serde_json::Value = serde_json::from_str(text).map_err(fail)?;
         let unknown = value
             .as_object()
             .and_then(|map| map.keys().find(|key| !KEYS.contains(&key.as_str())));
@@ -50,10 +59,8 @@ impl LoadGlobals {
                 "The test profile has an unknown setting {key:?}."
             )));
         }
-        let mut group: Self = serde_json::from_value(value).map_err(fail)?;
-        group.normalize();
-        group.validate()?;
-        Ok(group)
+        serde_json::from_value(value)
+            .map_err(|e| invalid(format!("The test profile is not valid: {e}")))
     }
 
     /// The text that [`Self::from_json`] reads. A group that cannot be read back is an error.
