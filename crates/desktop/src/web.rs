@@ -261,6 +261,8 @@ pub(crate) fn build_router(state: WebState) -> Router {
         .route("/api/tests/oms", get(api::tests_oms))
         .route("/api/tests/detail", get(api::tests_detail))
         .route("/api/tests/preview", get(api::tests_preview))
+        .route("/api/tests/faults", get(api::tests_faults))
+        .route("/api/tests/faults/preview", post(api::tests_faults_preview))
         .route(
             "/api/tests/import/{version}",
             post(api::tests_import).layer(axum::extract::DefaultBodyLimit::max(
@@ -505,6 +507,7 @@ async fn index_handler(State(state): State<WebState>, Query(query): Query<IndexQ
             .replace("<!--TESTS-->", include_str!("web/tests.html"))
             .replace("/*BENCHMARK_CHARTS*/", crate::load::charts::SCRIPT)
             .replace("/*TESTS*/", include_str!("web/tests.js"))
+            .replace("/*FAULTS*/", include_str!("web/faults.js"))
             .replace("/*DOCK*/", include_str!("web/dock.js")),
     )
     .into_response()
@@ -1287,6 +1290,107 @@ mod tests {
             text.contains("Start the session in Workstation first."),
             "{text}"
         );
+    }
+
+    async fn json_call(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        body: &serde_json::Value,
+    ) -> (StatusCode, String) {
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[tokio::test]
+    async fn web_api_previews_session_faults_and_runs_only_the_approved_plan() {
+        use json_call as call;
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("web_faults.sqlite3")).unwrap();
+        let app = build_router(WebState::new(engine.clone(), None, false, false));
+        let id = engine
+            .save_profile(&crate::engine::ProfileInput {
+                id: None,
+                name: "Fault client".into(),
+                version: "FIX.4.4".into(),
+                sender: "CLIENT".into(),
+                target: "VENUE".into(),
+                role: "initiator".into(),
+                address: "127.0.0.1:1".into(),
+                heartbeat: 30,
+            })
+            .unwrap();
+        let none = serde_json::Value::Null;
+        let (status, text) = call(&app, "GET", "/api/tests/faults", &none).await;
+        assert_eq!(status, StatusCode::OK);
+        let faults: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let catalogue = faults["catalogue"].as_array().unwrap();
+        assert_eq!(
+            catalogue.len(),
+            crate::counterparty::session_faults::Scenario::ALL.len()
+        );
+        // The fields that faults.js reads.
+        for key in [
+            "scenario",
+            "title",
+            "group",
+            "client",
+            "venue",
+            "disruptive",
+        ] {
+            assert!(!catalogue[0][key].is_null(), "{key}");
+        }
+        assert!(faults["report"].is_null());
+
+        // The same JSON shape that faults.js posts.
+        let mut plan = serde_json::json!({
+            "profile": id, "only": "bad_checksum", "disruptive": false, "reply_ms": 200,
+            "connect_ms": 1000, "first_seq": 1, "username": "desk", "password": "OPEN-SESAME",
+        });
+        let (status, text) = call(&app, "POST", "/api/tests/faults/preview", &plan).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(!text.contains("OPEN-SESAME"));
+        let preview: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(preview["isolated"], true);
+        plan["op"] = "session_faults".into();
+        plan["target"] = preview["target"].clone();
+        plan["only"] = "sequence_gap".into();
+        let (status, text) = call(&app, "POST", "/api/tests", &plan).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(text.contains("Preview the test again"), "{text}");
+        plan["only"] = "bad_checksum".into();
+        let (status, text) = call(&app, "POST", "/api/tests", &plan).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        for _ in 0..200 {
+            if !engine.counterparty_lab().status().busy {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let (_, text) = call(&app, "GET", "/api/tests/faults", &none).await;
+        assert!(!text.contains("OPEN-SESAME"));
+        let faults: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let result = &faults["report"]["results"][0];
+        assert_eq!(faults["report"]["side"], "client");
+        assert_eq!(result["outcome"], "Inconclusive", "{text}");
+        assert!(result["transcript"].is_array() && result["notes"].is_array());
+        engine.shutdown();
     }
 
     #[tokio::test]

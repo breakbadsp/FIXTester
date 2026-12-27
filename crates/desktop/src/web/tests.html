@@ -267,6 +267,42 @@
         <button id="ct-run" class="danger" hidden>Run test</button>
       </div>
     </details>
+    <details id="ct-faults">
+      <summary class="danger-text">Session faults · sends FIX</summary>
+      <div class="stack">
+        <p>
+          Uses the session chosen above. An initiator connects to the peer. An acceptor waits for the peer's
+          outbound session. Use a dedicated test profile that is stopped in Workstation. Most scenarios drop
+          the peer session, and the peer must connect again for the next one.
+        </p>
+        <select id="ct-faults-case" aria-label="Session fault scenario"></select>
+        <div class="row" style="flex-wrap: wrap">
+          <label
+            >Deadline (ms)
+            <input id="ct-faults-ms" type="number" value="5000" min="1" max="60000" style="width: var(--field-sm)"
+          /></label>
+          <label title="Acceptor only. Use more than the peer's reconnect interval."
+            >Wait for the peer (ms)
+            <input id="ct-faults-wait" type="number" value="60000" min="1000" max="600000" style="width: var(--field-sm)"
+          /></label>
+          <label title="The MsgSeqNum that the peer expects from us"
+            >First MsgSeqNum
+            <input id="ct-faults-seq" type="number" value="1" min="1" style="width: var(--field-sm)"
+          /></label>
+        </div>
+        <div id="ct-faults-login">
+          <div class="row" style="flex-wrap: wrap">
+            <label>Username (553) <input id="ct-faults-user" autocomplete="off" /></label>
+            <label>Password (554) <input id="ct-faults-password" type="password" autocomplete="new-password" /></label>
+          </div>
+        </div>
+        <button id="ct-faults-preview">Preview session faults</button>
+        <div id="ct-faults-plan" class="wrap"></div>
+        <button id="ct-faults-run" class="danger" hidden>Run session faults</button>
+        <div id="ct-faults-summary" class="wrap"></div>
+        <div id="ct-faults-results"></div>
+      </div>
+    </details>
     <details id="ct-oms">
       <summary class="danger-text">OMS regression (DMA) · sends FIX</summary>
       <div class="stack">
