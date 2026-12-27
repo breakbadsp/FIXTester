@@ -1774,7 +1774,7 @@ def check_conformance_tools(page):
     wait_until(lambda: all(p["active"] for p in page.request.get(url + "/api/snapshot").json()["profiles"]
                            if p["id"] in pair.values()))
     if page.locator("#ct-oms").get_attribute("open") is None:
-        page.locator("#ct-oms summary").click()
+        page.locator("#ct-oms > summary").click()
     page.locator("#ct-oms-client").select_option(str(pair["initiator_id"]))
     page.locator("#ct-oms-venue").select_option(str(pair["acceptor_id"]))
     case = page.locator("#ct-oms-case option").nth(1)
