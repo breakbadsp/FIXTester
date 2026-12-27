@@ -52,15 +52,18 @@ DOCKERFILE
 
 if [[ "$mode" == alma ]]; then
     toolchain=$(dirname "$(dirname "$(rustup which rustc)")")
+    # The build image has no git.
+    commit=$(git describe --always --dirty --exclude='*' 2>/dev/null || echo unknown)
     "$container" run --rm --network=host \
         -v "$PWD:/src:ro" -v "$toolchain:/rust:ro" -v "$cargo_cache/registry:/cargo/registry" -v "$cargo_cache/git:/cargo/git" \
         -v "$tmp:/output" -w /src -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/output -e TMPDIR=/output/tests \
-        -e PATH=/rust/bin:/usr/bin:/bin "$build_image" \
+        -e FIXTESTER_COMMIT="$commit" -e PATH=/rust/bin:/usr/bin:/bin "$build_image" \
         bash -ec 'cargo build --locked --release -p fixtester-desktop --bin fixtester
             cargo test --locked --release -p fixtester-desktop'
 
     binary=$tmp/release/fixtester
     tools/check-glibc.sh "$binary" 2.28
+    "$binary" --version | grep -F "($commit)"
     needed=$(objdump -p "$binary" | awk '$1 == "NEEDED" {print $2}')
     echo "$needed"
     if echo "$needed" | grep -qiE 'lib(GL|EGL|GLX|vulkan|drm|gbm)'; then

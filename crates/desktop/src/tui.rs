@@ -1236,7 +1236,9 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
         terminal.draw(|f| render::draw(f, &app)).unwrap();
         let help_text = buffer_to_string(terminal.backend().buffer());
-        assert!(help_text.contains("Shortcuts"));
+        for text in ["Shortcuts", crate::VERSION, crate::ABOUT, "Quit cleanly"] {
+            assert!(help_text.contains(text), "{text}");
+        }
 
         let mut short_term = Terminal::new(TestBackend::new(60, 10)).unwrap();
         short_term.draw(|f| render::draw(f, &app)).unwrap();

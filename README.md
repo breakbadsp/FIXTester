@@ -121,6 +121,9 @@ In the extracted Linux package, run `./start.sh` to launch FIXTester in
 the background. The launcher prints the process ID and log path. Each
 launch writes stdout and stderr to `logs/fixtester-<UTC timestamp>-<PID>.log`
 beside the executable. Use `./fixtester --version` to check the version.
+The version ends with the git commit of the build, for example
+`FIXTester 0.22.0 (4b8ecbf)`. `-dirty` marks uncommitted changes, and the
+commit is `unknown` for a build without git. Each UI shows the same text.
 Run `./fixtester` to keep it in the foreground. To stop a packaged Linux
 instance, run `./kill.sh PID` with the process ID from the launcher.
 The script checks the executable and sends SIGTERM. After five seconds,
@@ -234,7 +237,8 @@ this occurs.
 | Ctrl+K | Open Cancel order. |
 | Ctrl+T | Open the application tag editor. |
 | Ctrl+F | Focus timeline search. |
-| Escape | Close the current dialog. |
+| F1 | Open the help. The **Help** button in the top bar does the same. |
+| Escape | Close the help or the current dialog. |
 
 The desktop and the web both have **Dark**, **Light**, and **Meadow Jade** themes.
 
