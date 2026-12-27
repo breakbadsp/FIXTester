@@ -787,11 +787,24 @@ pub struct SaveLoadGlobals {
     make_default: bool,
 }
 
+/// Any local program can send a request to a server without a token, so it must not be able to
+/// run a command of its choice.
+const NO_COMMAND: &str = "Only the desktop, the command line, or a web server with an access token can change or run the restart command.";
+
 pub async fn load_globals_save(
     State(state): State<WebState>,
     Json(req): Json<SaveLoadGlobals>,
 ) -> std::result::Result<Json<OkResponse>, ApiError> {
+    let trusted = state.has_token();
     run_blocking(&state.engine, move |e| {
+        let command = req.group.restart_command();
+        if !trusted && !command.is_empty() {
+            let book = e.load_globals()?;
+            let saved = book.group(&req.group.label);
+            if saved.is_none_or(|saved| saved.restart_command() != command) {
+                return Err(invalid(NO_COMMAND));
+            }
+        }
         e.save_load_globals(req.group, req.make_default)
     })
     .await?;
@@ -810,6 +823,12 @@ pub async fn tests_command(
     State(s): State<WebState>,
     Json(command): Json<crate::counterparty::Command>,
 ) -> Result<Json<OkResponse>, ApiError> {
+    if !s.has_token()
+        && let crate::counterparty::Command::Suite(config) = &command
+        && config.outage == Some(crate::counterparty::oms::Outage::RestartCommand)
+    {
+        return Err(invalid(NO_COMMAND).into());
+    }
     run_blocking(&s.engine, move |e| e.counterparty(command)).await?;
     Ok(ok_msg("Accepted"))
 }
@@ -834,6 +853,10 @@ pub async fn tests_oms(State(s): State<WebState>) -> Result<Json<serde_json::Val
             .iter()
             .map(|group| serde_json::json!({ "group": group, "title": group.title() }))
             .collect();
+        let outages: Vec<_> = oms::Outage::ALL
+            .iter()
+            .map(|outage| serde_json::json!({ "outage": outage, "title": outage.title() }))
+            .collect();
         // An unreadable book must not hide the report.
         let (book, notice) = match e.load_globals() {
             Ok(book) => (book, String::new()),
@@ -847,6 +870,7 @@ pub async fn tests_oms(State(s): State<WebState>) -> Result<Json<serde_json::Val
         Ok(Json(serde_json::json!({
             "catalogue": oms::Scenario::catalogue(),
             "groups": groups,
+            "outages": outages,
             "inputs": { "system": oms::System::INPUTS, "layer": oms::Layer::INPUTS },
             "profiles": profiles,
             "default_label": book.default_label,

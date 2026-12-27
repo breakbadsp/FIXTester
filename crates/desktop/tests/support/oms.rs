@@ -228,14 +228,15 @@ fn oms_suite_over_tcp_uses_a_saved_profile_and_can_stop_after_one_order() {
     lab.command(Command::Suite(config(false)));
     let report = lab.store.lab.suite().unwrap();
     for result in &report.results {
-        let skipped = matches!(
-            result.scenario,
-            Scenario::FokFill
-                | Scenario::FokKill
-                | Scenario::GtcOrder
-                | Scenario::GtdOrder
-                | Scenario::TradeBust
-        );
+        let skipped = [
+            Scenario::FokFill,
+            Scenario::FokKill,
+            Scenario::GtcOrder,
+            Scenario::GtdOrder,
+            Scenario::TradeBust,
+        ]
+        .iter()
+        .any(|scenario| result.scenario == *scenario);
         let expected = if skipped {
             Outcome::Skipped
         } else {

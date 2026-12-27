@@ -30,6 +30,9 @@ pub struct Config {
     pub message_len_max: usize,
     /// The most output bytes that wait for the host to take them.
     pub output_len_max: usize,
+    /// The host answers a ResendRequest with [`crate::Session::take_resend_request`].
+    /// Otherwise the session sends one gap fill for the whole range (R17).
+    pub host_resends: bool,
 }
 
 impl Config {
@@ -51,6 +54,7 @@ impl Config {
             logout_timeout_ms: 10_000,
             message_len_max: 16 * 1024,
             output_len_max: 1024 * 1024,
+            host_resends: false,
         }
     }
 

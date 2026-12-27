@@ -144,7 +144,9 @@ and saved session settings. Saved reports remain available.
    sequence numbers. It allows up to eight running sessions.
 
 FIXTester manages Logon, Heartbeat, TestRequest, Logout, and resend
-requests. It replies with gap fills and does not replay orders.
+requests. It replies with gap fills and does not replay orders. Only the
+[outage test](#lost-connections-and-restarts-with-open-orders) sends its own
+messages again, because the OMS must get them after a disconnect.
 A frame with a known boundary and a bad checksum stays in history.
 Recovery can continue on the same connection. An unknown frame boundary
 closes the connection. Session deadlines use elapsed time. FIX timestamps
@@ -552,6 +554,54 @@ On the command line, add `"together": 4` and `"seed": 7` to `oms`. A baseline
 from a run with one order at a time is valid: a scenario that is worse only in
 the mix points at shared state.
 
+#### Lost connections and restarts with open orders
+
+**Outage test** replaces the scenarios. It opens eight orders: acknowledged,
+partly filled, pending cancel, and orders with a request or a new order that
+is still on its way. Then it drops the client leg, the venue leg or both, or
+waits while the OMS restarts. The venue fills, cancels, rejects and acknowledges
+while a leg is down. After the logon and the resend:
+
+- Each venue report reaches the client once, in order, with the right state.
+- A message that the OMS sends again has PossDupFlag (43=Y) and OrigSendingTime (122).
+- Each open order still accepts a cancel or a replace, and the venue closes all
+  of them.
+
+| Outage test | What drops |
+|---|---|
+| Drop the client leg, the venue leg, both legs | FIXTester closes its connection for half a second. With both, each leg returns first once. |
+| Drop each leg, then both | All four of these |
+| I restart the OMS | FIXTester waits up to 5 minutes for you to stop it, and 5 minutes to start it. |
+| The restart command | FIXTester runs the **Restart command** of the test profile |
+
+- The restart command runs in `/bin/sh` (`cmd` on Windows) as your user, on the
+  computer that runs FIXTester. It is blank by default. It can go on running as
+  the OMS: FIXTester does not wait for its end or stop it. An exit code other than 0
+  before the OMS is back makes the test inconclusive.
+- A web server without an access token does not run the command or change it, so
+  another program on the computer cannot use it. Start the web server with a token,
+  or use the desktop or the command line.
+- The OMS must log on again within **Reconnect** (60 s, up to 1 hour) and keep its sequence
+  numbers. FIXTester refuses a Logon with `141=Y`, and the test is then
+  inconclusive, because a reset hides what was lost. A Logon with a lower MsgSeqNum
+  and no reset is a failure.
+- After the reconnect, the client sends new requests when the OMS has sent nothing
+  for half a second, or after 5 seconds. An OMS can refuse a request while it
+  still catches up, so an earlier one would prove nothing.
+- These reactions pass with a note: PossResend (97=Y) on a request or a report that was
+  already sent, a status report with the right state, a status request to the
+  venue, and the OMS's own pending report in place of the venue's. The scenarios
+  above still want the venue's.
+- Some systems cancel all orders of a client that disconnects. The test is then
+  inconclusive, and the reason names it.
+- A request that was on its way when the leg dropped can be refused with a note. A
+  cancel that the OMS refuses after the reconnect is a failure.
+- A stopped test can leave its orders open in the OMS. The reason says so.
+
+On the command line, add `"outage"` to `oms`: `"client"`, `"venue"`, `"both"`,
+`"all"`, `"restart"` or `"restart_command"`, and `"reconnect_ms"` for a slower OMS. The
+report has its own suite name, so a baseline comes from an earlier outage test.
+
 #### Test profile
 
 A profile holds the values of one system under test, so you enter them once.
@@ -568,6 +618,7 @@ up, and the last entry for a tag wins.
 | Client and venue tags | `100=XNAS;D,G:9001=DESK`. `D,G:` limits a tag to those message types. `9001=` removes the tag of a higher level. |
 | Order types, TimeInForce | The codes that the OMS supports. Scenarios that need another code are skipped. |
 | Person's deadline | Set it if a person answers cancels and replaces. A request that nobody answers is then inconclusive, not failed. |
+| Restart command | Only the [outage test](#lost-connections-and-restarts-with-open-orders) uses it. |
 | Expected at venue, at client | What the OMS does to a field: `1=ACC01`, `(same)`, `(present)`, `(dropped)` or `(any)`, for example `account=STREET;customer=(same);9001=(dropped)` |
 | Allowed tags and values | More custom tags and values for the dictionary check |
 

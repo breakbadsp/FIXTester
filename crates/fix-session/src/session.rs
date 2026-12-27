@@ -75,7 +75,8 @@ pub enum Event {
     },
     /// All messages up to the gap have arrived or were gap-filled.
     GapClosed,
-    /// The peer asked for a resend. The session sent a gap fill to `new_seq`.
+    /// The peer asked for a resend. The session sent a gap fill to `new_seq`,
+    /// or the host answers up to there.
     ResendRequested {
         begin: u64,
         end: u64,
@@ -111,6 +112,13 @@ pub enum SendError {
     OutputFull,
     /// The message is longer than `Config::message_len_max`. Nothing was sent.
     TooLarge,
+}
+
+/// The messages from `begin` up to, but not including, `new_seq`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResendRange {
+    pub begin: u64,
+    pub new_seq: u64,
 }
 
 /// The next MsgSeqNum to send and the next one expected from the peer.
@@ -167,6 +175,8 @@ pub struct Session {
     resend_sent: u64,
     /// The initiator sent ResetSeqNumFlag=Y and waits for the reply.
     reset_requested: bool,
+    /// A valid ResendRequest that the host has not answered yet.
+    resend_request: Option<ResendRange>,
     encoder: Encoder,
     output: Vec<u8>,
     events: Vec<Event>,
@@ -198,6 +208,7 @@ impl Session {
             gap_until: None,
             resend_sent: 0,
             reset_requested: false,
+            resend_request: None,
             encoder,
             output,
             events: Vec::with_capacity(EVENTS_MAX),
@@ -289,6 +300,7 @@ impl Session {
         self.output.clear();
         self.test_request = None;
         self.gap_until = None;
+        self.resend_request = None;
         self.enter(State::Disconnected, now);
     }
 
@@ -335,6 +347,66 @@ impl Session {
         self.write_message(now, msg_type, seq, fill)?;
         self.seq.next_sender += 1;
         Ok(seq)
+    }
+
+    /// Takes the last valid ResendRequest. Only a host with
+    /// [`Config::host_resends`] gets one. It answers the whole range in order,
+    /// with [`Session::resend_app_at`] and [`Session::gap_fill_at`].
+    pub fn take_resend_request(&mut self) -> Option<ResendRange> {
+        self.resend_request.take()
+    }
+
+    /// Sends an application message again with its old MsgSeqNum.
+    pub fn resend_app_at(
+        &mut self,
+        now: SessionTime,
+        seq: u64,
+        original: UtcMillis,
+        msg_type: &[u8],
+        fill: impl FnOnce(&mut Body),
+    ) -> Result<(), SendError> {
+        assert!(
+            !msg_type::is_admin(msg_type) && seq < self.seq.next_sender,
+            "only a sent application message goes out again"
+        );
+        self.answer_resend(now, msg_type, seq, original, fill)
+    }
+
+    /// Skips the messages from `begin` up to, but not including, `new_seq`.
+    pub fn gap_fill_at(
+        &mut self,
+        now: SessionTime,
+        begin: u64,
+        new_seq: u64,
+    ) -> Result<(), SendError> {
+        assert!(
+            begin < new_seq && new_seq <= self.seq.next_sender,
+            "a gap fill covers sent messages"
+        );
+        self.answer_resend(now, msg_type::SEQUENCE_RESET, begin, now.utc, |body| {
+            body.field_bool(tag::GAP_FILL_FLAG, true)
+                .field_u64(tag::NEW_SEQ_NO, new_seq);
+        })
+    }
+
+    fn answer_resend(
+        &mut self,
+        now: SessionTime,
+        kind: &[u8],
+        seq: u64,
+        original: UtcMillis,
+        fill: impl FnOnce(&mut Body),
+    ) -> Result<(), SendError> {
+        if !matches!(self.state, State::Active | State::LogoutSent) {
+            return Err(SendError::NotActive);
+        }
+        let mut time = [0u8; 21];
+        let original = write_utc_timestamp(original.min(now.utc), &mut time);
+        self.write_message(now, kind, seq, |body| {
+            body.field_bool(tag::POSS_DUP_FLAG, true)
+                .field(tag::ORIG_SENDING_TIME, original);
+            fill(body);
+        })
     }
 
     /// Sends a manual TestRequest (35=1) to probe peer liveness.
@@ -803,7 +875,8 @@ impl Session {
         self.push_event(Event::SequenceReset { new_seq });
     }
 
-    /// Answers a ResendRequest with one gap fill for the requested range (R17).
+    /// Answers a ResendRequest with one gap fill for the requested range (R17),
+    /// or leaves the answer to the host.
     fn on_resend_request(&mut self, now: SessionTime, fields: &Fields, seq: u64) {
         let Some(begin) = fields.get_u64(tag::BEGIN_SEQ_NO) else {
             self.reject(
@@ -844,15 +917,9 @@ impl Session {
         } else {
             (end + 1).min(next_sender)
         };
-        let mut time = [0u8; 21];
-        let sending_time = write_utc_timestamp(now.utc, &mut time);
-        let written = self.write_message(now, msg_type::SEQUENCE_RESET, begin, |body| {
-            body.field_bool(tag::POSS_DUP_FLAG, true)
-                .field(tag::ORIG_SENDING_TIME, sending_time)
-                .field_bool(tag::GAP_FILL_FLAG, true)
-                .field_u64(tag::NEW_SEQ_NO, new_seq);
-        });
-        if let Err(error) = written {
+        if self.config.host_resends {
+            self.resend_request = Some(ResendRange { begin, new_seq });
+        } else if let Err(error) = self.gap_fill_at(now, begin, new_seq) {
             self.disconnect_after(error, now);
             return;
         }

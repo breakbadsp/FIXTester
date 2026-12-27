@@ -3,7 +3,7 @@
 //! it belongs to. A message that fits one order but carries the ID of another names both.
 use super::{
     Key, Leg, Msg, Options, Order, Out, Request, Run, SCALE, Step, Taken, Verdict, Wait, Want,
-    kind_name, leg_name, parse_qty, profile, script,
+    kind_name, leg_name, parse_qty, profile, script::Reply,
 };
 use crate::model::sendable;
 use std::collections::{HashMap, VecDeque};
@@ -102,7 +102,7 @@ struct Crossed {
 pub(super) struct Mix<'a> {
     pub runs: Vec<Run<'a>>,
     /// Which run may start its next step, in this order. Empty for a run on its own.
-    turns: VecDeque<usize>,
+    pub turns: VecDeque<usize>,
     alone: bool,
     /// The first order that used an ID which must be unique on its leg.
     ids: HashMap<(u32, String), usize>,
@@ -134,14 +134,21 @@ impl<'a> Mix<'a> {
     }
 
     /// `place` names the round in the reason of a failure.
-    pub fn new(mut runs: Vec<Run<'a>>, rng: &mut Rng, place: String) -> Self {
+    pub fn new(runs: Vec<Run<'a>>, rng: &mut Rng, place: String) -> Self {
         let mut turns: Vec<usize> = Vec::new();
-        for (index, run) in runs.iter_mut().enumerate() {
-            run.turns = Some(0);
+        for (index, run) in runs.iter().enumerate() {
             // The last turn closes the order.
             turns.extend(std::iter::repeat_n(index, run.steps.len() + 1));
         }
         rng.shuffle(&mut turns);
+        Self::in_turn(runs, turns, place)
+    }
+
+    /// `turns` names the run of each step, in order.
+    pub fn in_turn(mut runs: Vec<Run<'a>>, turns: Vec<usize>, place: String) -> Self {
+        for run in &mut runs {
+            run.turns = Some(0);
+        }
         Self {
             runs,
             turns: turns.into(),
@@ -173,7 +180,8 @@ impl<'a> Mix<'a> {
             };
             let run = &mut self.runs[next];
             if run.end.is_none() {
-                if run.waiting.is_some() || run.turns != Some(0) {
+                let waits = run.waiting.is_some() || !run.later.is_empty();
+                if (waits && !run.ahead) || run.turns != Some(0) {
                     return out;
                 }
                 run.turns = Some(1);
@@ -191,7 +199,7 @@ impl<'a> Mix<'a> {
         }
         run.ignore_rest = true;
         let mut order = run.order.clone();
-        let out = cancel(run, &mut order, now);
+        let out = reply(run, &mut order, Reply::UnsolicitedCancel, now);
         run.order = order;
         Some(out)
     }
@@ -219,7 +227,7 @@ impl<'a> Mix<'a> {
         if let Some(qty) = qty.and_then(|qty| u64::try_from(qty).ok()) {
             order.qty = qty;
         }
-        let mut out = cancel(run, &mut order, now);
+        let mut out = reply(run, &mut order, Reply::UnsolicitedCancel, now);
         // The OrderID alone names an order whose ClOrdID is missing or cannot be sent.
         out.fields
             .retain(|(tag, value)| *tag != 11 || sendable(value));
@@ -557,16 +565,29 @@ impl<'a> Mix<'a> {
 
     /// The order as a person finds it on both legs. It has no ID, because an ID differs in the
     /// next run and a baseline comparison reads this text.
-    fn name(&self, index: usize) -> String {
+    pub fn name(&self, index: usize) -> String {
         let run = &self.runs[index];
-        format!(
-            "the order for {} ({})",
-            run.options.qty,
-            run.scenario.title()
-        )
+        format!("the order for {} ({})", run.options.qty, run.title)
     }
 
     pub fn verdict(&self, index: usize) -> Verdict {
+        let mut verdict = self.judge(index);
+        if self.alone || verdict.pass {
+            return verdict;
+        }
+        let others: Vec<_> = (0..self.runs.len())
+            .filter(|&i| i != index)
+            .map(|i| self.name(i))
+            .collect();
+        let _ = write!(verdict.reason, " {}", self.place);
+        if !others.is_empty() {
+            let _ = write!(verdict.reason, " At the same time: {}.", others.join(", "));
+        }
+        verdict
+    }
+
+    /// The verdict of one order, and the order that it was mixed up with.
+    pub fn judge(&self, index: usize) -> Verdict {
         let run = &self.runs[index];
         let mut verdict = run.verdict();
         if self.alone || verdict.pass {
@@ -599,21 +620,13 @@ impl<'a> Mix<'a> {
                 );
             }
         }
-        let others: Vec<_> = (0..self.runs.len())
-            .filter(|&i| i != index)
-            .map(|i| self.name(i))
-            .collect();
-        let _ = write!(verdict.reason, " {}", self.place);
-        if !others.is_empty() {
-            let _ = write!(verdict.reason, " At the same time: {}.", others.join(", "));
-        }
         verdict
     }
 }
 
-/// The venue cancels an order of this run without a request.
-fn cancel(run: &mut Run<'_>, order: &mut Order, now: u64) -> Out {
-    let report = order.apply(script::Reply::UnsolicitedCancel);
+/// The venue's reply about an order of this run, outside the script.
+pub(super) fn reply(run: &mut Run<'_>, order: &mut Order, reply: Reply, now: u64) -> Out {
+    let report = order.apply(reply);
     let exec_id = run.next_id("E");
     let time = run.time(now);
     let mut fields = order.venue_report(&report, run.options.venue, &exec_id, &time);

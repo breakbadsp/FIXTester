@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 /// How the OMS mixes up two orders. The first part goes to the client, the last to the venue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Fault {
+pub(super) enum Fault {
     None,
     /// The first fill of one order has the ClOrdID of another order.
     FillOnOtherOrder,
@@ -55,15 +55,15 @@ const FAULTS: [Fault; 11] = [
 ];
 
 /// One [`Oms`] for each order, and one ID space for all of them.
-struct Fleet {
-    versions: [Version; 2],
+pub(super) struct Fleet {
+    pub(super) versions: [Version; 2],
     single: Single,
     fault: Fault,
     orders: Vec<Oms>,
     /// The order of each ClOrdID on both legs.
-    owner: HashMap<String, usize>,
+    pub(super) owner: HashMap<String, usize>,
     /// The current ClOrdID of each order on each leg.
-    live: Vec<[String; 2]>,
+    pub(super) live: Vec<[String; 2]>,
     cum: Vec<u64>,
     first_qty: Option<String>,
     fired: bool,
@@ -78,7 +78,7 @@ fn renamed(fields: &mut [(u32, String)], from: &str, to: &str) {
 }
 
 impl Fleet {
-    fn new(versions: [Version; 2], single: Single, fault: Fault) -> Self {
+    pub(super) fn new(versions: [Version; 2], single: Single, fault: Fault) -> Self {
         Self {
             versions,
             single,
@@ -92,7 +92,7 @@ impl Fleet {
         }
     }
 
-    fn handle(&mut self, out: &Out) -> Vec<(Leg, Msg)> {
+    pub(super) fn handle(&mut self, out: &Out) -> Vec<(Leg, Msg)> {
         let of = |tag| {
             get(&out.fields, tag)
                 .and_then(|id| self.owner.get(id))
@@ -351,14 +351,14 @@ fn runnable(client: Version, venue: Version) -> Vec<usize> {
         .collect()
 }
 
-fn pairs() -> impl Iterator<Item = (Version, Version)> {
+pub(super) fn pairs() -> impl Iterator<Item = (Version, Version)> {
     VERSIONS
         .into_iter()
         .flat_map(|client| VERSIONS.map(|venue| (client, venue)))
 }
 
 /// A choice from the generator that makes the mix, so that a failing case has only a seed.
-fn picker(seed: u32) -> impl FnMut(usize) -> usize {
+pub(super) fn picker(seed: u32) -> impl FnMut(usize) -> usize {
     let mut rng = Rng::new(seed, 99);
     move |limit| rng.below(limit)
 }

@@ -4,7 +4,7 @@ use crate::ui::Workspace;
 use egui::{ComboBox, Grid, TextEdit, Ui};
 use fix_session::Role;
 use fixtester_desktop::counterparty::oms::{
-    Config, Input, Layer, Level, Scenario, ScenarioGroup, System,
+    Config, Input, Layer, Level, Outage, Scenario, ScenarioGroup, System,
 };
 use fixtester_desktop::design::field;
 use fixtester_desktop::load::{LoadGlobals, LoadGlobalsBook, globals};
@@ -29,6 +29,8 @@ pub(super) struct Form {
     /// How many orders run at the same time, and the seed of their mix. Blank for the defaults.
     together: String,
     seed: String,
+    outage: Option<Outage>,
+    reconnect: String,
     path: String,
 }
 
@@ -278,6 +280,37 @@ impl Form {
         });
     }
 
+    fn outage(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ComboBox::from_label("Outage test")
+                .selected_text(self.outage.map_or("None", Outage::title))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.outage, None, "None");
+                    for outage in Outage::ALL {
+                        ui.selectable_value(&mut self.outage, Some(outage), outage.title());
+                    }
+                })
+                .response
+                .on_hover_text(
+                    "Drops the connections or restarts the OMS while orders are open. It replaces the scenarios.",
+                );
+            let label = ui.label("Reconnect (ms)");
+            let edit = TextEdit::singleline(&mut self.reconnect).hint_text("60000");
+            ui.add(edit.desired_width(field::SM))
+                .labelled_by(label.id)
+                .on_hover_text("How long the OMS has to log on again after an outage.");
+        });
+        if self.outage == Some(Outage::RestartCommand) {
+            let suite = self.group.suite.as_ref();
+            let command = suite.map_or("", |suite| suite.system.restart_command.trim());
+            ui.label(if command.is_empty() {
+                "Enter the restart command under System under test.".to_owned()
+            } else {
+                format!("Runs on this computer: {command}")
+            });
+        }
+    }
+
     fn config(&self, preflight: bool) -> Result<Config> {
         let (client, venue) = self.sessions()?;
         Ok(Config {
@@ -288,6 +321,8 @@ impl Form {
             preflight,
             together: number("Orders at the same time", &self.together)?,
             seed: number("Seed", &self.seed)?,
+            outage: self.outage,
+            reconnect_ms: number("Reconnect", &self.reconnect)?.unwrap_or_default(),
             ..Config::default()
         })
     }
@@ -338,6 +373,7 @@ impl Workspace {
                 }
             });
         form.mix(ui);
+        form.outage(ui);
         let mut command = None;
         ui.horizontal_wrapped(|ui| {
             for (label, hint, preflight) in [

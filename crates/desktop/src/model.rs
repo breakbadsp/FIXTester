@@ -82,7 +82,7 @@ fn wire_text(value: &str, max: usize) -> bool {
     !value.is_empty() && value.len() <= max && value.bytes().all(|b| (32..=126).contains(&b))
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Application {
     pub(crate) version: Version,
     pub(crate) kind: String,

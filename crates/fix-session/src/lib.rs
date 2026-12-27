@@ -12,12 +12,14 @@
 //! that take UTC alone use the same value for both clocks.
 //!
 //! When the peer asks for a resend, the session sends a gap fill for the whole
-//! range (requirement R17). It never sends old messages again.
+//! range (requirement R17). It keeps no old messages. A host that keeps them
+//! sets [`Config::host_resends`] and answers the request itself.
 
 mod config;
 mod session;
 
 pub use config::{Config, Role};
 pub use session::{
-    DisconnectReason, Disposition, Event, SendError, SequenceNumbers, Session, SessionTime, State,
+    DisconnectReason, Disposition, Event, ResendRange, SendError, SequenceNumbers, Session,
+    SessionTime, State,
 };

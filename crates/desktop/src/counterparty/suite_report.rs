@@ -142,7 +142,12 @@ impl From<&oms::SuiteReport> for Suite {
             version: version.into(),
         };
         Self {
-            name: "oms_regression".into(),
+            name: if report.outage {
+                "oms_outage"
+            } else {
+                "oms_regression"
+            }
+            .into(),
             sessions: vec![
                 session("client", &report.client, report.client_version),
                 session("venue", &report.venue, report.venue_version),
@@ -378,7 +383,7 @@ mod tests {
             msg,
         };
         let result = oms::ScenarioResult {
-            scenario: oms::Scenario::NewAck,
+            scenario: oms::CaseId::Scenario(oms::Scenario::NewAck),
             copy: 1,
             title: "New",
             outcome: Outcome::Pass,
@@ -394,6 +399,7 @@ mod tests {
             venue_version: "FIX.4.4",
             preflight: false,
             mixed: None,
+            outage: false,
             halted: None,
             results: vec![result],
         });

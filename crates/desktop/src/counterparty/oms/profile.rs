@@ -73,6 +73,7 @@ inputs! {
         order_types "Order types (40)" "Blank = all, or 1,2" &[];
         tifs "TimeInForce (59)" "Blank = all, or 0,3" &[];
         people_ms "Person's deadline (ms)" "Set it if a person answers cancels and replaces" &[];
+        restart_command "Restart command" "A command on this computer that restarts the OMS" &[];
         allowed "Allowed tags and values" "9001, 447=N" &[];
     }
 }
@@ -192,6 +193,12 @@ impl SuiteProfile {
 }
 
 impl LoadGlobals {
+    /// The command that restarts the OMS, or a blank text.
+    pub(crate) fn restart_command(&self) -> &str {
+        let suite = self.suite.as_ref();
+        suite.map_or("", |suite| suite.system.restart_command.trim())
+    }
+
     /// What a blank value at `level` becomes.
     pub fn inherited(&self, level: Level) -> Layer {
         let mut layer = Layer {
