@@ -439,6 +439,58 @@ A new analysis replaces the current in-memory recording. Web clients on the
 same host share it. **Save recording** includes original bytes, even in
 Private mode. Protect the file as you would a FIX session log.
 
+### Session faults
+
+**Session faults** plays a counterparty that breaks the FIX session rules in
+one way at a time, and checks how your engine reacts. The role of the selected
+profile decides the side:
+
+- An initiator profile connects to your acceptor as the client.
+- An acceptor profile listens on its address and waits for your engine's
+  outbound session, so it tests the client side of your engine as the venue.
+
+The faults cover transport and framing, Logon, sequence and recovery, and bad
+messages. The panel lists each one with its expected reaction, which follows
+the FIX session-level test cases, not the behaviour of FIXTester's own engine.
+Where FIX allows more than one reaction, the result says which one occurred.
+**Run test** is separate: it starts each connection at sequence 1.
+
+1. Save a dedicated test profile with the CompIDs and address that your engine
+   expects. Keep it stopped in Workstation, with both sequence numbers at 1.
+2. Use a short HeartBtInt. The silent-peer scenario waits for more than two
+   heartbeat intervals. An initiator profile sets the interval itself. For an
+   acceptor profile, your engine sets it in its Logon.
+3. Set **First MsgSeqNum** to the number that your engine expects next, or reset
+   its session. FIXTester continues the numbers from one scenario to the next,
+   and accepts any number that your engine starts at.
+4. For an acceptor profile, set **Wait for the peer** above the reconnect interval
+   of your engine. Each scenario needs one or two new connections.
+5. Select **Preview session faults**, check the target, then run.
+
+Three scenarios are safe: a clean Logout, a split message and two joined
+messages. All others are marked **Disruptive**, because the peer can drop the
+session or change its sequence numbers. The suite sends no orders.
+
+Each scenario first proves a clean session with a TestRequest. A peer that
+does not get that far is **Inconclusive**, never Pass. A pass needs evidence
+that the peer is still in step after the fault, or that it ended the session
+where FIX allows that. A missing reaction at the deadline fails.
+
+Constraints:
+
+- Connections are plain TCP.
+- The wrong and missing password scenarios need an initiator profile, FIX 4.3
+  or 4.4, and the credentials that the peer accepts. FIXTester keeps them in memory
+  only and hides them in the preview and the transcript. **Save recording** and
+  **Show original bytes** include them.
+- **Wrong repeating group count** uses News (35=B). It is inconclusive when the
+  peer does not support that message.
+- For an engine that resets its numbers on each Logon (141=Y), the two Logon
+  scenarios with a wrong MsgSeqNum are inconclusive on the venue side.
+- A stopped run closes the connection without a Logout.
+- The suite does not test NextExpectedMsgSeqNum (789), 141=Y inside a live
+  session, a second connection with the same CompIDs, or encryption and signatures.
+
 ### OMS regression (DMA)
 
 **OMS regression (DMA)** checks the order state machine of a DMA OMS from
