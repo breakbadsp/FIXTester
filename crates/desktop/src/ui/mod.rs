@@ -1,6 +1,7 @@
 mod blotter;
 mod dialogs;
 mod dock;
+mod help;
 mod inspector;
 mod kit;
 mod load;
@@ -202,6 +203,7 @@ pub struct Workspace {
     search_changed: Option<Instant>,
     search_focus: bool,
     dialog: Option<Dialog>,
+    help_open: bool,
     notice: String,
     applied_theme: Option<ThemeId>,
     motion: MotionState,
@@ -274,6 +276,7 @@ impl Workspace {
             search_changed: None,
             search_focus: false,
             dialog: None,
+            help_open: false,
             notice: String::new(),
             applied_theme: None,
             motion: MotionState::default(),
@@ -995,6 +998,7 @@ impl Workspace {
         self.poll();
         // Escape cancels a drag first; only the next one clears the order filter.
         self.settle_dock(&ctx);
+        self.help_keys(&ctx);
         self.keyboard(&ctx);
 
         egui::CentralPanel::default()
@@ -1009,6 +1013,7 @@ impl Workspace {
             });
 
         self.show_dialog(&ctx);
+        self.draw_help(&ctx);
         self.smoke_frame(&ctx);
         let animating = self.sessions.count() > 0
             || self.load_panel.coordinator.is_running()

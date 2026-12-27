@@ -682,7 +682,7 @@ fn dialog_width(dialog: &Dialog) -> f32 {
     }
 }
 
-fn default_dialog_pos(ctx: &egui::Context, width: f32) -> egui::Pos2 {
+pub(super) fn default_dialog_pos(ctx: &egui::Context, width: f32) -> egui::Pos2 {
     let rect = ctx.content_rect();
     egui::pos2((rect.center().x - width * 0.5).max(16.0), rect.top() + 56.0)
 }
