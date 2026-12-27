@@ -8,6 +8,7 @@ use std::fs::{File, OpenOptions};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use fixtester_desktop::counterparty::headless;
 use fixtester_desktop::{Result, invalid};
 
 #[cfg(feature = "gui")]
@@ -30,11 +31,19 @@ Modes:
   --web                 Embedded Web UI server (local or external access)
   --tui                 Native Terminal UI (works over SSH, zero GUI libs)
   --load-config PATH    Headless load/benchmark runner from a LoadConfig JSON file
+  --suite-config PATH   Headless OMS regression suite from a suite JSON file
   --smoke               Verify rendered desktop frame and exit
   --smoke-resize        Verify desktop resize/maximize lifecycle and exit
 
 Load options (with --load-config):
   --load-report-out PATH  Write standalone report (.html, .json, or .csv)
+
+Suite options (with --suite-config):
+  --suite-report-out PATH  Write the JSON report. It can be a later baseline
+  --suite-junit-out PATH   Write JUnit XML
+  --suite-baseline PATH    Compare with an earlier JSON report. Known failures do not fail the run
+  --suite-strict           Every scenario must pass, also with a baseline
+  Exit codes: 0 as expected, 1 failure or regression, 2 could not run or cut short
 
 Web options (with --web):
   --listen IP:PORT      Bind address (default: 127.0.0.1:18444; use 0.0.0.0:8080 for LAN)
@@ -44,11 +53,17 @@ Web options (with --web):
   --tls-key PATH        PEM private key for pure-Rust HTTPS (rustls)";
 
 fn main() -> std::process::ExitCode {
-    if let Err(error) = run() {
-        eprintln!("FIXTester: {error}");
-        return std::process::ExitCode::FAILURE;
+    match run() {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("FIXTester: {error}");
+            // A suite run that never gave a verdict must not look like a regression.
+            if std::env::args_os().any(|a| a.as_encoded_bytes().starts_with(b"--suite-")) {
+                return (headless::Exit::Incomplete as u8).into();
+            }
+            std::process::ExitCode::FAILURE
+        }
     }
-    std::process::ExitCode::SUCCESS
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +79,7 @@ enum AppMode {
     Web,
     Tui,
     Load,
+    Suite,
 }
 
 #[derive(Debug)]
@@ -78,6 +94,7 @@ struct CliArgs {
     tls_key: Option<PathBuf>,
     load_config: Option<PathBuf>,
     load_report_out: Option<PathBuf>,
+    suite: headless::Options,
     show_help: bool,
 }
 
@@ -100,6 +117,7 @@ fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<CliArgs> 
         tls_key: None,
         load_config: None,
         load_report_out: None,
+        suite: headless::Options::default(),
         show_help: false,
     };
 
@@ -127,6 +145,15 @@ fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<CliArgs> 
         return Err(invalid(
             "--no-auth, --tls-cert, and --tls-key require --web.",
         ));
+    }
+    let suite = &cli.suite;
+    if cli.mode != AppMode::Suite
+        && (suite.strict
+            || suite.report_out.is_some()
+            || suite.junit_out.is_some()
+            || suite.baseline.is_some())
+    {
+        return Err(invalid("The --suite options require --suite-config."));
     }
     if !cli.show_help {
         cli.directory = directory
@@ -191,6 +218,17 @@ fn apply_flag(
         set_mode(cli, requested_mode, AppMode::Load)?;
     } else if arg == "--load-report-out" {
         cli.load_report_out = Some(PathBuf::from(next_arg(iter, "--load-report-out")?));
+    } else if arg == "--suite-config" {
+        cli.suite.config = suite_path(iter, "--suite-config")?;
+        set_mode(cli, requested_mode, AppMode::Suite)?;
+    } else if arg == "--suite-report-out" {
+        cli.suite.report_out = Some(suite_path(iter, "--suite-report-out")?);
+    } else if arg == "--suite-junit-out" {
+        cli.suite.junit_out = Some(suite_path(iter, "--suite-junit-out")?);
+    } else if arg == "--suite-baseline" {
+        cli.suite.baseline = Some(suite_path(iter, "--suite-baseline")?);
+    } else if arg == "--suite-strict" {
+        cli.suite.strict = true;
     } else if arg == "--smoke" {
         cli.smoke = SmokeMode::Frame;
     } else if arg == "--smoke-resize" {
@@ -205,7 +243,7 @@ fn set_mode(cli: &mut CliArgs, requested: &mut Option<AppMode>, mode: AppMode) -
     if let Some(prev) = *requested
         && prev != mode
     {
-        return Err(invalid("Cannot combine --web and --tui modes."));
+        return Err(invalid("Choose one mode."));
     }
     *requested = Some(mode);
     cli.mode = mode;
@@ -215,6 +253,18 @@ fn set_mode(cli: &mut CliArgs, requested: &mut Option<AppMode>, mode: AppMode) -
 fn next_arg(iter: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<OsString> {
     iter.next()
         .ok_or_else(|| invalid(format!("{flag} requires a value.")))
+}
+
+/// An empty shell variable must not turn the next option, for example `--suite-strict`, into a
+/// file name.
+fn suite_path(iter: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<PathBuf> {
+    let value = next_arg(iter, flag)?;
+    if value.is_empty() || value.as_encoded_bytes().starts_with(b"--") {
+        return Err(invalid(format!(
+            "{flag} requires a path. Write ./--name for a name that starts with --."
+        )));
+    }
+    Ok(PathBuf::from(value))
 }
 
 fn default_data_directory() -> Option<PathBuf> {
@@ -302,7 +352,7 @@ fn configured_unix_backend() -> Option<UnixBackend> {
     select_unix_backend(explicit.as_deref(), has_display, is_wsl())
 }
 
-fn run() -> Result<()> {
+fn run() -> Result<std::process::ExitCode> {
     use std::os::unix::fs::DirBuilderExt;
 
     let mut args = std::env::args_os().skip(1).peekable();
@@ -311,12 +361,12 @@ fn run() -> Result<()> {
         .is_some_and(|a| a == "--version" || a == "-V" || a == "version")
     {
         println!("{}", fixtester_desktop::VERSION);
-        return Ok(());
+        return Ok(std::process::ExitCode::SUCCESS);
     }
     let cli = parse_arguments(args)?;
     if cli.show_help {
         println!("{USAGE}");
-        return Ok(());
+        return Ok(std::process::ExitCode::SUCCESS);
     }
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -335,9 +385,14 @@ fn run() -> Result<()> {
         AppMode::Web => run_web(&database, cli),
         AppMode::Tui => run_tui(&database),
         AppMode::Load => run_headless_load(&database, &cli),
+        AppMode::Suite => {
+            let exit = headless::run(&database, &cli.suite);
+            eprintln!("FIXTester stopped");
+            return exit.map(|exit| (exit as u8).into());
+        }
     };
     eprintln!("FIXTester stopped");
-    result
+    result.map(|()| std::process::ExitCode::SUCCESS)
 }
 
 fn run_headless_load(database: &Path, cli: &CliArgs) -> Result<()> {
