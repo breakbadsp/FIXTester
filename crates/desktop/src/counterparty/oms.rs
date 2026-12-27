@@ -4,14 +4,18 @@
 mod drive;
 #[cfg(test)]
 mod field_tests;
+mod mix;
+#[cfg(test)]
+mod mix_tests;
 mod order;
 mod profile;
 mod script;
 #[cfg(test)]
 mod tests;
 
-pub use drive::{Config, Line, Outcome, ScenarioResult, SuiteReport};
+pub use drive::{Config, Line, Mixed, Outcome, ScenarioResult, SuiteReport};
 pub(crate) use drive::{Legs, Plan, run_suite};
+pub use mix::ORDERS_MAX;
 pub use profile::{Input, Layer, Level, SuiteProfile, System, TagValue};
 pub(crate) use profile::{Key, carries, in_group, leg_field, writable};
 pub use script::{Entry, Scenario, ScenarioGroup};
@@ -157,7 +161,7 @@ impl Options {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Wait {
     Venue(Request),
     Client(Box<Report>),
@@ -202,9 +206,10 @@ impl std::fmt::Display for Difference {
 }
 
 /// One scenario as a pure state machine. The caller owns the sockets and the clock.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Run<'a> {
     options: &'a Options,
+    scenario: Scenario,
     steps: &'static [Step],
     index: usize,
     order: Order,
@@ -228,6 +233,10 @@ pub struct Run<'a> {
     declined: Option<String>,
     /// The script stopped, and the OMS still answers the client on its own.
     ignore_rest: bool,
+    /// How many more steps a mix lets this run start. `None` for a run on its own.
+    turns: Option<usize>,
+    /// The script is over, and the venue cancels what it left open. Only a mix does this.
+    closing: bool,
 }
 
 impl<'a> Run<'a> {
@@ -245,6 +254,7 @@ impl<'a> Run<'a> {
         );
         Self {
             options,
+            scenario,
             steps: scenario.steps(),
             index,
             order,
@@ -263,6 +273,8 @@ impl<'a> Run<'a> {
             asked: String::new(),
             declined: None,
             ignore_rest: false,
+            turns: None,
+            closing: false,
         }
     }
 
@@ -367,10 +379,15 @@ impl<'a> Run<'a> {
                 }
                 continue;
             }
-            let Some(&step) = self.steps.get(self.step) else {
+            // The cancel that closes an order is the last step, so nothing waits for another turn.
+            if self.turns == Some(0) && !self.closing {
+                return out;
+            }
+            let Some(step) = self.next_step() else {
                 self.end = Some(now + SETTLE_MS);
                 continue;
             };
+            self.turns = self.turns.map(|turns| turns - 1);
             self.step += 1;
             let deadline = now + self.options.reply_ms;
             match step {
@@ -412,6 +429,16 @@ impl<'a> Run<'a> {
                 }
             }
         }
+    }
+
+    /// The next step of the script. In a mix, the venue then cancels an order that is still open.
+    fn next_step(&mut self) -> Option<Step> {
+        if let Some(&step) = self.steps.get(self.step) {
+            return Some(step);
+        }
+        self.closing = self.turns.is_some() && !self.closing && self.order.open();
+        self.closing
+            .then_some(Step::Venue(script::Reply::UnsolicitedCancel))
     }
 
     /// Handle an answer that the OMS gave the client itself instead of forwarding the request.
@@ -499,6 +526,16 @@ impl<'a> Run<'a> {
     }
 
     fn fail(&mut self, now: u64, reason: String) {
+        if self.closing {
+            // The script passed. The last cancel only tidies up, so its relay is no verdict.
+            self.notes.push(format!(
+                "The order can still be open in the OMS. The venue canceled it after the last step. {reason}"
+            ));
+            self.waiting = None;
+            self.ignore_rest = true;
+            self.end = Some(now + SETTLE_MS);
+            return;
+        }
         self.failure = Some(reason);
         self.waiting = None;
         self.end = Some(now + SETTLE_MS);
@@ -716,7 +753,8 @@ impl<'a> Run<'a> {
 
     /// A venue can fill an order without an acknowledgement. An OMS can then report New first.
     fn implied_new(&self, report: &Report, msg: &Msg) -> bool {
-        !self.steps[..self.step].contains(&Step::Venue(script::Reply::Ack))
+        let mut past = self.steps.iter().take(self.step);
+        past.all(|step| *step != Step::Venue(script::Reply::Ack))
             && self.client_execs.is_empty()
             && report.action.has_trade_values()
             && msg.kind == "8"

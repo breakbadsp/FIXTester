@@ -529,6 +529,29 @@ versions. The suite compares meaning, for example FIX 4.4 `150=F` against
 FIX 4.2 `150=1`/`2` with `20=0`. The run also fills **Problems**: failed
 scenarios next to the dictionary and session checks of both legs.
 
+#### Several orders at the same time
+
+**Orders at the same time** (2 to 10) runs that many scenarios together on the
+same two sessions, with the same symbol, side and price. It finds state that
+leaks from one order to another: a report with the ClOrdID of another order, a
+CumQty that counts two orders, or an ID that two orders share. The failure names
+both orders.
+
+- The seed fixes the order of FIXTester's messages on each leg. The result shows
+  it. Enter it to run the same mix again.
+- Each order of a round has its own quantity: the first keeps yours, and each
+  other one adds 10 lots. The quantity pairs a venue order with its client order,
+  so the profile cannot expect another OrderQty (38) on a new order.
+- One scenario runs as that many copies. Mass cancel runs alone, because it applies
+  to every order in the symbol.
+- The venue cancels each order that a script leaves open. If the OMS does not
+  relay that cancel, the scenario still passes and has a note.
+- An OMS that refuses similar orders in a short time makes a scenario inconclusive.
+
+On the command line, add `"together": 4` and `"seed": 7` to `oms`. A baseline
+from a run with one order at a time is valid: a scenario that is worse only in
+the mix points at shared state.
+
 #### Test profile
 
 A profile holds the values of one system under test, so you enter them once.

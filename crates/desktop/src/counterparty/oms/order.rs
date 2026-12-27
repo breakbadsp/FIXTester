@@ -127,7 +127,7 @@ pub(super) struct Order {
     pub price: u128,
     pub stop_px: Option<u128>,
     pub expire_date: Option<String>,
-    cum: u64,
+    pub cum: u64,
     notional: u128,
     pub fills: Vec<Fill>,
     terminal: Option<&'static str>,
@@ -196,6 +196,11 @@ impl Order {
                 (self.qty, self.price, self.stop_px)
             }
         }
+    }
+
+    /// The venue holds the order and can still fill it.
+    pub fn open(&self) -> bool {
+        !self.venue.current.is_empty() && self.leaves() > 0
     }
 
     fn base(&self) -> &'static str {
@@ -370,6 +375,7 @@ impl Order {
             Reply::StatusReport => Action::Status,
             Reply::BusinessReject => {
                 special = Special::BusinessReject;
+                self.terminal = Some("8");
                 Action::Reject
             }
             Reply::MassCancelAck => {

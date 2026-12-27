@@ -112,6 +112,18 @@ pub(super) fn compare(baseline: &Report, current: &Report) -> Comparison {
                 ));
             }
         }
+        if old.mixed != suite.mixed {
+            let of = |suite: &Suite| {
+                suite
+                    .mixed
+                    .map_or_else(|| "one order at a time".into(), |mixed| mixed.to_string())
+            };
+            warnings.push(format!(
+                "The baseline ran {}, and this run {}.",
+                of(old),
+                of(suite)
+            ));
+        }
         let mut delta = |id: &str, change, before: Option<&CaseResult>, after| {
             deltas.push(Delta {
                 suite: suite.name.clone(),
@@ -336,6 +348,7 @@ mod tests {
                 name: "c".into(),
                 version: "FIX.4.4".into(),
             }],
+            mixed: None,
             halted: None,
             results,
         };

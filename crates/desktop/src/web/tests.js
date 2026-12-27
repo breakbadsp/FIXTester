@@ -505,6 +505,7 @@ function renderOms(report, summary) {
   ct('oms-summary').textContent = report
     ? `${report.client} (${report.client_version}) → OMS → ${report.venue} (${report.venue_version}) · ` +
       (report.preflight ? `${summary} · ` : '') +
+      (report.mixed ? `${report.mixed.together} orders at a time, seed ${report.mixed.seed} · ` : '') +
       ['Pass', 'Fail', 'Inconclusive', 'Skipped']
         .map((o) => `${report.results.filter((r) => r.outcome === o).length} ${testLabel(o).toLowerCase()}`)
         .join(' · ')
@@ -656,6 +657,7 @@ async function refreshOms(status) {
   }
   renderOms(data.report, data.summary);
 }
+const omsNumber = (id) => (ct(id).value.trim() === '' ? null : Number(ct(id).value));
 const runOms = (preflight) =>
   testAction(() =>
     testsCommand('suite', {
@@ -664,6 +666,8 @@ const runOms = (preflight) =>
       profile: oms.group,
       only: ct('oms-case').value || null,
       preflight,
+      together: omsNumber('oms-together'),
+      seed: omsNumber('oms-seed'),
     }),
   );
 ct('oms-run').onclick = runOms(false);

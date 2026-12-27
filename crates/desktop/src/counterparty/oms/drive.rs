@@ -1,6 +1,7 @@
 //! Runs the suite on two live Workstation sessions.
+use super::mix::{self, Mix, ORDERS_MAX, Rng};
 use super::profile::{self, Layer};
-use super::{Difference, Leg, Msg, Options, Run, Scenario};
+use super::{Difference, Leg, Msg, Options, Run, Scenario, Verdict};
 use crate::counterparty::live::Captured;
 use crate::counterparty::{Area, Direction, Hit, Lab, Problem, Severity, input};
 use crate::load::LoadGlobals;
@@ -44,6 +45,25 @@ pub struct Config {
     /// Send one order to check the setup, and stop.
     #[serde(default)]
     pub preflight: bool,
+    /// Run this many scenarios at the same time. Blank or 1 runs one after the other.
+    #[serde(default)]
+    pub together: Option<usize>,
+    /// Repeats the mix of an earlier run. Without it, each run has a new one.
+    #[serde(default)]
+    pub seed: Option<u32>,
+}
+
+/// Scenarios that ran at the same time. The seed gives the same mix again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mixed {
+    pub together: usize,
+    pub seed: u32,
+}
+
+impl std::fmt::Display for Mixed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} orders at a time, seed {}", self.together, self.seed)
+    }
 }
 
 /// A checked run: the options of each scenario, or why it does not run.
@@ -52,6 +72,7 @@ pub(crate) struct Plan {
     cases: Vec<(Scenario, std::result::Result<Options, String>)>,
     versions: [Version; 2],
     preflight: bool,
+    mixed: Option<Mixed>,
     /// The agreed tags and values of the client and the venue leg.
     pub allowed: [String; 2],
 }
@@ -63,10 +84,13 @@ impl Plan {
             .cases
             .iter()
             .filter_map(|(_, options)| options.as_ref().ok());
-        options
+        let longest = options
             .map(|options| options.reply_ms.max(options.people_ms.unwrap_or_default()))
             .max()
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // An order can wait for its turn behind each other one.
+        let orders = self.mixed.map_or(1, |mixed| mixed.together as u64);
+        longest.saturating_mul(orders)
     }
 }
 
@@ -107,6 +131,28 @@ impl Config {
         Ok(group)
     }
 
+    fn mixed(&self, utc_ms: u64) -> Result<Option<Mixed>> {
+        let together = self.together.unwrap_or(1);
+        if together > ORDERS_MAX || together == 0 {
+            return Err(invalid(format!(
+                "Run 1 to {ORDERS_MAX} orders at the same time."
+            )));
+        }
+        if self.preflight || together == 1 {
+            return if self.seed.is_some() && !self.preflight {
+                Err(invalid(
+                    "A seed needs 2 or more orders at the same time. One order has nothing to mix.",
+                ))
+            } else {
+                Ok(None)
+            };
+        }
+        // The low bits of the clock differ between runs.
+        #[allow(clippy::cast_possible_truncation)]
+        let seed = self.seed.unwrap_or(utc_ms as u32);
+        Ok(Some(Mixed { together, seed }))
+    }
+
     pub(crate) fn plan(
         &self,
         client: &SavedProfile,
@@ -143,10 +189,14 @@ impl Config {
             prefix: format!("FT{utc_ms:x}"),
             utc_ms,
         };
-        let scenarios = match self.only {
-            Some(scenario) => vec![scenario],
-            None if self.preflight => vec![Scenario::NewAck],
-            None => Scenario::ALL.to_vec(),
+        let mixed = self.mixed(utc_ms)?;
+        let scenarios = match (self.only, mixed) {
+            (Some(scenario), Some(mixed)) if !mix::needs_the_symbol(scenario.steps()) => {
+                vec![scenario; mixed.together]
+            }
+            (Some(scenario), _) => vec![scenario],
+            (None, _) if self.preflight => vec![Scenario::NewAck],
+            (None, _) => Scenario::ALL.to_vec(),
         };
         let cases = scenarios
             .into_iter()
@@ -166,9 +216,16 @@ impl Config {
                     })
             })
             .collect::<Result<Vec<_>>>()?;
+        if mixed.is_some() {
+            let runnable = cases
+                .iter()
+                .filter_map(|(_, options)| options.as_ref().ok());
+            mix::check(runnable)?;
+        }
         Ok(Plan {
             cases,
             versions,
+            mixed,
             preflight: self.preflight,
             allowed: versions.map(|version| profile::allowed(&group, &direct, version)),
         })
@@ -195,6 +252,8 @@ pub struct Line {
 #[derive(Debug, Clone, Serialize)]
 pub struct ScenarioResult {
     pub scenario: Scenario,
+    /// 1 for the first run of a scenario. A mix of one scenario runs it several times.
+    pub copy: usize,
     pub title: &'static str,
     pub outcome: Outcome,
     pub reason: String,
@@ -202,6 +261,20 @@ pub struct ScenarioResult {
     /// Fields that the OMS changed where FIX allows it. Expected values can settle them.
     pub differences: Vec<Difference>,
     pub transcript: Vec<Line>,
+}
+
+impl ScenarioResult {
+    /// Takes the verdict. `stopped` says why the run ended before the scenario was over.
+    fn settle(&mut self, verdict: Verdict, stopped: Option<&str>) {
+        (self.outcome, self.reason) = match stopped {
+            Some(reason) => (Outcome::Inconclusive, reason.to_owned()),
+            None if verdict.pass => (Outcome::Pass, verdict.reason),
+            None if verdict.declined => (Outcome::Inconclusive, verdict.reason),
+            None => (Outcome::Fail, verdict.reason),
+        };
+        self.notes = verdict.notes;
+        self.differences = verdict.differences;
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -212,6 +285,8 @@ pub struct SuiteReport {
     pub venue_version: &'static str,
     /// The run sent one order to check the setup.
     pub preflight: bool,
+    /// The run kept several orders open at the same time.
+    pub mixed: Option<Mixed>,
     /// Why the run ended before its last scenario finished, if it did.
     pub halted: Option<String>,
     pub results: Vec<ScenarioResult>,
@@ -232,8 +307,9 @@ impl SuiteReport {
             };
             return format!("Setup check · {verdict}");
         }
+        let mixed = self.mixed.map_or_default(|mixed| format!(" · {mixed}"));
         format!(
-            "OMS regression · {} passed · {} failed · {} inconclusive · {} skipped",
+            "OMS regression{mixed} · {} passed · {} failed · {} inconclusive · {} skipped",
             self.count(Outcome::Pass),
             self.count(Outcome::Fail),
             self.count(Outcome::Inconclusive),
@@ -347,19 +423,119 @@ impl CaptureLog {
     }
 }
 
-#[allow(clippy::too_many_lines)] // One linear pass over the scenarios.
+/// What one scenario of a round leaves for its result.
+#[derive(Default)]
+struct Trace {
+    transcript: Vec<Line>,
+    events: Vec<u64>,
+    received: Vec<(u64, Msg)>,
+}
+
+impl Plan {
+    /// Which cases run at the same time. A case that does not run is in no round.
+    fn rounds(&self) -> Vec<Vec<usize>> {
+        let runs = |index: &usize| self.cases[*index].1.is_ok();
+        let all = (0..self.cases.len()).filter(runs);
+        let Some(mixed) = self.mixed else {
+            return all.map(|index| vec![index]).collect();
+        };
+        let (single, shared): (Vec<_>, Vec<_>) =
+            all.partition(|&index| mix::needs_the_symbol(self.cases[index].0.steps()));
+        let mut rounds = mix::rounds(shared, mixed.together, mixed.seed);
+        rounds.extend(single.into_iter().map(|index| vec![index]));
+        rounds
+    }
+
+    fn mix<'a>(
+        &self,
+        round: usize,
+        rounds: usize,
+        cases: &[usize],
+        options: &'a [Options],
+    ) -> Mix<'a> {
+        let mut runs: Vec<_> = cases
+            .iter()
+            .zip(options)
+            .map(|(&index, options)| {
+                let scenario = self.cases[index].0;
+                if self.preflight {
+                    Run::preflight(options, scenario, index)
+                } else {
+                    Run::new(options, scenario, index)
+                }
+            })
+            .collect();
+        match self.mixed {
+            None => Mix::alone(runs.remove(0)),
+            Some(mixed) => {
+                let place = format!("Round {} of {rounds}, seed {}.", round + 1, mixed.seed);
+                Mix::new(runs, &mut Rng::new(mixed.seed, round + 1), place)
+            }
+        }
+    }
+
+    /// The options of a round.
+    fn options(&self, cases: &[usize]) -> Vec<Options> {
+        let mut options: Vec<_> = cases
+            .iter()
+            .filter_map(|&index| self.cases[index].1.as_ref().ok().cloned())
+            .collect();
+        if self.mixed.is_some() {
+            mix::own_quantities(&mut options);
+        }
+        options
+    }
+
+    fn progress(&self, round: usize, rounds: usize, first: usize) -> String {
+        match self.mixed {
+            None => format!(
+                "OMS regression · {}/{} · {}",
+                first + 1,
+                self.cases.len(),
+                self.cases[first].0.title()
+            ),
+            Some(mixed) => format!("OMS regression · {mixed} · round {}/{rounds}", round + 1),
+        }
+    }
+
+    /// The report before the first scenario runs.
+    fn report(&self, client: &SavedProfile, venue: &SavedProfile) -> SuiteReport {
+        SuiteReport {
+            client: client.profile.name.clone(),
+            venue: venue.profile.name.clone(),
+            client_version: self.versions[0].begin_string(),
+            venue_version: self.versions[1].begin_string(),
+            preflight: self.preflight,
+            mixed: self.mixed,
+            halted: None,
+            results: self.results(),
+        }
+    }
+
+    /// One result for each case, before it runs.
+    fn results(&self) -> Vec<ScenarioResult> {
+        let mut results: Vec<ScenarioResult> = Vec::with_capacity(self.cases.len());
+        for (scenario, options) in &self.cases {
+            let copy = 1 + results.iter().filter(|r| r.scenario == *scenario).count();
+            results.push(ScenarioResult {
+                scenario: *scenario,
+                copy,
+                title: scenario.title(),
+                outcome: Outcome::Skipped,
+                reason: options.as_ref().err().cloned().unwrap_or_default(),
+                notes: Vec::new(),
+                differences: Vec::new(),
+                transcript: Vec::new(),
+            });
+        }
+        results
+    }
+}
+
 pub(crate) fn run_suite(lab: &Lab, legs: &Legs, plan: &Plan) -> SuiteOutput {
     let client = &legs.client.0;
     let venue = &legs.venue.0;
-    let mut report = SuiteReport {
-        client: client.profile.name.clone(),
-        venue: venue.profile.name.clone(),
-        client_version: plan.versions[0].begin_string(),
-        venue_version: plan.versions[1].begin_string(),
-        preflight: plan.preflight,
-        halted: None,
-        results: Vec::with_capacity(plan.cases.len()),
-    };
+    let mut report = plan.report(client, venue);
     let deadlines = plan.cases.iter().filter_map(|(_, options)| {
         let options = options.as_ref().ok()?;
         Some(options.reply_ms)
@@ -370,79 +546,48 @@ pub(crate) fn run_suite(lab: &Lab, legs: &Legs, plan: &Plan) -> SuiteOutput {
     let rx = lab.tap.attach([client.id, venue.id]);
     let mut halted: Option<String> = None;
     let mut ids = OrderIds::default();
-    for (index, (scenario, options)) in plan.cases.iter().enumerate() {
-        let scenario = *scenario;
-        let mut result = ScenarioResult {
-            scenario,
-            title: scenario.title(),
-            outcome: Outcome::Skipped,
-            reason: String::new(),
-            notes: Vec::new(),
-            differences: Vec::new(),
-            transcript: Vec::new(),
-        };
-        let mut event_ids = Vec::new();
+    let rounds = plan.rounds();
+    for (at, cases) in rounds.iter().enumerate() {
         if let Some(reason) = &halted {
-            reason.clone_into(&mut result.reason);
-        } else if let Err(reason) = options {
-            reason.clone_into(&mut result.reason);
-        } else if let Ok(options) = options {
-            lab.progress(&format!(
-                "OMS regression · {}/{} · {}",
-                index + 1,
-                plan.cases.len(),
-                scenario.title()
-            ));
-            let mut run = if plan.preflight {
-                Run::preflight(options, scenario, index)
-            } else {
-                Run::new(options, scenario, index)
-            };
-            let mut received = Vec::new();
-            let stopped = drive(
-                lab,
-                legs,
-                options,
-                &rx,
-                &mut run,
-                &mut result.transcript,
-                &mut capture,
-                &mut event_ids,
-                &mut received,
-                &mut ids,
-            );
-            ids.finish();
-            let verdict = run.verdict();
-            if let Some(reason) = stopped {
-                result.outcome = Outcome::Inconclusive;
-                result.reason.clone_from(&reason);
-                halted = Some(format!("Not run. {reason}"));
-                report.halted = Some(reason);
-            } else {
-                result.outcome = if verdict.pass {
-                    Outcome::Pass
-                } else if verdict.declined {
-                    Outcome::Inconclusive
-                } else {
-                    Outcome::Fail
-                };
-                result.reason = verdict.reason;
+            for &index in cases {
+                reason.clone_into(&mut report.results[index].reason);
             }
-            result.notes = verdict.notes;
-            if ids.late > 0 {
-                result.notes.push(format!(
-                    "Ignored {} late message(s) of earlier scenarios.",
-                    ids.late
-                ));
-                ids.late = 0;
-            }
-            problems.extend(result_problem(&result, &event_ids));
-            for difference in &verdict.differences {
-                field_problem(&mut fields, difference, &received);
-            }
-            result.differences = verdict.differences;
+            continue;
         }
-        report.results.push(result);
+        lab.progress(&plan.progress(at, rounds.len(), cases[0]));
+        let options = plan.options(cases);
+        let mut mix = plan.mix(at, rounds.len(), cases, &options);
+        let mut traces: Vec<Trace> = cases.iter().map(|_| Trace::default()).collect();
+        let stopped = drive(
+            lab,
+            legs,
+            plan.versions,
+            &rx,
+            &mut mix,
+            &mut traces,
+            &mut capture,
+            &mut ids,
+        );
+        ids.finish();
+        for (slot, (&index, trace)) in cases.iter().zip(traces).enumerate() {
+            let result = &mut report.results[index];
+            result.transcript = trace.transcript;
+            result.settle(mix.verdict(slot), stopped.as_deref());
+            let late = std::mem::take(&mut ids.late);
+            if late > 0 {
+                result.notes.push(format!(
+                    "Ignored {late} late message(s) of earlier scenarios."
+                ));
+            }
+            problems.extend(result_problem(result, &trace.events));
+            for difference in &result.differences {
+                field_problem(&mut fields, difference, &trace.received);
+            }
+        }
+        if let Some(reason) = stopped {
+            halted = Some(format!("Not run. {reason}"));
+            report.halted = Some(reason);
+        }
     }
     lab.tap.detach();
     problems.extend(fields.into_values());
@@ -578,18 +723,16 @@ fn field_problem(
     });
 }
 
-/// Runs one scenario to its end. Returns why the suite could not finish it, if it could not.
+/// Runs one round to its end. Returns why the suite could not finish it, if it could not.
 #[allow(clippy::too_many_arguments)]
 fn drive(
     lab: &Lab,
     legs: &Legs,
-    options: &Options,
+    versions: [Version; 2],
     rx: &Receiver<Captured>,
-    run: &mut Run<'_>,
-    transcript: &mut Vec<Line>,
+    mix: &mut Mix<'_>,
+    traces: &mut [Trace],
     capture: &mut CaptureLog,
-    event_ids: &mut Vec<u64>,
-    received: &mut Vec<(u64, Msg)>,
     ids: &mut OrderIds,
 ) -> Option<String> {
     let (client, client_handle) = &legs.client;
@@ -600,58 +743,62 @@ fn drive(
         if let Some(reason) = interrupted(lab, client_handle, venue_handle) {
             return Some(reason);
         }
-        for out in run.poll(now) {
-            let (version, handle) = match out.leg {
-                Leg::Client => (options.client, client_handle),
-                Leg::Venue => (options.venue, venue_handle),
-            };
-            if let Err(error) =
-                Application::new(version, out.kind, out.fields).and_then(|m| handle.send(m))
-            {
+        let mut bursts: [Vec<Application>; 2] = Default::default();
+        for out in mix.poll(now) {
+            match Application::new(versions[out.leg.index()], out.kind, out.fields) {
+                Ok(message) => bursts[out.leg.index()].push(message),
+                Err(error) => return Some(format!("FIXTester could not send: {error}")),
+            }
+        }
+        for (burst, handle) in bursts.into_iter().zip([client_handle, venue_handle]) {
+            if let Err(error) = handle.send_burst(burst) {
                 return Some(format!("FIXTester could not send: {error}"));
             }
         }
-        if run.done(now) {
+        if mix.done(now) {
             return None;
         }
-        match rx.recv_timeout(Duration::from_millis(5)) {
-            Ok((at, id, connection, kind)) => {
-                if matches!(kind, EventKind::Tick) {
-                    continue;
-                }
-                let event_id = capture.record(at, id, connection, kind.clone());
-                if let EventKind::Message(message) = kind {
-                    let leg = if id == client.id {
-                        Leg::Client
-                    } else {
-                        Leg::Venue
-                    };
-                    let sent = message.flow != Flow::Received;
-                    let msg = Msg::parse(&message.bytes);
-                    if msg
-                        .as_ref()
-                        .is_some_and(|m| super::ADMIN.contains(&m.kind.as_str()))
-                    {
-                        continue;
-                    }
-                    if let Some(msg) = &msg
-                        && ids.is_late(leg, msg, sent)
-                    {
-                        continue;
-                    }
-                    event_ids.push(event_id);
-                    transcript.push(line(leg, &message.bytes, sent, start, at));
-                    if let Some(msg) = msg
-                        && !sent
-                    {
-                        received.push((event_id, msg.clone()));
-                        run.received(leg, msg);
-                    }
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {}
+        let (at, id, connection, kind) = match rx.recv_timeout(Duration::from_millis(5)) {
+            Ok(event) => event,
+            Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => {
                 return Some("Inconclusive. The capture queue overflowed.".into());
+            }
+        };
+        if matches!(kind, EventKind::Tick) {
+            continue;
+        }
+        let event_id = capture.record(at, id, connection, kind.clone());
+        let EventKind::Message(message) = kind else {
+            continue;
+        };
+        let leg = if id == client.id {
+            Leg::Client
+        } else {
+            Leg::Venue
+        };
+        let sent = message.flow != Flow::Received;
+        let msg = Msg::parse(&message.bytes);
+        if msg
+            .as_ref()
+            .is_some_and(|m| super::ADMIN.contains(&m.kind.as_str()) || ids.is_late(leg, m, sent))
+        {
+            continue;
+        }
+        let concerned = match &msg {
+            // Nobody can read the message, so it belongs to the whole round.
+            None => (0..traces.len()).collect(),
+            Some(msg) if sent => vec![mix.sender(leg, msg)],
+            Some(msg) => mix.received(leg, msg.clone(), elapsed(start)),
+        };
+        for index in concerned {
+            let trace = &mut traces[index];
+            trace.events.push(event_id);
+            trace
+                .transcript
+                .push(line(leg, &message.bytes, sent, start, at));
+            if let Some(msg) = msg.as_ref().filter(|_| !sent) {
+                trace.received.push((event_id, msg.clone()));
             }
         }
     }
