@@ -219,14 +219,14 @@ fn apply_flag(
     } else if arg == "--load-report-out" {
         cli.load_report_out = Some(PathBuf::from(next_arg(iter, "--load-report-out")?));
     } else if arg == "--suite-config" {
-        cli.suite.config = PathBuf::from(next_arg(iter, "--suite-config")?);
+        cli.suite.config = suite_path(iter, "--suite-config")?;
         set_mode(cli, requested_mode, AppMode::Suite)?;
     } else if arg == "--suite-report-out" {
-        cli.suite.report_out = Some(PathBuf::from(next_arg(iter, "--suite-report-out")?));
+        cli.suite.report_out = Some(suite_path(iter, "--suite-report-out")?);
     } else if arg == "--suite-junit-out" {
-        cli.suite.junit_out = Some(PathBuf::from(next_arg(iter, "--suite-junit-out")?));
+        cli.suite.junit_out = Some(suite_path(iter, "--suite-junit-out")?);
     } else if arg == "--suite-baseline" {
-        cli.suite.baseline = Some(PathBuf::from(next_arg(iter, "--suite-baseline")?));
+        cli.suite.baseline = Some(suite_path(iter, "--suite-baseline")?);
     } else if arg == "--suite-strict" {
         cli.suite.strict = true;
     } else if arg == "--smoke" {
@@ -253,6 +253,18 @@ fn set_mode(cli: &mut CliArgs, requested: &mut Option<AppMode>, mode: AppMode) -
 fn next_arg(iter: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<OsString> {
     iter.next()
         .ok_or_else(|| invalid(format!("{flag} requires a value.")))
+}
+
+/// An empty shell variable must not turn the next option, for example `--suite-strict`, into a
+/// file name.
+fn suite_path(iter: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<PathBuf> {
+    let value = next_arg(iter, flag)?;
+    if value.is_empty() || value.as_encoded_bytes().starts_with(b"--") {
+        return Err(invalid(format!(
+            "{flag} requires a path. Write ./--name for a name that starts with --."
+        )));
+    }
+    Ok(PathBuf::from(value))
 }
 
 fn default_data_directory() -> Option<PathBuf> {

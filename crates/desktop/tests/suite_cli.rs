@@ -249,6 +249,11 @@ fn a_saved_run_is_the_baseline_of_the_next_build() {
         .run(&config, &[&args[..], &["--suite-strict"]].concat())
         .expect(1, "not as expected");
     drop(oms);
+    assert!(
+        bench
+            .text("k.xml")
+            .contains("failures=\"1\" errors=\"0\" skipped=\"0\"")
+    );
     let oms = bench.oms(false);
     bench.run(&config, &args).expect(0, "Newly fixed (1)");
     drop(oms);
@@ -347,7 +352,10 @@ fn a_run_that_cannot_start_exits_with_2_and_writes_no_report() {
             "another file",
         ),
         (&["--suite-report-out", "no/dir.json"], "Cannot write"),
-        (&["--suite-report-out", "."], "Cannot write"),
+        (&["--suite-report-out", "."], "not a regular file"),
+        (&["--suite-junit-out", "/dev/null"], "not a regular file"),
+        (&["--suite-junit-out", "--suite-strict"], "requires a path"),
+        (&["--suite-baseline", ""], "requires a path"),
         (&["--suite-report"], "Usage"),
         (&["--web"], "Choose one mode"),
     ] {

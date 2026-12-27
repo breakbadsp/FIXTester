@@ -151,8 +151,9 @@ struct Output {
 impl Output {
     fn reserve(path: &Path) -> Result<Self> {
         let fail = |e: String| invalid(format!("Cannot write {}: {e}", path.display()));
-        if path.is_dir() {
-            return Err(fail("It is a folder.".into()));
+        // The rename would replace a device such as /dev/stdout with a file.
+        if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
+            return Err(fail("It is not a regular file.".into()));
         }
         let path = slot(path).map_err(|e| fail(e.to_string()))?;
         let folder = path.parent().unwrap_or(Path::new("/"));

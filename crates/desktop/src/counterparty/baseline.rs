@@ -385,25 +385,27 @@ mod tests {
                 exit_code,
                 "{before:?} -> {now:?}"
             );
-            let strict = if now == Pass { Ok } else { Bad };
+            let strict_code = if now == Pass { Ok } else { Bad };
             assert_eq!(
                 exit(&current, base.as_ref(), true),
-                strict,
+                strict_code,
                 "strict {before:?} -> {now:?}"
             );
-            // A worse result is always in the list, and JUnit agrees with the exit code.
+            // JUnit agrees with the exit code, and a worse result is always in the list.
+            for (strict, code) in [(false, exit_code), (true, strict_code)] {
+                let xml = junit(&current, |s, r| expected(s, r, base.as_ref(), strict));
+                assert_eq!(
+                    xml.contains("<failure") || xml.contains("<error"),
+                    code == Bad,
+                    "{xml}"
+                );
+            }
             if let Some(base) = &base {
                 assert_eq!(
                     changes(base, &current).contains(&("a".into(), Change::Regressed)),
                     exit_code == Bad
                 );
             }
-            let xml = junit(&current, |s, r| expected(s, r, base.as_ref(), false));
-            assert_eq!(
-                xml.contains("<failure") || xml.contains("<error"),
-                exit_code == Bad,
-                "{xml}"
-            );
         }
     }
 
