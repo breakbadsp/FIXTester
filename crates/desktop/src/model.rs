@@ -73,6 +73,11 @@ pub fn now() -> UtcMillis {
     )
 }
 
+/// An [`Application`] takes this value.
+pub(crate) fn sendable(value: &str) -> bool {
+    wire_text(value, TEXT_MAX)
+}
+
 fn wire_text(value: &str, max: usize) -> bool {
     !value.is_empty() && value.len() <= max && value.bytes().all(|b| (32..=126).contains(&b))
 }
@@ -126,7 +131,7 @@ impl Application {
                     "Tag {number} is reserved or requires a length/data pair."
                 )));
             }
-            if !wire_text(value, TEXT_MAX) {
+            if !sendable(value) {
                 return Err(invalid(format!(
                     "Enter 1 to {TEXT_MAX} printable ASCII characters for tag {number}."
                 )));

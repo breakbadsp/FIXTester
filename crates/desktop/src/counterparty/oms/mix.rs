@@ -5,6 +5,7 @@ use super::{
     Key, Leg, Msg, Options, Order, Out, Request, Run, SCALE, Step, Taken, Verdict, Wait, Want,
     kind_name, leg_name, parse_qty, profile, script,
 };
+use crate::model::sendable;
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 
@@ -109,7 +110,7 @@ pub(super) struct Mix<'a> {
     requests: HashMap<String, usize>,
     crossed: Vec<Crossed>,
     /// Each new order that reached the venue, by its ClOrdID there, and the run that answers for
-    /// it.
+    /// it. One that no run took over is also here by the OrderID that the venue gave it.
     arrived: Vec<(String, usize)>,
     /// Cancels of the new orders that no run took over.
     refused: Vec<Out>,
@@ -200,6 +201,7 @@ impl<'a> Mix<'a> {
     fn refuse(&mut self, index: usize, msg: &Msg, now: u64) {
         let run = &mut self.runs[index];
         let order_id = run.next_id("V");
+        self.arrived.push((order_id.clone(), index));
         let mut order = Order::new(
             run.options,
             run.order.price,
@@ -209,7 +211,7 @@ impl<'a> Mix<'a> {
         );
         order.venue.start(msg.get(11).unwrap_or_default());
         for (tag, own) in [(55, &mut order.venue_symbol), (54, &mut order.side)] {
-            if let Some(value) = msg.get(tag) {
+            if let Some(value) = msg.get(tag).filter(|value| sendable(value)) {
                 value.clone_into(own);
             }
         }
@@ -217,7 +219,10 @@ impl<'a> Mix<'a> {
         if let Some(qty) = qty.and_then(|qty| u64::try_from(qty).ok()) {
             order.qty = qty;
         }
-        let out = cancel(run, &mut order, now);
+        let mut out = cancel(run, &mut order, now);
+        // The OrderID alone names an order whose ClOrdID is missing or cannot be sent.
+        out.fields
+            .retain(|(tag, value)| *tag != 11 || sendable(value));
         self.refused.push(out);
     }
 
@@ -262,9 +267,12 @@ impl<'a> Mix<'a> {
                     .copied()
             })
             .or_else(|| {
-                let id = msg.get(11).filter(|_| leg == Leg::Venue)?;
-                let mut arrived = self.arrived.iter();
-                arrived.find(|(own, _)| own == id).map(|(_, run)| *run)
+                let arrived = |tag| {
+                    let id = msg.get(tag).filter(|_| leg == Leg::Venue)?;
+                    let mut arrived = self.arrived.iter();
+                    arrived.find(|(own, _)| own == id).map(|(_, run)| *run)
+                };
+                arrived(11).or_else(|| arrived(37))
             })
     }
 

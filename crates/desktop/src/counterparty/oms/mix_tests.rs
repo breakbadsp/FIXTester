@@ -30,6 +30,10 @@ enum Fault {
     SharedVenueId,
     /// Not a mix-up: each new order has a wrong price at the venue.
     WrongPrice,
+    /// Not a mix-up: each new order at the venue has no ClOrdID.
+    NoVenueId,
+    /// Not a mix-up: each new order has a ClOrdID, a symbol and a side that no message can repeat.
+    UnprintableTerms,
     /// Not a fault: the OMS itself refuses the first cancel.
     OwnRefusal,
     /// Not a fault: a business reject names the request by its MsgSeqNum only.
@@ -202,6 +206,12 @@ impl Fleet {
                 set(&mut msg.fields, 45, &seq);
             }
             Fault::WrongPrice if new_order => set(&mut msg.fields, 44, "1"),
+            Fault::NoVenueId if new_order => msg.fields.retain(|(tag, _)| *tag != 11),
+            Fault::UnprintableTerms if new_order => {
+                for tag in [11, 54, 55] {
+                    set(&mut msg.fields, tag, &format!("\u{fffd}{index}"));
+                }
+            }
             Fault::SharedVenueId if new_order => {
                 self.owner.insert("OMS-SAME".into(), index);
                 set(&mut msg.fields, 11, "OMS-SAME");
@@ -266,6 +276,9 @@ fn play(
     let mut now = 0;
     while !mix.done(now) {
         for out in mix.poll(now) {
+            // The live run stops when a message cannot be sent.
+            let version = fleet.versions[out.leg.index()];
+            crate::model::Application::new(version, out.kind, out.fields.clone()).unwrap();
             let msg = Msg {
                 kind: out.kind.into(),
                 fields: out.fields.clone(),
@@ -513,15 +526,20 @@ fn a_fault_of_one_order_fails_that_order_only() {
 /// before the first reply.
 #[test]
 fn a_new_order_that_fails_its_checks_does_not_stay_open() {
-    for (client, venue) in pairs() {
+    let faults = [
+        (Fault::WrongPrice, "Price (44)"),
+        (Fault::NoVenueId, "omits ClOrdID (11)"),
+        (Fault::UnprintableTerms, "Symbol (55)"),
+    ];
+    for ((client, venue), (fault, reason)) in pairs().flat_map(|p| faults.map(|f| (p, f))) {
         let all = set_up(client, venue, 3);
         for seed in 0..10 {
-            let mut fleet = Fleet::new([client, venue], Single::None, Fault::WrongPrice);
+            let mut fleet = Fleet::new([client, venue], Single::None, fault);
             let scenarios = [Scenario::FullFill, Scenario::Cancel, Scenario::Expire];
             let played = play(&all, &scenarios, &mut fleet, seed, picker(seed));
-            assert_eq!(played.open, 0, "{client:?}/{venue:?} seed {seed}");
+            assert_eq!(played.open, 0, "{client:?}/{venue:?} {fault:?} seed {seed}");
             for verdict in played.verdicts {
-                assert!(verdict.reason.contains("Price (44)"), "{}", verdict.reason);
+                assert!(verdict.reason.contains(reason), "{}", verdict.reason);
                 assert_eq!(verdict.notes, Vec::<String>::new());
             }
         }
