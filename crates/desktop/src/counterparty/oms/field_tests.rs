@@ -844,6 +844,8 @@ fn the_history_check_names_a_changed_customer_once() {
     let (.., wire) = simulate_change(&options, Scenario::NewAck, Fault::None, || 0, change);
     let found = correlate_wire(Version::Fix44, Version::Fix44, wire);
     assert_eq!(found.len(), 1, "{found:?}");
+    // The party tags must not name the same change again.
+    assert_eq!(found[0].hits.len(), 1, "{found:?}");
     assert!(
         format!("{found:?}").contains("Customer is WRONG"),
         "{found:?}"
