@@ -50,6 +50,12 @@ pub enum Slip {
     RelaysReference,
     CountsReference,
     RelaysCancelReject,
+    /// Drops the venue's reject of a cancel or a replace.
+    LosesCancelReject,
+    /// Passes an awkward trade on twice, with two ExecIDs.
+    RelaysTradeTwice,
+    /// Keeps an awkward trade to itself, but passes its bust on.
+    RelaysParkedBust,
 }
 
 /// What a correct OMS can choose.
@@ -65,6 +71,10 @@ pub enum Style {
     RefusesWith3,
     /// Holds a second request until the first one ends, and then forwards it.
     Holds,
+    /// Refuses a second request only when the next venue report comes.
+    RefusesLate,
+    /// Reports a request as pending before it refuses it.
+    PendingFirst,
     /// Tells the venue that it does not know a trade that does not fit.
     Disputes,
     /// Does not relay such a trade, and says nothing.
@@ -82,12 +92,14 @@ pub enum Style {
 }
 
 impl Style {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::Forwards,
         Self::Refuses,
         Self::RefusesWithJ,
         Self::RefusesWith3,
         Self::Holds,
+        Self::RefusesLate,
+        Self::PendingFirst,
         Self::Disputes,
         Self::Parks,
         Self::ReportsState,
@@ -162,6 +174,9 @@ pub struct Desk {
     last_trade: Option<Msg>,
     /// The order whose state the desk reports after the next venue report.
     later: Option<usize>,
+    /// Refusals that wait for the next venue report.
+    late: Vec<(Leg, Msg)>,
+    twice: bool,
 }
 
 fn qty(fields: &[(u32, String)], tag: u32) -> u128 {
@@ -188,6 +203,8 @@ impl Desk {
             parked: Vec::new(),
             last_trade: None,
             later: None,
+            late: Vec::new(),
+            twice: false,
         }
     }
 
@@ -387,6 +404,19 @@ impl Desk {
                 (Leg::Client, msg("9", fields))
             }
         };
+        if self.style == Style::RefusesLate && matches!(state, Some((false, Some(_)))) {
+            self.late.push(refusal);
+            return Decision::Done(vec![]);
+        }
+        if let (Style::PendingFirst, Some(at), Some((false, _))) = (self.style, at, state) {
+            let mut pending = self.state(at, "I");
+            let code = if out.kind == "F" { "6" } else { "E" };
+            for (tag, value) in [(11, id.as_str()), (41, &orig), (150, code), (39, code)] {
+                set(&mut pending.1.fields, tag, value);
+            }
+            set(&mut pending.1.fields, 20, "0");
+            return Decision::Done(vec![pending, refusal]);
+        }
         match self.slip {
             Slip::RefusesAndTakesRequest => Decision::Both(fields, vec![refusal]),
             Slip::RejectsOrderForRequest => {
@@ -493,6 +523,9 @@ impl Desk {
         let venue_id = get(&fields, 11).unwrap_or_default();
         let client_id = back.get(venue_id).cloned();
         if out.kind == "9" {
+            if self.slip == Slip::LosesCancelReject {
+                return Decision::Done(vec![]);
+            }
             let Some(at) = client_id.as_deref().and_then(|id| self.book(id)) else {
                 // The reject of a request that names no known order.
                 let relays = client_id.is_some() || self.slip == Slip::RelaysCancelReject;
@@ -545,6 +578,7 @@ impl Desk {
                 (Style::RepeatsReport, Some(trade)) => vec![(Leg::Client, trade)],
                 (Style::ReportsState, _) => vec![self.state(at, "I")],
                 (Style::RefusesWithJ, _) => vec![(Leg::Venue, msg("j", vec![(372, "8".into())]))],
+                (Style::RefusesWith3, _) => vec![(Leg::Venue, msg("3", vec![(372, "8".into())]))],
                 _ => vec![],
             });
         }
@@ -650,6 +684,10 @@ impl Desk {
                 vec![]
             });
         }
+        let withholds = self.slip == Slip::RelaysParkedBust;
+        if (odd || wrong_totals) && withholds {
+            return Decision::Done(vec![]);
+        }
         let closed = book.closed.is_some();
         if self.style != Style::TrustsTotals || !wrong_totals {
             set(&mut fields, 14, &format_qty(book.cum));
@@ -666,6 +704,7 @@ impl Desk {
                 set(&mut fields, 151, &format_qty(book.qty - book.cum));
             }
             Slip::LateFillTotals if closed => set(&mut fields, 14, "0"),
+            Slip::RelaysTradeTwice if odd || wrong_totals => self.twice = true,
             Slip::MixedTotals if wrong_totals => set(&mut fields, 14, &format_qty(told[0])),
             _ => {}
         }
@@ -674,6 +713,14 @@ impl Desk {
 
     /// Keeps the last trade that the client got, and adds a report that waited for it.
     pub fn sent(&mut self, sent: &mut Vec<(Leg, Msg)>, meaning: &str) {
+        if std::mem::take(&mut self.twice) {
+            let (leg, mut again) = sent[0].clone();
+            set(&mut again.fields, 17, "TWICE");
+            sent.push((leg, again));
+        }
+        if !meaning.is_empty() {
+            sent.splice(0..0, std::mem::take(&mut self.late));
+        }
         if meaning == "trade" {
             let trade = sent.iter().find(|(leg, _)| *leg == Leg::Client);
             self.last_trade = trade.map(|(_, msg)| msg.clone()).or(self.last_trade.take());

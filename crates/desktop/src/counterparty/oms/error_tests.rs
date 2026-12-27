@@ -47,6 +47,10 @@ fn open_orders(wire: &[Wire]) -> Vec<String> {
         let Some((names, leaves)) = order.filter(|_| *sent && msg.kind == "8") else {
             continue;
         };
+        if msg.get(150) == Some("8") && leaves.is_some() {
+            orders.push((vec![format!("{id} rejected twice")], None));
+            continue;
+        }
         // An acknowledgement after a fill says nothing about the order now.
         let late = msg.get(150) == Some("0") && !matches!(msg.get(20), Some("1" | "2"));
         if !late || leaves.is_none() {
@@ -224,6 +228,21 @@ const SLIPS: &[(Slip, Expected)] = &[
     (
         Slip::RelaysCancelReject,
         &[(&[S::UnknownCancelReject], "did not send")],
+    ),
+    (
+        Slip::LosesCancelReject,
+        &[(REQUESTS, "No answer to the Order")],
+    ),
+    (
+        Slip::RelaysTradeTwice,
+        &[(&[S::Overfill, S::WrongTotals], NEW), (CLOSED, NEW)],
+    ),
+    (
+        Slip::RelaysParkedBust,
+        &[(
+            &[S::Overfill, S::WrongTotals],
+            "a trade that it did not get",
+        )],
     ),
 ];
 
@@ -442,16 +461,233 @@ fn each_faulty_message_has_the_fault_of_its_scenario() {
             if step.is_faulty()
                 || *step == Step::Client(Request::New) && scenario == S::LateAckFilled
             {
-                let mut line = format!("{scenario:?} {}", msg.kind);
-                for tag in TAGS {
-                    if let Some(value) = msg.get(tag) {
-                        line += &format!(" {tag}={value}");
-                    }
-                }
-                table += &line;
+                let fields = TAGS
+                    .into_iter()
+                    .filter_map(|tag| Some((tag, msg.get(tag)?)));
+                let fields: Vec<_> = fields
+                    .map(|(tag, value)| format!("{tag}={value}"))
+                    .collect();
+                table += &[&format!("{scenario:?} {}", msg.kind), &fields.join(" ")]
+                    .map(String::as_str)
+                    .join(" ");
                 table.push('\n');
             }
         }
     }
     assert_eq!(table, include_str!("faults.txt"), "{table}");
+}
+
+/// Runs a scenario in FIX 4.4 and changes the messages of the OMS on one leg.
+fn vary(
+    scenario: Scenario,
+    style: Style,
+    side: Leg,
+    kind: &str,
+    change: impl Fn(&mut Msg),
+) -> (Verdict, Vec<Wire>) {
+    let mut options = options(Version::Fix44, Version::Fix44);
+    if scenario == S::MissingSide {
+        options.oms_refuses = Some(false);
+    }
+    let mut oms = Oms::new(Version::Fix44, Version::Fix44, Fault::None);
+    oms.desk.style = style;
+    if scenario == S::MissingSide {
+        oms.desk.slip = Slip::TakesOrder;
+    }
+    let changed = |leg, msg: &mut Msg, _: usize| {
+        if leg == side && msg.kind == kind {
+            change(msg);
+        }
+    };
+    let (verdict, _, wire) = simulate_oms(&options, scenario, oms, || 0, changed);
+    (verdict, wire)
+}
+
+type Row = (
+    Scenario,
+    Style,
+    Leg,
+    &'static str,
+    &'static str,
+    &'static [(u32, &'static str)],
+    &'static str,
+);
+
+/// Each row changes the messages of one kind and one ExecType (150) on one leg. An empty value
+/// removes the field, an empty ExecType means each message, and an empty text means a pass.
+#[test]
+fn one_different_field_changes_the_verdict_only_if_it_is_wrong() {
+    use Leg::{Client as C, Venue as V};
+    const PASS: &str = "";
+    let known = S::ResentKnownOrder;
+    let copy = S::RepeatedFill;
+    let used = S::DuplicateIdClosed;
+    #[rustfmt::skip]
+    let table: &[Row] = &[
+        // The order that the OMS leaves to the venue.
+        (S::OffTickPrice, Style::Forwards, V, "D", "", &[(59, "1")], "TimeInForce (59)"),
+        (S::MissingSide, Style::Forwards, V, "D", "", &[(54, "1")], "chose a side"),
+        (S::MissingSide, Style::Forwards, V, "D", "", &[(55, "IBM")], "Symbol (55)"),
+        // The replace below CumQty. An OMS can limit it to CumQty, and to nothing else.
+        (S::ReplaceBelowCumQty, Style::Forwards, V, "G", "", &[(38, "40")], PASS),
+        (S::ReplaceBelowCumQty, Style::Forwards, V, "G", "", &[(38, "41")], "OrderQty (38)"),
+        // The quantity of a cancel, held or not.
+        (S::CancelCanceledOrder, Style::Forwards, V, "F", "", &[(38, "77")], "OrderQty (38)"),
+        (S::CancelWhileReplacePending, Style::Holds, V, "F", "", &[(38, "77")], "OrderQty (38)"),
+        // The refusal of an order.
+        (S::ZeroQuantity, Style::RefusesWithJ, C, "j", "", &[(379, "")], PASS),
+        (S::ZeroQuantity, Style::RefusesWithJ, C, "j", "", &[(379, ""), (372, "F")], "Unexpected"),
+        (S::ZeroQuantity, Style::RefusesWithJ, C, "j", "", &[(379, "OTHER")], "Unexpected"),
+        (S::ZeroQuantity, Style::RefusesWith3, C, "3", "", &[(372, "")], PASS),
+        (S::ZeroQuantity, Style::RefusesWith3, C, "3", "", &[(372, "F")], "Unexpected"),
+        (S::ZeroQuantity, Style::Refuses, C, "8", "8", &[(35, "9")], "answered the order with"),
+        // A used ClOrdID also names the first order, so its state is right.
+        (used, Style::Refuses, C, "8", "8", &[(39, "2"), (14, "100"), (151, "0"), (6, "10.25")], PASS),
+        (used, Style::Refuses, C, "8", "8", &[(39, "1"), (14, "100"), (151, "0"), (6, "10.25")], "OrdStatus"),
+        (used, Style::Refuses, C, "8", "8", &[(39, "2"), (14, "90"), (151, "0"), (6, "10.25")], "OrdStatus"),
+        (used, Style::Refuses, C, "8", "8", &[(39, "2"), (14, "100"), (151, "9"), (6, "10.25")], "OrdStatus"),
+        (used, Style::Refuses, C, "8", "8", &[(39, "2"), (14, "100"), (151, "0"), (6, "9")], "OrdStatus"),
+        (S::ZeroQuantity, Style::Refuses, C, "8", "8", &[(39, "0"), (151, "100")], "OrdStatus"),
+        // The refusal of a cancel.
+        (S::CancelUnknownOrder, Style::Refuses, C, "9", "", &[(39, "4")], PASS),
+        (S::CancelUnknownOrder, Style::Refuses, C, "9", "", &[(39, "0")], "OrdStatus (39)"),
+        (S::CancelWhileReplacePending, Style::Refuses, C, "9", "", &[(39, "0")], PASS),
+        (S::CancelWhileReplacePending, Style::RefusesLate, C, "9", "", &[(39, "4")], "OrdStatus (39)"),
+        (S::CancelWhileReplacePending, Style::Holds, C, "9", "", &[(41, "OTHER")], "OrigClOrdID (41)"),
+        (S::CancelCanceledOrder, Style::Forwards, C, "9", "", &[(102, "77")], "CxlRejReason (102)"),
+        // A held cancel shows in the state of the order.
+        (S::CancelWhileReplacePending, Style::Holds, C, "8", "5", &[(39, "6")], PASS),
+        (S::CancelWhileReplacePending, Style::Holds, C, "8", "5", &[(39, "E")], "OrdStatus (39)"),
+        (S::Overfill, Style::Holds, C, "8", "H", &[(39, "6")], "OrdStatus (39)"),
+        // A pending report before the refusal is a note, and a fill is not.
+        (S::ReplaceBelowCumQty, Style::PendingFirst, C, "8", "E", &[(150, "I"), (39, "1"), (11, "T-0-C1")], "Unexpected"),
+        // The state after a PossResend copy.
+        (known, Style::ReportsState, C, "8", "I", &[(17, "0")], PASS),
+        (known, Style::ReportsState, C, "8", "I", &[(17, "")], "ExecID (17)"),
+        (known, Style::ReportsState, C, "8", "I", &[(14, "50")], "CumQty (14)"),
+        (known, Style::ReportsState, C, "8", "I", &[(11, "OTHER")], "ClOrdID (11)"),
+        (known, Style::RejectsCopy, C, "8", "8", &[(11, "OTHER")], "ClOrdID (11)"),
+        // The state after a repeated fill.
+        (copy, Style::ReportsState, C, "8", "I", &[(150, "6"), (39, "6")], PASS),
+        (copy, Style::ReportsState, C, "8", "I", &[(150, "8")], "contradicts itself"),
+        (copy, Style::ReportsState, C, "8", "I", &[(150, "4")], "contradicts itself"),
+        (copy, Style::ReportsState, C, "8", "I", &[(35, "j")], "Unexpected"),
+        (copy, Style::ReportsState, C, "8", "I", &[(35, "9")], "Unexpected"),
+        (S::WrongTotals, Style::Forwards, C, "8", "F", &[(32, "31")], "LastQty|LastShares|as a new"),
+    ];
+    for (scenario, style, leg, kind, exec_type, fields, text) in table {
+        let (v, _) = vary(*scenario, *style, *leg, kind, |msg| {
+            // The first order of the script must stay correct.
+            if !exec_type.is_empty() && msg.get(150) != Some(exec_type) {
+                return;
+            }
+            for (tag, value) in *fields {
+                match (*tag, *value) {
+                    (35, kind) => kind.clone_into(&mut msg.kind),
+                    (tag, "") => msg.fields.retain(|(t, _)| *t != tag),
+                    (tag, value) => super::set(&mut msg.fields, tag, value.to_owned()),
+                }
+            }
+        });
+        let name = format!("{scenario:?} {style:?} {fields:?}: {}", v.reason);
+        if text.is_empty() {
+            assert!(v.pass, "{name}");
+        } else {
+            assert!(!v.pass, "{name}");
+            assert!(text.split('|').any(|t| v.reason.contains(t)), "{name}");
+        }
+    }
+}
+
+#[test]
+fn the_reason_of_a_pass_says_what_the_oms_did() {
+    for (scenario, style, text) in [
+        (
+            S::RepeatedFill,
+            Style::Forwards,
+            "ignored the repeated fill",
+        ),
+        (
+            S::RepeatedFill,
+            Style::ReportsState,
+            "reported the right state",
+        ),
+        (
+            S::RepeatedFill,
+            Style::RepeatsReport,
+            "with its first ExecID",
+        ),
+        (
+            S::RepeatedFill,
+            Style::RefusesWithJ,
+            "BusinessMessageReject (35=j)",
+        ),
+        (
+            S::RepeatedFill,
+            Style::RefusesWith3,
+            "the venue with Reject (35=3)",
+        ),
+        (
+            S::ZeroQuantity,
+            Style::RefusesWith3,
+            "with Reject (35=3) 373=5",
+        ),
+        (
+            S::CancelCanceledOrder,
+            Style::Forwards,
+            "relayed the reject",
+        ),
+    ] {
+        let v = run_with(scenario, Slip::None, style, |_| {});
+        assert!(v.pass && v.reason.contains(text), "{text}: {}", v.reason);
+    }
+    let v = run_with(
+        S::ReplaceBelowCumQty,
+        Slip::None,
+        Style::PendingFirst,
+        |_| {},
+    );
+    let pending = v
+        .notes
+        .iter()
+        .filter(|n| n.contains("Extra pending report"));
+    assert_eq!(pending.count(), 1, "{:?}", v.notes);
+}
+
+#[test]
+fn only_a_cancel_or_a_replace_waits_for_a_person() {
+    let mut options = options(Version::Fix44, Version::Fix44);
+    options.people_ms = Some(9_000);
+    for (scenario, end) in [(S::ZeroQuantity, 1_000), (S::CancelUnknownOrder, 9_000)] {
+        let mut run = Run::new(&options, scenario, 0);
+        let mut now = 0;
+        while !run.done(now) {
+            run.poll(now);
+            now += 1;
+        }
+        assert!((end..end + 2_000).contains(&now), "{scenario:?} {now}");
+    }
+}
+
+#[test]
+fn the_script_reads_the_answer_to_the_cancel_of_a_failed_order() {
+    let pair = [Version::Fix44; 2];
+    let (v, wire) = run(pair, S::DuplicateIdOpen, Slip::AcksOrder, Style::Forwards);
+    assert!(!v.pass);
+    let (_, leg, sent, last) = wire.last().unwrap();
+    assert_eq!((*leg, *sent, last.get(39)), (Leg::Client, false, Some("4")));
+}
+
+#[test]
+fn a_faulty_report_has_the_venue_tags_of_the_profile() {
+    let mut options = options(Version::Fix44, Version::Fix44);
+    options.venue_extra = vec![profile::TagValue::new(9100, "VENUE")];
+    for scenario in faulty() {
+        let oms = Oms::new(Version::Fix44, Version::Fix44, Fault::None);
+        let (_, sent, _) = simulate_oms(&options, scenario, oms, || 0, |_, _, _| {});
+        for out in sent.iter().filter(|out| out.leg == Leg::Venue) {
+            let tags = out.fields.iter().filter(|(tag, _)| *tag == 9100);
+            assert_eq!(tags.count(), 1, "{scenario:?} {out:?}");
+        }
+    }
 }

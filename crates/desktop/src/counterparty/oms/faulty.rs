@@ -48,6 +48,8 @@ pub(super) struct BadRequest {
     fields: Vec<(u32, String)>,
     id: String,
     orig: String,
+    /// The OrdStatus with and without the open request when FIXTester sent this one.
+    statuses: [&'static str; 2],
     /// The OMS left the request to the venue, which refused it.
     forwarded: bool,
     /// The OMS did not answer it while another request was open.
@@ -234,6 +236,7 @@ impl Run<'_> {
             kind: out.kind,
             id: of(11).to_owned(),
             orig: of(41).to_owned(),
+            statuses: [self.order.status(), self.order.base()],
             fields: out.fields.clone(),
             forwarded: false,
             held: false,
@@ -415,7 +418,8 @@ impl Run<'_> {
         // An OMS that refuses the request and also sends it must fail, so look at the venue first.
         if let Some(msg) = self.inbox[Leg::Venue.index()].pop_front() {
             match self.forwarded(&mut request, &msg, now) {
-                Ok(Some(reply)) => {
+                Ok(Some(mut reply)) => {
+                    self.append_venue_extra(reply.kind, &mut reply.fields);
                     self.sent.clone_from(&reply.fields);
                     out.push(reply);
                     self.waiting = Some((Wait::Refusal(request), now + self.options.reply_ms));
@@ -635,7 +639,6 @@ impl Run<'_> {
             ),
             ..self.state_report()
         };
-        let report = Report { status, ..report };
         Ok(Out {
             leg: Leg::Venue,
             kind: "9",
@@ -750,7 +753,8 @@ impl Run<'_> {
         let right = match request.bad {
             // FIX asks for Rejected (8) here. Any closed status tells the client the same.
             Bad::Unknown(_) => is_closed(actual),
-            _ => statuses.contains(&actual),
+            // The OMS can answer before or after it reads the next venue report.
+            _ => statuses.contains(&actual) || request.statuses.contains(&actual),
         };
         let mut fields = self.expect(msg, Leg::Client);
         // A replace that ended in the meantime gave the order another ID.
@@ -1025,6 +1029,13 @@ impl Run<'_> {
             return Ok(());
         }
         let what = sent.odd.what();
+        let exec_type = msg.get(150).unwrap_or_default();
+        if matches!(exec_type, "3" | "4" | "5" | "8" | "C") && msg.get(39) != Some(exec_type) {
+            return Err(format!(
+                "After {what}, the client received a report that contradicts itself: {}.",
+                msg.summary()
+            ));
+        }
         // The copy and the next fill use two sessions, so the OMS can read either one first.
         let later = [Some(self.state_report()), self.faulty.old_state.clone()];
         let is_right = later.iter().flatten().any(|state| {
@@ -1135,7 +1146,9 @@ impl Run<'_> {
                 continue;
             }
             self.faulty.done.push(id);
-            out.push(self.venue_order_reject(&order, now));
+            let mut reject = self.venue_order_reject(&order, now);
+            self.append_venue_extra(reject.kind, &mut reject.fields);
+            out.push(reject);
         }
     }
 }
