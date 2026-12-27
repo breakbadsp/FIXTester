@@ -605,13 +605,18 @@ impl State {
         let dict = self.client_ver.dictionary();
         // The first value of a tag inside a group does not identify its entry.
         let groups = dict.message(c.kind()).map_or(&[][..], |m| m.body.groups);
+        let venue_dict = self.venue_ver.dictionary();
+        let venue_body = venue_dict.message(v.kind());
         for (tag, sent) in &c.msg.fields {
             let own = matches!(tag, 11 | 21 | 37 | 41 | 60)
                 || TERMS.contains(tag)
                 || leg_field(*tag)
                 || dict.header.contains(*tag)
                 || dict.trailer.contains(*tag)
-                || groups.iter().any(|group| in_group(group, *tag));
+                || groups.iter().any(|group| in_group(group, *tag))
+                // The venue's FIX version has no such field, so the OMS cannot forward it.
+                || dict.field(*tag).is_some()
+                    && venue_body.is_none_or(|m| !m.body.contains(*tag));
             if !own && v.msg.get(*tag) != Some(sent) {
                 self.note(Direction::Received, "dma.changed_tag", *tag, v, c);
             }

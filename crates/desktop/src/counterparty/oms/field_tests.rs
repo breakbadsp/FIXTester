@@ -330,7 +330,9 @@ fn a_full_profile_sends_valid_fix_and_a_faithful_relay_passes_in_every_version_p
                     }
                 };
                 let name = format!("{client:?}/{venue:?} {scenario:?}");
-                let (v, sent, _) = simulate_change(&options, scenario, Fault::None, || 0, keep);
+                let (v, sent, wire) = simulate_change(&options, scenario, Fault::None, || 0, keep);
+                let found = correlate_wire(client, venue, wire);
+                assert!(found.is_empty(), "{name}: {found:?}");
                 assert!(v.pass, "{name}: {}", v.reason);
                 assert!(
                     v.notes.is_empty() && v.differences.is_empty(),
