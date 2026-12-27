@@ -280,29 +280,27 @@
           <label>Venue <select id="ct-oms-venue" aria-label="Venue acceptor"></select></label>
         </div>
         <div class="row" style="flex-wrap: wrap">
-          <label>Symbol <input id="ct-oms-symbol" value="AAPL" style="width: var(--field-sm)" /></label>
-          <label
-            >Side
-            <select id="ct-oms-side" data-seg>
-              <option value="1">Buy</option>
-              <option value="2">Sell</option>
-            </select></label
-          >
-          <label
-            >Quantity <input id="ct-oms-qty" type="number" value="100" min="10" step="10" style="width: var(--field-sm)"
-          /></label>
-          <label>Limit price <input id="ct-oms-price" value="100.25" style="width: var(--field-sm)" /></label>
-          <label
-            >Deadline (ms)
-            <input id="ct-oms-ms" type="number" value="5000" min="1" max="60000" style="width: var(--field-sm)"
-          /></label>
+          <label>Test profile <select id="ct-oms-profile"></select></label>
+          <label>Label <input id="ct-oms-label" maxlength="80" style="width: var(--field-md)" /></label>
+          <button id="ct-oms-save">Save profile</button>
+          <button id="ct-oms-import">Import profile</button>
+          <button id="ct-oms-export">Export profile</button>
+          <input id="ct-oms-file" type="file" accept=".json,application/json" aria-label="Test profile file" hidden />
         </div>
-        <label
-          >Additional tags (Tag=Value;)
-          <input id="ct-oms-extra" placeholder="1=ACCOUNT;100=XNAS" style="width: 100%"
-        /></label>
+        <details>
+          <summary>System under test</summary>
+          <div id="ct-oms-system" class="oms-inputs"></div>
+        </details>
+        <label>Settings for <select id="ct-oms-level"></select></label>
+        <div id="ct-oms-layer" class="oms-inputs"></div>
         <div class="row" style="flex-wrap: wrap">
           <select id="ct-oms-case" aria-label="OMS scenario"></select>
+          <button
+            id="ct-oms-check"
+            title="Sends one order, closes it, and shows the reason if the OMS refuses it."
+          >
+            Check setup
+          </button>
           <button id="ct-oms-run" class="danger">Run OMS regression</button>
           <button id="ct-oms-analyze">Analyze DMA pair</button>
         </div>

@@ -83,7 +83,50 @@ impl OrderSpec {
     };
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Scenarios that a test profile can configure together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScenarioGroup {
+    Entry,
+    Terms,
+    Cancel,
+    Replace,
+    Race,
+    VenueEvent,
+    TradeChange,
+    Query,
+    Multileg,
+}
+
+impl ScenarioGroup {
+    pub const ALL: [Self; 9] = [
+        Self::Entry,
+        Self::Terms,
+        Self::Cancel,
+        Self::Replace,
+        Self::Race,
+        Self::VenueEvent,
+        Self::TradeChange,
+        Self::Query,
+        Self::Multileg,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Entry => "New orders and fills",
+            Self::Terms => "Order types and TimeInForce",
+            Self::Cancel => "Cancels",
+            Self::Replace => "Replaces",
+            Self::Race => "Fills during a pending request",
+            Self::VenueEvent => "Unsolicited venue events",
+            Self::TradeChange => "Trade busts and corrections",
+            Self::Query => "Status and business rejects",
+            Self::Multileg => "Multileg orders",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Scenario {
     NewAck,
@@ -152,6 +195,7 @@ use Step::{Client as C, Venue as V};
 #[derive(Debug, Serialize)]
 pub struct Entry {
     pub scenario: Scenario,
+    pub group: ScenarioGroup,
     pub title: &'static str,
 }
 
@@ -213,9 +257,62 @@ impl Scenario {
             .into_iter()
             .map(|scenario| Entry {
                 scenario,
+                group: scenario.group(),
                 title: scenario.title(),
             })
             .collect()
+    }
+
+    pub const fn group(self) -> ScenarioGroup {
+        match self {
+            Self::NewAck
+            | Self::FullFill
+            | Self::PartialFills
+            | Self::DirectFill
+            | Self::PendingNewAck
+            | Self::VenueReject
+            | Self::PendingNewReject => ScenarioGroup::Entry,
+            Self::MarketOrder
+            | Self::StopOrder
+            | Self::StopLimitOrder
+            | Self::IocPartialCancel
+            | Self::FokFill
+            | Self::FokKill
+            | Self::GtcOrder
+            | Self::GtdOrder => ScenarioGroup::Terms,
+            Self::Cancel
+            | Self::CancelDirect
+            | Self::CancelAfterPartial
+            | Self::CancelReject
+            | Self::CancelTooLate
+            | Self::OrderMassCancel => ScenarioGroup::Cancel,
+            Self::Replace
+            | Self::ReplaceDirect
+            | Self::ReplaceQtyDown
+            | Self::ReplaceQtyToCumFill
+            | Self::ReplaceAfterPartial
+            | Self::ReplacePriceAndQty
+            | Self::ChainedReplaces
+            | Self::ReplaceReject
+            | Self::ReplaceTooLate => ScenarioGroup::Replace,
+            Self::FillWhileCancelPending
+            | Self::FullFillWhileCancelPending
+            | Self::FillWhileReplacePending
+            | Self::FullFillWhileReplacePending => ScenarioGroup::Race,
+            Self::UnsolicitedCancel
+            | Self::DoneForDay
+            | Self::Expire
+            | Self::Restate
+            | Self::StoppedOrder
+            | Self::SuspendedOrder
+            | Self::CalculatedOrder => ScenarioGroup::VenueEvent,
+            Self::TradeBust
+            | Self::TradeBustFullFill
+            | Self::TradeCorrect
+            | Self::TradeCorrectFullFill => ScenarioGroup::TradeChange,
+            Self::OrderStatus | Self::BusinessReject => ScenarioGroup::Query,
+            Self::MultilegNewAck | Self::MultilegReplace => ScenarioGroup::Multileg,
+        }
     }
 
     pub const fn requires_fix43(self) -> bool {
@@ -320,7 +417,7 @@ impl Scenario {
             Self::TradeCorrectFullFill => "Venue corrects the price of a full fill",
             Self::OrderStatus => "OrderStatusRequest (35=H) returns execution status",
             Self::BusinessReject => "Venue replies with BusinessMessageReject (35=j)",
-            Self::OrderMassCancel => "OrderMassCancelRequest (35=q) gets MassCancelReport (35=r)",
+            Self::OrderMassCancel => "OrderMassCancelRequest (35=q) cancels an open order",
             Self::MultilegNewAck => "NewOrderMultileg (35=AB) is acknowledged",
             Self::MultilegReplace => "MultilegOrderCancelReplace (35=AC) replaces legs",
         }
@@ -495,7 +592,13 @@ impl Scenario {
                 V(StatusReport),
             ],
             Self::BusinessReject => &[C(New), V(VBusReject)],
-            Self::OrderMassCancel => &[C(MassCancel), V(MassCancelAck)],
+            Self::OrderMassCancel => &[
+                C(New),
+                V(Ack),
+                C(MassCancel),
+                V(MassCancelAck),
+                V(UnsolicitedCancel),
+            ],
         }
     }
 }

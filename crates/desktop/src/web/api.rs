@@ -826,12 +826,42 @@ pub async fn tests_results(State(s): State<WebState>) -> Result<Json<serde_json:
     }).await
 }
 
-pub async fn tests_oms(State(s): State<WebState>) -> Json<serde_json::Value> {
-    let report = s.engine.counterparty_lab().suite();
-    Json(serde_json::json!({
-        "catalogue": crate::counterparty::oms::Scenario::catalogue(),
-        "report": report.as_deref(),
-    }))
+pub async fn tests_oms(State(s): State<WebState>) -> Result<Json<serde_json::Value>, ApiError> {
+    use crate::counterparty::oms;
+    run_blocking(&s.engine, |e| {
+        let report = e.counterparty_lab().suite();
+        let groups: Vec<_> = oms::ScenarioGroup::ALL
+            .iter()
+            .map(|group| serde_json::json!({ "group": group, "title": group.title() }))
+            .collect();
+        // An unreadable book must not hide the report.
+        let (book, notice) = match e.load_globals() {
+            Ok(book) => (book, String::new()),
+            Err(err) => (LoadGlobalsBook::default(), err.to_string()),
+        };
+        let profiles: Vec<_> = book
+            .groups
+            .into_iter()
+            .map(LoadGlobals::for_suite)
+            .collect();
+        Ok(Json(serde_json::json!({
+            "catalogue": oms::Scenario::catalogue(),
+            "groups": groups,
+            "inputs": { "system": oms::System::INPUTS, "layer": oms::Layer::INPUTS },
+            "profiles": profiles,
+            "default_label": book.default_label,
+            "new_profile": LoadGlobals::default().for_suite(),
+            "notice": notice,
+            "report": report.as_deref(),
+            "summary": report.as_deref().map(oms::SuiteReport::summary),
+        })))
+    })
+    .await
+}
+
+/// Checks an exported test profile and returns it as a form edits it. It saves nothing.
+pub async fn tests_oms_profile(text: String) -> Result<Json<LoadGlobals>, ApiError> {
+    Ok(Json(LoadGlobals::from_json(&text)?.for_suite()))
 }
 
 #[derive(Deserialize)]

@@ -259,6 +259,7 @@ pub(crate) fn build_router(state: WebState) -> Router {
         )
         .route("/api/tests/results", get(api::tests_results))
         .route("/api/tests/oms", get(api::tests_oms))
+        .route("/api/tests/oms/profile", post(api::tests_oms_profile))
         .route("/api/tests/detail", get(api::tests_detail))
         .route("/api/tests/preview", get(api::tests_preview))
         .route(
@@ -1287,6 +1288,51 @@ mod tests {
             text.contains("Start the session in Workstation first."),
             "{text}"
         );
+
+        // The form saves its working copy and gets it back, blank levels removed.
+        assert_eq!(oms["new_profile"]["suite"]["system"]["normal"], "AAPL");
+        assert_eq!(oms["inputs"]["layer"][0]["key"], "instrument");
+        let mut profile = oms["new_profile"].clone();
+        profile["label"] = "UAT".into();
+        profile["suite"]["groups"] =
+            serde_json::json!({"cancel": {"account": "ACC-2"}, "race": {"qty": ""}});
+        profile["suite"]["scenarios"] = serde_json::json!({"new_ack": {"side": "2"}});
+        let (status, text) = call(&app, "POST", "/api/load/globals", profile.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let (_, text) = call(&app, "GET", "/api/tests/oms", String::new()).await;
+        let oms: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(oms["default_label"], "UAT");
+        let saved = &oms["profiles"][0];
+        assert_eq!(saved["symbols"], "AAPL");
+        assert_eq!(
+            saved["suite"]["groups"],
+            serde_json::json!({"cancel": {"account": "ACC-2"}})
+        );
+        let check = "/api/tests/oms/profile";
+        let (status, text) = call(&app, "POST", check, saved.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(
+            &serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+            saved
+        );
+        let wrong = saved.to_string().replace("\"qty\"", "\"quantity\"");
+        let (status, text) = call(&app, "POST", check, wrong).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(text.contains("quantity"), "{text}");
+
+        // A run takes a saved label or the whole working copy.
+        for (profile, error) in [
+            (serde_json::json!("UAT"), "Start the session"),
+            (saved.clone(), "Start the session"),
+            (serde_json::json!("Other"), "There is no test profile"),
+        ] {
+            let body = serde_json::json!({
+                "op": "suite", "client": ids[0], "venue": ids[1], "profile": profile,
+                "preflight": true, "only": null,
+            });
+            let (status, text) = call(&app, "POST", "/api/tests", body.to_string()).await;
+            assert!(status.is_client_error() && text.contains(error), "{text}");
+        }
     }
 
     #[tokio::test]

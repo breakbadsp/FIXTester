@@ -1,7 +1,9 @@
 //! Runs the suite on two live Workstation sessions.
-use super::{Leg, Msg, Options, Run, Scenario};
+use super::profile::{self, Layer};
+use super::{Difference, Leg, Msg, Options, Run, Scenario};
 use crate::counterparty::live::Captured;
 use crate::counterparty::{Area, Direction, Hit, Lab, Problem, Severity, input};
+use crate::load::LoadGlobals;
 use crate::model::Application;
 use crate::store::SavedProfile;
 use crate::transport::Handle;
@@ -10,72 +12,140 @@ use fix_dict::Version;
 use fix_session::Role;
 use fixreagent::{ConnectionId, Event, EventId, EventKind, Flow, Recording};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-/// The operator's suite settings.
-#[derive(Debug, Clone, Deserialize)]
+/// The operator's suite settings. With a test profile, a blank value comes from the profile.
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Config {
     pub client: i64,
     pub venue: i64,
+    #[serde(default)]
     pub symbol: String,
+    #[serde(default)]
     pub side: String,
+    #[serde(default)]
     pub qty: u64,
+    #[serde(default)]
     pub price: String,
     /// `Tag=Value` pairs separated by `;` or new lines, added to each client request.
     #[serde(default)]
     pub extra: String,
+    #[serde(default)]
     pub reply_ms: u64,
     /// One scenario, or all of them.
     #[serde(default)]
     pub only: Option<Scenario>,
+    /// The label of a saved test profile, or a whole profile.
+    #[serde(default)]
+    pub profile: Option<serde_json::Value>,
+    /// Send one order to check the setup, and stop.
+    #[serde(default)]
+    pub preflight: bool,
+}
+
+/// A checked run: the options of each scenario, or why it does not run.
+#[derive(Debug)]
+pub(crate) struct Plan {
+    cases: Vec<(Scenario, std::result::Result<Options, String>)>,
+    versions: [Version; 2],
+    preflight: bool,
+    /// The agreed tags and values of the client and the venue leg.
+    pub allowed: [String; 2],
 }
 
 impl Config {
-    pub(crate) fn options(&self, client: &SavedProfile, venue: &SavedProfile) -> Result<Options> {
+    /// The test profile of the run, with the operator's own symbol on top.
+    fn group(
+        &self,
+        saved: impl FnOnce(&str) -> Result<Option<LoadGlobals>>,
+    ) -> Result<LoadGlobals> {
+        let mut group = match &self.profile {
+            None => LoadGlobals::default(),
+            Some(serde_json::Value::String(label)) => saved(label)?
+                .ok_or_else(|| invalid(format!("There is no test profile {label:?}.")))?,
+            Some(value) => serde_json::from_value(value.clone())
+                .map_err(|e| invalid(format!("The test profile is not valid: {e}")))?,
+        };
+        if let Some(suite) = &group.suite {
+            suite.validate()?;
+        }
+        if !self.symbol.trim().is_empty() {
+            let suite = group.suite.get_or_insert_default();
+            self.symbol.clone_into(&mut suite.system.normal);
+        }
+        Ok(group)
+    }
+
+    pub(crate) fn plan(
+        &self,
+        client: &SavedProfile,
+        venue: &SavedProfile,
+        saved: impl FnOnce(&str) -> Result<Option<LoadGlobals>>,
+    ) -> Result<Plan> {
         if client.profile.role != Role::Initiator {
             return Err(invalid("Choose an initiator session for the client leg."));
         }
         if venue.profile.role != Role::Acceptor {
             return Err(invalid("Choose an acceptor session for the venue leg."));
         }
-        let mut extra = Vec::new();
-        for pair in self
-            .extra
-            .split([';', '\n'])
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-        {
-            let (tag, value) = pair
-                .split_once('=')
-                .ok_or_else(|| invalid("Write each additional tag as Tag=Value."))?;
-            let tag = tag
-                .trim()
-                .parse::<u32>()
-                .map_err(|_| invalid("Enter a numeric additional tag."))?;
-            extra.push((tag, value.trim().to_owned()));
+        let group = self.group(saved)?;
+        if self.reply_ms == 0 && self.profile.is_none() {
+            return Err(invalid("Enter a reply deadline above 0 ms."));
         }
-        let utc_ms = crate::model::now().0;
-        let options = Options {
-            symbol: self.symbol.trim().to_owned(),
+        let number = |value: u64| {
+            if value == 0 {
+                String::new()
+            } else {
+                value.to_string()
+            }
+        };
+        let direct = Layer {
             side: self.side.clone(),
-            qty: self.qty,
-            price: self.price.trim().to_owned(),
-            extra,
-            reply_ms: self.reply_ms,
-            client: client.profile.version,
-            venue: venue.profile.version,
+            qty: number(self.qty),
+            price: self.price.clone(),
+            reply_ms: number(self.reply_ms),
+            client_tags: self.extra.clone(),
+            ..Layer::default()
+        };
+        let utc_ms = crate::model::now().0;
+        let versions = [client.profile.version, venue.profile.version];
+        let session = profile::Session {
+            client: versions[0],
+            venue: versions[1],
             prefix: format!("FT{utc_ms:x}"),
             utc_ms,
         };
-        options.check()?;
-        Ok(options)
-    }
-
-    pub(crate) fn scenarios(&self) -> Vec<Scenario> {
-        self.only
-            .map_or_else(|| Scenario::ALL.to_vec(), |s| vec![s])
+        let scenarios = match self.only {
+            Some(scenario) => vec![scenario],
+            None if self.preflight => vec![Scenario::NewAck],
+            None => Scenario::ALL.to_vec(),
+        };
+        let cases = scenarios
+            .into_iter()
+            .map(|scenario| {
+                if scenario.requires_fix43() && versions.contains(&Version::Fix42) {
+                    let reason = "Requires FIX.4.3 or FIX.4.4 on both legs.".to_owned();
+                    return Ok((scenario, Err(reason)));
+                }
+                profile::resolve(&group, &direct, scenario, &session)
+                    .map(|options| (scenario, options))
+                    .map_err(|e| {
+                        if self.profile.is_some() {
+                            invalid(format!("{} · {e}", scenario.title()))
+                        } else {
+                            e
+                        }
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Plan {
+            cases,
+            versions,
+            preflight: self.preflight,
+            allowed: versions.map(|version| profile::allowed(&group, &direct, version)),
+        })
     }
 }
 
@@ -103,6 +173,8 @@ pub struct ScenarioResult {
     pub outcome: Outcome,
     pub reason: String,
     pub notes: Vec<String>,
+    /// Fields that the OMS changed where FIX allows it. Expected values can settle them.
+    pub differences: Vec<Difference>,
     pub transcript: Vec<Line>,
 }
 
@@ -112,6 +184,8 @@ pub struct SuiteReport {
     pub venue: String,
     pub client_version: &'static str,
     pub venue_version: &'static str,
+    /// The run sent one order to check the setup.
+    pub preflight: bool,
     pub results: Vec<ScenarioResult>,
 }
 
@@ -121,6 +195,15 @@ impl SuiteReport {
     }
 
     pub fn summary(&self) -> String {
+        if self.preflight
+            && let Some(result) = self.results.first()
+        {
+            let verdict = match result.outcome {
+                Outcome::Pass => "ready. The OMS took the order and relayed each reply.",
+                _ => result.reason.as_str(),
+            };
+            return format!("Setup check · {verdict}");
+        }
         format!(
             "OMS regression · {} passed · {} failed · {} inconclusive · {} skipped",
             self.count(Outcome::Pass),
@@ -237,50 +320,56 @@ impl CaptureLog {
 }
 
 #[allow(clippy::too_many_lines)] // One linear pass over the scenarios.
-pub(crate) fn run_suite(
-    lab: &Lab,
-    legs: &Legs,
-    options: &Options,
-    scenarios: &[Scenario],
-) -> SuiteOutput {
+pub(crate) fn run_suite(lab: &Lab, legs: &Legs, plan: &Plan) -> SuiteOutput {
     let client = &legs.client.0;
     let venue = &legs.venue.0;
     let mut report = SuiteReport {
         client: client.profile.name.clone(),
         venue: venue.profile.name.clone(),
-        client_version: options.client.begin_string(),
-        venue_version: options.venue.begin_string(),
-        results: Vec::with_capacity(scenarios.len()),
+        client_version: plan.versions[0].begin_string(),
+        venue_version: plan.versions[1].begin_string(),
+        preflight: plan.preflight,
+        results: Vec::with_capacity(plan.cases.len()),
     };
-    let mut capture = CaptureLog::new(client, venue, options.reply_ms);
+    let deadlines = plan.cases.iter().filter_map(|(_, options)| {
+        let options = options.as_ref().ok()?;
+        Some(options.reply_ms)
+    });
+    let mut capture = CaptureLog::new(client, venue, deadlines.max().unwrap_or_default());
     let mut problems = Vec::new();
+    let mut fields = BTreeMap::new();
     let rx = lab.tap.attach([client.id, venue.id]);
     let mut halted: Option<String> = None;
     let mut ids = OrderIds::default();
-    for (index, &scenario) in scenarios.iter().enumerate() {
+    for (index, (scenario, options)) in plan.cases.iter().enumerate() {
+        let scenario = *scenario;
         let mut result = ScenarioResult {
             scenario,
             title: scenario.title(),
             outcome: Outcome::Skipped,
             reason: String::new(),
             notes: Vec::new(),
+            differences: Vec::new(),
             transcript: Vec::new(),
         };
         let mut event_ids = Vec::new();
         if let Some(reason) = &halted {
             reason.clone_into(&mut result.reason);
-        } else if scenario.requires_fix43()
-            && (options.client == Version::Fix42 || options.venue == Version::Fix42)
-        {
-            result.reason = "Requires FIX.4.3 or FIX.4.4 on both legs.".into();
-        } else {
+        } else if let Err(reason) = options {
+            reason.clone_into(&mut result.reason);
+        } else if let Ok(options) = options {
             lab.progress(&format!(
                 "OMS regression · {}/{} · {}",
                 index + 1,
-                scenarios.len(),
+                plan.cases.len(),
                 scenario.title()
             ));
-            let mut run = Run::new(options, scenario, index);
+            let mut run = if plan.preflight {
+                Run::preflight(options, scenario, index)
+            } else {
+                Run::new(options, scenario, index)
+            };
+            let mut received = Vec::new();
             let stopped = drive(
                 lab,
                 legs,
@@ -290,6 +379,7 @@ pub(crate) fn run_suite(
                 &mut result.transcript,
                 &mut capture,
                 &mut event_ids,
+                &mut received,
                 &mut ids,
             );
             ids.finish();
@@ -317,10 +407,15 @@ pub(crate) fn run_suite(
                 ids.late = 0;
             }
             problems.extend(result_problem(&result, &event_ids));
+            for difference in &verdict.differences {
+                field_problem(&mut fields, difference, &received);
+            }
+            result.differences = verdict.differences;
         }
         report.results.push(result);
     }
     lab.tap.detach();
+    problems.extend(fields.into_values());
     SuiteOutput {
         report,
         client_rec: capture.client_rec,
@@ -413,6 +508,46 @@ fn note_problem(result: &ScenarioResult, event_ids: &[u64]) -> Problem {
     }
 }
 
+/// Adds one changed field to the card that collects this field over the whole run.
+fn field_problem(
+    cards: &mut BTreeMap<String, Problem>,
+    difference: &Difference,
+    received: &[(u64, Msg)],
+) {
+    let Some((id, _)) = received.iter().find(|(_, msg)| *msg == difference.msg) else {
+        return;
+    };
+    let (side, input) = match difference.leg {
+        Leg::Venue => ("venue", "Expected at venue"),
+        Leg::Client => ("client", "Expected at client"),
+    };
+    let key = &difference.key;
+    let rule = format!("oms.field.{side}.{key}");
+    let card = cards.entry(rule.clone()).or_insert_with(|| Problem {
+        severity: Severity::Note,
+        fix_first: false,
+        area: Area::Order,
+        direction: Direction::Received,
+        rule,
+        tag: key.parse().ok(),
+        kind: String::new(),
+        message: "OMS regression".into(),
+        public: false,
+        title: format!("OMS changed {} on the {side} leg", difference.field),
+        what: "The OMS dropped or changed a field that it can map for a good reason.".into(),
+        why: "FIX allows this, but a wrong mapping sends the order to the wrong account, desk or route.".into(),
+        fix: format!(
+            "Enter the right value under {input} in the test profile, for example {key}=VALUE, {key}=(dropped) or {key}=(any). A later run then passes or fails on it."
+        ),
+        expected: "The value that FIXTester sent, or the value in the test profile.".into(),
+        hits: Vec::new(),
+    });
+    card.hits.push(Hit {
+        id: *id,
+        observed: difference.to_string(),
+    });
+}
+
 /// Runs one scenario to its end. Returns why the suite could not finish it, if it could not.
 #[allow(clippy::too_many_arguments)]
 fn drive(
@@ -424,6 +559,7 @@ fn drive(
     transcript: &mut Vec<Line>,
     capture: &mut CaptureLog,
     event_ids: &mut Vec<u64>,
+    received: &mut Vec<(u64, Msg)>,
     ids: &mut OrderIds,
 ) -> Option<String> {
     let (client, client_handle) = &legs.client;
@@ -478,6 +614,7 @@ fn drive(
                     if let Some(msg) = msg
                         && !sent
                     {
+                        received.push((event_id, msg.clone()));
                         run.received(leg, msg);
                     }
                 }

@@ -4,16 +4,25 @@ use proptest::prelude::*;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-const VERSIONS: [Version; 3] = [Version::Fix42, Version::Fix43, Version::Fix44];
+pub(super) const VERSIONS: [Version; 3] = [Version::Fix42, Version::Fix43, Version::Fix44];
 
-fn options(client: Version, venue: Version) -> Options {
+pub(super) fn options(client: Version, venue: Version) -> Options {
     Options {
         symbol: "ACME".into(),
         side: "1".into(),
         qty: 100,
         price: "10.25".into(),
-        extra: vec![(1, "ACC-1".into()), (100, "XNAS".into())],
+        instrument: vec![],
+        legs: vec![],
+        customer: String::new(),
+        trader: String::new(),
+        tick: SCALE / 100,
+        lot: 1,
+        extra: vec![TagValue::new(1, "ACC-1"), TagValue::new(100, "XNAS")],
+        venue_extra: vec![],
+        rules: [vec![], vec![]],
         reply_ms: 1_000,
+        people_ms: None,
         client,
         venue,
         prefix: "T".into(),
@@ -22,7 +31,7 @@ fn options(client: Version, venue: Version) -> Options {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Fault {
+pub(super) enum Fault {
     None,
     /// The OMS sends its own pending reports to the client.
     LocalPending,
@@ -51,7 +60,7 @@ enum Fault {
 
 /// A DMA OMS: it rewrites ClOrdID, OrderID, and ExecID values and converts between the FIX
 /// versions of its two legs. A fault breaks one relay rule.
-struct Oms {
+pub(super) struct Oms {
     client: Version,
     venue: Version,
     fault: Fault,
@@ -67,14 +76,14 @@ struct Oms {
     state: Vec<(u32, String)>,
 }
 
-fn get(fields: &[(u32, String)], tag: u32) -> Option<&str> {
+pub(super) fn get(fields: &[(u32, String)], tag: u32) -> Option<&str> {
     fields
         .iter()
         .find(|(t, _)| *t == tag)
         .map(|(_, v)| v.as_str())
 }
 
-fn set(fields: &mut Vec<(u32, String)>, tag: u32, value: &str) {
+pub(super) fn set(fields: &mut Vec<(u32, String)>, tag: u32, value: &str) {
     if let Some(field) = fields.iter_mut().find(|(t, _)| *t == tag) {
         value.clone_into(&mut field.1);
     } else {
@@ -82,12 +91,12 @@ fn set(fields: &mut Vec<(u32, String)>, tag: u32, value: &str) {
     }
 }
 
-fn remove(fields: &mut Vec<(u32, String)>, tag: u32) {
+pub(super) fn remove(fields: &mut Vec<(u32, String)>, tag: u32) {
     fields.retain(|(t, _)| *t != tag);
 }
 
 impl Oms {
-    fn new(client: Version, venue: Version, fault: Fault) -> Self {
+    pub(super) fn new(client: Version, venue: Version, fault: Fault) -> Self {
         Self {
             client,
             venue,
@@ -113,7 +122,7 @@ impl Oms {
         format!("OMS-{kind}{}", self.serial)
     }
 
-    fn handle(&mut self, out: &Out) -> Vec<(Leg, Msg)> {
+    pub(super) fn handle(&mut self, out: &Out) -> Vec<(Leg, Msg)> {
         match out.leg {
             Leg::Client => self.request(out),
             Leg::Venue => self.reply(out),
@@ -152,7 +161,7 @@ impl Oms {
                 self.out.get(&orig).cloned().unwrap_or_default()
             };
             set(&mut fields, 41, &mapped);
-        } else {
+        } else if out.kind != "q" {
             self.live.clone_from(&client_id);
         }
         if matches!(
@@ -413,13 +422,25 @@ fn simulate(
 }
 
 /// One message at FIXTester: its time, its leg, whether FIXTester sent it, and its content.
-type Wire = (u64, Leg, bool, Msg);
+pub(super) type Wire = (u64, Leg, bool, Msg);
 
-fn simulate_wire(
+pub(super) fn simulate_wire(
+    options: &Options,
+    scenario: Scenario,
+    fault: Fault,
+    delays: impl FnMut() -> u64,
+) -> (Verdict, Vec<Out>, Vec<Wire>) {
+    simulate_change(options, scenario, fault, delays, |_, _, _| {})
+}
+
+/// As [`simulate_wire`], with a change to each message that the OMS relays: its leg, its content
+/// and its number.
+pub(super) fn simulate_change(
     options: &Options,
     scenario: Scenario,
     fault: Fault,
     mut delays: impl FnMut() -> u64,
+    change: impl Fn(Leg, &mut Msg, usize),
 ) -> (Verdict, Vec<Out>, Vec<Wire>) {
     let mut wire = Vec::new();
     let mut oms = Oms::new(options.client, options.venue, fault);
@@ -436,10 +457,11 @@ fn simulate_wire(
                 fields: out.fields.clone(),
             };
             wire.push((now, out.leg, true, msg));
-            for (leg, msg) in oms.handle(&out) {
+            for (leg, mut msg) in oms.handle(&out) {
                 let at = (now + 1 + delays()).max(last[leg.index()]);
                 last[leg.index()] = at;
                 order += 1;
+                change(leg, &mut msg, order);
                 queue.push((at, order, leg, msg));
             }
             sent.push(out);
@@ -661,6 +683,29 @@ fn wire(version: Version, out: &Out) -> Vec<u8> {
         .to_vec()
 }
 
+/// Checks one message that the suite sends with the send path and with FIXReagent.
+pub(super) fn assert_valid_fix(version: Version, out: &Out, name: &str) {
+    assert!(Application::new(version, out.kind, out.fields.clone()).is_ok());
+    let reagent = fixreagent::Version::ALL
+        .into_iter()
+        .find(|v| v.begin_string() == version.begin_string())
+        .unwrap();
+    let bytes = wire(version, out);
+    let profile = fixreagent::Profile::standard(reagent);
+    let analysis = profile.validate(fixreagent::Input::wire(&bytes));
+    let failures: Vec<_> = analysis
+        .findings
+        .iter()
+        .filter(|f| f.outcome == fixreagent::Outcome::Fail)
+        .map(|f| format!("{} {:?} {}", f.rule, f.tag, f.expected))
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{version:?} {name} 35={}: {failures:?}",
+        out.kind
+    );
+}
+
 #[test]
 fn suite_messages_are_valid_fix_in_every_version() {
     for client in VERSIONS {
@@ -677,25 +722,7 @@ fn suite_messages_are_valid_fix_in_every_version() {
                         Leg::Client => client,
                         Leg::Venue => venue,
                     };
-                    assert!(Application::new(version, out.kind, out.fields.clone()).is_ok());
-                    let reagent = fixreagent::Version::ALL
-                        .into_iter()
-                        .find(|v| v.begin_string() == version.begin_string())
-                        .unwrap();
-                    let bytes = wire(version, &out);
-                    let profile = fixreagent::Profile::standard(reagent);
-                    let analysis = profile.validate(fixreagent::Input::wire(&bytes));
-                    let failures: Vec<_> = analysis
-                        .findings
-                        .iter()
-                        .filter(|f| f.outcome == fixreagent::Outcome::Fail)
-                        .map(|f| format!("{} {:?} {}", f.rule, f.tag, f.expected))
-                        .collect();
-                    assert!(
-                        failures.is_empty(),
-                        "{version:?} {scenario:?} 35={}: {failures:?}",
-                        out.kind
-                    );
+                    assert_valid_fix(version, &out, &format!("{scenario:?}"));
                 }
             }
         }
@@ -717,7 +744,7 @@ fn options_reject_inexact_quantities_and_managed_tags() {
     assert!(o.check().is_err());
     o.price = "10.25".into();
     o.qty = 100;
-    o.extra.push((44, "1".into()));
+    o.extra.push(TagValue::new(44, "1"));
     assert!(o.check().is_err());
 }
 
@@ -978,9 +1005,7 @@ fn fix42_venue_reports_use_fill_types_transactions_and_replace_status() {
 #[test]
 fn fix42_bust_of_a_completing_fill_reports_a_full_fill_type() {
     let mut order = order::Order::new(
-        "ACME",
-        "1",
-        100,
+        &options(Version::Fix42, Version::Fix42),
         10 * SCALE,
         Scenario::NewAck.spec(),
         None,
@@ -1041,7 +1066,7 @@ fn a_report_with_a_foreign_message_type_is_unexpected() {
 #[test]
 fn requests_carry_transact_time_and_dictionary_tags_only() {
     let mut o = options(Version::Fix42, Version::Fix44);
-    o.extra.push((5001, "DESK".into()));
+    o.extra.push(TagValue::new(5001, "DESK"));
     let mut run = Run::new(&o, Scenario::Cancel, 0);
     let new = run.poll(5).remove(0);
     let mut buffer = [0; 21];
@@ -1163,8 +1188,17 @@ fn correlate_scenario(
     scenario: Scenario,
     fault: Fault,
 ) -> Vec<crate::counterparty::Problem> {
-    use fixreagent::{Flow, Policy, Profile, RecordedMessage, Recording};
     let (_, _, wire) = simulate_wire(&options(client, venue), scenario, fault, || 0);
+    correlate_wire(client, venue, wire)
+}
+
+/// The problems that the saved history of these messages gives.
+pub(super) fn correlate_wire(
+    client: Version,
+    venue: Version,
+    wire: Vec<Wire>,
+) -> Vec<crate::counterparty::Problem> {
+    use fixreagent::{Flow, Policy, Profile, RecordedMessage, Recording};
     let of = |version: Version| match version {
         Version::Fix42 => fixreagent::Version::Fix42,
         Version::Fix43 => fixreagent::Version::Fix43,

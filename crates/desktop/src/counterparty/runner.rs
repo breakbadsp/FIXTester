@@ -1,7 +1,7 @@
 use super::{Results, Source, Tap, active, analyze, input, live, oms};
 use crate::{
     Result, invalid,
-    load::LoadCoordinator,
+    load::{LoadCoordinator, globals::load_book},
     store::{SavedProfile, Store},
     transport::Sessions,
 };
@@ -275,8 +275,9 @@ impl Lab {
     fn start_suite(
         &self,
         legs: oms::Legs,
-        options: oms::Options,
-        scenarios: Vec<oms::Scenario>,
+        plan: oms::Plan,
+        profiles: (Profile, Profile),
+        agreed: String,
     ) -> Result<()> {
         let reset = |s: &mut State| {
             s.suite = None;
@@ -285,14 +286,17 @@ impl Lab {
             s.status.comparison.clear();
         };
         self.spawn(None, "OMS regression starting".into(), reset, move |lab| {
-            let output = oms::run_suite(lab, &legs, &options, &scenarios);
+            let output = oms::run_suite(lab, &legs, &plan);
             let mut message = output.report.summary();
             lab.state().suite = Some(Arc::new(output.report));
             if !output.client_rec.events.is_empty() || !output.venue_rec.events.is_empty() {
-                match super::analyze_pair(
+                match super::analyze_pair_with(
                     output.client_rec,
                     output.venue_rec,
                     Source::OmsSuite,
+                    profiles.0,
+                    profiles.1,
+                    agreed,
                     output.problems,
                     None,
                 ) {
@@ -423,7 +427,18 @@ impl Store {
         }
         let client = profile(self, config.client)?;
         let venue = profile(self, config.venue)?;
-        let options = config.options(&client, &venue)?;
+        let plan = config.plan(&client, &venue, |label| {
+            Ok(load_book(self)?.group(label).cloned())
+        })?;
+        let (client_rules, client_tags) =
+            agreed_profile(input::version(&client), &plan.allowed[0])?;
+        let (venue_rules, venue_tags) = agreed_profile(input::version(&venue), &plan.allowed[1])?;
+        let agreed: BTreeSet<_> = [&client_tags, &venue_tags]
+            .into_iter()
+            .flat_map(|list| list.split(", "))
+            .filter(|item| !item.is_empty())
+            .collect();
+        let agreed = agreed.into_iter().collect::<Vec<_>>().join(", ");
         if sessions.is_automated(venue.id) {
             return Err(invalid(
                 "Restart the venue session without execution automation. The suite sends each venue reply.",
@@ -433,7 +448,8 @@ impl Store {
             client: (client, sessions.handle(config.client)?),
             venue: (venue, sessions.handle(config.venue)?),
         };
-        self.lab.start_suite(legs, options, config.scenarios())
+        self.lab
+            .start_suite(legs, plan, (client_rules, venue_rules), agreed)
     }
 
     #[allow(clippy::too_many_lines)] // One arm for each command.

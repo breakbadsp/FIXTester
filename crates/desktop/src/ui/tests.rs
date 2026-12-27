@@ -1,3 +1,5 @@
+mod suite;
+
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 
@@ -13,7 +15,7 @@ use fixtester_desktop::{
         Command, Detail, Direction, Lab, MAX_BYTES, Preview, Problem, Results, Row, Severity,
         Summary, View, oms, plural, verdict,
     },
-    invalid, status,
+    invalid,
 };
 
 const SEVERITIES: [Severity; 3] = [Severity::MustFix, Severity::CouldNotCheck, Severity::Note];
@@ -169,6 +171,21 @@ impl ActiveChoice {
     }
 }
 
+/// Writes a private file, and never over another one.
+fn write_new(path: &str, data: &[u8]) -> Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.create_new(true)
+        .write(true)
+        .open(path.trim())?
+        .write_all(data)?;
+    Ok(())
+}
+
 pub(super) struct Panel {
     tab: Tab,
     path: String,
@@ -195,91 +212,7 @@ pub(super) struct Panel {
     preview: Option<Preview>,
     notice: String,
     prepare: bool,
-    oms: OmsForm,
-}
-
-struct OmsForm {
-    open: bool,
-    client: Option<i64>,
-    venue: Option<i64>,
-    symbol: String,
-    side: String,
-    qty: u64,
-    price: String,
-    extra: String,
-    deadline: u64,
-    only: Option<oms::Scenario>,
-}
-
-impl Default for OmsForm {
-    fn default() -> Self {
-        Self {
-            open: false,
-            client: None,
-            venue: None,
-            symbol: "AAPL".into(),
-            side: "1".into(),
-            qty: 100,
-            price: "100.25".into(),
-            extra: String::new(),
-            deadline: 5000,
-            only: None,
-        }
-    }
-}
-
-impl OmsForm {
-    fn terms(&mut self, ui: &mut Ui, pal: &Palette) {
-        ui.horizontal(|ui| {
-            ui.label("Symbol");
-            ui.add(egui::TextEdit::singleline(&mut self.symbol).desired_width(80.0));
-            let sides = ["1", "2"].map(|code| (code, status::side(code).0));
-            kit::segmented_code(ui, pal, &mut self.side, &sides);
-        });
-        ui.horizontal(|ui| {
-            ui.label("Quantity");
-            ui.add(
-                egui::DragValue::new(&mut self.qty)
-                    .range(10..=1_000_000_000)
-                    .speed(10),
-            );
-            ui.label("Limit price");
-            ui.add(egui::TextEdit::singleline(&mut self.price).desired_width(80.0));
-        });
-        ui.add(
-            egui::TextEdit::singleline(&mut self.extra)
-                .hint_text("Additional tags: 1=ACCOUNT;100=XNAS")
-                .desired_width(ui.available_width()),
-        );
-        ui.add(
-            egui::DragValue::new(&mut self.deadline)
-                .range(1..=60000)
-                .prefix("Deadline ")
-                .suffix(" ms"),
-        );
-        ComboBox::from_id_salt("oms_case")
-            .selected_text(self.only.map_or("All scenarios", oms::Scenario::title))
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.only, None, "All scenarios");
-                for scenario in oms::Scenario::ALL {
-                    ui.selectable_value(&mut self.only, Some(scenario), scenario.title());
-                }
-            });
-    }
-
-    fn config(&self) -> Option<oms::Config> {
-        Some(oms::Config {
-            client: self.client?,
-            venue: self.venue?,
-            symbol: self.symbol.clone(),
-            side: self.side.clone(),
-            qty: self.qty,
-            price: self.price.clone(),
-            extra: self.extra.clone(),
-            reply_ms: self.deadline,
-            only: self.only,
-        })
-    }
+    oms: suite::Form,
 }
 
 impl Default for Panel {
@@ -310,7 +243,7 @@ impl Default for Panel {
             preview: None,
             notice: String::new(),
             prepare: false,
-            oms: OmsForm::default(),
+            oms: suite::Form::default(),
         }
     }
 }
@@ -480,48 +413,6 @@ impl Workspace {
             self.test_command(Command::Clear);
         }
     }
-    fn oms_form(&mut self, ui: &mut Ui) {
-        ui.label(
-            "Start both sessions in Workstation. Start the venue without execution automation. \
-             Use dedicated sessions: every application message on them counts as part of the current scenario.",
-        );
-        let pal = self.palette();
-        let form = &mut self.tests.oms;
-        for (label, role, choice) in [
-            ("Client initiator", Role::Initiator, &mut form.client),
-            ("Venue acceptor", Role::Acceptor, &mut form.venue),
-        ] {
-            let name = self
-                .profiles
-                .iter()
-                .find(|p| Some(p.id) == *choice)
-                .map_or("Select session", |p| p.profile.name.as_str());
-            ComboBox::from_label(label)
-                .selected_text(name)
-                .show_ui(ui, |ui| {
-                    for p in self.profiles.iter().filter(|p| p.profile.role == role) {
-                        ui.selectable_value(choice, Some(p.id), &p.profile.name);
-                    }
-                });
-        }
-        form.terms(ui, &pal);
-        let config = form.config();
-        let pair = form.client.zip(form.venue);
-        ui.horizontal(|ui| {
-            let command = if ui.button("Run OMS regression").clicked() {
-                config.map(Command::Suite)
-            } else if ui.button("Analyze DMA pair").clicked() {
-                pair.map(|(client, venue)| Command::DmaHistory { client, venue })
-            } else {
-                return;
-            };
-            match command {
-                Some(command) => self.test_command(command),
-                None => self.tests.notice = "Select a client and a venue session.".into(),
-            }
-        });
-    }
-
     #[allow(clippy::too_many_lines)] // One panel, top to bottom.
     fn test_preview(&mut self, ui: &mut Ui, id: i64) {
         let panel = &mut self.tests;
@@ -616,18 +507,7 @@ impl Panel {
         lab.import(bytes, self.raw_version)
     }
     fn save(&self, lab: &Lab) -> Result<()> {
-        let data = lab.save(self.generation)?;
-        let mut opts = std::fs::OpenOptions::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        opts.create_new(true)
-            .write(true)
-            .open(self.path.trim())?
-            .write_all(&data)?;
-        Ok(())
+        write_new(&self.path, &lab.save(self.generation)?)
     }
     pub(super) fn sync(&mut self, lab: &Lab) {
         let (generation, result) = lab.snapshot();
@@ -684,6 +564,9 @@ impl Panel {
                             ui.label(&r.reason);
                             for note in &r.notes {
                                 ui.colored_label(egui::Color32::ORANGE, note);
+                            }
+                            for difference in &r.differences {
+                                ui.label(difference.to_string());
                             }
                             for line in &r.transcript {
                                 let text = format!(

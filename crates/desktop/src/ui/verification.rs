@@ -326,6 +326,7 @@ fn load_global_groups_prefill_new_tests_and_save_without_touching_other_groups()
         customer: "C1".into(),
         account: "ACC-9".into(),
         additional_tags: "100=XNYS".into(),
+        suite: None,
     };
     globals::save_group(&store, uat.clone(), false).unwrap();
     drop(store);
@@ -2739,8 +2740,51 @@ fn oms_regression_runs_from_the_conformance_tab_and_shows_each_verdict() {
     let id = ui.wait_for(accesskit::Role::ComboBox, "All scenarios");
     ui.action(id, accesskit::Action::Click);
     ui.click("Acknowledged order fills in one execution");
+    // One profile keeps the settings of the system, of a group, and of one scenario.
+    ui.enter("Account", "ACC-ALL");
+    let settings = |ui: &mut Driver, level: &str| {
+        let id = ui.wait_for(accesskit::Role::ComboBox, "Settings for");
+        ui.action(id, accesskit::Action::Click);
+        ui.click(level);
+    };
+    settings(&mut ui, "    Acknowledged order fills in one execution");
+    ui.enter("Client tags", "9001=ONE");
+    let account = ui.wait_for(accesskit::Role::TextInput, "Account");
+    assert_eq!(ui.node(account).placeholder(), Some("ACC-ALL"));
+    ui.enter("Label", "UAT");
+    ui.click("Save profile");
+    ui.wait_for(accesskit::Role::Label, "Test profile saved.");
+    let files = ui.wait_for(accesskit::Role::DisclosureTriangle, "Import or export");
+    ui.action(files, accesskit::Action::Click);
+    let path = dir.path().join("profile.json");
+    ui.enter("Profile file", path.to_str().unwrap());
+    ui.click("Export profile");
+    ui.wait_for(accesskit::Role::Label, "Test profile exported.");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("ACC-ALL") && text.contains("9001=ONE"),
+        "{text}"
+    );
+    std::fs::write(&path, text.replace("9001=ONE", "9001=TWO")).unwrap();
+    ui.click("Import profile");
+    ui.wait_for(
+        accesskit::Role::Label,
+        "Test profile imported, not saved yet.",
+    );
+
+    ui.click("Check setup");
+    ui.wait_for(accesskit::Role::Label, "Setup check · ready.");
+    ui.wait_until("the setup check to finish", |workspace| {
+        !workspace.store.lab.status().busy
+    });
     ui.click("Run OMS regression");
     ui.wait_for(accesskit::Role::Label, "1 passed · 0 failed");
+    let report = ui.workspace.store.lab.suite().unwrap();
+    let order = &report.results[0].transcript[0].raw;
+    assert!(
+        order.contains("|1=ACC-ALL|") && order.contains("|9001=TWO|"),
+        "{order}"
+    );
     let case = ui.wait_for(
         accesskit::Role::DisclosureTriangle,
         "Pass · Acknowledged order fills in one execution",
