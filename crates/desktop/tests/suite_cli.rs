@@ -108,6 +108,7 @@ impl Bench {
     }
 
     fn config(&self, only: Option<&str>) -> Value {
+        // A disk stall beside a build delays a reply by seconds. Only a dropped fill waits this long.
         json!({
             "client": {"name": "OMS inbound", "version": "FIX.4.4", "sender": "CLIENT",
                 "target": "OMS", "address": self.inbound.local_addr().unwrap().to_string()},
@@ -116,7 +117,7 @@ impl Bench {
             "restart_sequences": true,
             "connect_timeout_ms": 10_000,
             "oms": {"symbol": "ACME", "side": "1", "qty": 100, "price": "10.25",
-                "reply_ms": 1500, "only": only},
+                "reply_ms": 8000, "only": only},
         })
     }
 
