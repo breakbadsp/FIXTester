@@ -2,7 +2,7 @@
 //! The recordings hold no OMS state, so every pairing here is inferred: exact IDs first,
 //! then order terms and arrival order. An OMS may reject or answer a request on its own,
 //! so only a request with neither a forward nor an answer is a drop.
-use super::oms::Msg;
+use super::oms::{Key, Msg, carries, in_group, leg_field, legs, same_time, value_of, writable};
 use super::problem::{Area, Direction, Hit, Problem, Severity};
 use crate::model::execution::parse_qty;
 use fix_dict::Version;
@@ -10,6 +10,8 @@ use fixreagent::{EventKind, Flow, Recording};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 const REQUEST_KINDS: [&str; 7] = ["D", "F", "G", "H", "q", "AB", "AC"];
+/// Order terms that must be the same on both legs.
+const TERMS: [u32; 9] = [55, 54, 40, 59, 432, 555, 38, 44, 99];
 const REPLY_KINDS: [&str; 5] = ["8", "9", "r", "j", "3"];
 
 #[derive(Debug, Clone)]
@@ -87,6 +89,8 @@ struct Order {
     /// Client ClOrdID to venue ClOrdID, and back.
     to_venue: HashMap<String, String>,
     to_client: HashMap<String, String>,
+    /// The last OrderID (37) that the client saw.
+    client_order_id: Option<String>,
     /// Venue ExecID to client ExecID.
     execs: HashMap<String, String>,
     relayed: Vec<(ExecMeaning, String, String)>,
@@ -563,7 +567,7 @@ impl State {
     }
 
     fn check_terms(&mut self, c: &Frame, v: &Frame) {
-        for tag in [55, 54, 40, 59, 432, 555, 38, 44, 99] {
+        for tag in TERMS {
             // An absent TimeInForce means Day. A cancel has no such terms.
             let default = (tag == 59).then_some("0");
             let sent = c.msg.get(tag).or(default);
@@ -580,6 +584,92 @@ impl State {
                 self.differs("dma.terms_mismatch", tag, v, sent.unwrap_or("missing"));
             }
         }
+        for (sent, forwarded) in legs(&c.msg.fields).into_iter().zip(legs(&v.msg.fields)) {
+            let venue = self.venue_ver;
+            for (tag, value) in sent
+                .iter()
+                .filter(|(tag, _)| leg_field(venue, v.kind(), *tag))
+            {
+                let actual = forwarded.iter().find(|(t, _)| t == tag).map(|(_, a)| a);
+                if actual != Some(value) && !qty_equal(actual.map(String::as_str), Some(value)) {
+                    let observed = format!(
+                        "Leg {tag}={}, expected {value}",
+                        actual.map_or("missing", String::as_str)
+                    );
+                    self.issue(Direction::Received, "dma.terms_mismatch", *tag, v, observed);
+                }
+            }
+        }
+        self.note_changed_tags(c, v);
+    }
+
+    /// An account, a route or a custom tag can have another value at the venue for a good reason.
+    fn note_changed_tags(&mut self, c: &Frame, v: &Frame) {
+        let dict = self.client_ver.dictionary();
+        // Other checks cover the legs and the parties.
+        let groups = dict.message(c.kind()).map_or(&[][..], |m| m.body.groups);
+        let covered = groups.iter().filter(|g| matches!(g.count_tag, 453 | 555));
+        // The first value of a repeated tag does not identify its group entry.
+        let repeats = |frame: &Frame, tag: u32| {
+            let same = frame.msg.fields.iter().filter(|(t, _)| *t == tag);
+            same.count() > 1
+        };
+        let venue = self.venue_ver;
+        for (tag, sent) in &c.msg.fields {
+            let own = matches!(tag, 11 | 21 | 37 | 41 | 60 | 109)
+                || TERMS.contains(tag)
+                || covered.clone().any(|group| in_group(group, *tag))
+                || repeats(c, *tag)
+                || repeats(v, *tag)
+                // A session field, or one that the venue's FIX version cannot write.
+                || dict.field(*tag).is_some() && !carries(venue, v.kind(), Key::Tag(*tag))
+                || v.msg.get(*tag).is_none()
+                    && !writable(venue, v.kind(), *tag, sent)
+                    && writable(self.client_ver, c.kind(), *tag, sent);
+            if !own && v.msg.get(*tag) != Some(sent) {
+                self.note(Direction::Received, "dma.changed_tag", *tag, v, c);
+            }
+        }
+        for (key, name) in [(Key::Customer, "Customer"), (Key::Trader, "Trader")] {
+            let Some(sent) = value_of(&c.msg.fields, key) else {
+                continue;
+            };
+            let got = value_of(&v.msg.fields, key);
+            if got != Some(sent) && carries(self.venue_ver, v.kind(), key) {
+                self.issues.push(Issue {
+                    severity: Severity::Note,
+                    direction: Direction::Received,
+                    rule: "dma.changed_tag",
+                    tag: if self.venue_ver == Version::Fix42 {
+                        109
+                    } else {
+                        448
+                    },
+                    kind: v.kind().to_owned(),
+                    id: v.id,
+                    observed: format!("{name} is {}, sent {sent}", got.unwrap_or("missing")),
+                });
+            }
+        }
+    }
+
+    fn note(
+        &mut self,
+        direction: Direction,
+        rule: &'static str,
+        tag: u32,
+        at: &Frame,
+        sent: &Frame,
+    ) {
+        self.issues.push(Issue {
+            severity: Severity::Note,
+            direction,
+            rule,
+            tag,
+            kind: at.kind().to_owned(),
+            id: at.id,
+            observed: format!("{}, sent {}", at.shown(tag), sent.shown(tag)),
+        });
     }
 
     /// Whether `v` cancels one known order for an earlier mass cancel with that scope.
@@ -746,10 +836,61 @@ impl State {
                 self.differs("dma.clordid_chain", tag, c, &expected);
             }
         }
+        self.check_order_id(v, c);
+        if v.msg.get(58).is_some() && c.msg.get(58).is_none() {
+            self.note(Direction::Received, "dma.changed_tag", 58, c, v);
+        }
+        if let (Some(sent), Some(got)) = (v.msg.get(60), c.msg.get(60))
+            && !same_time(sent, got)
+        {
+            self.note(Direction::Received, "dma.changed_tag", 60, c, v);
+        }
         match v.kind() {
             "8" => self.check_execution(v, c),
-            "9" => self.check_state(v, c, &[39, 434]),
+            "9" => {
+                self.check_state(v, c, &[39, 434]);
+                self.check_present(v, c, &[102]);
+            }
             _ => self.check_state(v, c, &[530, 531]),
+        }
+    }
+
+    /// An order keeps its OrderID (37). Only a replace can give it a new one.
+    fn check_order_id(&mut self, v: &Frame, c: &Frame) {
+        if !matches!(v.kind(), "8" | "9") || matches!(c.get(37), "" | "NONE") {
+            return;
+        }
+        let Some(order) = self.order_of(v) else {
+            return;
+        };
+        let replaced =
+            v.kind() == "8" && exec_meaning(&v.msg, self.venue_ver) == ExecMeaning::Replaced;
+        let old = self.orders[order]
+            .client_order_id
+            .replace(c.get(37).to_owned());
+        if let Some(old) = old.filter(|old| old != c.get(37)) {
+            if replaced {
+                self.issues.push(Issue {
+                    severity: Severity::Note,
+                    direction: Direction::Received,
+                    rule: "dma.changed_tag",
+                    tag: 37,
+                    kind: c.kind().to_owned(),
+                    id: c.id,
+                    observed: format!("{}, was {old} before the replace", c.shown(37)),
+                });
+            } else {
+                self.differs("dma.state_mismatch", 37, c, &old);
+            }
+        }
+    }
+
+    /// Compares fields that a report can leave out.
+    fn check_present(&mut self, v: &Frame, c: &Frame, tags: &[u32]) {
+        for &tag in tags {
+            if v.msg.get(tag).is_some() && c.msg.get(tag).is_some() {
+                self.check_state(v, c, &[tag]);
+            }
         }
     }
 
@@ -774,8 +915,9 @@ impl State {
             self.differs("dma.state_mismatch", 39, c, v.get(39));
         }
         self.check_state(v, c, &[14, 151, 6]);
-        for tag in [38, 54, 55] {
-            if v.msg.get(tag).is_some() && (tag != 38 || c.msg.get(tag).is_some()) {
+        self.check_present(v, c, &[38, 40, 44, 59, 99]);
+        for tag in [54, 55] {
+            if v.msg.get(tag).is_some() {
                 self.check_state(v, c, &[tag]);
             }
         }
@@ -926,9 +1068,15 @@ fn copy_for(rule: &str, kind: &str) -> (String, &'static str, &'static str, &'st
         ),
         "dma.state_mismatch" => (
             format!("OMS altered execution state when relaying {label}"),
-            "The client report disagrees with the venue reply on OrdStatus (39), CumQty (14), LeavesQty (151), AvgPx (6), LastQty (32), LastPx (31), ExecRefID (19), or reject code.",
+            "The client report disagrees with the venue reply on OrdStatus (39), CumQty (14), LeavesQty (151), AvgPx (6), LastQty (32), LastPx (31), ExecRefID (19), the order terms, or the reject code, or the client's OrderID (37) changed.",
             "Client order state and trade economics diverge from the venue.",
             "Inspect the venue and client reports with Compare and fix the OMS state or FIX version translation.",
+        ),
+        "dma.changed_tag" => (
+            format!("OMS changed or dropped a field on {label}"),
+            "A field that both sides can map, such as the account, the route, a custom tag, the reject text or the time, differs between the legs.",
+            "FIX allows this, but a wrong mapping sends an order to the wrong account, desk or route.",
+            "Compare the two messages. If the new value is right, enter it in the test profile of the OMS regression suite.",
         ),
         "dma.local_new" => (
             format!("OMS sent its own New {label} before the first fill"),
@@ -963,6 +1111,7 @@ fn expected_for(rule: &str) -> &'static str {
         "dma.unrelayed_reply" => "A matching reply on the client leg",
         "dma.duplicate_relay" => "Each execution relayed once, with a unique ExecID (17)",
         "dma.state_mismatch" => "The state that the venue sent",
+        "dma.changed_tag" => "The value of the other leg, or an agreed mapping",
         "dma.local_pending" | "dma.local_new" => "Optional acknowledgement from the OMS",
         _ => "One venue reply or OMS reject for each client report",
     }

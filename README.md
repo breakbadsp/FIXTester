@@ -515,12 +515,10 @@ lists and crosses.
    acceptor profile for the OMS outbound session.
 2. Start both in Workstation. Start the venue without execution automation.
    The suite sends every venue reply.
-3. Open the panel, select both sessions, and enter the symbol, side,
-   quantity, limit price and any tags the OMS needs for routing, for example
-   `1=ACCOUNT;100=XNAS`. A standard tag goes only on requests whose FIX
-   dictionary defines it. A custom tag goes on every request. The suite sets the
-   order terms itself (for example TimeInForce and StopPx), so it refuses those
-   tags here.
+3. Open the panel, select both sessions, and enter what the OMS needs to
+   accept an order in the **test profile** below.
+4. **Check setup** sends one order and closes it. If the OMS refuses it, the
+   refusal text shows what the profile still needs. Then run the regression.
 
 A scenario passes when the OMS forwards each request to the venue with the
 same terms and a linked ClOrdID/OrigClOrdID chain, and relays each venue
@@ -530,6 +528,53 @@ ExecRefID that names the client's ExecID. The two legs can use different FIX
 versions. The suite compares meaning, for example FIX 4.4 `150=F` against
 FIX 4.2 `150=1`/`2` with `20=0`. The run also fills **Problems**: failed
 scenarios next to the dictionary and session checks of both legs.
+
+#### Test profile
+
+A profile holds the values of one system under test, so you enter them once.
+It is saved under the same label as a load test's global group. Both use the
+same symbol, account and customer. Import and export move it as JSON.
+
+**Settings for** chooses the level: every scenario, one group of scenarios, or
+one scenario. A blank field shows the value of the level above. Tag lists add
+up, and the last entry for a tag wins.
+
+| Field | Entry |
+|---|---|
+| Instruments, multileg legs | `AAPL`, or tags such as `55=AAPL;167=OPT;200=202612;201=1;202=150` |
+| Client and venue tags | `100=XNAS;D,G:9001=DESK`. `D,G:` limits a tag to those message types. `9001=` removes the tag of a higher level. |
+| Order types, TimeInForce | The codes that the OMS supports. Scenarios that need another code are skipped. |
+| Person's deadline | Set it if a person answers cancels and replaces. A request that nobody answers is then inconclusive, not failed. |
+| Expected at venue, at client | What the OMS does to a field: `1=ACC01`, `(same)`, `(present)`, `(dropped)` or `(any)`, for example `account=STREET;customer=(same);9001=(dropped)` |
+| Allowed tags and values | More custom tags and values for the dictionary check |
+
+A tag or an expected value without message types applies to each message whose
+FIX version defines the field, and a custom tag to every message. A tag inside a
+repeating group also needs the count tag, for example `78=1;79=ACC01;80=100`. To
+expect a route only on new orders, write `D:100=XLON`. The suite
+sets the order terms itself (for example TimeInForce and StopPx), so it refuses
+those tags.
+
+An OMS can lawfully map an account or drop a custom tag, and the suite cannot
+know which is right. Without an expected value, these changes do not fail a
+scenario. **Problems** lists them as notes:
+
+- account, customer, trader, ExDestination and the added tags
+- a lost reject text or CxlRejReason, and a changed TransactTime
+- a new OrderID to the client after a replace
+- a lost security identifier or exchange (for example 48, 22 and 207)
+- an option field that the venue's FIX version writes in another field, when that
+  field is missing too: the maturity day in 205 or 541, the security type in 167
+  or CFICode (461), and call or put in 201 or CFICode (461)
+
+An expected value turns such a note into a pass or a failure. If the OMS writes
+an option field in another tag, name the tag that the venue receives, for example
+`541=20261219`. Quantities,
+prices, order type, TimeInForce, instrument and leg fields always fail when they
+change, unless the profile expects it. So do missing leg fields and the fields that
+name an option. The ID chain and the order state
+(for example OrdStatus, CumQty and LeavesQty) are always checked. The profile
+cannot switch them off.
 
 **Analyze DMA history** gives the same relay check for orders that you trade by
 hand. Trade through the OMS with both sessions in Workstation, then select it
@@ -557,14 +602,15 @@ Constraints:
   service of the OMS's own is a note: New before an immediate fill, a status
   answer with the right state, an order reject in place of a business reject,
   or a status query to the venue.
-- A person or program that answers cancels and replaces in the OMS must act
-  within the reply deadline.
+- A program that answers cancels and replaces in the OMS must act within the
+  reply deadline.
 - Late messages about the order of an earlier scenario are ignored and counted
   in a note.
-- Mass cancel uses `530=1` for the chosen symbol, so it can cancel other open
-  orders in that symbol.
-- The quantity must be a multiple of 10, so each expected AvgPx is an exact
-  decimal.
+- Mass cancel opens one order and uses `530=1` for the chosen symbol, so it can
+  cancel other open orders in that symbol. An OMS that cancels each order itself
+  instead of forwarding the request is inconclusive.
+- The quantity must be a multiple of 10 lots, and the price a multiple of the
+  tick, so each expected AvgPx is an exact decimal.
 - Session sequence numbers stay with the Workstation sessions. A failed
   scenario can leave its order open in the OMS.
 
@@ -592,7 +638,9 @@ prints the result, writes the reports and logs out.
   profile with the same version and CompIDs. Use a separate `--data-dir` to
   leave your Workstation profiles alone and to run while Workstation is open.
 - `oms` takes the settings of the form. Add `"only": "full_fill"` for one
-  scenario.
+  scenario. In place of the order settings, `"profile"` takes an exported test
+  profile, or the label of one in the data directory. `"preflight": true` is
+  **Check setup**.
 - `restart_sequences` starts both sessions at 1, for an OMS that starts without
   saved sequence numbers. The default (`false`) continues from the last run.
 
@@ -614,7 +662,8 @@ A signal ends the run without a Logout or a report, with the shell's code for
 that signal.
 
 - Without a baseline, only a pass is expected. An inconclusive or skipped
-  scenario also gives 1. On FIX 4.2 the skipped scenarios need a baseline.
+  scenario also gives 1. On FIX 4.2, or with a test profile that skips scenarios,
+  the skipped ones need a baseline.
 - With a baseline, a known result does not fail the run. From best to worst the
   order is pass, skipped, inconclusive, fail. A worse result, and a scenario that
   the baseline does not have and that does not pass, gives 1.

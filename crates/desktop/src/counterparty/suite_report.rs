@@ -152,7 +152,13 @@ impl From<&oms::SuiteReport> for Suite {
                     title: r.title.into(),
                     outcome: r.outcome,
                     reason: r.reason.clone(),
-                    notes: r.notes.clone(),
+                    // The baseline comparison reads the notes, so a new difference shows there.
+                    notes: r
+                        .notes
+                        .iter()
+                        .cloned()
+                        .chain(r.differences.iter().map(ToString::to_string))
+                        .collect(),
                     transcript: r
                         .transcript
                         .iter()
@@ -346,5 +352,42 @@ mod tests {
             mask_credentials("8=FIX.4.4|553=user|554=a|b c|58=x|y|925=n=1|10=000|"),
             "8=FIX.4.4|553=••••|554=••••|58=x|y|925=••••|10=000|"
         );
+    }
+
+    #[test]
+    fn a_field_difference_is_a_note_of_the_saved_result() {
+        let msg = oms::Msg {
+            kind: "D".into(),
+            fields: vec![],
+        };
+        let difference = oms::Difference {
+            leg: oms::Leg::Venue,
+            field: "Account (1)".into(),
+            key: "1".into(),
+            sent: "ACC".into(),
+            received: None,
+            msg,
+        };
+        let result = oms::ScenarioResult {
+            scenario: oms::Scenario::NewAck,
+            title: "New",
+            outcome: Outcome::Pass,
+            reason: String::new(),
+            notes: vec!["First".into()],
+            differences: vec![difference],
+            transcript: vec![],
+        };
+        let suite = Suite::from(&oms::SuiteReport {
+            client: "C".into(),
+            venue: "V".into(),
+            client_version: "FIX.4.4",
+            venue_version: "FIX.4.4",
+            preflight: false,
+            halted: None,
+            results: vec![result],
+        });
+        let notes = &suite.results[0].notes;
+        assert_eq!((notes.len(), notes[0].as_str()), (2, "First"));
+        assert!(notes[1].contains("Account (1)"), "{notes:?}");
     }
 }

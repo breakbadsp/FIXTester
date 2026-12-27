@@ -1273,6 +1273,7 @@ mod tests {
             customer: format!("{label}-CUST"),
             account: String::new(),
             additional_tags: String::new(),
+            suite: None,
         };
         engine
             .save_load_globals(group("Perf", "SPY"), false)

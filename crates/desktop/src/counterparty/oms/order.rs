@@ -1,12 +1,11 @@
 //! The venue's view of the one order in a scenario, and the reports it produces.
+use super::Options;
 use super::script::{OrderSpec, Part, Reply, Request};
 use crate::model::execution::{Action, format_qty};
 use fix_dict::Version;
 
 /// Prices use six decimal places, as in the execution report editor.
 pub(super) const SCALE: u128 = 1_000_000;
-/// The price step for a reprice or a trade correction: 0.01.
-const TICK: u128 = SCALE / 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Pending {
@@ -118,6 +117,10 @@ impl Report {
 #[derive(Debug, Clone)]
 pub(super) struct Order {
     pub symbol: String,
+    /// The symbol that the venue received. An OMS can map it.
+    pub venue_symbol: String,
+    /// The price step for a reprice or a trade correction.
+    tick: u128,
     pub side: String,
     pub spec: OrderSpec,
     pub qty: u64,
@@ -131,26 +134,29 @@ pub(super) struct Order {
     pub pending: Option<Pending>,
     pub client: Chain,
     pub venue: Chain,
+    /// The ClOrdIDs of a mass cancel on the client and the venue leg.
+    pub mass: (String, String),
     /// The venue OrderID (37).
     pub id: String,
 }
 
 impl Order {
     pub fn new(
-        symbol: &str,
-        side: &str,
-        qty: u64,
+        options: &Options,
         price: u128,
         spec: OrderSpec,
         expire_date: Option<String>,
         order_id: String,
     ) -> Self {
-        let stop_px = matches!(spec.ord_type, "3" | "4").then_some(price + TICK);
+        let stop_px = matches!(spec.ord_type, "3" | "4").then_some(price + options.tick);
+        let symbol = options.symbol.trim();
         Self {
             symbol: symbol.to_owned(),
-            side: side.to_owned(),
+            venue_symbol: symbol.to_owned(),
+            tick: options.tick,
+            side: options.side.clone(),
             spec,
-            qty,
+            qty: options.qty,
             price,
             stop_px,
             expire_date,
@@ -161,6 +167,7 @@ impl Order {
             pending: None,
             client: Chain::default(),
             venue: Chain::default(),
+            mass: Default::default(),
             id: order_id,
         }
     }
@@ -175,11 +182,15 @@ impl Order {
             Request::ReplaceQty => (self.qty + self.qty / 2, self.price, self.stop_px),
             Request::ReplaceQtyDown => (self.qty * 6 / 10, self.price, self.stop_px),
             Request::ReplaceQtyToCum => (self.cum.max(1), self.price, self.stop_px),
-            Request::ReplacePrice => (self.qty, self.price + TICK, self.stop_px.map(|s| s + TICK)),
+            Request::ReplacePrice => (
+                self.qty,
+                self.price + self.tick,
+                self.stop_px.map(|s| s + self.tick),
+            ),
             Request::ReplacePriceAndQty => (
                 self.qty + self.qty / 2,
-                self.price + TICK,
-                self.stop_px.map(|s| s + TICK),
+                self.price + self.tick,
+                self.stop_px.map(|s| s + self.tick),
             ),
             Request::New | Request::Cancel | Request::Status | Request::MassCancel => {
                 (self.qty, self.price, self.stop_px)
@@ -350,8 +361,8 @@ impl Order {
             Reply::Correct => {
                 let index = self.fills.len() - 1;
                 let fill = &mut self.fills[index];
-                fill.price += TICK;
-                self.notional += u128::from(fill.qty) * TICK;
+                fill.price += self.tick;
+                self.notional += u128::from(fill.qty) * self.tick;
                 last = Some((fill.qty, fill.price));
                 reference = Some(index);
                 Action::Correct
@@ -366,6 +377,12 @@ impl Order {
                 Action::Cancel
             }
         };
+        let mass = |id: &String| (id.clone(), None);
+        let (client, venue) = if special == Special::MassCancelAck {
+            (mass(&self.mass.0), mass(&self.mass.1))
+        } else {
+            (ids(&self.client, answers), ids(&self.venue, answers))
+        };
         let report = Report {
             action,
             special,
@@ -377,8 +394,8 @@ impl Order {
             leaves: self.leaves(),
             avg: self.avg(),
             last,
-            client: ids(&self.client, answers),
-            venue: ids(&self.venue, answers),
+            client,
+            venue,
             reference,
             reject_reason,
         };
@@ -421,7 +438,7 @@ impl Order {
                 (37, self.id.clone()),
                 (530, "1".to_owned()),
                 (531, "1".to_owned()),
-                (55, self.symbol.clone()),
+                (55, self.venue_symbol.clone()),
                 (60, time.to_owned()),
             ];
         }
@@ -442,7 +459,7 @@ impl Order {
             (17, exec_id.to_owned()),
             (150, report.exec_type(version, &self.fills)),
             (39, report.ord_status(version).to_owned()),
-            (55, self.symbol.clone()),
+            (55, self.venue_symbol.clone()),
             (54, self.side.clone()),
             (38, report.qty.to_string()),
             (40, self.spec.ord_type.to_owned()),

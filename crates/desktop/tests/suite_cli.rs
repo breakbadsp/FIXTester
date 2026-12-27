@@ -261,6 +261,21 @@ fn a_saved_run_is_the_baseline_of_the_next_build() {
 }
 
 #[test]
+fn a_test_profile_sets_the_orders_of_a_run() {
+    let bench = Bench::new();
+    let _oms = bench.oms(false);
+    let mut config = bench.config(None);
+    config["oms"] = json!({"preflight": true, "profile": {"symbols": "ACME", "suite": {
+        "all": {"qty": "100", "price": "10.25", "reply_ms": "8000", "account": "ACC-7"}}}});
+    let run = bench.run(&config, &["--suite-report-out", "now.json"]);
+    run.expect(0, "");
+    let results = &bench.json("now.json")["suites"][0]["results"];
+    assert_eq!(results.as_array().unwrap().len(), 1);
+    let order = results[0]["transcript"][0]["raw"].as_str().unwrap();
+    assert!(order.contains("|1=ACC-7|"), "{order}");
+}
+
+#[test]
 fn the_whole_suite_runs_and_one_failure_fails_it() {
     let bench = Bench::new();
     let _oms = bench.oms(true);
@@ -300,6 +315,7 @@ fn a_run_that_loses_a_session_is_cut_short_and_is_no_baseline() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // One table of refusals.
 fn a_run_that_cannot_start_exits_with_2_and_writes_no_report() {
     let bench = Bench::new();
     let out = ["--suite-report-out", "out.json"];
@@ -325,6 +341,7 @@ fn a_run_that_cannot_start_exits_with_2_and_writes_no_report() {
 
     for (config, text) in [
         (with("/oms", json!({"symbol": "A"})), "missing field"),
+        (with("/oms/side", json!("")), "missing field `side`"),
         (with("/oms/qty", json!(7)), "multiple of 10"),
         (with("/oms/only", json!("no_such")), "unknown variant"),
         (with("/venue", json!("No such")), "No saved profile"),
@@ -338,6 +355,15 @@ fn a_run_that_cannot_start_exits_with_2_and_writes_no_report() {
         let mut config = good.clone();
         config.pointer_mut(path).unwrap()[key] = json!("x");
         bench.run(&config, &out).expect(2, "unknown field");
+    }
+    for (profile, text) in [
+        (json!("UAT"), "There is no test profile"),
+        (json!({"symbols": "ACME", "suit": {}}), "unknown setting"),
+        (json!({"suite": {"all": {"quantity": "1"}}}), "quantity"),
+    ] {
+        let mut config = good.clone();
+        config["oms"]["profile"] = profile;
+        bench.run(&config, &out).expect(2, text);
     }
     let mut config = good.clone();
     config["oms"]["client"] = json!(1);

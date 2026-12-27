@@ -65,6 +65,7 @@ impl Lab {
             extra: "1=ACC-1;100=XNAS".into(),
             reply_ms: 3_000,
             only,
+            ..Config::default()
         }
     }
 
@@ -155,6 +156,12 @@ fn oms_suite_over_tcp_passes_a_relay_and_catches_a_dropped_fill() {
     let results = lab.store.lab.report().expect("results");
     assert_eq!(results.source, Source::DmaHistory);
     assert_eq!(lab.must_fix(), Vec::<String>::new());
+    // The session fields of the two legs differ, and that is no change by the OMS.
+    let changed = results
+        .problems
+        .iter()
+        .find(|p| p.rule == "dma.changed_tag");
+    assert!(changed.is_none(), "{:?}", changed.map(|p| &p.hits));
     let saved = lab
         .store
         .lab
@@ -181,6 +188,81 @@ fn oms_suite_over_tcp_passes_a_relay_and_catches_a_dropped_fill() {
             .must_fix()
             .contains(&"dma.unrelayed_reply".to_owned())
     );
+}
+
+#[test]
+fn oms_suite_over_tcp_uses_a_saved_profile_and_can_stop_after_one_order() {
+    use fixtester_desktop::load::{LoadGlobals, globals};
+    let lab = Lab::start(false);
+    let group = LoadGlobals::from_json(
+        r#"{"label":"UAT","suite":{
+            "system":{"normal":"55=ACME;48=US0378331005;22=4","tifs":"0,3"},
+            "all":{"qty":"100","price":"10.25","account":"ACC-1","trader":"TR-1",
+                "client_tags":"9001=DESK","venue_tags":"8:9100=VENUE",
+                "venue_expect":"9001=(same)","client_expect":"9100=(same)"},
+            "scenarios":{"full_fill":{"account":"ACC-2"},"trade_bust":{"skip":"no busts"}}}}"#,
+    )
+    .unwrap();
+    globals::save_group(&lab.store, group, true).unwrap();
+    let config = |preflight| Config {
+        client: lab.client.id,
+        venue: lab.venue.id,
+        profile: Some("UAT".into()),
+        preflight,
+        ..Config::default()
+    };
+
+    lab.command(Command::Suite(config(true)));
+    let report = lab.store.lab.suite().unwrap();
+    assert_eq!(report.results.len(), 1);
+    assert!(report.preflight);
+    assert_eq!(
+        report.results[0].outcome,
+        Outcome::Pass,
+        "{}",
+        report.summary()
+    );
+    let sent = report.results[0].transcript.iter().filter(|l| l.sent);
+    assert_eq!(sent.filter(|l| l.raw.contains("|35=D|")).count(), 1);
+
+    lab.command(Command::Suite(config(false)));
+    let report = lab.store.lab.suite().unwrap();
+    for result in &report.results {
+        let skipped = matches!(
+            result.scenario,
+            Scenario::FokFill
+                | Scenario::FokKill
+                | Scenario::GtcOrder
+                | Scenario::GtdOrder
+                | Scenario::TradeBust
+        );
+        let expected = if skipped {
+            Outcome::Skipped
+        } else {
+            Outcome::Pass
+        };
+        assert_eq!(
+            result.outcome, expected,
+            "{:?}: {}",
+            result.scenario, result.reason
+        );
+        assert!(result.differences.is_empty(), "{:?}", result.differences);
+    }
+    let first = |scenario| {
+        let result = report.results.iter().find(|r| r.scenario == scenario);
+        result.unwrap().transcript[0].raw.clone()
+    };
+    for (scenario, account) in [
+        (Scenario::NewAck, "|1=ACC-1|"),
+        (Scenario::FullFill, "|1=ACC-2|"),
+    ] {
+        let order = first(scenario);
+        for part in [account, "|48=US0378331005|", "|448=TR-1|", "|9001=DESK|"] {
+            assert!(order.contains(part), "{part} in {order}");
+        }
+    }
+    // The dictionary check knows the custom tags of the profile.
+    assert_eq!(lab.must_fix(), Vec::<String>::new());
 }
 
 #[test]

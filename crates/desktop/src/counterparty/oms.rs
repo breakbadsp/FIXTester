@@ -2,21 +2,27 @@
 //! venue on its outbound leg. Each scenario drives one order and checks that the OMS forwards
 //! each client request and relays each venue reply exactly once with the same order state.
 mod drive;
+#[cfg(test)]
+mod field_tests;
 mod order;
+mod profile;
 mod script;
 #[cfg(test)]
 mod tests;
 
 pub use drive::{Config, Line, Outcome, ScenarioResult, SuiteReport};
-pub(crate) use drive::{Legs, run_suite};
-pub use script::{Entry, Scenario};
+pub(crate) use drive::{Legs, Plan, run_suite};
+pub use profile::{Input, Layer, Level, SuiteProfile, System, TagValue};
+pub(crate) use profile::{Key, carries, in_group, leg_field, writable};
+pub use script::{Entry, Scenario, ScenarioGroup};
 
 use crate::model::execution::{Action, format_qty, parse_qty};
 use fix_dict::Version;
 use order::{Order, Pending, Report, SCALE, Special};
+use profile::{Rule, Want};
 use script::{Request, Step};
 use serde::Serialize;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
 
 /// How long a scenario waits after its last step for a late duplicate.
@@ -94,15 +100,29 @@ pub struct Out {
     pub fields: Vec<(u32, String)>,
 }
 
-/// The order terms and timing for one suite run.
+/// The order terms, tags, expected values and timing for one scenario.
 #[derive(Debug, Clone)]
 pub struct Options {
     pub symbol: String,
     pub side: String,
     pub qty: u64,
     pub price: String,
-    pub extra: Vec<(u32, String)>,
+    /// Instrument tags other than the symbol.
+    pub instrument: Vec<TagValue>,
+    /// The legs of a multileg order. Empty for two made-up legs.
+    pub legs: Vec<Vec<(u32, String)>>,
+    pub customer: String,
+    pub trader: String,
+    /// The price step in millionths, and the smallest quantity step.
+    pub tick: u128,
+    pub lot: u64,
+    pub extra: Vec<TagValue>,
+    pub venue_extra: Vec<TagValue>,
+    /// What each leg must receive, by [`Leg`].
+    pub rules: [Vec<Rule>; 2],
     pub reply_ms: u64,
+    /// The deadline for a person who answers cancels and replaces in the OMS.
+    pub people_ms: Option<u64>,
     pub client: Version,
     pub venue: Version,
     /// Makes ClOrdID, OrderID, and ExecID values unique across runs.
@@ -116,24 +136,22 @@ impl Options {
         if self.symbol.trim().is_empty() {
             return fail("Enter a symbol.");
         }
-        if !matches!(self.side.as_str(), "1" | "2") {
-            return fail("Choose Buy (1) or Sell (2).");
+        if !matches!(self.side.as_str(), "1" | "2" | "5" | "6") {
+            return fail("Choose Buy (1), Sell (2), Sell short (5) or Sell short exempt (6).");
         }
-        if self.qty < 10 || !self.qty.is_multiple_of(10) {
-            return fail(
-                "Enter a quantity that is a multiple of 10. Expected AvgPx values then have exact decimals.",
-            );
+        let step = self.lot.saturating_mul(10);
+        if self.qty < step || !self.qty.is_multiple_of(step) {
+            return Err(crate::invalid(format!(
+                "Enter a quantity that is a multiple of {step} (10 lots). Each partial fill is then a whole lot and each expected AvgPx an exact decimal.",
+            )));
         }
         if self.reply_ms == 0 {
             return fail("Enter a reply deadline above 0 ms.");
         }
-        if let Some((tag, _)) = self.extra.iter().find(|(tag, _)| MANAGED.contains(tag)) {
-            return Err(crate::invalid(format!(
-                "Remove tag {tag}. The suite sets it on each request."
-            )));
-        }
+        profile::check_tags(self)?;
         match parse_qty(&self.price) {
-            Some(price) if price > 0 => Ok(price),
+            Some(price) if price > 0 && price.is_multiple_of(self.tick) => Ok(price),
+            Some(price) if price > 0 => fail("Enter a limit price that is a multiple of the tick."),
             _ => fail("Enter a limit price above 0 with at most 6 decimals."),
         }
     }
@@ -152,6 +170,35 @@ pub struct Verdict {
     pub declined: bool,
     pub reason: String,
     pub notes: Vec<String>,
+    pub differences: Vec<Difference>,
+}
+
+/// A field that the OMS changed, where FIX allows the change. The profile can say what is right.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Difference {
+    pub leg: Leg,
+    /// The name and tag, for example `Account (1)`.
+    pub field: String,
+    /// The name of the field in the expected values of the profile.
+    pub key: String,
+    pub sent: String,
+    pub received: Option<String>,
+    #[serde(skip)]
+    pub msg: Msg,
+}
+
+impl std::fmt::Display for Difference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} on the {} leg: {} is {}, sent {:?}.",
+            kind_name(&self.msg.kind),
+            leg_name(self.leg),
+            self.field,
+            shown(self.received.as_deref()),
+            self.sent
+        )
+    }
 }
 
 /// One scenario as a pure state machine. The caller owns the sockets and the clock.
@@ -166,12 +213,21 @@ pub struct Run<'a> {
     inbox: [VecDeque<Msg>; 2],
     failure: Option<String>,
     notes: Vec<String>,
+    differences: Vec<Difference>,
+    /// The last message that the suite sent. Its fields are what the other leg must see.
+    sent: Vec<(u32, String)>,
+    /// The OrderID (37) on the last client report.
+    client_order: Option<String>,
+    /// The instrument tags, other than the symbol, that the venue received.
+    venue_instrument: Vec<TagValue>,
     end: Option<u64>,
     serial: u32,
     client_execs: Vec<String>,
     /// The ClOrdID of the last client request.
     asked: String,
     declined: Option<String>,
+    /// The script stopped, and the OMS still answers the client on its own.
+    ignore_rest: bool,
 }
 
 impl<'a> Run<'a> {
@@ -181,9 +237,7 @@ impl<'a> Run<'a> {
         let spec = scenario.spec();
         let expire_date = (spec.tif == "6").then(|| utc_date(options.utc_ms));
         let order = Order::new(
-            options.symbol.trim(),
-            &options.side,
-            options.qty,
+            options,
             price,
             spec,
             expire_date,
@@ -199,11 +253,25 @@ impl<'a> Run<'a> {
             inbox: [VecDeque::new(), VecDeque::new()],
             failure: None,
             notes: Vec::new(),
+            differences: Vec::new(),
+            sent: Vec::new(),
+            client_order: None,
+            venue_instrument: Vec::new(),
             end: None,
             serial: 0,
             client_execs: Vec::new(),
             asked: String::new(),
             declined: None,
+            ignore_rest: false,
+        }
+    }
+
+    /// The setup check: this scenario's order and settings, but the venue only acknowledges the
+    /// order and then expires it, so that nothing stays open.
+    pub fn preflight(options: &'a Options, scenario: Scenario, index: usize) -> Self {
+        Self {
+            steps: Scenario::Expire.steps(),
+            ..Self::new(options, scenario, index)
         }
     }
 
@@ -240,6 +308,7 @@ impl<'a> Run<'a> {
                 .or_else(|| self.declined.clone())
                 .unwrap_or_else(|| "Each request and reply was relayed once.".into()),
             notes: self.notes.clone(),
+            differences: self.differences.clone(),
         }
     }
 
@@ -250,6 +319,7 @@ impl<'a> Run<'a> {
         loop {
             if self.end.is_some() {
                 if self.failure.is_none()
+                    && !self.ignore_rest
                     && let Err(reason) = self.sweep()
                 {
                     self.failure = Some(reason);
@@ -257,6 +327,9 @@ impl<'a> Run<'a> {
                 return out;
             }
             if let Some((wait, deadline)) = self.waiting.take() {
+                if self.split_mass_cancel(&wait, now) {
+                    continue;
+                }
                 match self.take(&wait) {
                     Taken::Match(msg) => {
                         if let Err(reason) = self.check(&wait, &msg) {
@@ -265,6 +338,15 @@ impl<'a> Run<'a> {
                     }
                     Taken::Unexpected(reason) => self.fail(now, reason),
                     Taken::Empty if self.own_answer(&wait, now) => {}
+                    Taken::Empty if now >= deadline && self.answered_by_person(&wait) => {
+                        self.decline(
+                            now,
+                            format!(
+                                "No {} before the person's deadline. A person answers it in the OMS, so this is not a fault.",
+                                describe(&wait, self.options, self.order.spec.multileg),
+                            ),
+                        );
+                    }
                     Taken::Empty if now >= deadline => {
                         let mut reason = format!(
                             "No {} within {} ms.",
@@ -293,8 +375,15 @@ impl<'a> Run<'a> {
             let deadline = now + self.options.reply_ms;
             match step {
                 Step::Client(request) => {
-                    out.push(self.request(request, now));
-                    self.waiting = Some((Wait::Venue(request), deadline));
+                    let request_out = self.request(request, now);
+                    self.sent.clone_from(&request_out.fields);
+                    out.push(request_out);
+                    let wait = Wait::Venue(request);
+                    let deadline = match self.options.people_ms {
+                        Some(ms) if self.answered_by_person(&wait) => now + ms,
+                        _ => deadline,
+                    };
+                    self.waiting = Some((wait, deadline));
                 }
                 Step::Venue(reply) => {
                     self.settle_local_pending();
@@ -306,15 +395,18 @@ impl<'a> Run<'a> {
                     {
                         exec_id.clone_into(&mut fill.venue_exec);
                     }
+                    let mut fields = self.order.venue_report(
+                        &report,
+                        self.options.venue,
+                        &exec_id,
+                        &self.time(now),
+                    );
+                    self.append_venue_extra(report.kind(), &mut fields);
+                    self.sent.clone_from(&fields);
                     out.push(Out {
                         leg: Leg::Venue,
                         kind: report.kind(),
-                        fields: self.order.venue_report(
-                            &report,
-                            self.options.venue,
-                            &exec_id,
-                            &self.time(now),
-                        ),
+                        fields,
                     });
                     self.waiting = Some((Wait::Client(Box::new(report)), deadline));
                 }
@@ -346,6 +438,8 @@ impl<'a> Run<'a> {
             self.notes
                 .push("The OMS answered the status request itself.".into());
             let report = self.order.apply(script::Reply::StatusReport);
+            // The venue sent nothing that this answer could relay.
+            self.sent.clear();
             // The venue's scripted status reply has no request to answer.
             self.step += 1;
             if let Err(reason) = self.check_client(&report, &msg) {
@@ -354,6 +448,7 @@ impl<'a> Run<'a> {
             return true;
         }
         let refusal = inbox.iter().position(|m| match m.kind.as_str() {
+            "r" => m.get(531) == Some("0") && m.get(11) == Some(&self.asked),
             "8" => m.get(150) == Some("8") && m.get(11) == Some(&self.asked),
             "9" => m.get(11) == Some(&self.asked),
             "j" => m.get(379).map_or_else(
@@ -365,14 +460,42 @@ impl<'a> Run<'a> {
         let Some(msg) = refusal.and_then(|at| inbox.remove(at)) else {
             return false;
         };
-        self.declined = Some(format!(
+        let reason = format!(
             "The OMS refused the {} itself, so the venue steps did not run: {} {}",
             kind_name(venue_kind(*request, self.order.spec.multileg)),
             msg.summary(),
             msg.get(58).unwrap_or("(no text)")
-        ));
-        self.end = Some(now + SETTLE_MS);
+        );
+        self.decline(now, reason);
         true
+    }
+
+    /// An OMS can cancel each order itself instead of forwarding a mass cancel.
+    fn split_mass_cancel(&mut self, wait: &Wait, now: u64) -> bool {
+        let split = matches!(wait, Wait::Venue(Request::MassCancel))
+            && self.inbox[Leg::Venue.index()]
+                .iter()
+                .any(|m| m.kind == "F" && m.get(41) == Some(&self.order.venue.current));
+        if split {
+            self.ignore_rest = true;
+            self.decline(
+                now,
+                "The OMS cancels each open order itself instead of forwarding the mass cancel, so the venue steps did not run. Use Analyze DMA history to check that flow.".into(),
+            );
+        }
+        split
+    }
+
+    fn decline(&mut self, now: u64, reason: String) {
+        self.declined = Some(reason);
+        self.end = Some(now + SETTLE_MS);
+    }
+
+    fn answered_by_person(&self, wait: &Wait) -> bool {
+        self.options.people_ms.is_some()
+            && matches!(wait, Wait::Venue(request) if matches!(
+                venue_kind(*request, false), "F" | "G"
+            ))
     }
 
     fn fail(&mut self, now: u64, reason: String) {
@@ -428,7 +551,7 @@ impl<'a> Run<'a> {
         }
         let id = self.next_id("C");
         if request == Request::MassCancel {
-            self.order.client.start(&id);
+            self.order.mass.0.clone_from(&id);
             // Only this symbol: type 7 would cancel every open order that the OMS holds.
             return vec![
                 (11, id),
@@ -468,34 +591,75 @@ impl<'a> Run<'a> {
             }
         }
         if matches!(kind, "AB" | "AC") {
-            let sym = &self.order.symbol;
-            fields.extend([
-                (555, "2".into()),
-                (600, format!("{sym}-L1")),
-                (623, "1".into()),
-                (624, "1".into()),
-                (600, format!("{sym}-L2")),
-                (623, "1".into()),
-                (624, "2".into()),
-            ]);
+            if self.options.legs.is_empty() {
+                let sym = &self.order.symbol;
+                fields.extend([
+                    (555, "2".into()),
+                    (600, format!("{sym}-L1")),
+                    (623, "1".into()),
+                    (624, "1".into()),
+                    (600, format!("{sym}-L2")),
+                    (623, "1".into()),
+                    (624, "2".into()),
+                ]);
+            } else {
+                fields.push((555, self.options.legs.len().to_string()));
+                fields.extend(self.options.legs.iter().flatten().cloned());
+            }
         }
         fields
     }
 
     fn append_extra(&self, kind: &'static str, fields: &mut Vec<(u32, String)>) {
-        let dict = self.options.client.dictionary();
-        let defines = |tag: u32| {
-            dict.field(tag).is_none()
-                || dict
-                    .message(kind)
-                    .is_some_and(|message| message.body.contains(tag))
-        };
-        for (tag, value) in self.options.extra.iter().filter(|(tag, _)| defines(*tag)) {
-            if let Some(field) = fields.iter_mut().find(|(t, _)| t == tag) {
-                field.1.clone_from(value);
-            } else {
-                fields.push((*tag, value.clone()));
+        let options = self.options;
+        let version = options.client;
+        for tags in [&options.instrument, &options.extra] {
+            for (tag, value) in profile::tags_for(tags, version, kind) {
+                set(fields, tag, value);
             }
+        }
+        let mut parties = Vec::new();
+        if version == Version::Fix42 {
+            parties.extend(profile::tags_for(
+                &[TagValue::new(109, &options.customer)],
+                version,
+                kind,
+            ));
+        } else if version
+            .dictionary()
+            .message(kind)
+            .is_some_and(|message| message.body.group(453).is_some())
+        {
+            let roles = [
+                (&options.customer, CUSTOMER_ROLE),
+                (&options.trader, TRADER_ROLE),
+            ];
+            let used = roles.iter().filter(|(id, _)| !id.is_empty());
+            parties.extend(used.clone().flat_map(|(id, role)| {
+                [
+                    (448, (*id).clone()),
+                    (447, "D".into()),
+                    (452, (*role).into()),
+                ]
+            }));
+            if !parties.is_empty() {
+                parties.insert(0, (453, used.count().to_string()));
+            }
+        }
+        fields.extend(parties);
+    }
+
+    /// Adds the instrument as the venue received it, and the venue tags of the profile.
+    fn append_venue_extra(&self, kind: &'static str, fields: &mut Vec<(u32, String)>) {
+        let options = self.options;
+        let mut tags = if kind == "8" {
+            self.venue_instrument.clone()
+        } else {
+            Vec::new()
+        };
+        tags.extend(options.venue_extra.iter().cloned());
+        for (tag, value) in profile::tags_for(&tags, options.venue, kind) {
+            set(fields, tag, value);
         }
     }
 
@@ -609,80 +773,166 @@ impl<'a> Run<'a> {
         }
     }
 
-    fn check_venue(&mut self, request: Request, msg: &Msg) -> Result<(), String> {
-        let version = self.options.venue;
-        let mut fields = Expect::new(msg, version, "venue");
-        if request == Request::MassCancel {
-            let id = msg.get(11).unwrap_or_default();
-            if !self.order.venue.fresh(id) {
-                return Err(format!(
-                    "The venue {} reuses or omits ClOrdID (11): {id:?}.",
-                    kind_name(&msg.kind)
-                ));
+    /// Compares one received message with the message that it relays.
+    fn expect<'m>(&'m self, msg: &'m Msg, leg: Leg) -> Expect<'m> {
+        let (version, sender) = match leg {
+            Leg::Client => (self.options.client, self.options.venue),
+            Leg::Venue => (self.options.venue, self.options.client),
+        };
+        Expect {
+            msg,
+            sent: &self.sent,
+            version,
+            sender,
+            leg,
+            rules: profile::rules_of(self.options, leg),
+            judged: BTreeSet::new(),
+            differences: Vec::new(),
+        }
+    }
+
+    fn note(&mut self, differences: Vec<Difference>) {
+        for new in differences {
+            let known = self.differences.iter().any(|old| {
+                (old.leg, &old.key, &old.received) == (new.leg, &new.key, &new.received)
+            });
+            if !known {
+                self.differences.push(new);
             }
-            fields.text(530, "1")?;
-            fields.text(55, &self.order.symbol)?;
-            self.order.venue.start(id);
-            return Ok(());
         }
-        fields.text(55, &self.order.symbol)?;
-        fields.text(54, &self.order.side)?;
-        if request == Request::Status {
-            return fields.text(11, &self.order.venue.current);
-        }
+    }
+
+    #[allow(clippy::too_many_lines)] // One check after another, in tag order.
+    fn check_venue(&mut self, request: Request, msg: &Msg) -> Result<(), String> {
+        let mut fields = self.expect(msg, Leg::Venue);
         let id = msg.get(11).unwrap_or_default();
-        if !self.order.venue.fresh(id) {
+        if request != Request::Status && !(self.order.venue.fresh(id) && self.order.mass.1 != id) {
             return Err(format!(
                 "The venue {} reuses or omits ClOrdID (11): {id:?}.",
                 kind_name(&msg.kind)
             ));
         }
-        if request == Request::Cancel {
+        fields.text(55, &self.order.symbol)?;
+        if request == Request::MassCancel {
+            fields.text(530, "1")?;
+        } else {
+            fields.text(54, &self.order.side)?;
+        }
+        if request == Request::Status {
+            fields.text(11, &self.order.venue.current)?;
+        }
+        if !matches!(
+            request,
+            Request::New | Request::Status | Request::MassCancel
+        ) {
             fields.text(41, &self.order.venue.current)?;
-            self.order.venue.propose(id);
-            self.order.pending = Some(Pending::Cancel);
-            return Ok(());
         }
         let (qty, price, stop_px) = self.order.terms(request);
-        fields.number(38, u128::from(qty) * SCALE)?;
-        fields.text(40, self.order.spec.ord_type)?;
-        if self.order.has_limit_price() {
-            fields.number(44, price)?;
+        match request {
+            Request::Status | Request::MassCancel => {}
+            // The dictionary check reports a cancel without its quantity.
+            Request::Cancel => fields.number_if_present(38, u128::from(qty) * SCALE)?,
+            _ => {
+                fields.number(38, u128::from(qty) * SCALE)?;
+                fields.text(40, self.order.spec.ord_type)?;
+                if self.order.has_limit_price() {
+                    fields.number(44, price)?;
+                }
+                if let Some(stop) = stop_px {
+                    fields.number(99, stop)?;
+                }
+                // An absent TimeInForce means Day.
+                if self.order.spec.tif != "0" || msg.get(59).is_some() {
+                    fields.text(59, self.order.spec.tif)?;
+                }
+                if let Some(date) = &self.order.expire_date {
+                    fields.text(432, date)?;
+                }
+                if self.order.spec.multileg {
+                    fields.legs()?;
+                }
+            }
         }
-        if let Some(stop) = stop_px {
-            fields.number(99, stop)?;
-        }
-        if self.order.spec.tif != "0" {
-            fields.text(59, self.order.spec.tif)?;
-        }
-        if let Some(date) = &self.order.expire_date {
-            fields.text(432, date)?;
-        }
-        if self.order.spec.multileg {
-            fields.text(555, "2")?;
-        }
-        if request == Request::New {
-            self.order.venue.start(id);
-        } else {
-            fields.text(41, &self.order.venue.current)?;
-            self.order.venue.propose(id);
-            self.order.pending = Some(Pending::Replace {
-                qty,
-                price,
-                stop_px,
-            });
+        let kind = venue_kind(request, self.order.spec.multileg);
+        let version = self.options.client;
+        let mut added = profile::tags_for(&self.options.instrument, version, kind);
+        fields.instrument(&added)?;
+        added.extend(profile::tags_for(&self.options.extra, version, kind));
+        fields.finish(&added)?;
+        let differences = fields.differences;
+        self.note(differences);
+        match request {
+            Request::Status => {}
+            Request::MassCancel => id.clone_into(&mut self.order.mass.1),
+            Request::New => {
+                self.order.venue.start(id);
+                msg.get(55)
+                    .unwrap_or(&self.order.symbol)
+                    .to_owned()
+                    .clone_into(&mut self.order.venue_symbol);
+                // The OMS can state the contract in other fields than the client did.
+                let sent = self.options.instrument.iter().map(|entry| entry.tag);
+                let tags: BTreeSet<_> = sent
+                    .chain(CONTRACT.into_iter().flatten().copied())
+                    .collect();
+                self.venue_instrument = tags
+                    .into_iter()
+                    .filter_map(|tag| Some(TagValue::new(tag, msg.get(tag)?)))
+                    .collect();
+            }
+            Request::Cancel => {
+                self.order.venue.propose(id);
+                self.order.pending = Some(Pending::Cancel);
+            }
+            _ => {
+                self.order.venue.propose(id);
+                self.order.pending = Some(Pending::Replace {
+                    qty,
+                    price,
+                    stop_px,
+                });
+            }
         }
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)] // One rule after another.
     fn check_client(&mut self, report: &Report, msg: &Msg) -> Result<(), String> {
-        let version = self.options.client;
-        let mut fields = Expect::new(msg, version, "client");
-        let (id, orig) = &report.client;
-        if report.special == Special::BusinessReject && msg.kind == "8" {
+        let mut fields = self.expect(msg, Leg::Client);
+        let translated = report.special == Special::BusinessReject && msg.kind == "8";
+        self.check_state(&mut fields, report, translated)?;
+        fields.finish(&profile::tags_for(
+            &self.options.venue_extra,
+            self.options.venue,
+            report.kind(),
+        ))?;
+        let differences = fields.differences;
+        self.note(differences);
+        if translated {
             self.notes
                 .push("The OMS turned the business reject into an order reject.".into());
+        }
+        if report.special != Special::None {
+            return Ok(());
+        }
+        self.check_order_id(report, msg)?;
+        if report.kind() == "8" {
+            self.check_exec_id(report, msg)?;
+        }
+        Ok(())
+    }
+
+    /// The IDs, the order state and the order terms on one client message.
+    #[allow(clippy::too_many_lines)] // One check after another, in tag order.
+    fn check_state(
+        &self,
+        fields: &mut Expect<'_>,
+        report: &Report,
+        translated: bool,
+    ) -> Result<(), String> {
+        let version = self.options.client;
+        let msg = fields.msg;
+        let (id, orig) = &report.client;
+        if translated {
             fields.text(11, id)?;
             fields.text(39, "8")?;
             fields.number(14, 0)?;
@@ -713,6 +963,9 @@ impl<'a> Run<'a> {
             fields.text(39, status)?;
         }
         if report.kind() == "9" {
+            if msg.get(102).is_some() {
+                fields.text(102, report.reject_reason)?;
+            }
             return fields.text(434, report.response_to());
         }
         fields.text(55, &self.order.symbol)?;
@@ -720,9 +973,26 @@ impl<'a> Run<'a> {
         fields.number(14, u128::from(report.cum) * SCALE)?;
         fields.number(151, u128::from(report.leaves) * SCALE)?;
         fields.number(6, report.avg)?;
-        if msg.get(38).is_some() {
-            fields.number(38, u128::from(report.qty) * SCALE)?;
+        fields.number_if_present(38, u128::from(report.qty) * SCALE)?;
+        if self.order.has_limit_price() {
+            fields.number_if_present(44, report.price)?;
         }
+        if let Some(stop) = report.stop_px {
+            fields.number_if_present(99, stop)?;
+        }
+        for (tag, expected) in [(40, self.order.spec.ord_type), (59, self.order.spec.tif)] {
+            if msg.get(tag).is_some() {
+                fields.text(tag, expected)?;
+            }
+        }
+        let instrument = profile::tags_for(&self.options.instrument, version, "8");
+        for (tag, value) in &instrument {
+            if msg.get(*tag).is_some() {
+                fields.text(*tag, value)?;
+            }
+        }
+        // A report can leave the contract out.
+        fields.contract(&instrument)?;
         if version == Version::Fix42 {
             fields.text(20, report.action.transaction())?;
         }
@@ -737,6 +1007,41 @@ impl<'a> Run<'a> {
                 .unwrap_or_default();
             fields.text(19, &expected)?;
         }
+        Ok(())
+    }
+
+    /// An order keeps its OrderID (37). Only a replace can give it a new one.
+    fn check_order_id(&mut self, report: &Report, msg: &Msg) -> Result<(), String> {
+        let Some(id) = msg.get(37).filter(|id| *id != "NONE") else {
+            return Ok(());
+        };
+        let rules = profile::rules_of(self.options, Leg::Client);
+        let free = matches!(
+            profile::rule(rules, self.options.client, &msg.kind, Key::Tag(37)),
+            Some(Want::Any)
+        );
+        let old = self.client_order.replace(id.to_owned());
+        let Some(old) = old.filter(|old| old != id && !free) else {
+            return Ok(());
+        };
+        if report.action != Action::Replace {
+            return Err(format!(
+                "{} on the client leg: OrderID (37) changed from {old:?} to {id:?} for the same order.",
+                kind_name(&msg.kind)
+            ));
+        }
+        self.note(vec![Difference {
+            leg: Leg::Client,
+            field: "OrderID (37)".into(),
+            key: "37".into(),
+            sent: old,
+            received: Some(id.to_owned()),
+            msg: msg.clone(),
+        }]);
+        Ok(())
+    }
+
+    fn check_exec_id(&mut self, report: &Report, msg: &Msg) -> Result<(), String> {
         let exec = msg.get(17).unwrap_or_default();
         let allow_zero = report.action == Action::Status && exec == "0";
         if !allow_zero && (exec.is_empty() || self.client_execs.iter().any(|seen| seen == exec)) {
@@ -769,52 +1074,394 @@ enum Taken {
     Empty,
 }
 
-/// Compares fields of one received message and names the first difference.
+/// Compares fields of one received message and names the first difference. A rule of the test
+/// profile replaces the built-in comparison of its field.
 struct Expect<'m> {
     msg: &'m Msg,
+    /// The message that FIXTester sent on the other leg.
+    sent: &'m [(u32, String)],
     version: Version,
-    leg: &'static str,
+    /// The FIX version of the other leg.
+    sender: Version,
+    leg: Leg,
+    rules: &'m [Rule],
+    judged: BTreeSet<Key>,
+    differences: Vec<Difference>,
 }
 
-impl<'m> Expect<'m> {
-    fn new(msg: &'m Msg, version: Version, leg: &'static str) -> Self {
-        Self { msg, version, leg }
+impl Expect<'_> {
+    fn name(&self, key: Key) -> String {
+        match key {
+            Key::Tag(tag) => format!(
+                "{} ({tag})",
+                self.version
+                    .dictionary()
+                    .field(tag)
+                    .map_or("field", |field| field.name)
+            ),
+            Key::Customer => "Customer (109 or 448)".into(),
+            Key::Trader => "Trader (448)".into(),
+        }
     }
 
-    fn name(&self, tag: u32) -> &'static str {
-        self.version
-            .dictionary()
-            .field(tag)
-            .map_or("field", |field| field.name)
-    }
-
-    fn differs(&self, tag: u32, actual: Option<&str>, expected: &str) -> String {
+    fn differs(&self, key: Key, actual: Option<&str>, expected: &str) -> String {
         format!(
-            "{} on the {} leg: {} ({tag}) is {}, expected {expected}.",
+            "{} on the {} leg: {} is {}, expected {expected}.",
             kind_name(&self.msg.kind),
-            self.leg,
-            self.name(tag),
-            actual.map_or_else(|| "missing".to_owned(), |v| format!("{v:?}")),
+            leg_name(self.leg),
+            self.name(key),
+            shown(actual),
         )
     }
 
-    fn text(&mut self, tag: u32, expected: &str) -> Result<(), String> {
-        let actual = self.msg.get(tag);
-        if actual == Some(expected) {
+    /// Applies the profile's rule for one field. `None` means that there is no rule.
+    fn ruled(
+        &self,
+        key: Key,
+        actual: Option<&str>,
+        original: Option<&str>,
+    ) -> Option<Result<(), String>> {
+        let want = profile::rule(self.rules, self.version, &self.msg.kind, key)?;
+        let equal = |expected: &str| {
+            actual.is_some_and(|value| {
+                value == expected
+                    || matches!(key, Key::Tag(6 | 38 | 44 | 99))
+                        && parse_qty(value).is_some_and(|v| Some(v) == parse_qty(expected))
+            })
+        };
+        let (holds, expected) = match want {
+            Want::Any => (true, ""),
+            Want::Present => (actual.is_some(), "a value"),
+            Want::Dropped => (actual.is_none(), "no field"),
+            Want::Value(value) => (equal(value), value.as_str()),
+            // The suite sent nothing to keep.
+            Want::Same => original.map_or((true, ""), |value| (equal(value), value)),
+        };
+        Some(if holds {
             Ok(())
         } else {
-            Err(self.differs(tag, actual, expected))
+            Err(self.differs(key, actual, expected))
+        })
+    }
+
+    fn compare(
+        &mut self,
+        tag: u32,
+        expected: &str,
+        equal: impl Fn(&str) -> bool,
+    ) -> Result<(), String> {
+        let key = Key::Tag(tag);
+        self.judged.insert(key);
+        let actual = self.msg.get(tag);
+        if let Some(result) = self.ruled(key, actual, Some(expected)) {
+            result
+        } else if actual.is_some_and(equal) {
+            Ok(())
+        } else {
+            Err(self.differs(key, actual, expected))
         }
     }
 
+    fn text(&mut self, tag: u32, expected: &str) -> Result<(), String> {
+        self.compare(tag, expected, |actual| actual == expected)
+    }
+
     fn number(&mut self, tag: u32, expected: u128) -> Result<(), String> {
-        let actual = self.msg.get(tag);
-        if actual.and_then(parse_qty) == Some(expected) {
-            Ok(())
+        self.compare(tag, &format_qty(expected), |actual| {
+            parse_qty(actual) == Some(expected)
+        })
+    }
+
+    fn number_if_present(&mut self, tag: u32, expected: u128) -> Result<(), String> {
+        if self.msg.get(tag).is_some() {
+            self.number(tag, expected)
         } else {
-            Err(self.differs(tag, actual, &format_qty(expected)))
+            Ok(())
         }
     }
+
+    /// Each leg keeps its place and each of its fields.
+    fn legs(&self) -> Result<(), String> {
+        let sent = legs(self.sent);
+        let received = legs(&self.msg.fields);
+        if sent.len() != received.len() {
+            return Err(self.differs(
+                Key::Tag(555),
+                Some(&received.len().to_string()),
+                &sent.len().to_string(),
+            ));
+        }
+        for (number, (sent, received)) in sent.into_iter().zip(received).enumerate() {
+            // The last leg runs to the end of the message.
+            let kind = &self.msg.kind;
+            for (tag, value) in sent
+                .iter()
+                .filter(|(t, _)| leg_field(self.version, kind, *t))
+            {
+                let actual = received.iter().find(|(t, _)| t == tag);
+                let actual = actual.map(|(_, v)| v.as_str());
+                let key = Key::Tag(*tag);
+                let same = actual.is_some_and(|a| {
+                    a == value || parse_qty(a).is_some_and(|v| Some(v) == parse_qty(value))
+                });
+                let result = self.ruled(key, actual, Some(value)).unwrap_or_else(|| {
+                    if same {
+                        Ok(())
+                    } else {
+                        Err(self.differs(key, actual, value))
+                    }
+                });
+                result.map_err(|reason| format!("Leg {}. {reason}", number + 1))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks what no fixed check covered: the added tags, the parties, the reject text and time,
+    /// and the profile's other rules. Without a rule, a change here is only a note.
+    fn finish(&mut self, added: &[(u32, String)]) -> Result<(), String> {
+        let mut open: BTreeSet<Key> = added.iter().map(|(tag, _)| Key::Tag(*tag)).collect();
+        open.extend([Key::Customer, Key::Trader]);
+        if self.leg == Leg::Client {
+            open.extend([58, 60, 102].map(Key::Tag));
+        }
+        let rules = self.rules.iter();
+        let set_by_profile = rules
+            .filter(|r| profile::rule(self.rules, self.version, &self.msg.kind, r.key).is_some());
+        open.extend(set_by_profile.map(|rule| rule.key));
+        for key in open {
+            // Leg fields repeat, and `check_order_id` handles OrderID.
+            let kind = &self.msg.kind;
+            let on_leg = matches!(key, Key::Tag(tag) if leg_field(self.version, kind, tag));
+            if self.judged.contains(&key) || on_leg {
+                continue;
+            }
+            let sent = value_of(self.sent, key);
+            let actual = value_of(&self.msg.fields, key);
+            if let Some(result) = self.ruled(key, actual, sent) {
+                result?;
+                continue;
+            }
+            let Some(sent) = sent else {
+                continue;
+            };
+            // The message had a place for the field on the other leg, and has none here.
+            if actual.is_none()
+                && !profile::states(self.version, kind, key, sent)
+                && profile::states(self.sender, kind, key, sent)
+            {
+                continue;
+            }
+            let kept = match (key, actual) {
+                (Key::Tag(60), Some(actual)) => same_time(actual, sent),
+                // The dictionary check reports a missing time where the message needs one.
+                (Key::Tag(60), None) => true,
+                // The words of a reject are free. Losing them is not.
+                (Key::Tag(58), actual) => actual.is_some(),
+                (_, actual) => actual == Some(sent),
+            };
+            if !kept {
+                self.differ(key, sent.to_owned(), actual.map(str::to_owned));
+            }
+        }
+        Ok(())
+    }
+
+    fn differ(&mut self, key: Key, sent: String, received: Option<String>) {
+        self.differences.push(Difference {
+            leg: self.leg,
+            field: self.name(key),
+            key: match key {
+                Key::Tag(tag) => tag.to_string(),
+                Key::Customer => "customer".into(),
+                Key::Trader => "trader".into(),
+            },
+            sent,
+            received,
+            msg: self.msg.clone(),
+        });
+    }
+
+    /// The instrument at the venue. A tag that tells one derivative from another must be there,
+    /// if the venue's FIX version can write it. Any other identifier is a difference if it is
+    /// missing, which [`Self::finish`] finds.
+    fn instrument(&mut self, tags: &[(u32, String)]) -> Result<(), String> {
+        for (tag, value) in tags {
+            let needed = matches!(tag, 167 | 200 | 201 | 202 | 205 | 541)
+                && profile::writable(self.version, &self.msg.kind, *tag, value);
+            if needed || self.msg.get(*tag).is_some() {
+                self.text(*tag, value)?;
+            }
+        }
+        for (forms, lost) in self.contract(tags)? {
+            let kind = &self.msg.kind;
+            let carried = |tag: &&u32| profile::carries(self.version, kind, Key::Tag(**tag));
+            let Some(tag) = forms.iter().find(carried) else {
+                continue;
+            };
+            let key = Key::Tag(*tag);
+            let actual = self.msg.get(*tag);
+            match profile::rule(self.rules, self.version, kind, key) {
+                None => self.differ(key, lost, actual.map(str::to_owned)),
+                Some(Want::Same) => return Err(self.differs(key, actual, &lost)),
+                Some(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// FIX versions write the same fact about a derivative in different fields. Compares each
+    /// field that states such a fact with `sent`, also if `sent` states it in another field.
+    /// Returns the facts that the FIX version can only write in another field, and that the
+    /// message does not state.
+    fn contract(&self, sent: &[(u32, String)]) -> Result<Vec<(&'static [u32], String)>, String> {
+        let kind = &self.msg.kind;
+        // `(same)` asks for this comparison. Another rule replaces it.
+        let decided = |tag: u32| {
+            let want = profile::rule(self.rules, self.version, kind, Key::Tag(tag));
+            want.is_some_and(|want| *want != Want::Same)
+        };
+        let mut lost = Vec::new();
+        for forms in CONTRACT {
+            let stated: Vec<_> = forms
+                .iter()
+                .filter_map(|tag| Some((*tag, contract_fact(*tag, forms, sent)?)))
+                .collect();
+            let Some((_, first)) = stated.first() else {
+                continue;
+            };
+            let mut found = false;
+            for tag in forms {
+                let Some(actual) = contract_fact(*tag, forms, &self.msg.fields) else {
+                    continue;
+                };
+                found = true;
+                // A rule on the month leaves the day under test.
+                let from = if *tag == 205 && decided(200) { 6 } else { 0 };
+                let same = |(_, fact): &(u32, String)| fact.get(from..) == actual.get(from..);
+                if !decided(*tag) && !stated.iter().any(same) {
+                    return Err(self.differs(Key::Tag(*tag), self.msg.get(*tag), first));
+                }
+            }
+            let writable = |(tag, _): &(u32, String)| {
+                value_of(sent, Key::Tag(*tag))
+                    .is_some_and(|value| profile::writable(self.version, kind, *tag, value))
+            };
+            if !found && first != OTHER_SECURITY && !stated.iter().any(writable) {
+                lost.push((forms, first.clone()));
+            }
+        }
+        // FIX 4.2 has no MaturityDate. Its month must be right even if the day is lost.
+        if let Some(month) = value_of(sent, Key::Tag(541)).and_then(|date| date.get(..6))
+            && value_of(sent, Key::Tag(200)).is_none()
+            && !profile::carries(self.version, kind, Key::Tag(541))
+            && let Some(actual) = self.msg.get(200)
+            && actual != month
+            && !decided(200)
+        {
+            return Err(self.differs(Key::Tag(200), Some(actual), month));
+        }
+        Ok(lost)
+    }
+}
+
+/// The fields that state one fact: the kind of security, a call or a put, and the last day.
+const CONTRACT: [&[u32]; 3] = [&[461, 167], &[461, 201], &[541, 205]];
+const OTHER_SECURITY: &str = "another security type";
+
+/// What `tag` says about the fact of these `forms`. CFICode (461) starts with the category and,
+/// for an option, C or P.
+fn contract_fact(tag: u32, forms: &[u32], fields: &[(u32, String)]) -> Option<String> {
+    let value = value_of(fields, Key::Tag(tag))?;
+    let fact = match tag {
+        541 => return Some(value.to_owned()),
+        205 => {
+            let month = value_of(fields, Key::Tag(200))?;
+            return Some(format!("{month}{value:0>2}"));
+        }
+        167 => match value {
+            "OPT" => "an option",
+            "FUT" => "a future",
+            _ => OTHER_SECURITY,
+        },
+        201 if value == "1" => "a call",
+        201 => "a put",
+        _ if forms.contains(&201) => match value.get(..2)? {
+            "OC" => "a call",
+            "OP" => "a put",
+            _ => return None,
+        },
+        _ => match value.get(..1)? {
+            "O" => "an option",
+            "F" => "a future",
+            _ => OTHER_SECURITY,
+        },
+    };
+    Some(fact.to_owned())
+}
+
+/// PartyRole (452) of the customer and of the trader who sent the order.
+const CUSTOMER_ROLE: &str = "3";
+const TRADER_ROLE: &str = "11";
+
+fn shown(value: Option<&str>) -> String {
+    value.map_or_else(|| "missing".to_owned(), |v| format!("{v:?}"))
+}
+
+fn set(fields: &mut Vec<(u32, String)>, tag: u32, value: String) {
+    if let Some(field) = fields.iter_mut().find(|(t, _)| *t == tag) {
+        field.1 = value;
+    } else {
+        fields.push((tag, value));
+    }
+}
+
+pub(crate) fn value_of(fields: &[(u32, String)], key: Key) -> Option<&str> {
+    let tag = |wanted: u32| {
+        fields
+            .iter()
+            .find(|(tag, _)| *tag == wanted)
+            .map(|(_, value)| value.as_str())
+    };
+    // PartyRole follows the PartyID that it describes.
+    let party = |role: &str| {
+        let mut id = None;
+        fields.iter().find_map(|(tag, value)| match tag {
+            448 => {
+                id = Some(value.as_str());
+                None
+            }
+            452 if value == role => id,
+            _ => None,
+        })
+    };
+    match key {
+        Key::Tag(number) => tag(number),
+        Key::Customer => tag(109).or_else(|| party(CUSTOMER_ROLE)),
+        Key::Trader => party(TRADER_ROLE),
+    }
+}
+
+/// The part of each leg from its symbol (600) up to the next one.
+pub(crate) fn legs(fields: &[(u32, String)]) -> Vec<&[(u32, String)]> {
+    let starts = fields.iter().enumerate();
+    let starts: Vec<_> = starts
+        .filter(|(_, (t, _))| *t == 600)
+        .map(|(i, _)| i)
+        .collect();
+    let ends = starts.iter().skip(1).copied().chain([fields.len()]);
+    starts
+        .iter()
+        .zip(ends)
+        .map(|(&a, b)| &fields[a..b])
+        .collect()
+}
+
+/// Compares two UTC timestamps to the precision that both have. FIX 4.2 systems often omit
+/// milliseconds.
+pub(crate) fn same_time(a: &str, b: &str) -> bool {
+    let len = a.len().min(b.len());
+    len >= 17 && a.get(..len) == b.get(..len)
 }
 
 fn venue_kind(request: Request, multileg: bool) -> &'static str {
