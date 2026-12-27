@@ -2387,6 +2387,8 @@ fn top_bar_controls_do_not_overlap_at_minimum_width() {
     let mut ui = Driver::new(&db);
     ui.workspace.set_theme(ThemeId::MeadowJade);
     ui.workspace.apply_layout(builtin_layouts()[1].clone());
+    // The bar places the pickers by their width in the last frame, so draw the new layout once.
+    ui.frame(Vec::new(), Modifiers::NONE);
 
     let badge = format!("0/{}", fixtester_desktop::model::SESSIONS_MAX);
     let wanted = [
@@ -2402,7 +2404,7 @@ fn top_bar_controls_do_not_overlap_at_minimum_width() {
     ];
     for (width, version, frame) in [
         (960.0_f32, fixtester_desktop::RELEASE),
-        (1120.0, fixtester_desktop::VERSION),
+        (1280.0, fixtester_desktop::VERSION),
     ]
     .into_iter()
     .flat_map(|(width, version)| (0..3).map(move |frame| (width, version, frame)))
@@ -2464,7 +2466,12 @@ fn help_opens_in_every_view_and_closes_before_the_dialog_under_it() {
     ] {
         ui.workspace.view = view;
         ui.click("Help");
-        for text in [fixtester_desktop::ABOUT, "Main actions", "Shift+F5"] {
+        for text in [
+            fixtester_desktop::VERSION,
+            fixtester_desktop::ABOUT,
+            "Main actions",
+            "Shift+F5",
+        ] {
             ui.wait_for(Label, text);
         }
         ui.key(Key::Escape, Modifiers::NONE);
@@ -2580,7 +2587,7 @@ fn workstation_abort_and_confirmed_deletion_survive_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("workstation.db");
     let (mut ui, _peer) = connected_workspace(&path);
-    ui.wait_for(accesskit::Role::Label, fixtester_desktop::VERSION);
+    ui.wait_for(accesskit::Role::Label, fixtester_desktop::RELEASE);
     ui.click("Abort session");
     ui.wait_for_stopped();
     ui.click("Delete session");

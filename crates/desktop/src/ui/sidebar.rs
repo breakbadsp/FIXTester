@@ -15,8 +15,9 @@ use super::kit::{self, ButtonKind, Tone};
 use super::theme::{self, Palette};
 use super::{Workspace, WorkspaceView, paint_left_accent};
 
-/// The top bar shows the commit of the build from this width up. Help always shows it.
-const WIDE_BAR: f32 = 1060.0;
+/// The top bar shows the commit of the build from this width up, where even a `-dirty` commit
+/// leaves room for the full layout name. Help always shows it.
+const WIDE_BAR: f32 = 1220.0;
 
 impl Workspace {
     /// The Sessions panel. `docked` is false where it cannot move: outside Workstation.

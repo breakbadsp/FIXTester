@@ -4,6 +4,7 @@ use egui::{Key, Modifiers, RichText};
 use fixtester_desktop::design::{dialog, space};
 
 use super::Workspace;
+use super::dialogs::default_dialog_pos;
 
 const ACTIONS: &[(&str, &str)] = &[
     (
@@ -54,13 +55,18 @@ impl Workspace {
             .open(&mut self.help_open)
             .collapsible(false)
             .default_width(dialog::MD)
-            .vscroll(true)
+            .default_pos(default_dialog_pos(ctx, dialog::MD))
             .show(ctx, |ui| {
+                ui.label(RichText::new(fixtester_desktop::VERSION).strong());
                 ui.label(fixtester_desktop::ABOUT);
                 for (title, rows) in [("Main actions", ACTIONS), ("Shortcuts", SHORTCUTS)] {
                     ui.add_space(space::MD);
                     ui.label(heading(title));
-                    egui::Grid::new(title).num_columns(2).show(ui, |ui| {
+                    let grid = egui::Grid::new(title)
+                        .num_columns(2)
+                        .min_row_height(0.0)
+                        .spacing([space::XL, space::SM]);
+                    grid.show(ui, |ui| {
                         for (name, text) in rows {
                             ui.label(RichText::new(*name).strong());
                             ui.label(*text);
@@ -75,9 +81,6 @@ impl Workspace {
                     .small()
                     .color(p.muted),
                 );
-                ui.add_space(space::MD);
-                ui.label(heading("Version"));
-                ui.label(fixtester_desktop::VERSION);
             });
     }
 }
