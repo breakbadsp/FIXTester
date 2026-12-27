@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 /// The operator's suite settings.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub client: i64,
     pub venue: i64,
@@ -79,7 +80,7 @@ impl Config {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Outcome {
     Pass,
     Fail,
@@ -112,6 +113,8 @@ pub struct SuiteReport {
     pub venue: String,
     pub client_version: &'static str,
     pub venue_version: &'static str,
+    /// Why the run ended before its last scenario finished, if it did.
+    pub halted: Option<String>,
     pub results: Vec<ScenarioResult>,
 }
 
@@ -250,6 +253,7 @@ pub(crate) fn run_suite(
         venue: venue.profile.name.clone(),
         client_version: options.client.begin_string(),
         venue_version: options.venue.begin_string(),
+        halted: None,
         results: Vec::with_capacity(scenarios.len()),
     };
     let mut capture = CaptureLog::new(client, venue, options.reply_ms);
@@ -298,6 +302,7 @@ pub(crate) fn run_suite(
                 result.outcome = Outcome::Inconclusive;
                 result.reason.clone_from(&reason);
                 halted = Some(format!("Not run. {reason}"));
+                report.halted = Some(reason);
             } else {
                 result.outcome = if verdict.pass {
                     Outcome::Pass

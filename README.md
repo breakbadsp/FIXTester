@@ -37,6 +37,9 @@ binary**:
 
 # 6. Headless Load & Benchmark runner (CI/CD & automated QA)
 ./fixtester --load-config ./load-config.json --load-report-out ./report.html
+
+# 7. Headless OMS regression suite, compared with an earlier run
+./fixtester --suite-config ./suite.json --suite-baseline ./last.json --suite-report-out ./now.json
 ```
 
 The headless runner exits 0 only when the run status is Passed or Completed
@@ -508,6 +511,70 @@ Constraints:
   decimal.
 - Session sequence numbers stay with the Workstation sessions. A failed
   scenario can leave its order open in the OMS.
+
+#### Run it from the command line
+
+`--suite-config` runs the same suite without a user interface, for example
+once for each OMS build. Start the OMS first, because the client session
+connects once. FIXTester waits until both sessions are active, runs the suite,
+prints the result, writes the reports and logs out.
+
+```json
+{
+  "client": {"version": "FIX.4.4", "sender": "CLIENT", "target": "OMS", "address": "127.0.0.1:9876"},
+  "venue": {"version": "FIX.4.4", "sender": "VENUE", "target": "OMS", "address": "127.0.0.1:9877"},
+  "restart_sequences": true,
+  "connect_timeout_ms": 30000,
+  "oms": {"symbol": "ACME", "side": "1", "qty": 100, "price": "10.25",
+          "extra": "1=ACCOUNT;100=XNAS", "reply_ms": 5000}
+}
+```
+
+- `client` and `venue` each hold a session or the name of a saved profile.
+  `name` and `heartbeat` (30) are optional. FIXTester saves the session in the
+  data directory, where it replaces the name, address, role and heartbeat of a
+  profile with the same version and CompIDs. Use a separate `--data-dir` to
+  leave your Workstation profiles alone and to run while Workstation is open.
+- `oms` takes the settings of the form. Add `"only": "full_fill"` for one
+  scenario.
+- `restart_sequences` starts both sessions at 1, for an OMS that starts without
+  saved sequence numbers. The default (`false`) continues from the last run.
+
+```bash
+# The first run makes the baseline.
+./fixtester --data-dir ./suite-data --suite-config suite.json --suite-report-out build-41.json
+# The next build is compared with it.
+./fixtester --data-dir ./suite-data --suite-config suite.json --suite-baseline build-41.json \
+    --suite-report-out build-42.json --suite-junit-out build-42.xml
+```
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | As expected. Each scenario passed, or none is worse than the baseline. |
+| 1 | A scenario did not pass and the baseline does not explain it. |
+| 2 | No verdict: a wrong option or file, no session, no scenario ran, or the run was cut short. This wins over a failure before the cut. |
+
+A signal ends the run without a Logout or a report, with the shell's code for
+that signal.
+
+- Without a baseline, only a pass is expected. An inconclusive or skipped
+  scenario also gives 1. On FIX 4.2 the skipped scenarios need a baseline.
+- With a baseline, a known result does not fail the run. From best to worst the
+  order is pass, skipped, inconclusive, fail. A worse result, and a scenario that
+  the baseline does not have and that does not pass, gives 1.
+- `--suite-strict` still prints the comparison, but every scenario must pass.
+- The comparison lists scenarios that are worse, newly fixed, changed otherwise,
+  new, or only in the baseline. A known failure with a different reason or note
+  counts as changed. IDs, times and dates in the text do not.
+- A run that was cut short cannot be a baseline.
+- In the JUnit file a known failure is a skipped test, so it has a failure or an
+  error only when the exit code is not 0.
+
+After exit code 2 from a run that did not start, the files of an earlier run stay
+as they were. **The JSON report holds order data**: accounts, prices and each
+message of a scenario. Only its owner can read it, and FIXTester masks credential
+tags, but protect it as you would a FIX session log. The baseline comparison is
+only for the command line. **Set comparison baseline** does not cover this suite.
 
 ## History and storage
 
