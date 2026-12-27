@@ -1,5 +1,9 @@
+#[path = "desk.rs"]
+pub(super) mod desk;
+
 use super::*;
 use crate::model::Application;
+use desk::{Decision, Desk};
 use proptest::prelude::*;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -20,6 +24,8 @@ pub(super) fn options(client: Version, venue: Version) -> Options {
         lot: 1,
         extra: vec![TagValue::new(1, "ACC-1"), TagValue::new(100, "XNAS")],
         venue_extra: vec![],
+        faulty_instrument: Some(("BLOCKED".into(), vec![])),
+        oms_refuses: None,
         rules: [vec![], vec![]],
         reply_ms: 1_000,
         people_ms: None,
@@ -74,6 +80,7 @@ pub(super) struct Oms {
     fills: u32,
     /// The last order state that the OMS relayed to the client.
     state: Vec<(u32, String)>,
+    pub(super) desk: Desk,
 }
 
 pub(super) fn get(fields: &[(u32, String)], tag: u32) -> Option<&str> {
@@ -101,6 +108,7 @@ impl Oms {
             client,
             venue,
             fault,
+            desk: Desk::new(client),
             serial: 0,
             out: HashMap::new(),
             back: HashMap::new(),
@@ -123,10 +131,35 @@ impl Oms {
     }
 
     pub(super) fn handle(&mut self, out: &Out) -> Vec<(Leg, Msg)> {
-        match out.leg {
-            Leg::Client => self.request(out),
-            Leg::Venue => self.reply(out),
+        let meaning = if out.leg == Leg::Venue {
+            self.meaning(&out.fields)
+        } else {
+            ""
+        };
+        let decision = match out.leg {
+            Leg::Client => self.desk.request(out),
+            Leg::Venue => self.desk.reply(out, &self.back, meaning),
+        };
+        let (fields, mut sent) = match decision {
+            Decision::Relay(fields) => (Some(fields), vec![]),
+            Decision::Done(sent) => (None, sent),
+            Decision::Both(fields, sent) => (Some(fields), sent),
+        };
+        if let Some(fields) = fields {
+            let out = Out {
+                fields,
+                ..out.clone()
+            };
+            sent.extend(match out.leg {
+                Leg::Client => self.request(&out),
+                Leg::Venue => self.reply(&out),
+            });
         }
+        self.desk.sent(&mut sent, meaning);
+        for held in self.desk.released() {
+            sent.extend(self.handle(&held));
+        }
+        sent
     }
 
     #[allow(clippy::too_many_lines)] // One relay rule after another, as an OMS applies them.
@@ -158,7 +191,7 @@ impl Oms {
             let mapped = if self.fault == Fault::BrokenVenueChain {
                 orig
             } else {
-                self.out.get(&orig).cloned().unwrap_or_default()
+                self.out.get(&orig).cloned().unwrap_or(orig)
             };
             set(&mut fields, 41, &mapped);
         } else if out.kind != "q" {
@@ -265,7 +298,7 @@ impl Oms {
             let mapped = if self.fault == Fault::WrongClientOrig {
                 orig
             } else {
-                self.back.get(&orig).cloned().unwrap_or_default()
+                self.back.get(&orig).cloned().unwrap_or(orig)
             };
             set(&mut fields, 41, &mapped);
         }
@@ -439,11 +472,21 @@ pub(super) fn simulate_change(
     options: &Options,
     scenario: Scenario,
     fault: Fault,
+    delays: impl FnMut() -> u64,
+    change: impl Fn(Leg, &mut Msg, usize),
+) -> (Verdict, Vec<Out>, Vec<Wire>) {
+    let oms = Oms::new(options.client, options.venue, fault);
+    simulate_oms(options, scenario, oms, delays, change)
+}
+
+pub(super) fn simulate_oms(
+    options: &Options,
+    scenario: Scenario,
+    mut oms: Oms,
     mut delays: impl FnMut() -> u64,
     change: impl Fn(Leg, &mut Msg, usize),
 ) -> (Verdict, Vec<Out>, Vec<Wire>) {
     let mut wire = Vec::new();
-    let mut oms = Oms::new(options.client, options.venue, fault);
     let mut run = Run::new(options, scenario, 0);
     let mut queue: Vec<(u64, usize, Leg, Msg)> = Vec::new();
     let mut last = [0_u64; 2];
@@ -685,7 +728,7 @@ fn wire(version: Version, out: &Out) -> Vec<u8> {
 
 /// Checks one message that the suite sends with the send path and with FIXReagent.
 pub(super) fn assert_valid_fix(version: Version, out: &Out, name: &str) {
-    assert!(Application::new(version, out.kind, out.fields.clone()).is_ok());
+    assert!(Application::scripted(version, out.kind, out.fields.clone()).is_ok());
     let reagent = fixreagent::Version::ALL
         .into_iter()
         .find(|v| v.begin_string() == version.begin_string())
@@ -706,6 +749,16 @@ pub(super) fn assert_valid_fix(version: Version, out: &Out, name: &str) {
     );
 }
 
+/// The two orders that break the FIX dictionary, and only these.
+pub(super) fn invalid_on_purpose(scenario: Scenario, out: &Out) -> bool {
+    out.kind == "D"
+        && match scenario {
+            Scenario::MissingSide => get(&out.fields, 54).is_none(),
+            Scenario::UnknownOrdType => get(&out.fields, 40) == Some("Z"),
+            _ => false,
+        }
+}
+
 #[test]
 fn suite_messages_are_valid_fix_in_every_version() {
     for client in VERSIONS {
@@ -722,7 +775,9 @@ fn suite_messages_are_valid_fix_in_every_version() {
                         Leg::Client => client,
                         Leg::Venue => venue,
                     };
-                    assert_valid_fix(version, &out, &format!("{scenario:?}"));
+                    if !invalid_on_purpose(scenario, &out) {
+                        assert_valid_fix(version, &out, &format!("{scenario:?}"));
+                    }
                 }
             }
         }
@@ -1233,7 +1288,10 @@ fn saved_history_of_a_faithful_relay_has_no_dma_problems() {
     for client in VERSIONS {
         for venue in VERSIONS {
             for scenario in Scenario::ALL {
-                if scenario.requires_fix43() && [client, venue].contains(&Version::Fix42) {
+                // Saved history cannot know that a side was wrong on purpose.
+                let skipped =
+                    scenario.requires_fix43() && [client, venue].contains(&Version::Fix42);
+                if skipped || scenario.is_faulty() {
                     continue;
                 }
                 let found = correlate_scenario(client, venue, scenario, Fault::None);
@@ -1524,7 +1582,8 @@ fn a_completing_fill_with_an_open_cancel_can_be_pending_or_filled() {
 #[test]
 fn an_additional_tag_cannot_replace_a_scripted_term() {
     // HandlInst has no scripted meaning, so an OMS can need another value.
-    let free = [21];
+    // PossResend belongs to the header, where the profile cannot add a tag.
+    let free = [21, 97];
     let options = Options {
         extra: vec![],
         ..options(Version::Fix44, Version::Fix44)

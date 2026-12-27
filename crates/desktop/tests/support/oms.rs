@@ -1,6 +1,6 @@
 use super::*;
-use fixtester_desktop::counterparty::oms::{Config, Outcome, Scenario};
-use fixtester_desktop::counterparty::{Command, Severity, Source, import};
+use fixtester_desktop::counterparty::oms::{Config, Outcome, Scenario, ScenarioResult};
+use fixtester_desktop::counterparty::{Command, Direction, Severity, Source, import};
 use fixtester_desktop::load::LoadCoordinator;
 use fixtester_desktop::model::execution::automation::{Response, Rule, Settings};
 use std::sync::Arc;
@@ -69,6 +69,28 @@ impl Lab {
         }
     }
 
+    /// The faulty scenarios also need the instruments that the relay refuses.
+    fn faulty(&self) -> Config {
+        let skip: Vec<_> = Scenario::ALL
+            .into_iter()
+            .filter(|s| !s.is_faulty())
+            .map(|s| {
+                (
+                    serde_json::to_value(s).unwrap(),
+                    serde_json::json!({"skip": "valid"}),
+                )
+            })
+            .map(|(name, layer)| (name.as_str().unwrap().to_owned(), layer))
+            .collect();
+        let scenarios: serde_json::Map<_, _> = skip.into_iter().collect();
+        Config {
+            profile: Some(serde_json::json!({"symbols": "ACME", "suite": {
+                "system": {"normal": "ACME", "restricted": "BLOCKED", "unknown": "BLOCKED"},
+                "scenarios": scenarios}})),
+            ..self.config(None)
+        }
+    }
+
     fn run(
         &self,
         only: Option<Scenario>,
@@ -122,8 +144,25 @@ impl Drop for Lab {
 #[test]
 fn oms_suite_over_tcp_passes_a_relay_and_catches_a_dropped_fill() {
     let lab = Lab::start(false);
-    let report = lab.run(None);
+    let mut config = lab.config(None);
+    config.profile = Some(serde_json::json!({"symbols": "ACME", "suite": {"groups": {
+        "client_fault": {"skip": "own test"}, "venue_fault": {"skip": "own test"}}}}));
+    lab.command(Command::Suite(config));
+    let mut report = lab
+        .store
+        .lab
+        .suite()
+        .expect("suite report")
+        .as_ref()
+        .clone();
     assert_eq!(report.results.len(), Scenario::ALL.len());
+    let (faulty, valid) = report
+        .results
+        .into_iter()
+        .partition(|r| r.scenario.is_faulty());
+    let faulty: Vec<ScenarioResult> = faulty;
+    assert!(faulty.iter().all(|r| r.outcome == Outcome::Skipped));
+    report.results = valid;
     for result in &report.results {
         assert_eq!(
             result.outcome,
@@ -191,6 +230,67 @@ fn oms_suite_over_tcp_passes_a_relay_and_catches_a_dropped_fill() {
 }
 
 #[test]
+fn faulty_scenarios_over_tcp_pass_an_oms_that_refuses_and_are_no_problems_of_it() {
+    let lab = Lab::start(false);
+    lab.command(Command::Suite(lab.faulty()));
+    let report = lab.store.lab.suite().expect("suite report");
+    let result = |scenario| {
+        let mut results = report.results.iter();
+        results.find(|r| r.scenario == scenario).unwrap()
+    };
+    for scenario in Scenario::ALL.into_iter().filter(|s| s.is_faulty()) {
+        let result = result(scenario);
+        assert_eq!(
+            result.outcome,
+            Outcome::Pass,
+            "{scenario:?}: {}",
+            result.reason
+        );
+    }
+    // The flag and each fault are on the wire, with a valid checksum and length.
+    let sent = |scenario, parts: [&str; 2]| {
+        let mut lines = result(scenario).transcript.iter().filter(|l| l.sent);
+        lines.any(|l| parts.iter().all(|part| l.raw.contains(part)))
+    };
+    for (scenario, parts) in [
+        (Scenario::ResentNewOrder, ["|35=D|", "|97=Y|"]),
+        (Scenario::ResentKnownOrder, ["|35=D|", "|97=Y|"]),
+        (Scenario::RepeatedFillPossResend, ["|35=8|", "|97=Y|"]),
+        (Scenario::ZeroQuantity, ["|35=D|", "|38=0|"]),
+        (Scenario::OffTickPrice, ["|35=D|", "|44=10.255|"]),
+        (Scenario::UnknownOrdType, ["|35=D|", "|40=Z|"]),
+    ] {
+        assert!(sent(scenario, parts), "{scenario:?}: {parts:?}");
+    }
+    // The wrong messages are FIXTester's own, also after a new analysis of the recording.
+    let failed_cases = || {
+        let results = lab.store.lab.report().expect("results");
+        let cases = results.cases.iter();
+        cases
+            .filter(|c| c.outcome == fixreagent::Outcome::Fail)
+            .count()
+    };
+    let sent_problems = || {
+        let results = lab.store.lab.report().expect("results");
+        let problems = results.problems.iter();
+        let sent = problems.filter(|p| p.direction == Direction::Sent);
+        sent.map(|p| p.rule.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(lab.must_fix(), Vec::<String>::new());
+    assert_eq!(sent_problems(), Vec::<String>::new());
+    assert_eq!(failed_cases(), 0);
+    lab.command(Command::Replay {
+        generation: lab.store.lab.status().generation,
+        custom_tags: None,
+    });
+    let results = lab.store.lab.report().expect("results");
+    assert_eq!(results.source, Source::Replay);
+    assert_eq!(lab.must_fix(), Vec::<String>::new());
+    assert_eq!(sent_problems(), Vec::<String>::new());
+    assert_eq!(failed_cases(), 0);
+}
+
+#[test]
 fn oms_suite_over_tcp_uses_a_saved_profile_and_can_stop_after_one_order() {
     use fixtester_desktop::load::{LoadGlobals, globals};
     let lab = Lab::start(false);
@@ -200,6 +300,7 @@ fn oms_suite_over_tcp_uses_a_saved_profile_and_can_stop_after_one_order() {
             "all":{"qty":"100","price":"10.25","account":"ACC-1","trader":"TR-1",
                 "client_tags":"9001=DESK","venue_tags":"8:9100=VENUE",
                 "venue_expect":"9001=(same)","client_expect":"9100=(same)"},
+            "groups":{"client_fault":{"skip":"own test"},"venue_fault":{"skip":"own test"}},
             "scenarios":{"full_fill":{"account":"ACC-2"},"trade_bust":{"skip":"no busts"}}}}"#,
     )
     .unwrap();
@@ -235,7 +336,7 @@ fn oms_suite_over_tcp_uses_a_saved_profile_and_can_stop_after_one_order() {
                 | Scenario::GtcOrder
                 | Scenario::GtdOrder
                 | Scenario::TradeBust
-        );
+        ) || result.scenario.is_faulty();
         let expected = if skipped {
             Outcome::Skipped
         } else {

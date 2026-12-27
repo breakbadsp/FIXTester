@@ -366,6 +366,8 @@ fn relay_faithfully(pair: [Version; 2], instrument: &str, mapped: bool, scenario
     let group = group(serde_json::json!({
         "system": {
             "normal": instrument,
+            "restricted": "BLOCKED",
+            "unknown": "55=BLOCKED;48=NONE;22=4",
             "legs": "623=1;600=ACME;624=1;942=USD\n600=IBM;623=2;624=2",
         },
         "all": {
@@ -403,7 +405,8 @@ fn relay_faithfully(pair: [Version; 2], instrument: &str, mapped: bool, scenario
     assert!(v.pass, "{name}: {}", v.reason);
     let quiet = v.notes.is_empty() && v.differences.is_empty();
     assert!(quiet, "{name}: {v:?}");
-    if !mapped {
+    // Saved history cannot know that the venue or the client was wrong on purpose.
+    if !mapped && !scenario.is_faulty() {
         let found = correlate_wire(client, venue, wire);
         assert!(found.is_empty(), "{name}: {found:?}");
     }
@@ -413,7 +416,9 @@ fn relay_faithfully(pair: [Version; 2], instrument: &str, mapped: bool, scenario
         } else {
             venue
         };
-        super::tests::assert_valid_fix(version, &out, &name);
+        if !super::tests::invalid_on_purpose(scenario, &out) {
+            super::tests::assert_valid_fix(version, &out, &name);
+        }
     }
 }
 
@@ -882,9 +887,52 @@ fn a_group_field_goes_only_where_its_group_goes() {
 }
 
 #[test]
+fn a_profile_names_the_instruments_and_the_place_of_a_refusal() {
+    let profile = |system: serde_json::Value| {
+        let mut value = serde_json::json!({
+            "system": {"normal": "ACME"},
+            "all": {"qty": "100", "price": "10"},
+            "groups": {"client_fault": {"refusal": "venue"}},
+            "scenarios": {"zero_quantity": {"refusal": "oms"}},
+        });
+        let both = value["system"].as_object_mut().unwrap();
+        both.extend(system.as_object().unwrap().clone());
+        group(value)
+    };
+    let bare = profile(serde_json::json!({}));
+    for (scenario, name) in [
+        (Scenario::RestrictedInstrument, "restricted"),
+        (Scenario::UnknownInstrument, "unknown"),
+    ] {
+        let skip = resolve(&bare, scenario, FIX44).unwrap().unwrap_err();
+        assert_eq!(skip, format!("The test profile has no {name} instrument."));
+    }
+    let refuses = |scenario| {
+        resolve(&bare, scenario, FIX44)
+            .unwrap()
+            .unwrap()
+            .oms_refuses
+    };
+    assert_eq!(refuses(Scenario::ZeroQuantity), Some(true));
+    assert_eq!(refuses(Scenario::OffLotQuantity), Some(false));
+    assert_eq!(refuses(Scenario::Overfill), None);
+    let named = profile(serde_json::json!({"restricted": "55=BAN;48=X;22=4", "unknown": "NONE"}));
+    let options = resolve(&named, Scenario::RestrictedInstrument, FIX44);
+    let options = options.unwrap().unwrap();
+    assert_eq!(options.symbol, "ACME");
+    let (symbol, tags) = options.faulty_instrument.unwrap();
+    assert_eq!((symbol.as_str(), tags.len()), ("BAN", 2));
+    // The suite sets these tags itself, also for the faulty order.
+    let wrong = profile(serde_json::json!({"restricted": "55=BAN;38=5"}));
+    assert!(resolve(&wrong, Scenario::RestrictedInstrument, FIX44).is_err());
+}
+
+#[test]
 fn unsupported_orders_are_skipped_with_their_reason() {
     let group = group(serde_json::json!({
-        "system": { "order_types": "1, 2", "tifs": "0,3" },
+        "system": {
+            "order_types": "1, 2", "tifs": "0,3", "restricted": "BAN", "unknown": "NONE",
+        },
         "all": { "qty": "100", "price": "10" },
         "groups": { "trade_change": { "skip": "no busts in UAT" } },
         "scenarios": { "trade_bust": { "skip": "(run)" } }

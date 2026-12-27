@@ -127,7 +127,7 @@ pub(super) struct Order {
     pub price: u128,
     pub stop_px: Option<u128>,
     pub expire_date: Option<String>,
-    cum: u64,
+    pub cum: u64,
     notional: u128,
     pub fills: Vec<Fill>,
     terminal: Option<&'static str>,
@@ -182,6 +182,7 @@ impl Order {
             Request::ReplaceQty => (self.qty + self.qty / 2, self.price, self.stop_px),
             Request::ReplaceQtyDown => (self.qty * 6 / 10, self.price, self.stop_px),
             Request::ReplaceQtyToCum => (self.cum.max(1), self.price, self.stop_px),
+            Request::ReplaceQtyBelowCum => ((self.cum / 2).max(1), self.price, self.stop_px),
             Request::ReplacePrice => (
                 self.qty,
                 self.price + self.tick,
@@ -198,7 +199,8 @@ impl Order {
         }
     }
 
-    fn base(&self) -> &'static str {
+    /// The OrdStatus without the open request.
+    pub fn base(&self) -> &'static str {
         if let Some(status) = self.terminal {
             status
         } else if self.cum == 0 {
@@ -210,7 +212,7 @@ impl Order {
         }
     }
 
-    fn status(&self) -> &'static str {
+    pub fn status(&self) -> &'static str {
         // FIX ranks Pending Cancel and Pending Replace above Filled.
         match (self.terminal, self.pending) {
             (None, Some(Pending::Cancel)) => "6",
@@ -262,6 +264,7 @@ impl Order {
                 let qty = match part {
                     Part::Tenths(n) => self.qty * n / 10,
                     Part::Rest => self.qty - self.cum,
+                    Part::Over(n) => self.qty - self.cum + self.qty * n / 10,
                 };
                 let px = self.exec_price();
                 self.cum += qty;

@@ -12,7 +12,7 @@ use fix_dict::Version;
 use fix_session::Role;
 use fixreagent::{ConnectionId, Event, EventId, EventKind, Flow, Recording};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -294,6 +294,8 @@ pub(crate) struct SuiteOutput {
     pub client_rec: Recording,
     pub venue_rec: Recording,
     pub problems: Vec<Problem>,
+    /// The messages of the scenarios in which FIXTester is wrong on purpose.
+    pub deliberate: BTreeSet<u64>,
 }
 
 struct CaptureLog {
@@ -366,6 +368,7 @@ pub(crate) fn run_suite(lab: &Lab, legs: &Legs, plan: &Plan) -> SuiteOutput {
     });
     let mut capture = CaptureLog::new(client, venue, deadlines.max().unwrap_or_default());
     let mut problems = Vec::new();
+    let mut deliberate = BTreeSet::new();
     let mut fields = BTreeMap::new();
     let rx = lab.tap.attach([client.id, venue.id]);
     let mut halted: Option<String> = None;
@@ -437,6 +440,9 @@ pub(crate) fn run_suite(lab: &Lab, legs: &Legs, plan: &Plan) -> SuiteOutput {
                 ids.late = 0;
             }
             problems.extend(result_problem(&result, &event_ids));
+            if scenario.is_faulty() {
+                deliberate.extend(&event_ids);
+            }
             for difference in &verdict.differences {
                 field_problem(&mut fields, difference, &received);
             }
@@ -451,6 +457,7 @@ pub(crate) fn run_suite(lab: &Lab, legs: &Legs, plan: &Plan) -> SuiteOutput {
         client_rec: capture.client_rec,
         venue_rec: capture.venue_rec,
         problems,
+        deliberate,
     }
 }
 
@@ -606,7 +613,7 @@ fn drive(
                 Leg::Venue => (options.venue, venue_handle),
             };
             if let Err(error) =
-                Application::new(version, out.kind, out.fields).and_then(|m| handle.send(m))
+                Application::scripted(version, out.kind, out.fields).and_then(|m| handle.send(m))
             {
                 return Some(format!("FIXTester could not send: {error}"));
             }
