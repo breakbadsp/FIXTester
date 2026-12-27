@@ -261,6 +261,39 @@ fn a_saved_run_is_the_baseline_of_the_next_build() {
 }
 
 #[test]
+fn a_run_with_several_orders_compares_with_a_run_of_one_order_at_a_time() {
+    let bench = Bench::new();
+    let mut config = bench.config(Some("full_fill"));
+    let oms = bench.oms(false);
+    bench
+        .run(&config, &["--suite-report-out", "one.json"])
+        .expect(0, "1 passed");
+    drop(oms);
+    assert!(bench.json("one.json")["suites"][0].get("mixed").is_none());
+
+    // The seed is in the text and in the report, so a person can repeat the mix.
+    let _oms = bench.oms(true);
+    config["oms"]["together"] = json!(5);
+    config["oms"]["seed"] = json!(42);
+    let args = [
+        "--suite-baseline",
+        "one.json",
+        "--suite-report-out",
+        "mix.json",
+    ];
+    let run = bench.run(&config, &args).expect(1, "full_fill");
+    for text in [
+        "5 orders at a time, seed 42 · 4 passed · 1 failed",
+        "Not in the baseline (4)",
+        "The baseline ran one order at a time",
+    ] {
+        assert!(run.stdout.contains(text), "{text} in {}", run.stdout);
+    }
+    let suite = &bench.json("mix.json")["suites"][0];
+    assert_eq!(suite["mixed"], json!({"together": 5, "seed": 42}));
+}
+
+#[test]
 fn a_test_profile_sets_the_orders_of_a_run() {
     let bench = Bench::new();
     let _oms = bench.oms(false);

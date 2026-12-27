@@ -89,6 +89,8 @@ struct SendRequest {
 #[derive(Debug)]
 enum Command {
     App(Box<SendRequest>),
+    /// Messages that go out back to back.
+    Burst(Vec<Application>),
     TestRequest,
     Heartbeat,
 }
@@ -187,8 +189,20 @@ impl Handle {
         }
     }
 
+    /// Sends the messages back to back. Waits up to one second for the session to take them.
+    pub fn send_burst(&self, mut messages: Vec<Application>) -> Result<()> {
+        match messages.len() {
+            0 => Ok(()),
+            1 => self.send(messages.remove(0)),
+            _ => self.offer_command(Command::Burst(messages)),
+        }
+    }
+
     fn offer_request(&self, request: SendRequest) -> Result<()> {
-        let mut command = Command::App(Box::new(request));
+        self.offer_command(Command::App(Box::new(request)))
+    }
+
+    fn offer_command(&self, mut command: Command) -> Result<()> {
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
         loop {
             match offer(&self.stop, &self.status, &self.send, command) {

@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 const POSS_RESEND: (u32, &str) = (97, "Y");
 
 /// What a script knows about the faulty messages that it sent.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct Faulty {
     /// FIXTester closes the orders that a failed script leaves open.
     pub closes: bool,

@@ -563,7 +563,7 @@ impl Panel {
                     let title =
                         RichText::new(format!("{:?} · {}", r.outcome, r.title)).color(color);
                     egui::CollapsingHeader::new(title)
-                        .id_salt(("oms", r.scenario))
+                        .id_salt(("oms", r.scenario, r.copy))
                         .show(ui, |ui| {
                             ui.label(&r.reason);
                             for note in &r.notes {

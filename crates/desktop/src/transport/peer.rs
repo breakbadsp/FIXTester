@@ -167,6 +167,7 @@ impl Peer<'_> {
             if let Ok(command) = self.control.commands.try_recv() {
                 match command {
                     Command::App(request) => self.send(*request)?,
+                    Command::Burst(messages) => self.send_burst(messages)?,
                     Command::TestRequest => self.send_admin_command(true)?,
                     Command::Heartbeat => self.send_admin_command(false)?,
                 }
@@ -440,6 +441,16 @@ impl Peer<'_> {
         };
         finish(self, result.as_ref().err().map(ToString::to_string));
         result
+    }
+
+    fn send_burst(&mut self, messages: Vec<Application>) -> Result<()> {
+        messages.into_iter().try_for_each(|message| {
+            self.send(SendRequest {
+                message: Send::Tags(message),
+                additional: String::new(),
+                ack: None,
+            })
+        })
     }
 
     fn prepare(

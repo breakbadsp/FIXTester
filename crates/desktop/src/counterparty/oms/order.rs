@@ -199,6 +199,11 @@ impl Order {
         }
     }
 
+    /// The venue holds the order and can still fill it.
+    pub fn open(&self) -> bool {
+        !self.venue.current.is_empty() && self.leaves() > 0
+    }
+
     /// The OrdStatus without the open request.
     pub fn base(&self) -> &'static str {
         if let Some(status) = self.terminal {
@@ -373,6 +378,7 @@ impl Order {
             Reply::StatusReport => Action::Status,
             Reply::BusinessReject => {
                 special = Special::BusinessReject;
+                self.terminal = Some("8");
                 Action::Reject
             }
             Reply::MassCancelAck => {
