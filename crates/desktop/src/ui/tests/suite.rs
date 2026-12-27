@@ -26,6 +26,9 @@ pub(super) struct Form {
     listed: bool,
     level: Level,
     only: Option<Scenario>,
+    /// How many orders run at the same time, and the seed of their mix. Blank for the defaults.
+    together: String,
+    seed: String,
     path: String,
 }
 
@@ -81,6 +84,17 @@ fn fields(ui: &mut Ui, id: &str, inputs: &[Input], values: Vec<&mut String>, abo
             ui.end_row();
         }
     });
+}
+
+fn number<T: std::str::FromStr>(name: &str, text: &str) -> Result<Option<T>> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let number = text.parse();
+    number
+        .map(Some)
+        .map_err(|_| invalid(format!("{name} is not a number that the suite can use.")))
 }
 
 impl Form {
@@ -239,15 +253,49 @@ impl Form {
         fields(ui, "oms_layer", Layer::INPUTS, values, &above.values());
     }
 
-    fn config(&self, preflight: bool) -> Option<Config> {
-        Some(Config {
-            client: self.client?,
-            venue: self.venue?,
+    fn mix(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            for (name, hint, help, value) in [
+                (
+                    "Orders at the same time",
+                    "1",
+                    "Mixes the messages of up to 10 scenarios on the same two sessions.",
+                    &mut self.together,
+                ),
+                (
+                    "Seed",
+                    "New",
+                    "The seed in a result repeats its mix.",
+                    &mut self.seed,
+                ),
+            ] {
+                let label = ui.label(name);
+                let edit = TextEdit::singleline(value).hint_text(hint);
+                ui.add(edit.desired_width(field::SM))
+                    .labelled_by(label.id)
+                    .on_hover_text(help);
+            }
+        });
+    }
+
+    fn config(&self, preflight: bool) -> Result<Config> {
+        let (client, venue) = self.sessions()?;
+        Ok(Config {
+            client,
+            venue,
             only: self.only,
             profile: serde_json::to_value(&self.group).ok(),
             preflight,
+            together: number("Orders at the same time", &self.together)?,
+            seed: number("Seed", &self.seed)?,
             ..Config::default()
         })
+    }
+
+    fn sessions(&self) -> Result<(i64, i64)> {
+        self.client
+            .zip(self.venue)
+            .ok_or_else(|| invalid("Select a client and a venue session."))
     }
 }
 
@@ -289,6 +337,7 @@ impl Workspace {
                     ui.selectable_value(&mut form.only, Some(scenario), scenario.title());
                 }
             });
+        form.mix(ui);
         let mut command = None;
         ui.horizontal_wrapped(|ui| {
             for (label, hint, preflight) in [
@@ -304,13 +353,13 @@ impl Workspace {
                 }
             }
             if ui.button("Analyze DMA pair").clicked() {
-                let pair = form.client.zip(form.venue);
+                let pair = form.sessions();
                 command = Some(pair.map(|(client, venue)| Command::DmaHistory { client, venue }));
             }
         });
         match command {
-            Some(Some(command)) => self.test_command(command),
-            Some(None) => self.tests.notice = "Select a client and a venue session.".into(),
+            Some(Ok(command)) => self.test_command(command),
+            Some(Err(error)) => self.tests.notice = error.to_string(),
             None => {}
         }
     }

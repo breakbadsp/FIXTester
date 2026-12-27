@@ -1,0 +1,559 @@
+//! A fake OMS that holds several orders at the same time, and one that mixes them up.
+use super::mix::{self, Mix, Rng};
+use super::tests::{Fault as Single, Oms, VERSIONS, get, options, set};
+use super::*;
+use std::collections::{HashMap, HashSet};
+
+/// How the OMS mixes up two orders. The first part goes to the client, the last to the venue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    None,
+    /// The first fill of one order has the ClOrdID of another order.
+    FillOnOtherOrder,
+    /// The other order gets a copy of the first fill.
+    FillOnBothOrders,
+    /// Two orders have each other's ClOrdID on every report.
+    SwappedClOrdIds,
+    /// CumQty counts every order in the symbol.
+    SharedCum,
+    SharedOrderId,
+    SharedExecId,
+    /// The first cancel reject goes to another order.
+    RejectOnOtherOrder,
+    /// The first acknowledged request goes to another order.
+    PendingOnOtherOrder,
+    /// The second new order has the quantity of the first one.
+    LastQuantity,
+    /// The first cancel or replace names another order at the venue.
+    RequestOnOtherOrder,
+    /// Two orders have the same venue ClOrdID.
+    SharedVenueId,
+    /// Not a fault: the OMS itself refuses the first cancel.
+    OwnRefusal,
+    /// Not a fault: a business reject names the request by its MsgSeqNum only.
+    RejectBySeqNum,
+}
+
+const FAULTS: [Fault; 11] = [
+    Fault::FillOnOtherOrder,
+    Fault::FillOnBothOrders,
+    Fault::SwappedClOrdIds,
+    Fault::SharedCum,
+    Fault::SharedOrderId,
+    Fault::SharedExecId,
+    Fault::RejectOnOtherOrder,
+    Fault::PendingOnOtherOrder,
+    Fault::LastQuantity,
+    Fault::RequestOnOtherOrder,
+    Fault::SharedVenueId,
+];
+
+/// One [`Oms`] for each order, and one ID space for all of them.
+struct Fleet {
+    versions: [Version; 2],
+    single: Single,
+    fault: Fault,
+    orders: Vec<Oms>,
+    /// The order of each ClOrdID on both legs.
+    owner: HashMap<String, usize>,
+    /// The current ClOrdID of each order on each leg.
+    live: Vec<[String; 2]>,
+    cum: Vec<u64>,
+    first_qty: Option<String>,
+    fired: bool,
+}
+
+fn renamed(fields: &mut [(u32, String)], from: &str, to: &str) {
+    for (_, value) in fields {
+        if let Some(rest) = value.strip_prefix(from) {
+            *value = format!("{to}{rest}");
+        }
+    }
+}
+
+impl Fleet {
+    fn new(versions: [Version; 2], single: Single, fault: Fault) -> Self {
+        Self {
+            versions,
+            single,
+            fault,
+            orders: Vec::new(),
+            owner: HashMap::new(),
+            live: Vec::new(),
+            cum: Vec::new(),
+            first_qty: None,
+            fired: false,
+        }
+    }
+
+    fn handle(&mut self, out: &Out) -> Vec<(Leg, Msg)> {
+        let of = |tag| {
+            get(&out.fields, tag)
+                .and_then(|id| self.owner.get(id))
+                .copied()
+        };
+        let index = if matches!(out.kind, "D" | "AB") {
+            self.orders
+                .push(Oms::new(self.versions[0], self.versions[1], self.single));
+            self.live.push(Default::default());
+            self.cum.push(0);
+            self.orders.len() - 1
+        } else {
+            of(41).or_else(|| of(11)).or_else(|| of(379)).unwrap_or(0)
+        };
+        let own = format!("OMS-{index}-");
+        let mut out = out.clone();
+        renamed(&mut out.fields, &own, "OMS-");
+        if self.fault == Fault::OwnRefusal
+            && out.kind == "F"
+            && !std::mem::replace(&mut self.fired, true)
+        {
+            set(&mut out.fields, 39, "0");
+            set(&mut out.fields, 434, "1");
+            return vec![(
+                Leg::Client,
+                Msg {
+                    kind: "9".into(),
+                    fields: out.fields,
+                },
+            )];
+        }
+        if out.leg == Leg::Client {
+            let id = get(&out.fields, 11).unwrap().to_owned();
+            self.owner.insert(id.clone(), index);
+            self.live[index][0] = id;
+        }
+        let mut relayed = self.orders[index].handle(&out);
+        for (leg, msg) in &mut relayed {
+            renamed(&mut msg.fields, "OMS-", &own);
+            if *leg == Leg::Venue && msg.kind != "H" {
+                let id = msg.get(11).unwrap().to_owned();
+                self.owner.insert(id.clone(), index);
+                self.live[index][1] = id;
+            }
+        }
+        relayed
+            .into_iter()
+            .flat_map(|(leg, msg)| self.mixed_up(index, leg, msg))
+            .collect()
+    }
+
+    /// Another order that is live on both legs.
+    fn other(&self, index: usize) -> Option<usize> {
+        (0..self.live.len()).find(|&i| i != index && self.live[i].iter().all(|id| !id.is_empty()))
+    }
+
+    fn mixed_up(&mut self, index: usize, leg: Leg, mut msg: Msg) -> Vec<(Leg, Msg)> {
+        let fill =
+            leg == Leg::Client && msg.kind == "8" && get(&msg.fields, 32).is_some_and(|q| q != "0");
+        if fill {
+            self.cum[index] = msg.get(14).unwrap().parse().unwrap();
+        }
+        let other = self.other(index);
+        let pending = leg == Leg::Client && matches!(msg.get(150), Some("6" | "E"));
+        let new_order = matches!(msg.kind.as_str(), "D" | "AB");
+        let once = match self.fault {
+            Fault::FillOnOtherOrder | Fault::FillOnBothOrders => fill,
+            Fault::RejectOnOtherOrder => leg == Leg::Client && msg.kind == "9",
+            Fault::PendingOnOtherOrder => pending,
+            Fault::RequestOnOtherOrder => matches!(msg.kind.as_str(), "F" | "G" | "AC"),
+            _ => false,
+        };
+        if once
+            && !self.fired
+            && let Some(other) = other
+        {
+            self.fired = true;
+            let copy = msg.clone();
+            let tag = if leg == Leg::Venue { 41 } else { 11 };
+            set(&mut msg.fields, tag, &self.live[other][leg.index()]);
+            return if self.fault == Fault::FillOnBothOrders {
+                vec![(leg, copy), (leg, msg)]
+            } else {
+                vec![(leg, msg)]
+            };
+        }
+        match self.fault {
+            Fault::SwappedClOrdIds if leg == Leg::Client && index < 2 && self.live.len() > 1 => {
+                let id = self.live[1 - index][0].clone();
+                set(&mut msg.fields, 11, &id);
+            }
+            Fault::SharedCum if fill => {
+                set(
+                    &mut msg.fields,
+                    14,
+                    &self.cum.iter().sum::<u64>().to_string(),
+                );
+            }
+            Fault::SharedOrderId if leg == Leg::Client && msg.get(37).is_some() => {
+                set(&mut msg.fields, 37, "OMS-ONE");
+            }
+            Fault::SharedExecId if fill => set(&mut msg.fields, 17, "OMS-LAST"),
+            Fault::LastQuantity if new_order => {
+                let qty = msg.get(38).unwrap().to_owned();
+                let first = self.first_qty.get_or_insert(qty).clone();
+                set(&mut msg.fields, 38, &first);
+            }
+            Fault::RejectBySeqNum if msg.kind == "j" => {
+                msg.fields.retain(|(tag, _)| *tag != 379);
+                let seq = self.live[index][0].clone();
+                set(&mut msg.fields, 45, &seq);
+            }
+            Fault::SharedVenueId if new_order => {
+                self.owner.insert("OMS-SAME".into(), index);
+                set(&mut msg.fields, 11, "OMS-SAME");
+            }
+            _ => {}
+        }
+        vec![(leg, msg)]
+    }
+}
+
+/// What the fake OMS does next. Each queue keeps its order, as a TCP connection does.
+#[derive(Debug, Clone, Copy)]
+enum Move {
+    /// The OMS reads a message from this leg.
+    Read(Leg),
+    /// FIXTester reads a message from this leg.
+    Deliver(Leg),
+}
+
+struct Played {
+    verdicts: Vec<Verdict>,
+    /// Each sent message as leg, type and quantity-independent key, in the order of sending.
+    sent: Vec<(Leg, String)>,
+    /// Venue orders that got no last report.
+    open: usize,
+}
+
+/// Plays one round. `pick` chooses among the possible moves.
+fn play(
+    set_up: &[Options],
+    scenarios: &[Scenario],
+    fleet: &mut Fleet,
+    seed: u32,
+    mut pick: impl FnMut(usize) -> usize,
+) -> Played {
+    let runs: Vec<_> = scenarios
+        .iter()
+        .zip(set_up)
+        .enumerate()
+        .map(|(index, (&scenario, options))| Run::new(options, scenario, index))
+        .collect();
+    let mut mix = Mix::new(runs, &mut Rng::new(seed, 1), "Round 1 of 1.".into());
+    let mut inbound: [VecDeque<Out>; 2] = Default::default();
+    let mut outbound: [VecDeque<Msg>; 2] = Default::default();
+    let mut sent = Vec::new();
+    let mut ended = HashSet::new();
+    let mut now = 0;
+    while !mix.done(now) {
+        for out in mix.poll(now) {
+            let msg = Msg {
+                kind: out.kind.into(),
+                fields: out.fields.clone(),
+            };
+            // The ClOrdID stands for MsgSeqNum, which this test does not have.
+            let mut on_wire = msg;
+            let id = get(&out.fields, 11).unwrap_or_default().to_owned();
+            on_wire.fields.push((34, id));
+            mix.sender(out.leg, &on_wire);
+            sent.push((out.leg, format!("{:?}", out.fields)));
+            if out.leg == Leg::Venue && (out.kind == "j" || get(&out.fields, 151) == Some("0")) {
+                let order = get(&out.fields, 37).or_else(|| get(&out.fields, 379));
+                ended.insert(order.unwrap().to_owned());
+            }
+            inbound[out.leg.index()].push_back(out);
+        }
+        let moves: Vec<Move> = [Leg::Client, Leg::Venue]
+            .into_iter()
+            .flat_map(|leg| {
+                let read = (!inbound[leg.index()].is_empty()).then_some(Move::Read(leg));
+                let deliver = (!outbound[leg.index()].is_empty()).then_some(Move::Deliver(leg));
+                read.into_iter().chain(deliver)
+            })
+            .collect();
+        if moves.is_empty() {
+            // Nothing is on its way, so only time can go on.
+            now += 100;
+            assert!(now < 1_000_000, "{scenarios:?} did not finish");
+            continue;
+        }
+        let at = if moves.len() == 1 {
+            0
+        } else {
+            pick(moves.len())
+        };
+        match moves[at] {
+            Move::Read(leg) => {
+                let out = inbound[leg.index()].pop_front().unwrap();
+                for (leg, msg) in fleet.handle(&out) {
+                    outbound[leg.index()].push_back(msg);
+                }
+            }
+            Move::Deliver(leg) => {
+                let msg = outbound[leg.index()].pop_front().unwrap();
+                mix.received(leg, msg, now);
+            }
+        }
+    }
+    let placed = mix
+        .runs
+        .iter()
+        .filter(|r| !r.order.venue.current.is_empty())
+        .count();
+    Played {
+        verdicts: (0..scenarios.len()).map(|i| mix.verdict(i)).collect(),
+        sent,
+        open: placed - ended.len(),
+    }
+}
+
+fn set_up(client: Version, venue: Version, count: usize) -> Vec<Options> {
+    let mut all = vec![options(client, venue); count];
+    mix::own_quantities(&mut all);
+    all
+}
+
+fn runnable(client: Version, venue: Version) -> Vec<usize> {
+    (0..Scenario::ALL.len())
+        .filter(|&i| {
+            let scenario = Scenario::ALL[i];
+            let known = ![client, venue].contains(&Version::Fix42) || !scenario.requires_fix43();
+            known && !mix::needs_the_symbol(scenario.steps())
+        })
+        .collect()
+}
+
+fn pairs() -> impl Iterator<Item = (Version, Version)> {
+    VERSIONS
+        .into_iter()
+        .flat_map(|client| VERSIONS.map(|venue| (client, venue)))
+}
+
+/// A choice from the generator that makes the mix, so that a failing case has only a seed.
+fn picker(seed: u32) -> impl FnMut(usize) -> usize {
+    let mut rng = Rng::new(seed, 99);
+    move |limit| rng.below(limit)
+}
+
+#[test]
+fn a_correct_oms_passes_every_mix_in_every_version_pair_and_no_order_stays_open() {
+    for (client, venue) in pairs() {
+        for (seed, size) in (0..12).flat_map(|seed| [2, 4, ORDERS_MAX].map(|size| (seed, size))) {
+            let rounds = mix::rounds(runnable(client, venue), size, seed);
+            for round in rounds {
+                assert!(round.len() > 1, "{size} left an order alone");
+                let scenarios: Vec<_> = round.iter().map(|&i| Scenario::ALL[i]).collect();
+                let all = set_up(client, venue, scenarios.len());
+                let mut fleet = Fleet::new([client, venue], Single::None, Fault::None);
+                let played = play(&all, &scenarios, &mut fleet, seed, picker(seed));
+                for (verdict, scenario) in played.verdicts.iter().zip(&scenarios) {
+                    assert!(
+                        verdict.pass,
+                        "{client:?}/{venue:?} {scenario:?}: {}",
+                        verdict.reason
+                    );
+                    assert!(
+                        verdict.notes.is_empty(),
+                        "{scenario:?}: {:?}",
+                        verdict.notes
+                    );
+                }
+                assert_eq!(
+                    played.open, 0,
+                    "{client:?}/{venue:?} {scenarios:?} seed {seed}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_oms_that_mixes_up_two_orders_fails_and_names_both() {
+    // Each order of the mix has a fill, a cancel and a reject at some time.
+    let scenarios = [
+        Scenario::CancelAfterPartial,
+        Scenario::CancelReject,
+        Scenario::FillWhileReplacePending,
+    ];
+    for (client, venue) in pairs() {
+        let all = set_up(client, venue, scenarios.len());
+        for fault in FAULTS {
+            let mut fired = 0;
+            for seed in 0..40 {
+                let mut fleet = Fleet::new([client, venue], Single::None, fault);
+                let played = play(&all, &scenarios, &mut fleet, seed, picker(seed));
+                let failed: Vec<_> = played.verdicts.iter().filter(|v| !v.pass).collect();
+                let one_time = matches!(
+                    fault,
+                    Fault::FillOnOtherOrder
+                        | Fault::FillOnBothOrders
+                        | Fault::RejectOnOtherOrder
+                        | Fault::PendingOnOtherOrder
+                        | Fault::RequestOnOtherOrder
+                );
+                if one_time && !fleet.fired {
+                    // The orders did not overlap where the fault needs it.
+                    assert_eq!(failed, Vec::<&Verdict>::new());
+                    continue;
+                }
+                if fault == Fault::SharedCum && failed.is_empty() {
+                    continue;
+                }
+                fired += 1;
+                assert!(
+                    !failed.is_empty(),
+                    "{client:?}/{venue:?} {fault:?} seed {seed}"
+                );
+                // The failure that finds the mix-up names the other order in its own sentence.
+                assert!(
+                    failed.iter().all(|v| !v.declined),
+                    "{fault:?} seed {seed}: {failed:#?}"
+                );
+                let named = failed.iter().any(|v| {
+                    let own = v.reason.split("At the same time").next().unwrap();
+                    own.contains("the order for 1")
+                });
+                assert!(
+                    named,
+                    "{client:?}/{venue:?} {fault:?} seed {seed}: {failed:#?}"
+                );
+            }
+            assert!(
+                fired > 10,
+                "{client:?}/{venue:?} {fault:?} fired {fired} times"
+            );
+        }
+    }
+}
+
+/// What an OMS may do on its own is no mix-up, also when another order waits for the same type
+/// of message.
+#[test]
+fn lawful_answers_of_the_oms_stay_with_their_order() {
+    use Scenario::{BusinessReject, Cancel, CancelReject, PendingNewAck, ReplaceReject};
+    for (client, venue) in pairs() {
+        let all = set_up(client, venue, 4);
+        for seed in 0..25 {
+            let verdicts = |single, fault, scenarios: [Scenario; 4]| {
+                let mut fleet = Fleet::new([client, venue], single, fault);
+                play(&all, &scenarios, &mut fleet, seed, picker(seed)).verdicts
+            };
+            let mixed = [CancelReject, Cancel, CancelReject, ReplaceReject];
+            let refused = verdicts(Single::None, Fault::OwnRefusal, mixed);
+            let count = |pass, declined| {
+                let same = |v: &&Verdict| (v.pass, v.declined) == (pass, declined);
+                refused.iter().filter(same).count()
+            };
+            assert_eq!(
+                (count(true, false), count(false, true)),
+                (3, 1),
+                "{refused:#?}"
+            );
+            for (single, fault, scenarios) in [
+                (Single::None, Fault::RejectBySeqNum, [BusinessReject; 4]),
+                (
+                    Single::LocalPending,
+                    Fault::None,
+                    [PendingNewAck, Cancel, CancelReject, ReplaceReject],
+                ),
+            ] {
+                for verdict in verdicts(single, fault, scenarios) {
+                    assert!(
+                        verdict.pass,
+                        "{client:?}/{venue:?} {fault:?}: {}",
+                        verdict.reason
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_fault_of_one_order_fails_that_order_only() {
+    for (client, venue) in pairs() {
+        let scenarios = [Scenario::PartialFills, Scenario::Cancel, Scenario::Expire];
+        let all = set_up(client, venue, 3);
+        for seed in 0..20 {
+            // Each order has its own OMS, so only the first one drops its fill.
+            let mut fleet = Fleet::new([client, venue], Single::DropFill, Fault::None);
+            let played = play(&all, &scenarios, &mut fleet, seed, picker(seed));
+            let passed: Vec<_> = played.verdicts.iter().map(|v| v.pass).collect();
+            assert_eq!(passed, [false, true, true], "{:#?}", played.verdicts);
+            assert_eq!(played.open, 0);
+        }
+    }
+}
+
+#[test]
+fn a_seed_fixes_the_order_of_the_messages_whatever_the_oms_does_first() {
+    let scenarios = [
+        Scenario::ChainedReplaces,
+        Scenario::PartialFills,
+        Scenario::CancelAfterPartial,
+        Scenario::OrderStatus,
+    ];
+    let all = set_up(Version::Fix44, Version::Fix42, 4);
+    // The IDs of the OMS and the time are not part of the mix.
+    let order = |seed, timing| {
+        let mut fleet = Fleet::new([Version::Fix44, Version::Fix42], Single::None, Fault::None);
+        let played = play(&all, &scenarios, &mut fleet, seed, picker(timing));
+        let sent = played.sent.into_iter().map(|(leg, fields)| {
+            let id = fields.split("(38, ").nth(1).unwrap_or("status");
+            (leg, id.split(')').next().unwrap().to_owned())
+        });
+        sent.collect::<Vec<_>>()
+    };
+    let first = order(7, 1);
+    for timing in 2..30 {
+        assert_eq!(order(7, timing), first);
+    }
+    assert!((8..12).any(|seed| order(seed, 1) != first));
+}
+
+/// Every order in which two orders' messages can pass through the OMS. The relay is correct, so
+/// a failure is a false alarm. With a fault, a pass is a miss.
+#[test]
+fn every_interleaving_of_two_orders_gives_the_right_verdict() {
+    let pairs = [
+        [Scenario::FullFill, Scenario::CancelDirect],
+        [Scenario::VenueReject, Scenario::PartialFills],
+        [Scenario::ReplaceDirect, Scenario::CancelReject],
+    ];
+    let versions = [Version::Fix42, Version::Fix44];
+    let mut cases = 0;
+    for scenarios in pairs {
+        let all = set_up(versions[0], versions[1], 2);
+        for (seed, fault) in (0..6).flat_map(|s| [(s, Fault::None), (s, Fault::SwappedClOrdIds)]) {
+            // Walks the tree of choices, depth first. `path` holds (choice, number of choices).
+            let mut path: Vec<(usize, usize)> = Vec::new();
+            loop {
+                let mut depth = 0;
+                let mut fleet = Fleet::new(versions, Single::None, fault);
+                let played = play(&all, &scenarios, &mut fleet, seed, |limit| {
+                    if depth == path.len() {
+                        path.push((0, limit));
+                    }
+                    depth += 1;
+                    path[depth - 1].0
+                });
+                path.truncate(depth);
+                cases += 1;
+                let passed = played.verdicts.iter().filter(|v| v.pass).count();
+                let expected = if fault == Fault::None { 2 } else { 0 };
+                assert_eq!(passed, expected, "{seed} {path:?} {:#?}", played.verdicts);
+                assert_eq!(played.open, 0, "{seed} {path:?}");
+                while path.last().is_some_and(|(at, limit)| at + 1 == *limit) {
+                    path.pop();
+                }
+                match path.last_mut() {
+                    Some((at, _)) => *at += 1,
+                    None => break,
+                }
+            }
+        }
+    }
+    println!("{cases} interleavings");
+    assert!(cases > 1_000, "{cases}");
+}

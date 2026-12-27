@@ -266,9 +266,87 @@ fn oms_suite_over_tcp_uses_a_saved_profile_and_can_stop_after_one_order() {
 }
 
 #[test]
+fn oms_suite_over_tcp_runs_several_orders_at_the_same_time() {
+    let lab = Lab::start(false);
+    let mixed = |only, together, seed| {
+        lab.command(Command::Suite(Config {
+            together: Some(together),
+            seed,
+            ..lab.config(only)
+        }));
+        lab.store.lab.suite().unwrap()
+    };
+    let report = mixed(None, 6, Some(7));
+    assert!(
+        report
+            .summary()
+            .starts_with("OMS regression · 6 orders at a time, seed 7 · 49 passed"),
+        "{}",
+        report.summary()
+    );
+    // The results keep the order of the list, so two runs compare line by line.
+    let listed: Vec<_> = report.results.iter().map(|r| r.scenario).collect();
+    assert_eq!(listed, Scenario::ALL);
+    for result in &report.results {
+        assert_eq!(result.outcome, Outcome::Pass, "{}", result.reason);
+        // Each result has the messages of its own order only.
+        let orders = result
+            .transcript
+            .iter()
+            .filter(|l| l.sent && (l.raw.contains("|35=D|") || l.raw.contains("|35=AB|")));
+        assert_eq!(orders.count(), 1, "{:?}", result.scenario);
+    }
+    assert_eq!(lab.must_fix(), Vec::<String>::new());
+
+    let report = mixed(Some(Scenario::PartialFills), 4, None);
+    let copies: Vec<_> = report.results.iter().map(|r| r.copy).collect();
+    assert_eq!(copies, [1, 2, 3, 4]);
+    assert_eq!(report.count(Outcome::Pass), 4, "{}", report.summary());
+    drop(lab);
+
+    let faulty = Lab::start(true);
+    faulty.command(Command::Suite(Config {
+        together: Some(3),
+        seed: Some(1),
+        ..faulty.config(Some(Scenario::FullFill))
+    }));
+    let report = faulty.store.lab.suite().unwrap();
+    assert_eq!(report.count(Outcome::Pass), 2, "{}", report.summary());
+    let failed = report.results.iter().find(|r| r.outcome == Outcome::Fail);
+    let reason = &failed.unwrap().reason;
+    for part in [
+        "No ExecutionReport Full fill",
+        "seed 1",
+        "At the same time: the order for",
+    ] {
+        assert!(reason.contains(part), "{part} in {reason}");
+    }
+}
+
+#[test]
 fn oms_suite_refuses_unsafe_session_choices() {
     let lab = Lab::start(false);
     let load = LoadCoordinator::default();
+    let free = r#"{"suite":{"system":{"normal":"ACME"},"all":{"qty":"100","price":"10.25",
+        "venue_expect":"D:38=(any)"}}}"#;
+    for (together, seed, profile, text) in [
+        (Some(11), None, None, "1 to 10 orders"),
+        (Some(0), None, None, "1 to 10 orders"),
+        (None, Some(7), None, "A seed needs 2 or more orders"),
+        (Some(2), None, Some(free), "need the client's OrderQty (38)"),
+    ] {
+        let config = Config {
+            together,
+            seed,
+            profile: profile.map(|text| serde_json::from_str(text).unwrap()),
+            ..lab.config(None)
+        };
+        let result = lab
+            .store
+            .counterparty(&lab.sessions, &load, Command::Suite(config));
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(text), "{error}");
+    }
     let mut same = lab.config(None);
     same.venue = same.client;
     let error = lab

@@ -2844,6 +2844,15 @@ fn oms_regression_runs_from_the_conformance_tab_and_shows_each_verdict() {
         accesskit::Role::Label,
         "Each request and reply was relayed once.",
     );
+    ui.enter("Seed", "7");
+    ui.click("Run OMS regression");
+    ui.wait_for(accesskit::Role::Label, "A seed needs 2 or more orders");
+    ui.enter("Orders at the same time", "3");
+    ui.click("Run OMS regression");
+    ui.wait_for(
+        accesskit::Role::Label,
+        "3 orders at a time, seed 7 · 3 passed · 0 failed",
+    );
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     relay.join().unwrap();
 }

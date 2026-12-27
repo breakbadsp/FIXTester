@@ -331,6 +331,13 @@
         <div id="ct-oms-layer" class="oms-inputs"></div>
         <div class="row" style="flex-wrap: wrap">
           <select id="ct-oms-case" aria-label="OMS scenario"></select>
+          <label title="Mixes the messages of up to 10 scenarios on the same two sessions."
+            >Orders at the same time
+            <input id="ct-oms-together" type="number" min="1" max="10" placeholder="1" style="width: var(--field-sm)"
+          /></label>
+          <label title="The seed in a result repeats its mix."
+            >Seed <input id="ct-oms-seed" type="number" min="0" placeholder="New" style="width: var(--field-sm)"
+          /></label>
           <button
             id="ct-oms-check"
             title="Sends one order, closes it, and shows the reason if the OMS refuses it."

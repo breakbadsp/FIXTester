@@ -31,6 +31,9 @@ pub struct Report {
 pub struct Suite {
     pub name: String,
     pub sessions: Vec<Session>,
+    /// The run kept several orders open at the same time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mixed: Option<oms::Mixed>,
     /// Why the run ended before its last scenario finished, if it did.
     pub halted: Option<String>,
     pub results: Vec<CaseResult>,
@@ -119,8 +122,9 @@ impl Suite {
     }
 
     pub(super) fn summary(&self) -> String {
+        let mixed = self.mixed.map_or_default(|mixed| format!(" · {mixed}"));
         format!(
-            "{} · {} passed · {} failed · {} inconclusive · {} skipped",
+            "{}{mixed} · {} passed · {} failed · {} inconclusive · {} skipped",
             self.name,
             self.count(Outcome::Pass),
             self.count(Outcome::Fail),
@@ -143,12 +147,16 @@ impl From<&oms::SuiteReport> for Suite {
                 session("client", &report.client, report.client_version),
                 session("venue", &report.venue, report.venue_version),
             ],
+            mixed: report.mixed,
             halted: report.halted.clone(),
             results: report
                 .results
                 .iter()
                 .map(|r| CaseResult {
-                    id: wire_name(&r.scenario),
+                    id: match r.copy {
+                        1 => wire_name(&r.scenario),
+                        copy => format!("{}_{copy}", wire_name(&r.scenario)),
+                    },
                     title: r.title.into(),
                     outcome: r.outcome,
                     reason: r.reason.clone(),
@@ -311,6 +319,7 @@ mod tests {
         let suite = |halted: Option<&str>, count: usize| Suite {
             name: "oms_regression".into(),
             sessions: vec![],
+            mixed: None,
             halted: halted.map(str::to_owned),
             results: vec![
                 CaseResult {
@@ -370,6 +379,7 @@ mod tests {
         };
         let result = oms::ScenarioResult {
             scenario: oms::Scenario::NewAck,
+            copy: 1,
             title: "New",
             outcome: Outcome::Pass,
             reason: String::new(),
@@ -383,6 +393,7 @@ mod tests {
             client_version: "FIX.4.4",
             venue_version: "FIX.4.4",
             preflight: false,
+            mixed: None,
             halted: None,
             results: vec![result],
         });
