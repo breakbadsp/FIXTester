@@ -44,6 +44,15 @@ fn open_orders(wire: &[Wire]) -> Vec<String> {
         let order = orders
             .iter_mut()
             .find(|(names, _)| names.iter().any(|name| name == id || name == old));
+        let cancels = *sent && msg.kind == "8" && msg.get(150) == Some("4");
+        if cancels
+            && order
+                .as_ref()
+                .is_none_or(|(_, l)| l.as_deref() == Some("0"))
+        {
+            orders.push((vec![format!("{id} canceled, but it was not open")], None));
+            continue;
+        }
         let Some((names, leaves)) = order.filter(|_| *sent && msg.kind == "8") else {
             continue;
         };
