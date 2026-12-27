@@ -240,7 +240,7 @@ impl<'a> Mix<'a> {
     }
 
     /// The run whose own ID the message carries. A new venue order has no known ID yet.
-    fn by_id(&self, leg: Leg, msg: &Msg) -> Option<usize> {
+    pub fn by_id(&self, leg: Leg, msg: &Msg) -> Option<usize> {
         let tags: &[u32] = match msg.kind.as_str() {
             "j" => &[379],
             "F" | "G" | "AC" => &[41, 11],

@@ -229,6 +229,20 @@ struct Played {
     open: usize,
 }
 
+/// FIXTester's own IDs start with T and the number of the run.
+fn check_sender(mix: &mut Mix, out: &Out, on_wire: &Msg) {
+    let sender = mix.sender(out.leg, on_wire);
+    // An ID that the OMS gave to two orders cannot tell which of them the message is for.
+    if get(&out.fields, 11) == Some("OMS-SAME") {
+        return;
+    }
+    let mut ids = out.fields.iter();
+    let own = ids.find_map(|(_, value)| value.strip_prefix("T-"));
+    if let Some(own) = own.and_then(|own| own.split('-').next()) {
+        assert_eq!(sender.to_string(), own, "{on_wire:?}");
+    }
+}
+
 /// Plays one round. `pick` chooses among the possible moves.
 fn play(
     set_up: &[Options],
@@ -260,7 +274,7 @@ fn play(
             let mut on_wire = msg;
             let id = get(&out.fields, 11).unwrap_or_default().to_owned();
             on_wire.fields.push((34, id));
-            mix.sender(out.leg, &on_wire);
+            check_sender(&mut mix, &out, &on_wire);
             sent.push((out.leg, format!("{:?}", out.fields)));
             if out.leg == Leg::Venue && (out.kind == "j" || get(&out.fields, 151) == Some("0")) {
                 let order = get(&out.fields, 37).or_else(|| get(&out.fields, 379));
@@ -340,7 +354,12 @@ fn picker(seed: u32) -> impl FnMut(usize) -> usize {
 fn a_correct_oms_passes_every_mix_in_every_version_pair_and_no_order_stays_open() {
     for (client, venue) in pairs() {
         for (seed, size) in (0..12).flat_map(|seed| [2, 4, ORDERS_MAX].map(|size| (seed, size))) {
-            let rounds = mix::rounds(runnable(client, venue), size, seed);
+            let all = runnable(client, venue);
+            let rounds = mix::rounds(all.clone(), size, seed);
+            let mut ran = rounds.concat();
+            ran.sort_unstable();
+            assert_eq!(ran, all, "each scenario runs once");
+            assert!(rounds.iter().all(|round| round.len() <= size));
             for round in rounds {
                 assert!(round.len() > 1, "{size} left an order alone");
                 let scenarios: Vec<_> = round.iter().map(|&i| Scenario::ALL[i]).collect();
@@ -438,7 +457,9 @@ fn lawful_answers_of_the_oms_stay_with_their_order() {
         for seed in 0..25 {
             let verdicts = |single, fault, scenarios: [Scenario; 4]| {
                 let mut fleet = Fleet::new([client, venue], single, fault);
-                play(&all, &scenarios, &mut fleet, seed, picker(seed)).verdicts
+                let played = play(&all, &scenarios, &mut fleet, seed, picker(seed));
+                assert_eq!(played.open, 0, "{client:?}/{venue:?} {fault:?} seed {seed}");
+                played.verdicts
             };
             let mixed = [CancelReject, Cancel, CancelReject, ReplaceReject];
             let refused = verdicts(Single::None, Fault::OwnRefusal, mixed);
@@ -506,6 +527,91 @@ fn a_new_order_that_fails_its_checks_does_not_stay_open() {
     }
 }
 
+/// Two IDs on one message can name two orders. The one that the message is about decides.
+#[test]
+fn the_id_that_a_message_is_about_names_its_order() {
+    let all = set_up(Version::Fix44, Version::Fix44, 2);
+    let runs = all.iter().enumerate().map(|(index, options)| {
+        let mut run = Run::new(options, Scenario::Cancel, index);
+        run.order.client.start(&format!("C{index}"));
+        run.order.venue.start(&format!("V{index}"));
+        run
+    });
+    let mut mix = Mix::new(runs.collect(), &mut Rng::new(1, 1), String::new());
+    let owner = |mix: &Mix, leg, kind: &str, fields: &[(u32, &str)]| {
+        let fields = fields.iter().map(|(t, v)| (*t, (*v).to_owned())).collect();
+        let kind = kind.into();
+        mix.by_id(leg, &Msg { kind, fields })
+    };
+    for kind in ["F", "G", "AC"] {
+        // A reused ClOrdID must not hide the order that the request is for.
+        assert_eq!(
+            owner(&mix, Leg::Venue, kind, &[(11, "V0"), (41, "V1")]),
+            Some(1)
+        );
+        assert_eq!(
+            owner(&mix, Leg::Venue, kind, &[(11, "V0"), (41, "?")]),
+            Some(0)
+        );
+    }
+    assert_eq!(
+        owner(&mix, Leg::Client, "8", &[(11, "C1"), (41, "C0")]),
+        Some(1)
+    );
+    assert_eq!(
+        owner(&mix, Leg::Client, "8", &[(11, "?"), (41, "C0")]),
+        Some(0)
+    );
+    assert_eq!(owner(&mix, Leg::Client, "j", &[(379, "C1")]), Some(1));
+    assert_eq!(owner(&mix, Leg::Client, "8", &[(11, "V1")]), None);
+
+    // A run without a mass cancel has a blank ID for it. A blank ClOrdID names no run.
+    assert_eq!(owner(&mix, Leg::Client, "8", &[(11, "")]), None);
+    mix.runs[1].order.mass = ("CM".into(), "VM".into());
+    assert_eq!(owner(&mix, Leg::Client, "r", &[(11, "CM")]), Some(1));
+    assert_eq!(owner(&mix, Leg::Venue, "q", &[(11, "VM")]), Some(1));
+    assert_eq!(owner(&mix, Leg::Venue, "q", &[(11, "CM")]), None);
+
+    // Only a business reject to the client names FIXTester's own request by its MsgSeqNum.
+    let own = |(tag, value): (u32, &str)| (tag, value.to_owned());
+    let request = Msg {
+        kind: "F".into(),
+        fields: [(34, "7"), (11, "C1")].map(own).to_vec(),
+    };
+    assert_eq!(mix.sender(Leg::Client, &request), 1);
+    assert_eq!(owner(&mix, Leg::Client, "j", &[(45, "7")]), Some(1));
+    assert_eq!(owner(&mix, Leg::Client, "3", &[(45, "7")]), None);
+    assert_eq!(owner(&mix, Leg::Venue, "j", &[(45, "7")]), None);
+}
+
+/// The quantity tells the venue orders apart, so each is another whole number of 10 lots.
+#[test]
+fn each_order_of_a_mix_gets_its_own_whole_quantity() {
+    let mut one = options(Version::Fix44, Version::Fix44);
+    one.lot = 5;
+    let mut all = vec![one; 4];
+    all[2].qty = 150;
+    mix::own_quantities(&mut all);
+    let quantities: Vec<_> = all.iter().map(|one| one.qty).collect();
+    assert_eq!(quantities, [100, 150, 200, 250]);
+}
+
+/// A profile that frees the venue's OrderQty would remove what tells the orders apart.
+#[test]
+fn a_mix_needs_the_quantity_of_the_client_at_the_venue() {
+    let allowed = |leg: Leg, rules: &str| {
+        let mut all = set_up(Version::Fix44, Version::Fix44, 2);
+        all[1].rules[leg.index()] = profile::parse_rules(rules).unwrap();
+        mix::check(all.iter()).is_ok()
+    };
+    assert!(allowed(Leg::Venue, ""));
+    assert!(allowed(Leg::Venue, "38=(same)\n44=(any)"));
+    assert!(allowed(Leg::Client, "38=(any)"));
+    for free in ["38=(any)", "38=500", "38=(present)", "AB:38=(any)"] {
+        assert!(!allowed(Leg::Venue, free), "{free}");
+    }
+}
+
 #[test]
 fn a_new_order_that_comes_too_late_is_canceled_with_its_own_terms() {
     for (client, venue) in pairs() {
@@ -551,6 +657,25 @@ fn a_new_order_that_comes_too_late_is_canceled_with_its_own_terms() {
         let owner = mix.sender(Leg::Venue, &on_wire);
         assert!(!verdicts(&mix)[owner].pass && !never(&verdicts(&mix)[owner]));
     }
+}
+
+/// A seed in an old report must give the same mix in this build. The numbers are SplitMix64 for
+/// the start value 5 << 20 ^ 1.
+#[test]
+fn a_seed_gives_the_same_mix_in_every_build() {
+    let mut rng = Rng::new(5, 1);
+    let numbers: Vec<_> = (0..6).map(|_| rng.below(1_000_000)).collect();
+    assert_eq!(
+        numbers,
+        [113_550, 643_268, 97_158, 765_845, 364_671, 116_399]
+    );
+    let mut items: Vec<_> = (0..8).collect();
+    Rng::new(5, 1).shuffle(&mut items);
+    assert_eq!(items, [5, 4, 7, 3, 0, 2, 1, 6]);
+    assert_eq!(
+        mix::rounds((0..7).collect(), 3, 5),
+        [vec![1, 3, 2], vec![0, 4], vec![5, 6]]
+    );
 }
 
 #[test]
