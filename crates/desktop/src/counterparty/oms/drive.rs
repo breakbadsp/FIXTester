@@ -62,6 +62,21 @@ impl Config {
         &self,
         saved: impl FnOnce(&str) -> Result<Option<LoadGlobals>>,
     ) -> Result<LoadGlobals> {
+        // Only a profile can give a default. Without one, a forgotten side must not become Buy.
+        let blank = [
+            ("symbol", self.symbol.trim().is_empty()),
+            ("side", self.side.trim().is_empty()),
+            ("qty", self.qty == 0),
+            ("price", self.price.trim().is_empty()),
+            ("reply_ms", self.reply_ms == 0),
+        ];
+        if self.profile.is_none()
+            && let Some((name, _)) = blank.into_iter().find(|(_, blank)| *blank)
+        {
+            return Err(invalid(format!(
+                "Without a test profile, the suite is missing field `{name}`, or it is blank or 0."
+            )));
+        }
         let mut group = match &self.profile {
             None => LoadGlobals::default(),
             Some(serde_json::Value::String(label)) => saved(label)?
@@ -89,21 +104,6 @@ impl Config {
         }
         if venue.profile.role != Role::Acceptor {
             return Err(invalid("Choose an acceptor session for the venue leg."));
-        }
-        // Only a profile can give a default. Without one, a forgotten side must not become Buy.
-        let blank = [
-            ("symbol", self.symbol.trim().is_empty()),
-            ("side", self.side.trim().is_empty()),
-            ("qty", self.qty == 0),
-            ("price", self.price.trim().is_empty()),
-            ("reply_ms", self.reply_ms == 0),
-        ];
-        if self.profile.is_none()
-            && let Some((name, _)) = blank.into_iter().find(|(_, blank)| *blank)
-        {
-            return Err(invalid(format!(
-                "Without a test profile, the suite is missing field `{name}`, or it is blank or 0."
-            )));
         }
         let group = self.group(saved)?;
         let number = |value: u64| {
