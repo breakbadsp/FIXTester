@@ -466,6 +466,10 @@ impl<'a> Run<'a> {
                         self.faulty.last_fill.clone_from(&reply_out.fields);
                     }
                     self.sent.clone_from(&reply_out.fields);
+                    if report.reference.is_none() {
+                        let exec = value_of(&self.sent, Key::Tag(17)).map(str::to_owned);
+                        self.faulty.correct.extend(exec);
+                    }
                     out.push(reply_out);
                     self.waiting = Some((Wait::Client(Box::new(report)), deadline));
                 }

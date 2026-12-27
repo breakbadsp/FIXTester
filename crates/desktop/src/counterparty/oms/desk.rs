@@ -52,6 +52,8 @@ pub enum Slip {
     RelaysCancelReject,
     /// Drops the venue's reject of a cancel or a replace.
     LosesCancelReject,
+    /// Tells the venue that it does not know the correct trade that fills the order.
+    DisputesLastTrade,
     /// Passes an awkward trade on twice, with two ExecIDs.
     RelaysTradeTwice,
     /// Keeps an awkward trade to itself, but passes its bust on.
@@ -708,6 +710,10 @@ impl Desk {
                 set(&mut fields, 151, &format_qty(book.qty - book.cum));
             }
             Slip::LateFillTotals if closed => set(&mut fields, 14, "0"),
+            Slip::DisputesLastTrade if !odd && !wrong_totals && right[1] == 0 => {
+                let dispute = vec![(37, "V".into()), (17, exec), (127, "C".into())];
+                return Decision::Both(fields, vec![(Leg::Venue, msg("Q", dispute))]);
+            }
             Slip::RelaysTradeTwice if odd || wrong_totals => self.twice = true,
             Slip::MixedTotals if wrong_totals => set(&mut fields, 14, &format_qty(told[0])),
             _ => {}

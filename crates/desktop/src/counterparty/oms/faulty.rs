@@ -4,8 +4,8 @@ use super::order::{Order, Report, SCALE, Special};
 use super::profile::{self, TagValue};
 use super::script::{Bad, Odd, Part, Reply, Request};
 use super::{
-    Action, Leg, Msg, Out, Run, SETTLE_MS, Scenario, Version, Wait, format_qty, kind_name,
-    parse_qty, set, shown, venue_kind,
+    Action, Difference, Expect, Leg, Msg, Out, Run, SETTLE_MS, Scenario, Version, Wait, format_qty,
+    kind_name, parse_qty, set, shown, venue_kind,
 };
 use std::fmt::Write as _;
 
@@ -31,6 +31,8 @@ pub(super) struct Faulty {
     /// The last fill, for a copy with the same ExecID.
     pub last_fill: Vec<(u32, String)>,
     odd: Vec<OddSent>,
+    /// The ExecID of each correct venue report that is no bust or correction.
+    pub correct: Vec<String>,
     /// The last state of the order before the current one.
     old_state: Option<Report>,
     /// A second request that the OMS holds while the first one is open.
@@ -67,6 +69,7 @@ pub(super) struct BadRequest {
 #[derive(Debug, Clone)]
 struct OddSent {
     odd: Odd,
+    exec: Option<String>,
     /// The true state of the order after it.
     report: Report,
     /// The cancel ID, if a client cancel closed the order. FIX does not say which ID a later
@@ -185,6 +188,7 @@ impl Run<'_> {
             let report = self.state_report();
             self.faulty.odd.push(OddSent {
                 odd: Odd::OrderCopy,
+                exec: None,
                 report,
                 cancel: None,
                 wrong: None,
@@ -400,6 +404,7 @@ impl Run<'_> {
         let cancel = cancel.filter(|id| is_closed(report.status) && **id != report.client.0);
         self.faulty.odd.push(OddSent {
             odd,
+            exec: super::value_of(&fields, super::Key::Tag(17)).map(str::to_owned),
             cancel: cancel.cloned(),
             report,
             wrong,
@@ -565,8 +570,11 @@ impl Run<'_> {
         }
         for tag in [38, 44] {
             let sent = super::value_of(&request.fields, super::Key::Tag(tag)).and_then(parse_qty);
-            if let Some(value) = sent {
-                fields.number(tag, value)?;
+            match sent {
+                // The dictionary check reports a cancel without its quantity.
+                Some(value) if msg.kind == "F" => fields.number_if_present(tag, value)?,
+                Some(value) => fields.number(tag, value)?,
+                None => {}
             }
         }
         // An order that fails a check stays open, so `close_orders` rejects it.
@@ -752,7 +760,23 @@ impl Run<'_> {
         let mut fields = self.expect(msg, Leg::Client);
         fields.text(39, "8")?;
         fields.number(14, 0)?;
-        fields.number(151, 0)
+        fields.number(151, 0)?;
+        let differences = self.relayed_tags(request, fields)?;
+        self.note(differences);
+        Ok(())
+    }
+
+    /// The relay of a reject keeps what the venue said.
+    fn relayed_tags(
+        &self,
+        request: &BadRequest,
+        mut fields: Expect,
+    ) -> Result<Vec<Difference>, String> {
+        if request.forwarded {
+            let (tags, kind) = (&self.options.venue_extra, &fields.msg.kind);
+            fields.finish(&profile::tags_for(tags, self.options.venue, kind))?;
+        }
+        Ok(fields.differences)
     }
 
     fn check_cancel_refusal(&mut self, request: &BadRequest, msg: &Msg) -> Result<(), String> {
@@ -781,15 +805,17 @@ impl Run<'_> {
         if !request.forwarded {
             return Ok(());
         }
-        // The reject is a relay, so it keeps what the venue said.
         if msg.get(102).is_some()
             && let Some(reason) = super::value_of(&self.sent, super::Key::Tag(102))
         {
             fields.text(102, reason)?;
         }
-        fields.finish(&[])?;
-        let differences = fields.differences;
+        let differences = self.relayed_tags(request, fields)?;
         self.note(differences);
+        // The reject of an order can have a placeholder in place of its OrderID.
+        if matches!(request.bad, Bad::State(_)) && self.order.base() != "8" {
+            self.check_order_id(&self.state_report(), msg)?;
+        }
         Ok(())
     }
 
@@ -844,14 +870,26 @@ impl Run<'_> {
 
 /// The reaction to a faulty venue report.
 impl Run<'_> {
-    /// An OMS can tell the venue that it does not accept a report.
+    /// An OMS can tell the venue that it does not accept a faulty report, or the bust of one.
     pub(super) fn told_the_venue(&mut self, leg: Leg, msg: &Msg) -> bool {
+        let id = msg.get(if msg.kind == "Q" { 17 } else { 379 });
+        let is = |exec: &String| id == Some(exec);
+        // The client sent the copy of an order.
+        let odd = |sent: &&OddSent| sent.odd != Odd::OrderCopy;
+        let mut faulty = self.faulty.odd.iter().filter(odd).peekable();
         let told = leg == Leg::Venue
             && self.faulty.closes
             && matches!(msg.kind.as_str(), "Q" | "j" | "3")
-            // The client sent the copy of an order.
-            && self.faulty.odd.last().is_some_and(|sent| sent.odd != Odd::OrderCopy);
+            && faulty.peek().is_some()
+            && (faulty.any(|sent| sent.exec.as_ref().is_some_and(is))
+                || !self.faulty.correct.iter().any(is));
         if told {
+            if id.is_none() {
+                self.notes.push(format!(
+                    "The OMS did not say which venue report it refuses: {}",
+                    msg.summary()
+                ));
+            }
             let kind = match msg.kind.as_str() {
                 "Q" => "DontKnowTrade",
                 "3" => "Reject",

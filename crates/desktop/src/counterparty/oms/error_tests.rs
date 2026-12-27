@@ -546,6 +546,14 @@ fn one_different_field_changes_the_verdict_only_if_it_is_wrong() {
         // The quantity of a cancel, held or not.
         (S::CancelCanceledOrder, Style::Forwards, V, "F", "2", &[(38, "77")], "OrderQty (38)"),
         (S::CancelWhileReplacePending, Style::Holds, V, "F", "1", &[(38, "77")], "OrderQty (38)"),
+        (S::CancelUnknownOrder, Style::Forwards, V, "F", "1", &[(38, "")], PASS),
+        (S::CancelUnknownOrder, Style::Forwards, V, "F", "1", &[(38, "77")], "OrderQty (38)"),
+        (S::ReplaceUnknownOrder, Style::Forwards, V, "G", "1", &[(38, "")], "OrderQty (38)"),
+        // What the OMS tells the venue about a report. E3 is the overfill.
+        (S::Overfill, Style::Disputes, V, "Q", "1", &[(17, "T-0-E2")], "Unexpected 35=Q"),
+        (S::Overfill, Style::Disputes, V, "Q", "1", &[(17, "")], PASS),
+        (S::Overfill, Style::Disputes, V, "Q", "1", &[(35, "j")], PASS),
+        (S::Overfill, Style::Disputes, V, "Q", "1", &[(35, "j"), (379, "T-0-E2")], "Unexpected 35=j"),
         // The refusal of an order.
         (S::ZeroQuantity, Style::RefusesWithJ, C, "j", "", &[(379, "")], PASS),
         (S::ZeroQuantity, Style::RefusesWithJ, C, "j", "", &[(379, ""), (372, "F")], "Unexpected"),
@@ -568,6 +576,11 @@ fn one_different_field_changes_the_verdict_only_if_it_is_wrong() {
         (S::CancelWhileReplacePending, Style::RefusesLate, C, "9", "", &[(39, "4")], "OrdStatus (39)"),
         (S::CancelWhileReplacePending, Style::Holds, C, "9", "", &[(41, "OTHER")], "OrigClOrdID (41)"),
         (S::CancelCanceledOrder, Style::Forwards, C, "9", "", &[(102, "77")], "CxlRejReason (102)"),
+        (S::CancelCanceledOrder, Style::Forwards, C, "9", "", &[(37, "OTHER")], "OrderID (37)"),
+        (S::CancelTooLate, Style::Forwards, C, "9", "", &[(37, "OTHER")], "OrderID (37)"),
+        (S::CancelTooLate, Style::Forwards, C, "9", "", &[(37, "NONE")], PASS),
+        (S::ReplaceTooLate, Style::Forwards, C, "9", "", &[(37, "OTHER")], "OrderID (37)"),
+        (S::CancelRejectedOrder, Style::Forwards, C, "9", "", &[(37, "OTHER")], PASS),
         // A held cancel shows in the state of the order.
         (S::CancelWhileReplacePending, Style::Holds, C, "8", "5", &[(39, "6")], PASS),
         (S::CancelWhileReplacePending, Style::Holds, C, "8", "5", &[(39, "E")], "OrdStatus (39)"),
@@ -737,5 +750,60 @@ fn an_order_with_an_id_that_fixtester_cannot_send_back_is_closed() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn a_dispute_of_a_correct_trade_is_no_reaction_to_a_faulty_report() {
+    let filled_at_the_end = |scenario: &Scenario| {
+        let steps = scenario.steps();
+        let odd = steps.iter().position(|step| matches!(step, Step::Odd(_)));
+        odd.is_some() && steps.ends_with(&[Step::Venue(script::Reply::Fill(script::Part::Rest))])
+    };
+    let scenarios: Vec<_> = faulty().filter(filled_at_the_end).collect();
+    assert!(
+        scenarios.contains(&S::RepeatedFill) && scenarios.len() > 8,
+        "{scenarios:?}"
+    );
+    for pair in pairs() {
+        for &scenario in &scenarios {
+            let (v, _) = run(pair, scenario, Slip::DisputesLastTrade, Style::Refuses);
+            let case = format!("{pair:?} {scenario:?}: {}", v.reason);
+            assert!(
+                !v.pass && !v.declined && v.reason.contains("35=Q"),
+                "{case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_relay_of_a_reject_keeps_the_venue_tags_of_the_profile() {
+    for scenario in [
+        S::CancelTooLate,
+        S::ReplaceTooLate,
+        S::CancelUnknownOrder,
+        S::OffTickPrice,
+    ] {
+        let mut options = options(Version::Fix44, Version::Fix44);
+        options.venue_extra = vec![profile::TagValue::new(9100, "VENUE")];
+        let differences = |keeps: bool| {
+            let mut oms = Oms::new(Version::Fix44, Version::Fix44, Fault::None);
+            oms.desk.style = Style::Forwards;
+            let change = |leg, msg: &mut Msg, _: usize| {
+                let reject = msg.kind == "9" || msg.get(150) == Some("8");
+                if leg == Leg::Client && reject && !keeps {
+                    msg.fields.retain(|(tag, _)| *tag != 9100);
+                }
+            };
+            let (v, ..) = simulate_oms(&options, scenario, oms, || 0, change);
+            assert!(v.pass, "{scenario:?}: {}", v.reason);
+            v.differences.iter().filter(|d| d.key == "9100").count()
+        };
+        assert_eq!(
+            (differences(true), differences(false)),
+            (0, 1),
+            "{scenario:?}"
+        );
     }
 }
