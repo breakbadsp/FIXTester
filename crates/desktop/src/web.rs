@@ -1229,6 +1229,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // One request after another, as the form sends them.
     async fn web_api_lists_oms_scenarios_and_accepts_the_suite_command_shape() {
         use axum::body::to_bytes;
 
