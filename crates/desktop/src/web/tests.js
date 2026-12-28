@@ -573,6 +573,7 @@ function omsInputs(id, inputs, values, above) {
   node.innerHTML = inputs.map((i) => `<label>${esc(i.label)} ${field(i)}</label>`).join('');
   node.oninput = (e) => {
     values[e.target.dataset.key] = e.target.value;
+    omsCommand();
   };
 }
 function omsLevels() {
@@ -602,6 +603,7 @@ function drawOmsForm() {
 }
 function loadOms(group, level = '') {
   oms.group = structuredClone(group);
+  omsCommand();
   oms.level = level;
   drawOmsForm();
 }
@@ -650,6 +652,10 @@ async function refreshOms(status) {
     ct('oms-case').innerHTML =
       '<option value="">All scenarios</option>' +
       data.catalogue.map((s) => `<option value="${s.scenario}">${esc(s.title)}</option>`).join('');
+  if (!ct('oms-outage').options.length)
+    ct('oms-outage').innerHTML =
+      '<option value="">None</option>' +
+      data.outages.map((o) => `<option value="${o.outage}">${esc(o.title)}</option>`).join('');
   oms.data = data;
   if (!oms.group) {
     loadOms(omsSaved(data.default_label) || data.new_profile);
@@ -657,6 +663,12 @@ async function refreshOms(status) {
   }
   renderOms(data.report, data.summary);
 }
+const omsCommand = () =>
+  (ct('oms-command').textContent =
+    ct('oms-outage').value === 'restart_command'
+      ? `Runs on the FIXTester computer: ${oms.group.suite.system.restart_command || '(no command)'}`
+      : '');
+ct('oms-outage').onchange = omsCommand;
 const omsNumber = (id) => (ct(id).value.trim() === '' ? null : Number(ct(id).value));
 const runOms = (preflight) =>
   testAction(() =>
@@ -668,6 +680,8 @@ const runOms = (preflight) =>
       preflight,
       together: omsNumber('oms-together'),
       seed: omsNumber('oms-seed'),
+      outage: ct('oms-outage').value || null,
+      reconnect_ms: omsNumber('oms-reconnect') ?? 0,
     }),
   );
 ct('oms-run').onclick = runOms(false);

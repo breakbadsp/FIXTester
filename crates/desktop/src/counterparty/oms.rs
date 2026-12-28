@@ -12,14 +12,18 @@ mod mix;
 #[cfg(test)]
 mod mix_tests;
 mod order;
+mod outage;
+#[cfg(test)]
+mod outage_tests;
 mod profile;
 mod script;
 #[cfg(test)]
 mod tests;
 
-pub use drive::{Config, Line, Mixed, Outcome, ScenarioResult, SuiteReport};
+pub use drive::{CaseId, Config, Line, Mixed, Outcome, ScenarioResult, SuiteReport};
 pub(crate) use drive::{Legs, Plan, run_suite};
 pub use mix::ORDERS_MAX;
+pub use outage::{Break, Outage};
 pub use profile::{Input, Layer, Level, SuiteProfile, System, TagValue};
 pub(crate) use profile::{Key, carries, in_group, leg_field, writable};
 pub use script::{Entry, Scenario, ScenarioGroup};
@@ -217,14 +221,19 @@ impl std::fmt::Display for Difference {
 
 /// One scenario as a pure state machine. The caller owns the sockets and the clock.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // Independent facts.
 pub struct Run<'a> {
     options: &'a Options,
-    scenario: Scenario,
+    title: &'static str,
     steps: &'static [Step],
     index: usize,
     order: Order,
     step: usize,
     waiting: Option<(Wait, u64)>,
+    /// The venue goes on without the relay of its last reply, because a leg is down.
+    ahead: bool,
+    /// What the client must receive after `waiting`, with the venue message that it relays.
+    later: VecDeque<(Wait, Vec<(u32, String)>)>,
     inbox: [VecDeque<Msg>; 2],
     failure: Option<String>,
     notes: Vec<String>,
@@ -241,6 +250,14 @@ pub struct Run<'a> {
     /// The ClOrdID of the last client request.
     asked: String,
     declined: Option<String>,
+    /// `declined` is an answer of the OMS, not a deadline of a person.
+    refused: bool,
+    /// An outage test ended before this order was finished.
+    abandoned: bool,
+    /// The client can get a pending report of the OMS in place of the venue's.
+    own_pending: bool,
+    /// The ClOrdID on the last pending report that relayed nothing.
+    pending_seen: Option<String>,
     /// The script stopped, and the OMS still answers the client on its own.
     ignore_rest: bool,
     faulty: faulty::Faulty,
@@ -265,12 +282,14 @@ impl<'a> Run<'a> {
         );
         Self {
             options,
-            scenario,
+            title: scenario.title(),
             steps: scenario.steps(),
             index,
             order,
             step: 0,
             waiting: None,
+            ahead: false,
+            later: VecDeque::new(),
             inbox: [VecDeque::new(), VecDeque::new()],
             failure: None,
             notes: Vec::new(),
@@ -283,6 +302,10 @@ impl<'a> Run<'a> {
             client_execs: Vec::new(),
             asked: String::new(),
             declined: None,
+            refused: false,
+            abandoned: false,
+            own_pending: false,
+            pending_seen: None,
             ignore_rest: false,
             faulty: faulty::Faulty::new(scenario),
             turns: None,
@@ -371,6 +394,13 @@ impl<'a> Run<'a> {
                 }
                 return out;
             }
+            if self.waiting.is_none()
+                && let Some((wait, sent)) = self.later.pop_front()
+            {
+                let deadline = self.deadline(&wait, now);
+                self.sent = sent;
+                self.waiting = Some((wait, deadline));
+            }
             if let Some((wait, deadline)) = self.waiting.take() {
                 if self.split_mass_cancel(&wait, now) {
                     continue;
@@ -392,6 +422,7 @@ impl<'a> Run<'a> {
                     }
                     Taken::Unexpected(reason) => self.fail(now, reason),
                     Taken::Empty if self.own_answer(&wait, now) => {}
+                    Taken::Empty if self.knows_pending(&wait) => {}
                     Taken::Empty if now >= deadline && self.answered_by_person(&wait) => {
                         self.decline(
                             now,
@@ -416,10 +447,14 @@ impl<'a> Run<'a> {
                     }
                     Taken::Empty => {
                         self.waiting = Some((wait, deadline));
-                        return out;
+                        if !self.ahead {
+                            return out;
+                        }
                     }
                 }
-                continue;
+                if self.waiting.is_none() {
+                    continue;
+                }
             }
             // The cancel that closes an order is the last step, so nothing waits for another turn.
             if self.turns == Some(0) && !self.closing {
@@ -432,7 +467,6 @@ impl<'a> Run<'a> {
             self.turns = self.turns.map(|turns| turns - 1);
             self.step += 1;
             self.faulty.sent |= step.is_faulty();
-            let deadline = now + self.options.reply_ms;
             match step {
                 Step::Client(_) | Step::ResentNew => {
                     let request = match step {
@@ -452,11 +486,7 @@ impl<'a> Run<'a> {
                     self.sent.clone_from(&request_out.fields);
                     out.push(request_out);
                     let wait = Wait::Venue(request);
-                    let deadline = match self.options.people_ms {
-                        Some(ms) if self.answered_by_person(&wait) => now + ms,
-                        _ => deadline,
-                    };
-                    self.waiting = Some((wait, deadline));
+                    self.waiting = Some((wait.clone(), self.deadline(&wait, now)));
                 }
                 Step::Venue(reply) => {
                     self.settle_local_pending();
@@ -465,13 +495,13 @@ impl<'a> Run<'a> {
                     if report.last.is_some() {
                         self.faulty.last_fill.clone_from(&reply_out.fields);
                     }
-                    self.sent.clone_from(&reply_out.fields);
                     if report.reference.is_none() {
-                        let exec = value_of(&self.sent, Key::Tag(17)).map(str::to_owned);
+                        let exec = value_of(&reply_out.fields, Key::Tag(17)).map(str::to_owned);
                         self.faulty.correct.extend(exec);
                     }
+                    self.later
+                        .push_back((Wait::Client(Box::new(report)), reply_out.fields.clone()));
                     out.push(reply_out);
-                    self.waiting = Some((Wait::Client(Box::new(report)), deadline));
                 }
                 Step::ResendNew => out.push(self.resend_new(true, now)),
                 Step::Bad(bad) => {
@@ -487,6 +517,14 @@ impl<'a> Run<'a> {
                 }
                 Step::Fresh => self.start_fresh(),
             }
+        }
+    }
+
+    fn deadline(&self, wait: &Wait, now: u64) -> u64 {
+        match self.options.people_ms {
+            _ if self.ahead => u64::MAX,
+            Some(ms) if self.answered_by_person(wait) => now + ms,
+            _ => now + self.options.reply_ms,
         }
     }
 
@@ -571,6 +609,7 @@ impl<'a> Run<'a> {
             msg.summary(),
             msg.get(58).unwrap_or("(no text)")
         );
+        self.refused = true;
         self.decline(now, reason);
         true
     }
@@ -832,6 +871,7 @@ impl<'a> Run<'a> {
                 continue;
             }
             if leg == Leg::Client && msg.local_pending() {
+                self.pending_seen = msg.get(11).map(str::to_owned);
                 self.notes.push(format!(
                     "Extra pending report on the client leg: {}",
                     msg.summary()
@@ -862,6 +902,18 @@ impl<'a> Run<'a> {
             && msg.get(17).is_some_and(|id| !id.is_empty())
     }
 
+    /// The OMS told the client itself that this request is pending, so it need not relay the
+    /// same state from the venue.
+    fn knows_pending(&self, wait: &Wait) -> bool {
+        let Wait::Client(report) = wait else {
+            return false;
+        };
+        let exec_type = report.exec_type(self.options.client, &self.order.fills);
+        self.own_pending
+            && matches!(exec_type.as_str(), "6" | "E")
+            && self.pending_seen.as_ref() == Some(&self.asked)
+    }
+
     /// A pending report that reached the client before a venue reply was sent cannot relay that
     /// reply. It becomes a note, so a dropped relay times out instead of passing.
     fn settle_local_pending(&mut self) {
@@ -869,6 +921,7 @@ impl<'a> Run<'a> {
         let mut kept = VecDeque::with_capacity(inbox.len());
         while let Some(msg) = inbox.pop_front() {
             if msg.local_pending() {
+                self.pending_seen = msg.get(11).map(str::to_owned);
                 self.notes.push(format!(
                     "Extra pending report on the client leg: {}",
                     msg.summary()
@@ -1200,7 +1253,8 @@ impl<'a> Run<'a> {
         }
         if report.action.has_trade_values()
             && report.reference.is_none()
-            && let Some(fill) = self.order.fills.last_mut()
+            // The venue can be some fills ahead of the client.
+            && let Some(fill) = self.order.fills.iter_mut().find(|f| f.client_exec.is_none())
         {
             fill.client_exec = Some(exec.to_owned());
         }

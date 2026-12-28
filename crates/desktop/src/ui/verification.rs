@@ -2853,8 +2853,55 @@ fn oms_regression_runs_from_the_conformance_tab_and_shows_each_verdict() {
         accesskit::Role::Label,
         "3 orders at a time, seed 7 · 3 passed · 0 failed",
     );
+    // The form takes no text while a run is busy, also when its result is already there.
+    ui.wait_until("the mix to finish", |workspace| {
+        !workspace.store.lab.status().busy
+    });
+
+    ui.enter("Orders at the same time", "");
+    ui.enter("Seed", "");
+    let outage = ui.wait_for(accesskit::Role::ComboBox, "Outage test");
+    ui.action(outage, accesskit::Action::Click);
+    ui.click("The restart command of the profile restarts the OMS");
+    ui.wait_for(accesskit::Role::Label, "Enter the restart command under");
+    let system = ui.wait_for(accesskit::Role::DisclosureTriangle, "System under test");
+    ui.action(system, accesskit::Action::Click);
+    ui.enter("Restart command", "restart-oms");
+    ui.wait_for(accesskit::Role::Label, "Runs on this computer: restart-oms");
+    // A click by AccessKit leaves the list open, and a second one would close it.
+    if ui
+        .find(accesskit::Role::Button, "Drop the client leg")
+        .is_none()
+    {
+        ui.action(outage, accesskit::Action::Click);
+    }
+    ui.click("Drop the client leg");
+    ui.click("Run OMS regression");
+    ui.wait_for(accesskit::Role::Label, "An outage test has its own orders.");
+    let id = ui.wait_for(
+        accesskit::Role::ComboBox,
+        "Acknowledged order fills in one execution",
+    );
+    if ui.find(accesskit::Role::Button, "All scenarios").is_none() {
+        ui.action(id, accesskit::Action::Click);
+    }
+    ui.click("All scenarios");
+    // This relay does not log on a second time.
+    ui.enter("Reconnect (ms)", "500");
+    ui.click("Run OMS regression");
+    ui.wait_for(
+        accesskit::Role::Label,
+        "OMS outage test · 0 passed · 0 failed · 1 inconclusive",
+    );
+    let report = ui.workspace.store.lab.suite().unwrap();
+    let reason = &report.results[0].reason;
+    assert!(
+        reason.contains("did not log on again on the client leg within 500 ms"),
+        "{reason}"
+    );
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    relay.join().unwrap();
+    // The relay ended with its client leg.
+    let _ = relay.join();
 }
 
 #[test]

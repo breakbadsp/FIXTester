@@ -108,6 +108,10 @@ impl WebState {
             loopback_only,
         }
     }
+
+    pub(crate) fn has_token(&self) -> bool {
+        self.auth_token.is_some()
+    }
 }
 
 /// Runs the embedded Web UI server until Ctrl-C / SIGTERM.
@@ -1336,6 +1340,73 @@ mod tests {
             });
             let (status, text) = call(&app, "POST", "/api/tests", body.to_string()).await;
             assert!(status.is_client_error() && text.contains(error), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_web_server_with_a_token_changes_or_runs_the_restart_command() {
+        const TOKEN: &str = "secret-qa-token";
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("restart.sqlite3")).unwrap();
+        let pair = engine.create_loopback_pair().unwrap();
+        let open = build_router(WebState::new(engine.clone(), None, false, true));
+        let locked = build_router(WebState::new(
+            engine.clone(),
+            Some(TOKEN.into()),
+            false,
+            true,
+        ));
+        let post = async |app: &Router, uri: &str, body: &serde_json::Value| {
+            let request = HttpRequest::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::HOST, "127.0.0.1:8080")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let resp = app.clone().oneshot(request).await.unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await;
+            let text = String::from_utf8_lossy(&bytes.unwrap()).into_owned();
+            (status, text)
+        };
+        let group = |label: &str, command: &str, qty: &str| {
+            serde_json::json!({"label": label, "symbols": "ACME", "suite": {
+                "system": {"restart_command": command}, "all": {"qty": qty, "price": "10.25"}}})
+        };
+        let refused = |(status, text): (StatusCode, String)| {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+            assert!(text.contains("a web server with an access token"), "{text}");
+        };
+        let save = "/api/load/globals";
+        refused(post(&open, save, &group("UAT", "restart-oms", "100")).await);
+        let (status, text) = post(&open, save, &group("UAT", " ", "100")).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        refused(post(&open, save, &group("UAT", "restart-oms", "100")).await);
+
+        let (status, text) = post(&locked, save, &group("UAT", "restart-oms", "100")).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        // Without a token, the other settings still change and the command stays.
+        let (status, text) = post(&open, save, &group("UAT", "restart-oms", "200")).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        refused(post(&open, save, &group("UAT", "restart-oms; id", "200")).await);
+        refused(post(&open, save, &group("Copy", "restart-oms", "200")).await);
+        let book = engine.load_globals().unwrap();
+        assert_eq!(book.groups.len(), 1);
+        assert_eq!(book.groups[0].restart_command(), "restart-oms");
+
+        // The sessions do not run, so the accepted request stops at the next check.
+        for profile in [serde_json::json!("UAT"), group("Mine", "id", "100")] {
+            let run = serde_json::json!({"op": "suite", "client": pair.initiator_id,
+                "venue": pair.acceptor_id, "profile": profile, "outage": "restart_command"});
+            refused(post(&open, "/api/tests", &run).await);
+            let (_, text) = post(&locked, "/api/tests", &run).await;
+            assert!(text.contains("Start the session"), "{text}");
+            let mut own = run.clone();
+            own["outage"] = "restart".into();
+            let (_, text) = post(&open, "/api/tests", &own).await;
+            assert!(text.contains("Start the session"), "{text}");
         }
     }
 

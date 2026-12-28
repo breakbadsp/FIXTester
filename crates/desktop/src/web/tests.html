@@ -338,6 +338,13 @@
           <label title="The seed in a result repeats its mix."
             >Seed <input id="ct-oms-seed" type="number" min="0" placeholder="New" style="width: var(--field-sm)"
           /></label>
+          <label title="Drops the connections or restarts the OMS while orders are open. It replaces the scenarios."
+            >Outage test <select id="ct-oms-outage"></select></label>
+          <label title="How long the OMS has to log on again after an outage."
+            >Reconnect (ms)
+            <input id="ct-oms-reconnect" type="number" min="0" max="3600000" placeholder="60000" style="width: var(--field-sm)"
+          /></label>
+          <span id="ct-oms-command" class="mono wrap"></span>
           <button
             id="ct-oms-check"
             title="Sends one order, closes it, and shows the reason if the OMS refuses it."

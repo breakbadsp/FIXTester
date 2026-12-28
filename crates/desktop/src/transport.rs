@@ -1,5 +1,8 @@
+mod line;
 mod peer;
 pub mod sync;
+
+pub(crate) use line::Line;
 
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -26,6 +29,8 @@ use crate::{Result, invalid};
 
 const POLL: Duration = Duration::from_millis(25);
 const MAX_AUTO_MATCH_RETRIES: usize = 3;
+/// The pause before a kept line connects again.
+const RECONNECT: Duration = Duration::from_millis(100);
 /// The operator decision that an interrupted reset needs.
 pub const UNCONFIRMED_RESET: &str = "The last reset Logon was not confirmed. The peer may or \
      may not have reset. Check its next numbers, then reset again or keep the reserved numbers.";
@@ -101,6 +106,7 @@ struct Worker {
     stop: Arc<AtomicBool>,
     force_stop: Arc<AtomicBool>,
     status: Arc<Mutex<Status>>,
+    line: Arc<line::Switch>,
     send: SyncSender<Command>,
     thread: JoinHandle<()>,
     automated: bool,
@@ -109,23 +115,29 @@ struct Worker {
 }
 
 enum Offer {
-    Inactive,
+    Inactive(Command),
     Full(Command),
     Closed,
 }
 
-/// Queues a command for an active session.
+/// Queues a command for an active session, or for one whose line the suite holds down.
 fn offer(
     stop: &AtomicBool,
     status: &Mutex<Status>,
+    line: &line::Switch,
     send: &SyncSender<Command>,
     command: Command,
 ) -> std::result::Result<(), Offer> {
     let status = status
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if stop.load(Ordering::Relaxed) || status.phase != Phase::Link(State::Active) {
-        return Err(Offer::Inactive);
+    let ready = match status.phase {
+        Phase::Link(State::Active) => true,
+        Phase::Link(State::Disconnected) => line.get() == Line::Down,
+        _ => false,
+    };
+    if stop.load(Ordering::Relaxed) || !ready {
+        return Err(Offer::Inactive(command));
     }
     // The acceptor changes phase under this lock before it drains commands.
     send.try_send(command).map_err(|error| match error {
@@ -140,10 +152,36 @@ pub struct Handle {
     pub(crate) quick_execution: Arc<Mutex<()>>,
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<Status>>,
+    line: Arc<line::Switch>,
     send: SyncSender<Command>,
 }
 
 impl Handle {
+    pub(crate) fn set_line(&self, line: Line) {
+        self.line.set(line);
+    }
+
+    /// The line is down and the session keeps what it must send.
+    pub(crate) fn offline(&self) -> bool {
+        self.line.get() == Line::Down && self.status().phase == Phase::Link(State::Disconnected)
+    }
+
+    /// The session thread runs and has no order to stop.
+    pub(crate) fn running(&self) -> bool {
+        !self.stop.load(Ordering::Relaxed) && self.status().phase != Phase::Stopped
+    }
+
+    pub(crate) fn notice(&self) -> String {
+        self.status().notice
+    }
+
+    fn status(&self) -> Status {
+        self.status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     pub fn active(&self) -> bool {
         !self.stop.load(Ordering::Relaxed)
             && self
@@ -198,6 +236,22 @@ impl Handle {
         }
     }
 
+    /// Gives the messages to the session if it can take them now, or gives them back. A session
+    /// whose connection just ended can take them later.
+    pub(crate) fn try_burst(
+        &self,
+        messages: Vec<Application>,
+    ) -> std::result::Result<(), Vec<Application>> {
+        let command = Command::Burst(messages);
+        match offer(&self.stop, &self.status, &self.line, &self.send, command) {
+            Err(Offer::Inactive(Command::Burst(back)) | Offer::Full(Command::Burst(back))) => {
+                Err(back)
+            }
+            // The worker ended, and `running` tells it.
+            _ => Ok(()),
+        }
+    }
+
     fn offer_request(&self, request: SendRequest) -> Result<()> {
         self.offer_command(Command::App(Box::new(request)))
     }
@@ -205,13 +259,13 @@ impl Handle {
     fn offer_command(&self, mut command: Command) -> Result<()> {
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
         loop {
-            match offer(&self.stop, &self.status, &self.send, command) {
+            match offer(&self.stop, &self.status, &self.line, &self.send, command) {
                 Ok(()) => return Ok(()),
                 Err(Offer::Full(back)) if std::time::Instant::now() < deadline => {
                     command = back;
                     thread::sleep(Duration::from_millis(2));
                 }
-                Err(Offer::Inactive) => return Err(invalid("The session is not active.")),
+                Err(Offer::Inactive(_)) => return Err(invalid("The session is not active.")),
                 Err(_) => return Err(invalid("The session did not accept the message.")),
             }
         }
@@ -261,6 +315,7 @@ impl Sessions {
             quick_execution: Arc::clone(&worker.quick_execution),
             stop: Arc::clone(&worker.stop),
             status: Arc::clone(&worker.status),
+            line: Arc::clone(&worker.line),
             send: worker.send.clone(),
         })
     }
@@ -378,11 +433,13 @@ impl Sessions {
             seq: checkpoint.seq,
             ..Status::default()
         }));
+        let line = Arc::<line::Switch>::default();
         let (send, commands) = sync_channel(1);
         let control = Control {
             stop: Arc::clone(&stop),
             force_stop: Arc::clone(&force_stop),
             status: Arc::clone(&status),
+            line: Arc::clone(&line),
             commands,
             rules,
             auto_match: AtomicBool::new(matching),
@@ -390,7 +447,7 @@ impl Sessions {
         };
         let thread = thread::Builder::new()
             .name(format!("fix-session-{id}"))
-            .spawn(move || run_worker(open, &saved, &control, listener.as_ref()))?;
+            .spawn(move || run_worker(open, &saved, &control, listener))?;
         self.workers.insert(
             id,
             Worker {
@@ -398,6 +455,7 @@ impl Sessions {
                 stop,
                 force_stop,
                 status,
+                line,
                 send,
                 thread,
                 automated,
@@ -506,8 +564,15 @@ impl Sessions {
             .workers
             .get(&id)
             .ok_or_else(|| invalid("Start the selected session."))?;
-        offer(&worker.stop, &worker.status, &worker.send, command).map_err(|error| match error {
-            Offer::Inactive => invalid("The selected session is not active."),
+        let offered = offer(
+            &worker.stop,
+            &worker.status,
+            &worker.line,
+            &worker.send,
+            command,
+        );
+        offered.map_err(|error| match error {
+            Offer::Inactive(_) => invalid("The selected session is not active."),
             Offer::Full(_) | Offer::Closed => invalid("The session cannot accept another command."),
         })
     }
@@ -535,6 +600,7 @@ struct Control {
     stop: Arc<AtomicBool>,
     force_stop: Arc<AtomicBool>,
     status: Arc<Mutex<Status>>,
+    line: Arc<line::Switch>,
     commands: Receiver<Command>,
     rules: Option<Rules>,
     auto_match: AtomicBool,
@@ -550,8 +616,15 @@ impl Control {
         self.force_stop.load(Ordering::Relaxed)
     }
 
+    /// The connection ended. Returns whether the suite wants a new one.
+    fn reconnects(&self) -> bool {
+        self.line.disconnected();
+        self.line.get() != Line::Normal && !self.stopping()
+    }
+
+    /// An outage test must see the gap in the numbers, so a kept line never adopts them.
     fn auto_matching(&self) -> bool {
-        self.auto_match.load(Ordering::Relaxed)
+        self.auto_match.load(Ordering::Relaxed) && self.line.get() == Line::Normal
     }
 
     fn finish_one_shot_match(&self) {
@@ -574,7 +647,7 @@ fn run_worker(
     open: impl FnOnce() -> Result<Store>,
     saved: &SavedProfile,
     control: &Control,
-    listener: Option<&TcpListener>,
+    listener: Option<TcpListener>,
 ) {
     let id = saved.id;
     crate::log_event(format_args!(
@@ -599,12 +672,28 @@ fn run_worker(
 fn run_initiator(store: &mut Store, saved: &SavedProfile, control: &Control) -> Result<()> {
     let mut retries = 0;
     let mut prior_matched_outbound = None;
-    loop {
-        let stream = TcpStream::connect_timeout(&saved.profile.address, Duration::from_secs(3))?;
-        if control.stopping() {
-            return Ok(());
+    let mut outbox = line::Outbox::default();
+    while line::wait_until_up(store, saved.id, control, &mut outbox)? {
+        let connected = TcpStream::connect_timeout(&saved.profile.address, Duration::from_secs(3))
+            .map_err(crate::Error::from)
+            .and_then(|stream| {
+                if control.stopping() {
+                    return Ok(peer::ConnectOutcome::Done);
+                }
+                let matched = prior_matched_outbound;
+                peer::connect(stream, store, saved, control, matched, &mut outbox)
+            });
+        if !matches!(connected, Err(crate::Error::Database(_))) && control.reconnects() {
+            control.update(|status| {
+                status.phase = Phase::Link(State::Disconnected);
+                if let Err(error) = &connected {
+                    status.notice = error.to_string();
+                }
+            });
+            thread::sleep(RECONNECT);
+            continue;
         }
-        match peer::connect(stream, store, saved, control, prior_matched_outbound)? {
+        match connected? {
             peer::ConnectOutcome::Done => return Ok(()),
             peer::ConnectOutcome::RetryWithSender(expected) => {
                 retries += 1;
@@ -622,6 +711,7 @@ fn run_initiator(store: &mut Store, saved: &SavedProfile, control: &Control) -> 
             }
         }
     }
+    Ok(())
 }
 
 fn bind(address: SocketAddr) -> Result<TcpListener> {
@@ -632,17 +722,36 @@ fn bind(address: SocketAddr) -> Result<TcpListener> {
 }
 
 fn listen(
-    listener: &TcpListener,
+    listener: TcpListener,
     store: &mut Store,
     saved: &SavedProfile,
     control: &Control,
 ) -> Result<()> {
+    let address = listener.local_addr()?;
+    let mut listener = Some(listener);
     let mut prior_matched_outbound = None;
+    let mut outbox = line::Outbox::default();
     while !control.stopping() {
+        match control.line.get() {
+            Line::Down => {
+                // The peer must find a closed port, not a connection that never answers.
+                listener = None;
+                if !line::wait_until_up(store, saved.id, control, &mut outbox)? {
+                    break;
+                }
+            }
+            Line::Normal => outbox.clear(),
+            Line::Keep | Line::Hold => {}
+        }
+        let listener = match &mut listener {
+            Some(listener) => listener,
+            closed => closed.insert(bind(address)?),
+        };
         control.update(|status| status.phase = Phase::Listening);
         match listener.accept() {
             Ok((stream, _)) => {
-                let result = peer::connect(stream, store, saved, control, prior_matched_outbound);
+                let matched = prior_matched_outbound;
+                let result = peer::connect(stream, store, saved, control, matched, &mut outbox);
                 if matches!(result, Err(crate::Error::Database(_))) {
                     return result.map(|_| ());
                 }
@@ -662,7 +771,10 @@ fn listen(
                         Ok(peer::ConnectOutcome::Done) => {}
                     }
                 });
-                drain_pending_commands(control);
+                // A kept line sends a waiting command later.
+                if !control.reconnects() {
+                    drain_pending_commands(control);
+                }
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(POLL),
             Err(err) => return Err(err.into()),

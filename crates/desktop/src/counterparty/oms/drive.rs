@@ -1,7 +1,9 @@
 //! Runs the suite on two live Workstation sessions.
+mod outage;
+
 use super::mix::{self, Mix, ORDERS_MAX, Rng};
 use super::profile::{self, Layer};
-use super::{Difference, Leg, Msg, Options, Run, Scenario, Verdict};
+use super::{Break, Difference, Leg, Msg, Options, Outage, Run, Scenario, Verdict};
 use crate::counterparty::live::Captured;
 use crate::counterparty::{Area, Direction, Hit, Lab, Problem, Severity, input};
 use crate::load::LoadGlobals;
@@ -51,6 +53,40 @@ pub struct Config {
     /// Repeats the mix of an earlier run. Without it, each run has a new one.
     #[serde(default)]
     pub seed: Option<u32>,
+    /// Tests lost connections or an OMS restart with open orders, in place of the scenarios.
+    #[serde(default)]
+    pub outage: Option<Outage>,
+    /// How long the OMS has to log on again after an outage. Blank for 60 s.
+    #[serde(default)]
+    pub reconnect_ms: u64,
+}
+
+/// What one result is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(untagged)]
+pub enum CaseId {
+    Scenario(Scenario),
+    Outage(Break),
+}
+
+impl PartialEq<Scenario> for CaseId {
+    fn eq(&self, other: &Scenario) -> bool {
+        *self == Self::Scenario(*other)
+    }
+}
+
+impl CaseId {
+    /// FIXTester sends wrong messages on purpose.
+    pub fn is_faulty(self) -> bool {
+        matches!(self, Self::Scenario(scenario) if scenario.is_faulty())
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Scenario(scenario) => scenario.title(),
+            Self::Outage(kind) => kind.title(),
+        }
+    }
 }
 
 /// Scenarios that ran at the same time. The seed gives the same mix again.
@@ -73,6 +109,7 @@ pub(crate) struct Plan {
     versions: [Version; 2],
     preflight: bool,
     mixed: Option<Mixed>,
+    outage: Option<outage::Outages>,
     /// The agreed tags and values of the client and the venue leg.
     pub allowed: [String; 2],
 }
@@ -90,7 +127,13 @@ impl Plan {
             .unwrap_or_default();
         // An order can wait for its turn behind each other one.
         let orders = self.mixed.map_or(1, |mixed| mixed.together as u64);
-        longest.saturating_mul(orders)
+        let outage = self.outage.as_ref().map_or(0, |outage| {
+            let limits = outage.limits();
+            let options = outage.options.as_ref();
+            let reply = options.map_or(0, |o| o.reply_ms.max(o.people_ms.unwrap_or_default()));
+            limits.reconnect_ms + limits.restart_ms + reply
+        });
+        longest.saturating_mul(orders).max(outage)
     }
 }
 
@@ -153,6 +196,62 @@ impl Config {
         Ok(Some(Mixed { together, seed }))
     }
 
+    fn outages(
+        &self,
+        group: &LoadGlobals,
+        direct: &Layer,
+        session: &profile::Session,
+    ) -> Result<Option<outage::Outages>> {
+        let Some(which) = self.outage.filter(|_| !self.preflight) else {
+            return Ok(None);
+        };
+        if self.only.is_some() || self.together.unwrap_or(1) != 1 {
+            return Err(invalid(
+                "An outage test has its own orders. Run it without a chosen scenario and without several orders at the same time.",
+            ));
+        }
+        let command = match which {
+            Outage::RestartCommand => {
+                let command = group.restart_command();
+                if command.is_empty() {
+                    return Err(invalid(
+                        "Enter the restart command in the test profile, or restart the OMS yourself.",
+                    ));
+                }
+                Some(command.to_owned())
+            }
+            _ => None,
+        };
+        if self.reconnect_ms > outage::RECONNECT_MS_MAX {
+            return Err(invalid("Enter a reconnect time of up to 1 hour."));
+        }
+        // A plain order, as in the setup check.
+        let options = profile::resolve(group, direct, Scenario::NewAck, session)?;
+        mix::check(options.iter())?;
+        Ok(Some(outage::Outages {
+            which,
+            options,
+            command,
+            reconnect_ms: match self.reconnect_ms {
+                0 => outage::RECONNECT_MS,
+                ms => ms,
+            },
+        }))
+    }
+
+    /// The scenarios of the run, in order.
+    fn scenarios(&self, mixed: Option<Mixed>) -> Vec<Scenario> {
+        match (self.only, mixed) {
+            (Some(scenario), Some(mixed)) if !mix::runs_alone(scenario) => {
+                vec![scenario; mixed.together]
+            }
+            (Some(scenario), _) => vec![scenario],
+            (None, _) if self.preflight => vec![Scenario::NewAck],
+            (None, _) if self.outage.is_some() => Vec::new(),
+            (None, _) => Scenario::ALL.to_vec(),
+        }
+    }
+
     pub(crate) fn plan(
         &self,
         client: &SavedProfile,
@@ -190,14 +289,8 @@ impl Config {
             utc_ms,
         };
         let mixed = self.mixed(utc_ms)?;
-        let scenarios = match (self.only, mixed) {
-            (Some(scenario), Some(mixed)) if !mix::runs_alone(scenario) => {
-                vec![scenario; mixed.together]
-            }
-            (Some(scenario), _) => vec![scenario],
-            (None, _) if self.preflight => vec![Scenario::NewAck],
-            (None, _) => Scenario::ALL.to_vec(),
-        };
+        let outage = self.outages(&group, &direct, &session)?;
+        let scenarios = self.scenarios(mixed);
         let cases = scenarios
             .into_iter()
             .map(|scenario| {
@@ -226,6 +319,7 @@ impl Config {
             cases,
             versions,
             mixed,
+            outage,
             preflight: self.preflight,
             allowed: versions.map(|version| profile::allowed(&group, &direct, version)),
         })
@@ -251,7 +345,7 @@ pub struct Line {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ScenarioResult {
-    pub scenario: Scenario,
+    pub scenario: CaseId,
     /// 1 for the first run of a scenario. A mix of one scenario runs it several times.
     pub copy: usize,
     pub title: &'static str,
@@ -287,6 +381,8 @@ pub struct SuiteReport {
     pub preflight: bool,
     /// The run kept several orders open at the same time.
     pub mixed: Option<Mixed>,
+    /// The run tested outages, not the scenarios.
+    pub outage: bool,
     /// Why the run ended before its last scenario finished, if it did.
     pub halted: Option<String>,
     pub results: Vec<ScenarioResult>,
@@ -308,8 +404,13 @@ impl SuiteReport {
             return format!("Setup check · {verdict}");
         }
         let mixed = self.mixed.map_or_default(|mixed| format!(" · {mixed}"));
+        let name = if self.outage {
+            "OMS outage test"
+        } else {
+            "OMS regression"
+        };
         format!(
-            "OMS regression{mixed} · {} passed · {} failed · {} inconclusive · {} skipped",
+            "{name}{mixed} · {} passed · {} failed · {} inconclusive · {} skipped",
             self.count(Outcome::Pass),
             self.count(Outcome::Fail),
             self.count(Outcome::Inconclusive),
@@ -468,7 +569,7 @@ impl Plan {
             })
             .collect();
         match self.mixed {
-            Some(mixed) if !mix::judges_itself(runs[0].scenario) => {
+            Some(mixed) if !mix::judges_itself(self.cases[cases[0]].0) => {
                 let place = format!("Round {} of {rounds}, seed {}.", round + 1, mixed.seed);
                 Mix::new(runs, &mut Rng::new(mixed.seed, round + 1), place)
             }
@@ -509,6 +610,7 @@ impl Plan {
             venue_version: self.versions[1].begin_string(),
             preflight: self.preflight,
             mixed: self.mixed,
+            outage: self.outage.is_some(),
             halted: None,
             results: self.results(),
         }
@@ -516,11 +618,17 @@ impl Plan {
 
     /// One result for each case, before it runs.
     fn results(&self) -> Vec<ScenarioResult> {
+        let scenarios = self.cases.iter();
+        let scenarios = scenarios.map(|(one, options)| (CaseId::Scenario(*one), options));
+        let breaks = self.outage.iter().flat_map(|outages| {
+            let breaks = outages.which.breaks().iter();
+            breaks.map(|kind| (CaseId::Outage(*kind), &outages.options))
+        });
         let mut results: Vec<ScenarioResult> = Vec::with_capacity(self.cases.len());
-        for (scenario, options) in &self.cases {
-            let copy = 1 + results.iter().filter(|r| r.scenario == *scenario).count();
+        for (scenario, options) in scenarios.chain(breaks) {
+            let copy = 1 + results.iter().filter(|r| r.scenario == scenario).count();
             results.push(ScenarioResult {
-                scenario: *scenario,
+                scenario,
                 copy,
                 title: scenario.title(),
                 outcome: Outcome::Skipped,
@@ -535,6 +643,13 @@ impl Plan {
 }
 
 pub(crate) fn run_suite(lab: &Lab, legs: &Legs, plan: &Plan) -> SuiteOutput {
+    match &plan.outage {
+        Some(outages) => outage::run(lab, legs, plan, outages),
+        None => run_scenarios(lab, legs, plan),
+    }
+}
+
+fn run_scenarios(lab: &Lab, legs: &Legs, plan: &Plan) -> SuiteOutput {
     let client = &legs.client.0;
     let venue = &legs.venue.0;
     let mut report = plan.report(client, venue);
