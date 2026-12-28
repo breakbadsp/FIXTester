@@ -122,7 +122,7 @@ the background. The launcher prints the process ID and log path. Each
 launch writes stdout and stderr to `logs/fixtester-<UTC timestamp>-<PID>.log`
 beside the executable. Use `./fixtester --version` to check the version.
 The version ends with the git commit of the build, for example
-`FIXTester 0.22.0 (4b8ecbf)`. `-dirty` marks uncommitted changes, and the
+`FIXTester 0.23.0 (4b8ecbf)`. `-dirty` marks uncommitted changes, and the
 commit is `unknown` for a build without git. Each UI shows the same text.
 Run `./fixtester` to keep it in the foreground. To stop a packaged Linux
 instance, run `./kill.sh PID` with the process ID from the launcher.
