@@ -205,6 +205,10 @@ again after you change it.
   the order forms, the blotter, automation, load tests, DMA history analysis and
   the OMS suite are off for the session. They would show or send wrong data. Use
   **Raw FIX** to send.
+- FIXTester compares the names of the fields and the descriptions of the codes
+  with the standard ones. If a code keeps its standard meaning, give it the
+  description of the public QuickFIX files, for example `GOOD_TILL_CANCEL`, or no
+  description. Another wording counts as another meaning.
 - Raw FIX puts the header fields of the file first. It cannot send a repeating
   group in the header.
 - The session layer stays standard: Logon, sequence numbers, resends, and the

@@ -151,7 +151,7 @@ impl Application {
             return Err(invalid("The message has too many fields."));
         }
         for (number, value) in &fields {
-            if reserved(dialect, *number) {
+            if reserved(dialect, *number) || header_group(dialect, kind, *number) {
                 return Err(invalid(format!(
                     "Tag {number} is reserved or requires a length/data pair."
                 )));
@@ -197,14 +197,7 @@ const SESSION_ENVELOPE_TAGS: &[u32] = &[8, 9, 34, 49, 52, 56, 10, 43, 97, 122, 3
 fn reserved(dialect: Dialect, number: u32) -> bool {
     let dict = dialect.dictionary();
     let header = if dialect.is_custom() {
-        // The session cannot write a group in the header.
-        let grouped = dict
-            .header
-            .groups
-            .iter()
-            .any(|group| in_group(group, number))
-            && !dict.messages.iter().any(|def| in_body(def, number));
-        number == tag::MSG_TYPE || SESSION_ENVELOPE_TAGS.contains(&number) || grouped
+        number == tag::MSG_TYPE || SESSION_ENVELOPE_TAGS.contains(&number)
     } else {
         dict.header.contains(number)
     };
@@ -215,6 +208,19 @@ fn reserved(dialect: Dialect, number: u32) -> bool {
             .data_fields()
             .iter()
             .any(|&(length, data)| number == length || number == data)
+}
+
+/// Whether `number` belongs to a group of the header and not to the body of this message. The
+/// session cannot write a group in the header.
+fn header_group(dialect: Dialect, kind: &str, number: u32) -> bool {
+    let dict = dialect.dictionary();
+    dialect.is_custom()
+        && dict
+            .header
+            .groups
+            .iter()
+            .any(|group| in_group(group, number))
+        && dict.message(kind).is_none_or(|def| !in_body(def, number))
 }
 
 fn in_body(message: &MessageDef, number: u32) -> bool {

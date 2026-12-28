@@ -443,6 +443,7 @@ fn parse_raw_tokens(
         state,
     );
     check_msg_type_and_limits(state);
+    check_header_groups(dialect, state);
 }
 
 fn split_tokens(
@@ -780,6 +781,26 @@ fn check_msg_type_and_limits(state: &mut ParseState) {
                 FIELDS_MAX - 8
             ),
         );
+    }
+}
+
+fn check_header_groups(dialect: Dialect, state: &mut ParseState) {
+    let Some(kind) = state.msg_type.as_deref() else {
+        return;
+    };
+    for (number, _) in &state.body {
+        if super::header_group(dialect, kind, *number) {
+            push_issue(
+                &mut state.issues,
+                RawValidationSeverity::Error,
+                Some(*number),
+                dialect
+                    .dictionary()
+                    .field(*number)
+                    .map(|f| f.name.to_owned()),
+                format!("Tag {number} is in a header group. Raw FIX cannot send a header group."),
+            );
+        }
     }
 }
 

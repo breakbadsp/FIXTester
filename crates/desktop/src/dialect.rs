@@ -391,25 +391,37 @@ pub(crate) fn order_fields(version: Version) -> BTreeSet<u32> {
 }
 
 /// Whether the codes keep their meaning. A venue can keep the name of `OrdType` and swap Market and
-/// Limit. Descriptions differ in wording, so one that shares a word with the standard one is the
-/// same, unless it is the standard description of another code. A code without a description is
-/// taken as standard.
+/// Limit. A description that is not the standard one, apart from its case, punctuation and the
+/// words that [`meaning`] ignores, counts as another meaning. A code without a description is taken
+/// as standard.
 fn same_values(ours: &FieldDef, standard: &FieldDef) -> bool {
     let plain = |name: &str| words(name).concat();
     ours.values.iter().all(|value| {
         let Some(known) = standard.values.iter().find(|v| v.value == value.value) else {
             return true;
         };
-        let name = plain(value.name);
         // The public QuickFIX files describe the Boolean codes with these words.
-        let boolean = matches!((value.value, name.as_str()), ("Y", "yes") | ("N", "no"));
-        if boolean || value.name == value.value || name == plain(known.name) {
-            return true;
-        }
-        let expected = words(known.name);
-        !standard.values.iter().any(|v| plain(v.name) == name)
-            && words(value.name).iter().any(|word| expected.contains(word))
+        let boolean = matches!(
+            (value.value, plain(value.name).as_str()),
+            ("Y", "yes") | ("N", "no")
+        );
+        boolean
+            || value.name == value.value
+            || plain(value.name) == plain(known.name)
+            || meaning(value.name) == meaning(known.name)
     })
+}
+
+/// The words of a description without `order`, and with one spelling of `till`.
+fn meaning(name: &str) -> Vec<String> {
+    let mut words = words(name);
+    words.retain(|word| !matches!(word.as_str(), "order" | "orders"));
+    for word in &mut words {
+        if matches!(word.as_str(), "til" | "until") {
+            "till".clone_into(word);
+        }
+    }
+    words
 }
 
 /// The lower-case words of `PARTIALLY_FILLED`, `PartiallyFilled` or `Partially filled`.

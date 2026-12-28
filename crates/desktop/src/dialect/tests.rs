@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::counterparty::oms::Msg;
+use crate::model::Application;
 use crate::model::inspect::{FieldNode, build_blotter, decode_tree, entry_badge};
 use crate::model::raw::{RawFixAnalysis, RawFixOptions, analyze_raw_fix, build_raw_application};
 use crate::store::{Direction, Entry};
@@ -307,12 +308,26 @@ fn order_codes_must_keep_their_meaning() {
     assert!(!same(59, &[("0", "IMMEDIATE_OR_CANCEL")]));
     assert!(!same(54, &[("1", "SELL"), ("2", "BUY")]));
     assert!(!same(150, &[("4", "NEW")]));
+    // A shared word is not enough.
+    assert!(!same(59, &[("1", "GOOD_TIL_DATE")]));
+    assert!(!same(59, &[("6", "GOOD_TIL_CANCEL")]));
+    assert!(same(
+        59,
+        &[("1", "GOOD_TIL_CANCEL"), ("6", "Good until date")]
+    ));
+    assert!(!same(40, &[("3", "Stop limit order")]));
+    assert!(!same(40, &[("4", "Stop order")]));
+    assert!(!same(54, &[("2", "SHORT_SELL")]));
     assert!(same(377, &[("Y", "YES"), ("N", "NO")]));
     assert!(!same(377, &[("Y", "NO"), ("N", "YES")]));
     for version in Version::ALL {
         for number in order_fields(version) {
             let field = version.dictionary().field(number).unwrap();
             assert!(same_values(field, field), "{number}");
+            // No description can stand for two codes.
+            let meanings: BTreeSet<_> = field.values.iter().map(|v| meaning(v.name)).collect();
+            assert_eq!(meanings.len(), field.values.len(), "{version:?} {number}");
+            assert!(!meanings.contains(&Vec::new()), "{version:?} {number}");
         }
     }
 }
@@ -424,14 +439,42 @@ fn header_fields_move_to_the_front_and_header_groups_are_refused() {
             "    <field number=\"627\" name=\"NoHops\" type=\"NUMINGROUP\"/>\n    \
              <field number=\"628\" name=\"HopCompID\" type=\"STRING\"/>\n  </fields>",
         );
-    let hops = SessionDictionary::load(Version::Fix44, "hops.xml", &hops).unwrap();
+    // The body of 35=U1 has the same group, which does not make it free in other messages.
+    let answer = "msgtype=\"U1\" msgcat=\"app\">\n";
+    assert!(hops.contains(answer));
+    let in_answer = hops.replace(
+        answer,
+        &format!(
+            "{answer}      <group name=\"NoHops\" required=\"N\">\n        \
+             <field name=\"HopCompID\" required=\"N\"/>\n      </group>\n"
+        ),
+    );
+    let load = |xml: &str| {
+        SessionDictionary::load(Version::Fix44, "hops.xml", xml)
+            .unwrap()
+            .dialect()
+    };
+    let sends = |dialect: Dialect, input: &str| {
+        let built = build_raw_application(dialect, "A", "B", input, &options, UtcMillis(1));
+        let refused = analyze_raw_fix(dialect, "A", "B", input, &options)
+            .issues
+            .iter()
+            .any(|issue| issue.message.contains("header group"));
+        assert!(!(built.is_ok() && refused), "{input}");
+        !refused
+    };
+    let unknown = input.replace("35=D", "35=ZZ");
     for group in ["627=1", "628=HOP", "627=1|628=HOP"] {
-        let input = format!("{input}|{group}");
-        let report = analyze_raw_fix(hops.dialect(), "A", "B", &input, &options);
-        assert!(!report.can_send, "{group}");
-        assert!(
-            build_raw_application(hops.dialect(), "A", "B", &input, &options, UtcMillis(1))
-                .is_err()
-        );
+        for dialect in [load(&hops), load(&in_answer)] {
+            for start in [input, unknown.as_str()] {
+                assert!(!sends(dialect, &format!("{start}|{group}")), "{group}");
+            }
+        }
     }
+    let answer = "35=U1|11=B7|627=1|628=HOP";
+    assert!(sends(load(&in_answer), answer));
+    assert!(!sends(load(&hops), answer));
+    let fields = vec![(627, "1".to_owned()), (628, "HOP".to_owned())];
+    assert!(Application::new(load(&in_answer), "U1", fields.clone()).is_ok());
+    assert!(Application::new(load(&in_answer), "ZZ", fields).is_err());
 }
