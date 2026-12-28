@@ -130,7 +130,18 @@ impl Engine {
                 require_not_in_load(&guard, id)?;
                 guard.sessions.require_stopped(id)?;
             }
-            guard.store.save_profile(input.id, &profile)?
+            let id = guard.store.save_profile(input.id, &profile)?;
+            if !profile.dialect().standard_orders() {
+                // The session cannot start with automation on, and the UIs hide its switch.
+                let EngineState {
+                    automation, store, ..
+                } = &mut *guard;
+                if let Some(settings) = automation.get_mut(&id) {
+                    settings.enabled = false;
+                    let _ = store.save_profile_automation(id, settings);
+                }
+            }
+            id
         };
         self.bump();
         Ok(id)
@@ -1403,34 +1414,38 @@ mod tests {
         (acc, init)
     }
 
+    fn use_venue_dictionary(engine: &Engine, id: i64) {
+        let saved = engine.saved_profile(id).unwrap().profile;
+        assert!(saved.dictionary.is_none());
+        let mut input = ProfileInput {
+            id: Some(id),
+            name: saved.name,
+            version: "FIX.4.4".into(),
+            sender: saved.sender,
+            target: saved.target,
+            role: match saved.role {
+                fix_session::Role::Initiator => "initiator".into(),
+                fix_session::Role::Acceptor => "acceptor".into(),
+            },
+            address: saved.address.to_string(),
+            heartbeat: 30,
+            dictionary: DictionaryInput::Quickfix {
+                name: "venue.xml".into(),
+                xml: crate::dialect::tests::VENUE.into(),
+            },
+        };
+        engine.save_profile(&input).unwrap();
+        // An edit that does not name a dictionary keeps it.
+        input.dictionary = DictionaryInput::Keep;
+        engine.save_profile(&input).unwrap();
+    }
+
     /// Gives both sessions of a pair the dictionary of a venue that uses standard tags for other
     /// purposes.
     fn setup_venue_pair(engine: &Engine) -> (i64, i64) {
         let (acc, init) = setup_pair(engine);
         for id in [acc, init] {
-            let saved = engine.saved_profile(id).unwrap().profile;
-            assert!(saved.dictionary.is_none());
-            let mut input = ProfileInput {
-                id: Some(id),
-                name: saved.name,
-                version: "FIX.4.4".into(),
-                sender: saved.sender,
-                target: saved.target,
-                role: match saved.role {
-                    fix_session::Role::Initiator => "initiator".into(),
-                    fix_session::Role::Acceptor => "acceptor".into(),
-                },
-                address: saved.address.to_string(),
-                heartbeat: 30,
-                dictionary: DictionaryInput::Quickfix {
-                    name: "venue.xml".into(),
-                    xml: crate::dialect::tests::VENUE.into(),
-                },
-            };
-            engine.save_profile(&input).unwrap();
-            // An edit that does not name a dictionary keeps it.
-            input.dictionary = DictionaryInput::Keep;
-            engine.save_profile(&input).unwrap();
+            use_venue_dictionary(engine, id);
         }
         let venue = |p: &ProfileSnapshot| {
             p.dictionary.as_deref() == Some("venue.xml") && !p.standard_orders
@@ -1546,6 +1561,34 @@ mod tests {
         engine.shutdown();
     }
 
+    /// Automation that was on before the venue dictionary must not block the start.
+    #[test]
+    fn a_venue_dictionary_disarms_automation() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("disarm.sqlite3")).unwrap();
+        let (acc, _) = setup_pair(&engine);
+        let mut rules = Settings {
+            enabled: true,
+            ..Settings::default()
+        };
+        rules.rules[0].response = crate::model::execution::automation::Response::Acknowledge;
+        engine.set_automation(acc, rules).unwrap();
+        let armed = || {
+            let profiles = engine.profiles().unwrap();
+            profiles
+                .iter()
+                .find(|p| p.id == acc)
+                .unwrap()
+                .automation
+                .enabled
+        };
+        assert!(armed());
+        use_venue_dictionary(&engine, acc);
+        assert!(!armed());
+        engine.start_session(acc, false).unwrap();
+        engine.shutdown();
+    }
+
     #[test]
     fn order_features_refuse_a_session_without_standard_orders() {
         let dir = tempfile::tempdir().unwrap();
@@ -1565,6 +1608,12 @@ mod tests {
         config.initiator_profile_ids = vec![init];
         config.acceptor_profile_ids = vec![acc];
         refused(engine.start_load_test(config));
+        refused(
+            engine.counterparty(crate::counterparty::Command::DmaHistory {
+                client: init,
+                venue: acc,
+            }),
+        );
 
         start_active(&engine, acc, init);
         let order = OrderRequest {

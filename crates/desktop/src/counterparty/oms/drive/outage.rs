@@ -6,6 +6,7 @@ use super::{
 };
 use crate::counterparty::oms::{Leg, Msg, Options, Out, leg_name};
 use crate::counterparty::{Lab, live::Captured};
+use crate::dialect::Dialect;
 use crate::model::Application;
 use crate::transport::{Handle, Line};
 use fix_dict::Version;
@@ -99,6 +100,7 @@ pub(super) fn run(lab: &Lab, legs: &Legs, plan: &Plan, outages: &Outages) -> Sui
                 lab,
                 handles: [&legs.client.1, &legs.venue.1],
                 versions: plan.versions,
+                dialects: [client.profile.dialect(), venue.profile.dialect()],
                 client: client.id,
                 rx: &rx,
                 capture: &mut capture,
@@ -136,6 +138,7 @@ struct Drive<'a> {
     lab: &'a Lab,
     handles: [&'a Handle; 2],
     versions: [Version; 2],
+    dialects: [Dialect; 2],
     client: i64,
     rx: &'a Receiver<Captured>,
     capture: &'a mut CaptureLog,
@@ -284,7 +287,7 @@ impl Drive<'_> {
             EventKind::Message(message) => message,
             _ => return,
         };
-        let Some(msg) = Msg::parse(&message.bytes) else {
+        let Some(msg) = Msg::parse(self.dialects[leg.index()], &message.bytes) else {
             return;
         };
         let sent = message.flow != Flow::Received;

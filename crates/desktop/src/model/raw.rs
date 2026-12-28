@@ -840,6 +840,10 @@ fn apply_auto_fields(
             );
         }
     }
+    if let Some(kind) = msg_type {
+        // The checks and the preview read the order that goes on the wire.
+        super::header_first(dialect, kind, &mut out, |field| field.tag);
+    }
     out
 }
 

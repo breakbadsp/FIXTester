@@ -860,7 +860,7 @@ fn drive(
     ids: &mut OrderIds,
 ) -> Option<String> {
     let (client, client_handle) = &legs.client;
-    let venue_handle = &legs.venue.1;
+    let (venue, venue_handle) = &legs.venue;
     let start = Instant::now();
     loop {
         let now = elapsed(start);
@@ -896,13 +896,13 @@ fn drive(
         let EventKind::Message(message) = kind else {
             continue;
         };
-        let leg = if id == client.id {
-            Leg::Client
+        let (leg, dialect) = if id == client.id {
+            (Leg::Client, client.profile.dialect())
         } else {
-            Leg::Venue
+            (Leg::Venue, venue.profile.dialect())
         };
         let sent = message.flow != Flow::Received;
-        let msg = Msg::parse(&message.bytes);
+        let msg = Msg::parse(dialect, &message.bytes);
         if msg
             .as_ref()
             .is_some_and(|m| super::ADMIN.contains(&m.kind.as_str()) || ids.is_late(leg, m, sent))

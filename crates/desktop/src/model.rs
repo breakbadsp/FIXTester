@@ -15,10 +15,10 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use fix_codec::{Fields, Message, UtcMillis, tag, write_utc_timestamp};
+use fix_codec::{Fields, GroupDef, Member, Message, UtcMillis, tag, write_utc_timestamp};
 use fix_dict::{
     Version,
-    schema::{Dictionary, FieldType},
+    schema::{FieldType, MessageDef},
     value::matches_type,
 };
 use fix_session::Role;
@@ -162,10 +162,7 @@ impl Application {
                 )));
             }
         }
-        if dialect.is_custom() {
-            // The session writes these fields directly after its own header fields.
-            fields.sort_by_key(|(number, _)| !header_only(dialect.dictionary(), kind, *number));
-        }
+        header_first(dialect, kind, &mut fields, |(number, _)| *number);
         Ok(Self {
             version: dialect.version(),
             kind: kind.to_owned(),
@@ -200,7 +197,14 @@ const SESSION_ENVELOPE_TAGS: &[u32] = &[8, 9, 34, 49, 52, 56, 10, 43, 97, 122, 3
 fn reserved(dialect: Dialect, number: u32) -> bool {
     let dict = dialect.dictionary();
     let header = if dialect.is_custom() {
-        number == tag::MSG_TYPE || SESSION_ENVELOPE_TAGS.contains(&number)
+        // The session cannot write a group in the header.
+        let grouped = dict
+            .header
+            .groups
+            .iter()
+            .any(|group| in_group(group, number))
+            && !dict.messages.iter().any(|def| in_body(def, number));
+        number == tag::MSG_TYPE || SESSION_ENVELOPE_TAGS.contains(&number) || grouped
     } else {
         dict.header.contains(number)
     };
@@ -213,17 +217,38 @@ fn reserved(dialect: Dialect, number: u32) -> bool {
             .any(|&(length, data)| number == length || number == data)
 }
 
-/// Whether `number` is a header field that the body of `kind` does not use.
-fn header_only(dict: &Dictionary, kind: &str, number: u32) -> bool {
-    dict.header.contains(number)
-        && dict.message(kind).is_none_or(|message| {
-            !message.body.contains(number)
-                && !message
-                    .body
-                    .groups
-                    .iter()
-                    .any(|group| additional::group_contains(group, number))
+fn in_body(message: &MessageDef, number: u32) -> bool {
+    message.body.contains(number)
+        || message
+            .body
+            .groups
+            .iter()
+            .any(|group| in_group(group, number))
+}
+
+/// Whether `number` is the count or a member of `group`, at any depth.
+fn in_group(group: &GroupDef<'_>, number: u32) -> bool {
+    group.count_tag == number
+        || group.members.iter().any(|member| match member {
+            Member::Field(tag) => *tag == number,
+            Member::Group(nested) => in_group(nested, number),
         })
+}
+
+/// Moves the header fields of the venue to the front, because the session writes these fields
+/// directly after its own header fields.
+fn header_first<T>(dialect: Dialect, kind: &str, fields: &mut [T], number: impl Fn(&T) -> u32) {
+    if !dialect.is_custom() {
+        return;
+    }
+    let dict = dialect.dictionary();
+    let message = dict.message(kind);
+    fields.sort_by_key(|field| {
+        let number = number(field);
+        let header =
+            dict.header.contains(number) && message.is_none_or(|def| !in_body(def, number));
+        !header
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

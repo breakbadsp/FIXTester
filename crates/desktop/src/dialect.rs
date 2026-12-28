@@ -24,21 +24,24 @@ use crate::{Result, invalid};
 pub const XML_MAX: usize = 4 * 1024 * 1024;
 const NAME_MAX: usize = 120;
 
-/// The fields that the order forms, the blotter, and the reply actions read or write.
-const ORDER_FIELDS: [u32; 19] = [
-    6, 11, 14, 17, 31, 32, 37, 38, 39, 40, 41, 44, 54, 55, 59, 60, 99, 150, 151,
-];
 /// The order fields that a dictionary must have. The others can be absent.
 const ORDER_FIELDS_NEEDED: [u32; 4] = [11, 38, 54, 55];
-const ORDER_MESSAGES: [(&str, &str); 8] = [
+/// The messages that the order forms, the blotter, the reply actions, the load tests and the OMS
+/// suite write or read. Their standard bodies give the fields that must keep their meaning.
+const ORDER_MESSAGES: [(&str, &str); 13] = [
     ("8", "ExecutionReport"),
     ("9", "OrderCancelReject"),
     ("AB", "NewOrderMultileg"),
     ("AC", "MultilegOrderCancelReplace"),
     ("D", "NewOrderSingle"),
+    ("E", "NewOrderList"),
     ("F", "OrderCancelRequest"),
     ("G", "OrderCancelReplaceRequest"),
+    ("H", "OrderStatusRequest"),
+    ("Q", "DontKnowTrade"),
     ("j", "BusinessMessageReject"),
+    ("q", "OrderMassCancelRequest"),
+    ("r", "OrderMassCancelReport"),
 ];
 
 /// The header and trailer fields that the session layer writes in each message.
@@ -349,26 +352,84 @@ fn standard_orders(dict: &Dictionary, version: Version) -> bool {
             .is_none_or(|message| plain(message.name) == plain(name))
     });
     let any = dict.message("D").is_some() || dict.message("8").is_some();
-    let fields = ORDER_FIELDS.into_iter().all(|number| {
-        same_field(dict, version, number)
-            || (dict.field(number).is_none() && !ORDER_FIELDS_NEEDED.contains(&number))
+    let needed = ORDER_FIELDS_NEEDED
+        .into_iter()
+        .all(|number| dict.field(number).is_some());
+    let standard = version.dictionary();
+    let fields = order_fields(version).into_iter().all(|number| {
+        let (Some(ours), Some(known)) = (dict.field(number), standard.field(number)) else {
+            return true;
+        };
+        same_field(dict, version, number) && same_values(ours, known)
     });
-    any && messages && fields && standard_sides(dict)
+    any && needed && messages && fields
 }
 
-/// A venue can keep the name of Side and swap its values. A value without a description is taken
-/// as standard.
-fn standard_sides(dict: &Dictionary) -> bool {
-    dict.field(54).is_none_or(|side| {
-        side.values.iter().all(|value| {
-            let expected = match value.value {
-                "1" => "buy",
-                "2" => "sell",
-                _ => return true,
-            };
-            value.name == value.value || value.name.to_ascii_lowercase().contains(expected)
-        })
+/// Every field of the standard order messages, with the fields of their groups.
+pub(crate) fn order_fields(version: Version) -> BTreeSet<u32> {
+    fn add(group: &GroupDef<'_>, fields: &mut BTreeSet<u32>) {
+        fields.insert(group.count_tag);
+        for member in group.members {
+            match member {
+                Member::Field(number) => {
+                    fields.insert(*number);
+                }
+                Member::Group(group) => add(group, fields),
+            }
+        }
+    }
+    let mut fields = BTreeSet::new();
+    for (kind, _) in ORDER_MESSAGES {
+        if let Some(message) = version.dictionary().message(kind) {
+            fields.extend(message.body.required.iter().chain(message.body.optional));
+            for group in message.body.groups {
+                add(group, &mut fields);
+            }
+        }
+    }
+    fields
+}
+
+/// Whether the codes keep their meaning. A venue can keep the name of `OrdType` and swap Market and
+/// Limit. Descriptions differ in wording, so one that shares a word with the standard one is the
+/// same, unless it is the standard description of another code. A code without a description is
+/// taken as standard.
+fn same_values(ours: &FieldDef, standard: &FieldDef) -> bool {
+    let plain = |name: &str| words(name).concat();
+    ours.values.iter().all(|value| {
+        let Some(known) = standard.values.iter().find(|v| v.value == value.value) else {
+            return true;
+        };
+        let name = plain(value.name);
+        // The public QuickFIX files describe the Boolean codes with these words.
+        let boolean = matches!((value.value, name.as_str()), ("Y", "yes") | ("N", "no"));
+        if boolean || value.name == value.value || name == plain(known.name) {
+            return true;
+        }
+        let expected = words(known.name);
+        !standard.values.iter().any(|v| plain(v.name) == name)
+            && words(value.name).iter().any(|word| expected.contains(word))
     })
+}
+
+/// The lower-case words of `PARTIALLY_FILLED`, `PartiallyFilled` or `Partially filled`.
+fn words(name: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut last = ' ';
+    for letter in name.chars() {
+        if letter.is_ascii_alphanumeric() {
+            let starts = !last.is_ascii_alphanumeric()
+                || (letter.is_ascii_uppercase() && last.is_ascii_lowercase());
+            if starts {
+                out.push(String::new());
+            }
+            if let Some(word) = out.last_mut() {
+                word.push(letter.to_ascii_lowercase());
+            }
+        }
+        last = letter;
+    }
+    out
 }
 
 /// A dictionary with its components expanded, before it is leaked.

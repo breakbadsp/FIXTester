@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
+use crate::counterparty::oms::Msg;
 use crate::model::inspect::{FieldNode, build_blotter, decode_tree, entry_badge};
 use crate::model::raw::{RawFixAnalysis, RawFixOptions, analyze_raw_fix, build_raw_application};
 use crate::store::{Direction, Entry};
@@ -134,7 +135,7 @@ fn raw_fix_does_not_fill_tags_that_have_another_purpose() {
     assert_eq!(message.kind, "D");
 }
 
-fn frame(body: &str) -> Vec<u8> {
+pub(crate) fn frame(body: &str) -> Vec<u8> {
     let body = format!("{body}|").replace('|', "\u{1}");
     let head = format!("8=FIX.4.4\u{1}9={}\u{1}{body}", body.len());
     let sum = head.bytes().fold(0u8, u8::wrapping_add);
@@ -212,6 +213,11 @@ fn order_features_stay_only_when_the_order_fields_keep_their_meaning() {
             ("TransferType", "Side"),
             ("DELIVERY", "BUY"),
             ("RECEIPT", "SELL"),
+            ("NO_POSITION", "REJECTED"),
+            ("ACCEPTED", "NEW"),
+            ("NoHolders", "NoPartyIDs"),
+            ("HolderAccount", "PartyID"),
+            ("HolderBank", "PartyIDSource"),
         ]
         .iter()
         .chain(changes)
@@ -227,6 +233,9 @@ fn order_features_stay_only_when_the_order_fields_keep_their_meaning() {
             .dialect()
             .standard_orders()
     };
+    // The customer field of the order form sends the Parties group.
+    let holders = [("NoPartyIDs", "NoHolders")];
+    assert!(!orders(&xml(&holders)));
     assert!(orders(&xml(&[])));
     assert!(!orders(&xml(&[
         ("\"BUY\"", "\"SELL2\""),
@@ -234,6 +243,11 @@ fn order_features_stay_only_when_the_order_fields_keep_their_meaning() {
     ])));
     assert!(!orders(&xml(&[("OrderQty", "CashAmount")])));
     assert!(!orders(&xml(&[("ExecutionReport", "PositionReport")])));
+    // The order list form sends 35=E, and the reply actions answer 35=H.
+    for kind in ["E", "H"] {
+        let own = format!("msgtype=\"{kind}\"");
+        assert!(!orders(&xml(&[("msgtype=\"U1\"", &own)])), "35={kind}");
+    }
     assert!(!orders(&xml(&[("msgtype=\"U1\"", "msgtype=\"AB\"")])));
     // LastPx must not be another price.
     let price = format!("</fields>\n{}", "");
@@ -257,4 +271,167 @@ fn the_rules_come_from_the_loaded_dictionary() {
         rules.digest(),
         Dialect::from(Version::Fix44).rules().digest()
     );
+}
+
+/// The wording of a description can differ, but a code must not take the meaning of another code.
+#[test]
+fn order_codes_must_keep_their_meaning() {
+    let standard = Version::Fix44.dictionary();
+    let same = |number: u32, codes: &'static [(&str, &str)]| {
+        let known = standard.field(number).unwrap();
+        let values: Vec<_> = codes
+            .iter()
+            .map(|(value, name)| EnumValue { value, name })
+            .collect();
+        let ours = FieldDef {
+            tag: number,
+            name: known.name,
+            ty: known.ty,
+            values: list(values),
+        };
+        same_values(&ours, known)
+    };
+    assert!(same(
+        40,
+        &[("1", "MARKET"), ("2", "LIMIT"), ("X", "AUCTION")]
+    ));
+    assert!(same(
+        40,
+        &[("1", "Market order"), ("2", "2"), ("4", "STOP_LIMIT")]
+    ));
+    assert!(!same(40, &[("1", "LIMIT"), ("2", "MARKET")]));
+    assert!(!same(40, &[("3", "STOP_LIMIT")]));
+    assert!(!same(40, &[("2", "OPENING_CALL")]));
+    assert!(same(39, &[("1", "PARTIALLY_FILLED"), ("8", "REJECTED")]));
+    assert!(!same(39, &[("8", "FILLED")]));
+    assert!(!same(59, &[("0", "IMMEDIATE_OR_CANCEL")]));
+    assert!(!same(54, &[("1", "SELL"), ("2", "BUY")]));
+    assert!(!same(150, &[("4", "NEW")]));
+    assert!(same(377, &[("Y", "YES"), ("N", "NO")]));
+    assert!(!same(377, &[("Y", "NO"), ("N", "YES")]));
+    for version in Version::ALL {
+        for number in order_fields(version) {
+            let field = version.dictionary().field(number).unwrap();
+            assert!(same_values(field, field), "{number}");
+        }
+    }
+}
+
+/// Each tag that the app puts in an order message, or in a reply to one, is a tag that must keep
+/// its meaning.
+#[test]
+fn the_gate_covers_every_tag_of_the_order_messages() {
+    use crate::model::execution::Action;
+    use crate::model::multileg::{MultilegAssetClass, MultilegTicket};
+    use crate::model::templates::COMMON_ORDER_TAG_SPECS;
+    use crate::model::{Order, OrderKind, OrderValues};
+    for version in Version::ALL {
+        let gate = order_fields(version);
+        let check = |message: crate::model::Application| {
+            assert!(
+                ORDER_MESSAGES.iter().any(|(kind, _)| *kind == message.kind),
+                "35={}",
+                message.kind
+            );
+            for (number, _) in &message.fields {
+                assert!(
+                    gate.contains(number),
+                    "{version:?} 35={} {number}",
+                    message.kind
+                );
+            }
+        };
+        let values = OrderValues {
+            symbol: "ABC".into(),
+            side: "1".into(),
+            order_type: "4".into(),
+            quantity: "100".into(),
+            price: "10".into(),
+            stop_price: "9".into(),
+            time_in_force: "6".into(),
+            expire_date: "20270101".into(),
+            customer: "DESK".into(),
+            ..OrderValues::default()
+        };
+        for kind in [OrderKind::New, OrderKind::Replace, OrderKind::Cancel] {
+            let order = Order::new(kind, values.clone(), "OLD-1".into());
+            check(
+                order
+                    .application(version, "NEW-1".into(), UtcMillis(1))
+                    .unwrap(),
+            );
+        }
+        for spec in COMMON_ORDER_TAG_SPECS
+            .iter()
+            .filter(|spec| spec.supported_in(version))
+        {
+            assert!(gate.contains(&spec.tag), "{version:?} {}", spec.tag);
+        }
+        for action in [
+            Action::Acknowledge,
+            Action::Status,
+            Action::RejectCancel,
+            Action::RejectReplace,
+        ] {
+            let kind = action.msg_type();
+            assert!(ORDER_MESSAGES.iter().any(|(known, _)| *known == kind));
+        }
+        if version != Version::Fix42 {
+            for class in [MultilegAssetClass::Options, MultilegAssetClass::Futures] {
+                let ticket = MultilegTicket::default_for(class);
+                check(
+                    ticket
+                        .application_with_additional(version, "M-1".into(), UtcMillis(1), "")
+                        .unwrap(),
+                );
+            }
+        }
+    }
+}
+
+/// A dictionary can keep the order fields and use tag 95 as text. The OMS suite and the load tests
+/// then run, so they must read its messages.
+#[test]
+fn the_suite_reads_messages_with_the_length_fields_of_the_dictionary() {
+    let raw = row("8", "55=2330|38=1000|95=T01|96=Taipei").raw;
+    let message = Msg::parse(venue().dialect(), &raw).unwrap();
+    assert_eq!(message.get(96), Some("Taipei"));
+    assert_eq!(Msg::parse(Version::Fix44, &raw), None);
+}
+
+/// The header fields of the venue go to the front, and the preview shows the order on the wire.
+/// The session cannot write a group in the header.
+#[test]
+fn header_fields_move_to_the_front_and_header_groups_are_refused() {
+    let options = RawFixOptions::default();
+    let input = "35=D|11=B7|54=2|55=2330|50=P9|38=1000";
+    let preview = analyze(input, &options).wire_preview;
+    let at = |field: &str| {
+        preview
+            .find(field)
+            .unwrap_or_else(|| panic!("{field}: {preview}"))
+    };
+    assert!(at("50=P9") < at("11=B7"));
+
+    let hops = VENUE
+        .replace(
+            "  </header>",
+            "    <group name=\"NoHops\" required=\"N\">\n      \
+             <field name=\"HopCompID\" required=\"N\"/>\n    </group>\n  </header>",
+        )
+        .replace(
+            "  </fields>",
+            "    <field number=\"627\" name=\"NoHops\" type=\"NUMINGROUP\"/>\n    \
+             <field number=\"628\" name=\"HopCompID\" type=\"STRING\"/>\n  </fields>",
+        );
+    let hops = SessionDictionary::load(Version::Fix44, "hops.xml", &hops).unwrap();
+    for group in ["627=1", "628=HOP", "627=1|628=HOP"] {
+        let input = format!("{input}|{group}");
+        let report = analyze_raw_fix(hops.dialect(), "A", "B", &input, &options);
+        assert!(!report.can_send, "{group}");
+        assert!(
+            build_raw_application(hops.dialect(), "A", "B", &input, &options, UtcMillis(1))
+                .is_err()
+        );
+    }
 }

@@ -1176,10 +1176,10 @@ fn parse_reads_the_message_type_and_body() {
         kind: "D",
         fields: vec![(11, "A".into()), (55, "ACME".into())],
     };
-    let msg = Msg::parse(&wire(Version::Fix44, &out)).unwrap();
+    let msg = Msg::parse(Version::Fix44, &wire(Version::Fix44, &out)).unwrap();
     assert_eq!(msg.kind, "D");
     assert_eq!((msg.get(11), msg.get(55)), (Some("A"), Some("ACME")));
-    assert_eq!(Msg::parse(b"8=FIX.4.4|garbage"), None);
+    assert_eq!(Msg::parse(Version::Fix44, b"8=FIX.4.4|garbage"), None);
 }
 
 #[test]

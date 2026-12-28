@@ -201,9 +201,12 @@ again after you change it.
 
 - The timeline, the inspector, Raw FIX and the conformance checks use the names,
   types, groups and required fields of the file.
-- If the file gives order messages or order fields another meaning, the order
-  forms, the blotter, automation, load tests and the OMS suite are off for the
-  session. They would show or send wrong data. Use **Raw FIX** to send.
+- If the file gives an order message, or a field or code of one, another meaning,
+  the order forms, the blotter, automation, load tests, DMA history analysis and
+  the OMS suite are off for the session. They would show or send wrong data. Use
+  **Raw FIX** to send.
+- Raw FIX puts the header fields of the file first. It cannot send a repeating
+  group in the header.
 - The session layer stays standard: Logon, sequence numbers, resends, and the
   tags that they use. Logon carries no extra fields of the venue.
 - The BeginString must be `FIX.4.2`, `FIX.4.3` or `FIX.4.4`, and equal to the FIX

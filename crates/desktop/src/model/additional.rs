@@ -105,7 +105,7 @@ fn protected(kind: &str, tag: u32) -> bool {
     }
 }
 
-pub(super) fn group_contains(group: &GroupDef<'_>, tag: u32) -> bool {
+fn group_contains(group: &GroupDef<'_>, tag: u32) -> bool {
     group.members.iter().any(|member| match member {
         Member::Field(number) => *number == tag,
         Member::Group(nested) => group_contains(nested, tag),

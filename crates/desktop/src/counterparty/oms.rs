@@ -28,6 +28,7 @@ pub use profile::{Input, Layer, Level, SuiteProfile, System, TagValue};
 pub(crate) use profile::{Key, carries, in_group, leg_field, writable};
 pub use script::{Entry, Scenario, ScenarioGroup};
 
+use crate::dialect::Dialect;
 use crate::model::execution::{Action, format_qty, parse_qty};
 use fix_dict::Version;
 use order::{Order, Pending, Report, SCALE, Special};
@@ -67,8 +68,8 @@ pub struct Msg {
 }
 
 impl Msg {
-    pub fn parse(bytes: &[u8]) -> Option<Self> {
-        let mut decoder = fix_codec::Decoder::new(crate::model::FIELDS_MAX);
+    pub fn parse(dialect: impl Into<Dialect>, bytes: &[u8]) -> Option<Self> {
+        let mut decoder = dialect.into().decoder();
         let message = decoder.decode(bytes).ok()?;
         Some(Self {
             kind: String::from_utf8_lossy(message.msg_type()).into_owned(),

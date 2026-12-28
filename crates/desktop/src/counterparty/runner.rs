@@ -567,6 +567,9 @@ impl Store {
                 }
                 let client_saved = profile(self, client)?;
                 let venue_saved = profile(self, venue)?;
+                // The pairing reads the standard order fields.
+                client_saved.profile.dialect().require_standard_orders()?;
+                venue_saved.profile.dialect().require_standard_orders()?;
                 let open = self.connector();
                 lab.start_pair(Source::DmaHistory, move |_| {
                     let (client_rec, venue_rec, cut) =

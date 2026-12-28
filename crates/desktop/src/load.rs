@@ -3335,7 +3335,7 @@ mod tests {
                     },
                 )
                 .unwrap();
-                let mut receiver = wire::Receiver::new();
+                let mut receiver = wire::Receiver::new(Version::Fix44);
                 let deadline = Instant::now() + Duration::from_secs(10);
                 while !link.is_disconnected() && Instant::now() < deadline {
                     let closed = receiver
@@ -3586,7 +3586,7 @@ mod tests {
                 },
             )
             .unwrap();
-            let mut receiver = wire::Receiver::new();
+            let mut receiver = wire::Receiver::new(Version::Fix44);
             let logon_deadline = Instant::now() + Duration::from_secs(5);
             while !link.is_active() && Instant::now() < logon_deadline {
                 link.poll_once(Duration::from_millis(5)).unwrap();
@@ -3843,7 +3843,7 @@ mod tests {
                         },
                     )
                     .unwrap();
-                    let mut receiver = wire::Receiver::new();
+                    let mut receiver = wire::Receiver::new(Version::Fix44);
                     while !stop_oms_c.load(Ordering::Relaxed)
                         && !link.is_disconnected()
                         && Instant::now() < deadline
@@ -3982,7 +3982,7 @@ mod tests {
                 },
             )
             .unwrap();
-            let mut receiver = wire::Receiver::new();
+            let mut receiver = wire::Receiver::new(Version::Fix44);
             let deadline = Instant::now() + Duration::from_secs(10);
             while !link.is_disconnected() && Instant::now() < deadline {
                 let closed = receiver
@@ -4232,8 +4232,8 @@ mod tests {
 
             let mut cli_link: Option<wire::FastLink> = None;
             let mut brk_link: Option<wire::FastLink> = None;
-            let mut cli_rx = wire::Receiver::new();
-            let mut brk_rx = wire::Receiver::new();
+            let mut cli_rx = wire::Receiver::new(Version::Fix44);
+            let mut brk_rx = wire::Receiver::new(Version::Fix44);
             let mut cli_seq = fix_session::SequenceNumbers::default();
             let mut brk_seq = fix_session::SequenceNumbers::default();
             let mut street_to_client: HashMap<String, String> = HashMap::new();
@@ -4256,7 +4256,7 @@ mod tests {
                         batch.clone(),
                         true,
                     ) {
-                        cli_rx = wire::Receiver::new();
+                        cli_rx = wire::Receiver::new(Version::Fix44);
                         cli_link = Some(l);
                     }
                 }
@@ -4271,7 +4271,7 @@ mod tests {
                         true,
                     )
                 {
-                    brk_rx = wire::Receiver::new();
+                    brk_rx = wire::Receiver::new(Version::Fix44);
                     brk_link = Some(l);
                 }
 
