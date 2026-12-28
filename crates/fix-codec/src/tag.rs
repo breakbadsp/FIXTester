@@ -49,8 +49,8 @@ pub const DATA_FIELDS: [(u32, u32); 16] = [
 ];
 
 /// Returns the data tag that `length_tag` gives the length of.
-pub fn data_tag_for(length_tag: u32) -> Option<u32> {
-    DATA_FIELDS
+pub fn data_tag_for(data_fields: &[(u32, u32)], length_tag: u32) -> Option<u32> {
+    data_fields
         .iter()
         .find(|(length, _)| *length == length_tag)
         .map(|(_, data)| *data)

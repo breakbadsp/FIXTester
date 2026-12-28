@@ -1428,6 +1428,7 @@ fn collect_profiles(
                 saved.profile.name
             )));
         }
+        saved.profile.dialect().require_standard_orders()?;
         if !out.iter().any(|p: &SavedProfile| p.id == id) {
             out.push(saved);
         }
@@ -2869,6 +2870,7 @@ mod tests {
                     role: Role::Acceptor,
                     address: addr,
                     heartbeat: 30,
+                    dictionary: None,
                 },
             )
             .unwrap();
@@ -2883,6 +2885,7 @@ mod tests {
                     role: Role::Initiator,
                     address: addr,
                     heartbeat: 30,
+                    dictionary: None,
                 },
             )
             .unwrap();
@@ -3074,6 +3077,7 @@ mod tests {
                 role: Role::Initiator,
                 address,
                 heartbeat: 30,
+                dictionary: None,
             };
             let initiator_id = store.save_profile(None, &client).unwrap();
             let acceptor_id = store
@@ -3217,6 +3221,7 @@ mod tests {
                     role: Role::Acceptor,
                     address: addr,
                     heartbeat: 30,
+                    dictionary: None,
                 },
             )
             .unwrap();
@@ -3231,6 +3236,7 @@ mod tests {
                     role: Role::Initiator,
                     address: addr,
                     heartbeat: 30,
+                    dictionary: None,
                 },
             )
             .unwrap();
@@ -3302,6 +3308,7 @@ mod tests {
             role: Role::Acceptor,
             address: addr,
             heartbeat: 30,
+            dictionary: None,
         };
 
         // Persistent opposite system that stays up across all 3 runs and rejects duplicate ClOrdIDs.
@@ -3417,6 +3424,7 @@ mod tests {
                     role: Role::Initiator,
                     address: addr,
                     heartbeat: 30,
+                    dictionary: None,
                 },
             )
             .unwrap();
@@ -3511,6 +3519,7 @@ mod tests {
                     role: Role::Acceptor,
                     address: addr,
                     heartbeat: 30,
+                    dictionary: None,
                 },
             )
             .unwrap();
@@ -3523,6 +3532,7 @@ mod tests {
             role: Role::Initiator,
             address: addr,
             heartbeat: 30,
+            dictionary: None,
         };
 
         let cfg = LoadConfig {
@@ -3813,6 +3823,7 @@ mod tests {
                 role: Role::Acceptor,
                 address: oms_addr,
                 heartbeat: 30,
+                dictionary: None,
             };
             oms_listener.set_nonblocking(true).unwrap();
             let mut seq = fix_session::SequenceNumbers::default();
@@ -3871,6 +3882,7 @@ mod tests {
                     role: Role::Initiator,
                     address: oms_addr,
                     heartbeat: 30,
+                    dictionary: None,
                 },
             )
             .unwrap();
@@ -3885,6 +3897,7 @@ mod tests {
                     role: Role::Acceptor,
                     address: broker_addr,
                     heartbeat: 30,
+                    dictionary: None,
                 },
             )
             .unwrap();
@@ -3953,6 +3966,7 @@ mod tests {
                 role: Role::Acceptor,
                 address: addr,
                 heartbeat: 30,
+                dictionary: None,
             };
             let (std_stream, _) = listener.accept().unwrap();
             std_stream.set_nonblocking(true).unwrap();
@@ -4031,6 +4045,7 @@ mod tests {
                     role: Role::Initiator,
                     address: addr,
                     heartbeat: 30,
+                    dictionary: None,
                 },
             )
             .unwrap();
@@ -4197,6 +4212,7 @@ mod tests {
                 role: Role::Acceptor,
                 address: client_addr,
                 heartbeat: 30,
+                dictionary: None,
             };
             let brk_prof = Profile {
                 name: "OMS-Out".into(),
@@ -4206,6 +4222,7 @@ mod tests {
                 role: Role::Initiator,
                 address: broker_addr,
                 heartbeat: 30,
+                dictionary: None,
             };
             let batch = BatchingConfig {
                 batch_size: 1,
@@ -4485,6 +4502,7 @@ mod tests {
                     role: Role::Initiator,
                     address: oms.client_addr,
                     heartbeat: 30,
+                    dictionary: None,
                 },
             )
             .unwrap();
@@ -4499,6 +4517,7 @@ mod tests {
                     role: Role::Acceptor,
                     address: oms.broker_addr,
                     heartbeat: 30,
+                    dictionary: None,
                 },
             )
             .unwrap();

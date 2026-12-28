@@ -222,6 +222,7 @@ pub(super) fn problems(
     cases: &[Case],
     rows: &[Row],
     p: &Profile,
+    custom_dictionary: bool,
 ) -> Vec<Problem> {
     let cx = Context {
         p,
@@ -257,7 +258,10 @@ pub(super) fn problems(
     for p in &mut out {
         p.hits.sort_by_key(|h| h.id);
         // First, because one message can carry several bad values.
-        explain_versions(p, &cx);
+        // Another FIX version says nothing about a dictionary that replaces the standard one.
+        if !custom_dictionary {
+            explain_versions(p, &cx);
+        }
         p.hits.dedup_by_key(|h| h.id);
     }
     out.sort_by_key(|p| {

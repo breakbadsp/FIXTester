@@ -264,6 +264,8 @@ impl Config {
         if venue.profile.role != Role::Acceptor {
             return Err(invalid("Choose an acceptor session for the venue leg."));
         }
+        client.profile.dialect().require_standard_orders()?;
+        venue.profile.dialect().require_standard_orders()?;
         let group = self.group(saved)?;
         let number = |value: u64| {
             if value == 0 {
@@ -995,6 +997,7 @@ mod tests {
                 target: "B".into(),
                 address: "127.0.0.1:9876".parse().unwrap(),
                 heartbeat: 30,
+                dictionary: None,
             },
         };
         let config: Config = serde_json::from_str(

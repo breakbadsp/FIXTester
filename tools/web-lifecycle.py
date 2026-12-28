@@ -624,6 +624,71 @@ def check_main_flow_clicks(page):
     assert profile["name"] == "Click count edited", profile
 
 
+@journey
+def check_venue_dictionary(page):
+    """A session with a venue dictionary: the file replaces the names, turns the order actions
+    off, and stays with the profile after an edit."""
+    venue = Path(__file__).parent.parent / "crates/desktop/tests/support/venue.xml"
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(6)
+        page.locator("#btn-add-profile").click()
+        expect(page.locator("#p-dict-file")).to_be_hidden()
+        page.locator("#p-name").fill("Settlement venue")
+        page.locator("#p-snd").fill("MEMBER")
+        page.locator("#p-tgt").fill("DEPOSIT")
+        page.locator("#p-addr").fill(f"127.0.0.1:{listener.getsockname()[1]}")
+        page.locator("#modal-bg").get_by_role("button", name="QuickFIX XML").click()
+        page.get_by_role("button", name="Save Profile").click()
+        expect(page.locator("#toast")).to_contain_text("Select the QuickFIX XML file")
+        page.locator("#p-dict-file").set_input_files({
+            "name": "big5.xml", "mimeType": "text/xml", "buffer": b"<fix>\xa5\xfe\xff</fix>"})
+        page.get_by_role("button", name="Save Profile").click()
+        expect(page.locator("#toast")).to_contain_text("save the file as UTF-8")
+        page.locator("#p-dict-file").set_input_files(venue)
+        page.get_by_role("button", name="Save Profile").click()
+        expect(page.locator("#modal-bg")).to_be_hidden()
+        bar = page.locator("#session-bar")
+        expect(bar).to_contain_text("FIX.4.4 (venue.xml)")
+
+        bar.get_by_role("button", name="Edit", exact=True).click()
+        page.locator("#p-hb").fill("45")
+        page.get_by_role("button", name="Save Profile").click()
+        expect(page.locator("#modal-bg")).to_be_hidden()
+        pid = int(page.evaluate("S.selectedProfile"))
+        profile = next(p for p in snapshot(page, pid)["profiles"] if p["id"] == pid)
+        assert (profile["dictionary"], profile["heartbeat"]) == ("venue.xml", 45), profile
+
+        page.get_by_role("button", name="Connect", exact=True).click()
+        stream, _ = listener.accept()
+        with stream:
+            stream.settimeout(6)
+            buffer = [b""]
+            read_message(stream, buffer, "A")
+            stream.sendall(peer_frame(
+                f"35=A|49=DEPOSIT|56=MEMBER|34=1|52={peer_now()}|98=0|108=45|"))
+            expect(bar).to_contain_text("Active")
+            for name in ["+ New Order", "Replace (35=G)", "MLEG Options", "MLEG Futures"]:
+                expect(bar.get_by_role("button", name=name)).to_be_disabled()
+            page.locator("#sb-raw").click()
+            expect(page.get_by_role("button", name="Sample D")).to_have_count(0)
+            page.locator("#raw-input").fill("35=D|11=B7|54=2|55=2330|38=1000|95=T01|96=Taipei")
+            expect(page.locator("#raw-msg-pill")).to_contain_text("SettlementInstruction")
+            page.locator("#raw-send-btn").click()
+            sent = read_message(stream, buffer, "D").decode()
+            assert "\x0195=T01\x0196=Taipei\x01" in sent, sent
+            stream.sendall(peer_frame(
+                f"35=U1|49=DEPOSIT|56=MEMBER|34=2|52={peer_now()}|11=B7|39=8|"))
+            row = page.locator("tr.clickable").filter(has_text="U1")
+            row.first.click()
+            page.locator('[data-insp="fields"]').click()
+            expect(page.locator("#insp-body")).to_contain_text("ResultCode")
+            expect(page.locator("#insp-body")).to_contain_text("BatchNo")
+        page.request.post(f"{url}/api/sessions/{pid}/stop")
+    wait_until(lambda: page.request.delete(f"{url}/api/profiles/{pid}").ok)
+
+
 def post_retry(page, path, body):
     """POSTs, and retries while the session still runs the previous command."""
     deadline = time.monotonic() + 8
@@ -1913,6 +1978,7 @@ def check_web(directory):
             check_blotter_bulk(page)
             check_timeline_filters(page)
             check_ticket_codes(page)
+            check_venue_dictionary(page)
             check_theme(page)
             check_layout(page)
             assert not errors, errors

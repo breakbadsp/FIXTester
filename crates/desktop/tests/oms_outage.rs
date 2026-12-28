@@ -239,6 +239,7 @@ fn auto_match_does_not_skip_the_messages_of_an_outage() {
             role,
             address,
             heartbeat: 30,
+            dictionary: None,
         };
         let id = store.save_profile(None, &profile).unwrap();
         let saved = SavedProfile { id, profile };

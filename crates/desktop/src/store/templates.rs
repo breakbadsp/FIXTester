@@ -30,6 +30,7 @@ impl Store {
         let tx = self.write_transaction()?;
         tx.execute("DELETE FROM history WHERE profile=?1", [id])?;
         tx.execute("DELETE FROM order_values WHERE profile=?1", [id])?;
+        tx.execute("DELETE FROM profile_dictionary WHERE profile=?1", [id])?;
         tx.execute(
             "DELETE FROM workstation_store WHERE name=?1 AND kind IN (?2,?3,?4,?5,?6)",
             params![

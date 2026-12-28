@@ -23,6 +23,7 @@ use fix_dict::{
 };
 use fix_session::Role;
 
+use crate::dialect::{Dialect, SessionDictionary};
 use crate::{Result, invalid};
 
 pub const MESSAGE_MAX: usize = 16 * 1024;
@@ -39,9 +40,26 @@ pub struct Profile {
     pub role: Role,
     pub address: SocketAddr,
     pub heartbeat: u16,
+    /// The dictionary that replaces the standard one of `version`.
+    pub dictionary: Option<SessionDictionary>,
 }
 
 impl Profile {
+    /// The FIX version and the name of the loaded dictionary.
+    pub fn protocol(&self) -> String {
+        let version = self.version.begin_string();
+        self.dictionary.as_ref().map_or_else(
+            || version.to_owned(),
+            |dictionary| format!("{version} ({})", dictionary.name()),
+        )
+    }
+
+    pub fn dialect(&self) -> Dialect {
+        self.dictionary
+            .as_ref()
+            .map_or_else(|| self.version.into(), SessionDictionary::dialect)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if !wire_text(&self.name, 80)
             || !wire_text(&self.sender, 64)
@@ -56,6 +74,9 @@ impl Profile {
             return Err(invalid(
                 "Enter a nonzero port and a heartbeat from 1 to 3600 seconds.",
             ));
+        }
+        if self.dialect().version() != self.version {
+            return Err(invalid("The dictionary is for another FIX version."));
         }
         Ok(())
     }
@@ -90,7 +111,7 @@ pub struct Application {
 }
 
 impl Application {
-    pub fn tags(version: Version, kind: &str, text: &str) -> Result<Self> {
+    pub fn tags(dialect: impl Into<Dialect>, kind: &str, text: &str) -> Result<Self> {
         if text.len() > MESSAGE_MAX {
             return Err(invalid("The tag editor exceeds 16 KiB."));
         }
@@ -108,11 +129,15 @@ impl Application {
                 Ok((tag, value.to_owned()))
             })
             .collect::<Result<Vec<_>>>()?;
-        Self::new(version, kind, fields)
+        Self::new(dialect, kind, fields)
     }
 
-    pub(crate) fn new(version: Version, kind: &str, fields: Vec<(u32, String)>) -> Result<Self> {
-        let dict = version.dictionary();
+    pub(crate) fn new(
+        dialect: impl Into<Dialect>,
+        kind: &str,
+        mut fields: Vec<(u32, String)>,
+    ) -> Result<Self> {
+        let dialect = dialect.into();
         if kind.is_empty()
             || kind.len() > 16
             || !kind.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -126,7 +151,7 @@ impl Application {
             return Err(invalid("The message has too many fields."));
         }
         for (number, value) in &fields {
-            if reserved(dict, *number) {
+            if reserved(dialect, *number) {
                 return Err(invalid(format!(
                     "Tag {number} is reserved or requires a length/data pair."
                 )));
@@ -137,8 +162,12 @@ impl Application {
                 )));
             }
         }
+        if dialect.is_custom() {
+            // The session writes these fields directly after its own header fields.
+            fields.sort_by_key(|(number, _)| !header_only(dialect.dictionary(), kind, *number));
+        }
         Ok(Self {
-            version,
+            version: dialect.version(),
             kind: kind.to_owned(),
             fields,
         })
@@ -163,13 +192,38 @@ impl Application {
     }
 }
 
-fn reserved(dict: &Dictionary, number: u32) -> bool {
+/// The header and trailer fields that the session layer writes.
+const SESSION_ENVELOPE_TAGS: &[u32] = &[8, 9, 34, 49, 52, 56, 10, 43, 97, 122, 369];
+
+/// Whether the user cannot set `number`. A venue dictionary can require other header fields than
+/// the standard one, so its header fields are free unless the session writes them.
+fn reserved(dialect: Dialect, number: u32) -> bool {
+    let dict = dialect.dictionary();
+    let header = if dialect.is_custom() {
+        number == tag::MSG_TYPE || SESSION_ENVELOPE_TAGS.contains(&number)
+    } else {
+        dict.header.contains(number)
+    };
     number == 0
-        || dict.header.contains(number)
+        || header
         || dict.trailer.contains(number)
-        || tag::DATA_FIELDS
+        || dialect
+            .data_fields()
             .iter()
             .any(|&(length, data)| number == length || number == data)
+}
+
+/// Whether `number` is a header field that the body of `kind` does not use.
+fn header_only(dict: &Dictionary, kind: &str, number: u32) -> bool {
+    dict.header.contains(number)
+        && dict.message(kind).is_none_or(|message| {
+            !message.body.contains(number)
+                && !message
+                    .body
+                    .groups
+                    .iter()
+                    .any(|group| additional::group_contains(group, number))
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -466,7 +520,7 @@ fn selected_fields(
                     fields
                         .iter()
                         .take(length)
-                        .map(|(tag, raw)| retained(dict, tag, raw))
+                        .map(|(tag, raw)| retained(version, tag, raw))
                         .collect::<Option<Vec<_>>>()
                         .ok_or_else(|| {
                             invalid(format!("Cannot carry group {number} into the new message."))
@@ -482,7 +536,7 @@ fn selected_fields(
                 11 | 38 | 40 | 41 | 44 | 54 | 55 | 59 | 60 | 99 | 432
             )
             && !selected.iter().any(|(tag, _)| *tag == number)
-            && let Some(field) = retained(dict, number, raw)
+            && let Some(field) = retained(version, number, raw)
         {
             selected.push(field);
         }
@@ -499,10 +553,10 @@ fn group_length(fields: Fields<'_>, def: &fix_codec::GroupDef<'_>) -> Option<usi
         .map(|group| group.entries().map(|entry| entry.len()).sum::<usize>() + 1)
 }
 
-fn retained(dict: &Dictionary, number: u32, raw: &[u8]) -> Option<(u32, String)> {
+fn retained(version: Version, number: u32, raw: &[u8]) -> Option<(u32, String)> {
     let value = std::str::from_utf8(raw).ok()?;
-    let field = dict.field(number)?;
-    (!reserved(dict, number)
+    let field = version.dictionary().field(number)?;
+    (!reserved(version.into(), number)
         && wire_text(value, TEXT_MAX)
         && matches_type(field.ty, raw)
         && field.accepts_value(value))

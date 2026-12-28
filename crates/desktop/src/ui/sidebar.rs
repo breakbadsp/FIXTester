@@ -430,7 +430,7 @@ fn session_card(
     let label = format!(
         "   {}{badges}\n   {} · {role} · {}",
         saved.profile.name,
-        saved.profile.version.begin_string(),
+        saved.profile.protocol(),
         phase_label
     );
     let text_color = if selected || pulsing { p.text } else { p.muted };

@@ -1390,6 +1390,7 @@ fn the_longest_wait_of_a_run_covers_the_deadlines_of_the_profile() {
             target: format!("T{id}"),
             address: "127.0.0.1:9876".parse().unwrap(),
             heartbeat: 30,
+            dictionary: None,
         },
     };
     let wait = |suite: serde_json::Value| {

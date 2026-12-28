@@ -17,9 +17,15 @@ pub use input::{MAX_BYTES, import};
 mod problem;
 pub use problem::{Area, Direction, Hit, Problem, Severity, Summary, plural};
 
-use crate::{Result, invalid, store::escape};
+use crate::{
+    Result,
+    dialect::{Dialect, recorded_dialect, recorded_rules},
+    invalid,
+    store::escape,
+};
 use fixreagent::{
-    Difference, EventKind, Evidence, Outcome, Profile, RecordedMessage, Recording, Specification,
+    Difference, EventKind, Evidence, Outcome, Profile, RecordedMessage, Recording, Scenario,
+    Specification,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -337,7 +343,7 @@ fn find_message(recording: &Recording, id: u64) -> Result<Option<&RecordedMessag
 }
 
 pub fn analyze(recording: Recording, source: Source) -> Result<Results> {
-    let p = Profile::standard(recording.header.version);
+    let p = recorded_rules(&recording.header);
     analyze_with(recording, source, p, String::new())
 }
 
@@ -349,8 +355,8 @@ pub(super) fn analyze_pair(
     extra_problems: Vec<Problem>,
     dma: Option<dma::Scope>,
 ) -> Result<Results> {
-    let cp = Profile::standard(client_rec.header.version);
-    let vp = Profile::standard(venue_rec.header.version);
+    let cp = recorded_rules(&client_rec.header);
+    let vp = recorded_rules(&venue_rec.header);
     analyze_pair_with(
         client_rec,
         venue_rec,
@@ -368,6 +374,8 @@ fn analyze_leg(
     p: &Profile,
     custom_tags: &str,
 ) -> Result<(Vec<Problem>, Vec<Case>, Vec<Row>)> {
+    let dialect = recorded_dialect(&recording.header);
+    let orders = dialect.is_none_or(Dialect::standard_orders);
     let original = if custom_tags.is_empty() {
         None
     } else {
@@ -377,14 +385,23 @@ fn analyze_leg(
         ))
     };
     let mut checks = recording.replay(p).map_err(invalid)?.checks;
+    checks.retain(|c| orders || c.finding.rule != "order.price");
     for c in &mut checks {
         if c.finding.rule == "session.test_request" {
             c.finding.tag = Some(112);
         }
     }
-    let cases = cases_for(recording, p)?;
+    let mut cases = cases_for(recording, p)?;
+    // These scenarios read the standard order fields.
+    cases.retain(|c| {
+        orders
+            || !matches!(
+                c.spec.scenario,
+                Scenario::OrderQuantities | Scenario::OrderProgress
+            )
+    });
     let rows = timeline(recording, p);
-    let problems = problem::problems(&checks, &cases, &rows, p);
+    let problems = problem::problems(&checks, &cases, &rows, p, dialect.is_some());
     if let Some(original) = original {
         recording.header.profile = original;
     }

@@ -7,6 +7,7 @@ use fix_codec::{GroupDef, Member};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
+use crate::schema::Dictionary;
 use crate::version::Version;
 
 /// The tags of each group, by the address of the (shared, static) group.
@@ -59,14 +60,16 @@ impl ReachMap {
     /// use and then shared.
     pub fn standard(version: Version) -> &'static Self {
         static MAPS: [OnceLock<ReachMap>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
-        MAPS[version.index()].get_or_init(|| {
-            let dict = version.dictionary();
-            let sections = dict
-                .messages
-                .iter()
-                .map(|message| &message.body)
-                .chain([&dict.header, &dict.trailer]);
-            Self::build(sections.flat_map(|section| section.groups.iter().copied()))
-        })
+        MAPS[version.index()].get_or_init(|| Self::of(version.dictionary()))
+    }
+
+    /// Computes the map of every group in `dict`.
+    pub fn of(dict: &Dictionary) -> Self {
+        let sections = dict
+            .messages
+            .iter()
+            .map(|message| &message.body)
+            .chain([&dict.header, &dict.trailer]);
+        Self::build(sections.flat_map(|section| section.groups.iter().copied()))
     }
 }

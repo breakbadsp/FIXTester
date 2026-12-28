@@ -15,10 +15,9 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use fix_codec::Decoder;
-use fix_dict::Version;
 use fix_session::SequenceNumbers;
 
+use crate::dialect::Dialect;
 use crate::load::{
     BenchmarkReport, LoadConfig, LoadCoordinator, LoadGlobals, LoadGlobalsBook, LoadPreset,
     LoadStatus, globals as load_globals, report as load_report,
@@ -35,7 +34,7 @@ use crate::model::inspect::{
 use crate::model::multileg::{MultilegAction, MultilegTicket, fresh_multileg_id};
 use crate::model::raw::{RawFixAnalysis, analyze_raw_fix, build_raw_application};
 use crate::model::templates::{LastOrderDraft, OrderTemplate, builtin_automation_presets};
-use crate::model::{Application, FIELDS_MAX, Order, OrderKind, OrderValues, now};
+use crate::model::{Application, Order, OrderKind, OrderValues, now};
 use crate::status::SessionState;
 use crate::store::{Entry, Filter, Reset, SavedProfile, Store, escape};
 use crate::transport::{Handle, Phase, Send as WireSend, Sessions, StartOptions};
@@ -43,12 +42,12 @@ use crate::{Result, invalid};
 
 pub use dto::{
     AutomationPresetDto, AutomationRuleDto, AutomationSettingsDto, BlotterOrderDto, BulkPlanDto,
-    BulkReportDto, BulkRequest, BulkRowDto, DiagnosisDto, DiffRowDto, EngineSnapshot,
-    EntryInspection, ExecutionActionDto, ExecutionChildDto, ExecutionDraftDto, ExecutionFieldDto,
-    ExecutionFieldValueDto, ExecutionMenuDto, ExecutionRequest, FieldNodeDto, MultilegDraftDto,
-    MultilegOrderRequest, OrderRequest, ProfileInput, ProfileSnapshot, QuickExecutionRequest,
-    RawFixRequest, ReplaceOrderDraftDto, ReplaceOverrides, TemplateInput, TimelineEntryDto,
-    parse_role, parse_version,
+    BulkReportDto, BulkRequest, BulkRowDto, DiagnosisDto, DictionaryInput, DiffRowDto,
+    EngineSnapshot, EntryInspection, ExecutionActionDto, ExecutionChildDto, ExecutionDraftDto,
+    ExecutionFieldDto, ExecutionFieldValueDto, ExecutionMenuDto, ExecutionRequest, FieldNodeDto,
+    MultilegDraftDto, MultilegOrderRequest, OrderRequest, ProfileInput, ProfileSnapshot,
+    QuickExecutionRequest, RawFixRequest, ReplaceOrderDraftDto, ReplaceOverrides, TemplateInput,
+    TimelineEntryDto, parse_role, parse_version,
 };
 
 #[derive(Debug)]
@@ -121,9 +120,12 @@ impl Engine {
     }
 
     pub fn save_profile(&self, input: &ProfileInput) -> Result<i64> {
-        let profile = input.into_profile()?;
+        let mut profile = input.into_profile()?;
         let id = {
             let mut guard = self.lock();
+            if let (Some(id), DictionaryInput::Keep) = (input.id, &input.dictionary) {
+                profile.dictionary = find_profile(&guard.store, id)?.profile.dictionary;
+            }
             if let Some(id) = input.id {
                 require_not_in_load(&guard, id)?;
                 guard.sessions.require_stopped(id)?;
@@ -132,6 +134,10 @@ impl Engine {
         };
         self.bump();
         Ok(id)
+    }
+
+    pub(crate) fn saved_profile(&self, id: i64) -> Result<SavedProfile> {
+        find_profile(&self.lock().store, id)
     }
 
     pub fn delete_profile(&self, id: i64) -> Result<()> {
@@ -296,6 +302,10 @@ impl Engine {
             guard.sessions.require_stopped(id)?;
             if settings.enabled {
                 let _ = settings.compile()?;
+                find_profile(&guard.store, id)?
+                    .profile
+                    .dialect()
+                    .require_standard_orders()?;
             }
             guard.store.save_profile_automation(id, &settings)?;
             guard.automation.insert(id, settings);
@@ -339,6 +349,10 @@ impl Engine {
         let additional = req.additional.trim().to_owned();
         {
             let guard = self.lock();
+            find_profile(&guard.store, id)?
+                .profile
+                .dialect()
+                .require_standard_orders()?;
             check_additional_tags(&guard.store, id, &order, &additional)?;
             guard
                 .sessions
@@ -362,8 +376,9 @@ impl Engine {
     pub fn replace_draft_from_entry(&self, id: i64, entry_id: i64) -> Result<ReplaceOrderDraftDto> {
         let guard = self.lock();
         let saved = find_profile(&guard.store, id)?;
+        saved.profile.dialect().require_standard_orders()?;
         let row = find_entry(&guard.store, id, entry_id)?;
-        let mut decoder = Decoder::new(FIELDS_MAX);
+        let mut decoder = saved.profile.dialect().decoder();
         let msg = decoder
             .decode(&row.raw)
             .map_err(|_| invalid("Cannot decode selected order message."))?;
@@ -396,8 +411,9 @@ impl Engine {
         let order = {
             let guard = self.lock();
             let saved = find_profile(&guard.store, id)?;
+            saved.profile.dialect().require_standard_orders()?;
             let row = find_entry(&guard.store, id, entry_id)?;
-            let mut decoder = Decoder::new(FIELDS_MAX);
+            let mut decoder = saved.profile.dialect().decoder();
             let msg = decoder
                 .decode(&row.raw)
                 .map_err(|_| invalid("Cannot decode selected order message."))?;
@@ -445,8 +461,9 @@ impl Engine {
         let order = {
             let guard = self.lock();
             let saved = find_profile(&guard.store, id)?;
+            saved.profile.dialect().require_standard_orders()?;
             let row = find_entry(&guard.store, id, entry_id)?;
-            let mut decoder = Decoder::new(FIELDS_MAX);
+            let mut decoder = saved.profile.dialect().decoder();
             let msg = decoder
                 .decode(&row.raw)
                 .map_err(|_| invalid("Cannot decode selected order message."))?;
@@ -467,8 +484,8 @@ impl Engine {
     /// Plans a bulk action over the orders this session sent, by root ClOrdID.
     pub fn bulk_preview(&self, id: i64, roots: &[String], action: &BulkAction) -> Result<BulkPlan> {
         let guard = self.lock();
-        let version = find_profile(&guard.store, id)?.profile.version;
-        let (_, orders) = bulk::sent_orders(&guard.store, id, version)?;
+        let dialect = find_profile(&guard.store, id)?.profile.dialect();
+        let (_, orders) = bulk::sent_orders(&guard.store, id, dialect)?;
         Ok(bulk::plan(
             &orders,
             &roots.iter().cloned().collect(),
@@ -492,13 +509,13 @@ impl Engine {
     ) -> Result<BulkReport> {
         let (job, session) = {
             let guard = self.lock();
-            let version = find_profile(&guard.store, id)?.profile.version;
+            let dialect = find_profile(&guard.store, id)?.profile.dialect();
             let targets = roots.iter().cloned().collect();
             let job = BulkJob::prepare(
                 &guard.bulk_gate,
                 &guard.store,
                 id,
-                version,
+                dialect,
                 &targets,
                 action,
             )?;
@@ -520,7 +537,7 @@ impl Engine {
         let app = {
             let guard = self.lock();
             let saved = find_profile(&guard.store, id)?;
-            Application::tags(saved.profile.version, kind.trim(), tags_text)?
+            Application::tags(saved.profile.dialect(), kind.trim(), tags_text)?
         };
         self.lock().sessions.send(id, WireSend::Tags(app))?;
         self.bump();
@@ -532,7 +549,7 @@ impl Engine {
         let saved = find_profile(&guard.store, id)?;
         let options = req.to_options();
         Ok(analyze_raw_fix(
-            saved.profile.version,
+            saved.profile.dialect(),
             &saved.profile.sender,
             &saved.profile.target,
             &req.raw,
@@ -546,7 +563,7 @@ impl Engine {
             let saved = find_profile(&guard.store, id)?;
             let options = req.to_options();
             build_raw_application(
-                saved.profile.version,
+                saved.profile.dialect(),
                 &saved.profile.sender,
                 &saved.profile.target,
                 &req.raw,
@@ -563,6 +580,7 @@ impl Engine {
         let app = {
             let guard = self.lock();
             let saved = find_profile(&guard.store, id)?;
+            saved.profile.dialect().require_standard_orders()?;
             let time = now();
             let cl_ord_id = fresh_multileg_id(time);
             req.ticket.application_with_additional(
@@ -585,8 +603,9 @@ impl Engine {
     ) -> Result<MultilegDraftDto> {
         let guard = self.lock();
         let saved = find_profile(&guard.store, id)?;
+        saved.profile.dialect().require_standard_orders()?;
         let row = find_entry(&guard.store, id, entry_id)?;
-        let mut decoder = Decoder::new(FIELDS_MAX);
+        let mut decoder = saved.profile.dialect().decoder();
         let msg = decoder
             .decode(&row.raw)
             .map_err(|_| invalid("Cannot decode selected multileg message."))?;
@@ -610,8 +629,14 @@ impl Engine {
             let row = find_entry(&guard.store, id, req.entry_id)?;
             let recent = guard.store.history(id, &Filter::default(), None)?;
             let defaults = guard.store.load_execution_defaults(id).unwrap_or_default();
-            let (report, symbol) =
-                build_quick_report(saved.profile.version, &row, &recent, action, req, &defaults)?;
+            let (report, symbol) = build_quick_report(
+                saved.profile.dialect(),
+                &row,
+                &recent,
+                action,
+                req,
+                &defaults,
+            )?;
             (report, symbol, defaults)
         };
         session.send_confirmed(WireSend::Execution(report.clone()), Duration::from_secs(4))?;
@@ -764,7 +789,7 @@ impl Engine {
         let (entries, blotter, last_order_draft) = if let Some(pid) = selected_id {
             let saved = find_profile(&guard.store, pid)?;
             let blotter_rows = guard.store.history(pid, &Filter::default(), None)?;
-            let orders = build_blotter(saved.profile.version, &blotter_rows);
+            let orders = build_blotter(saved.profile.dialect(), &blotter_rows);
             let filter = Filter {
                 chain: chain.and_then(|root| chain_rows(&orders, root)),
                 ..filter.clone()
@@ -773,7 +798,7 @@ impl Engine {
             let blotter = orders.into_iter().map(BlotterOrderDto::from).collect();
             let entries = rows
                 .iter()
-                .map(|row| TimelineEntryDto::from_entry(saved.profile.version, row))
+                .map(|row| TimelineEntryDto::from_entry(saved.profile.dialect(), row))
                 .collect();
             let last_order_draft = guard.store.load_order_draft(pid).unwrap_or(None);
             (entries, blotter, last_order_draft)
@@ -825,15 +850,15 @@ impl Engine {
                 .ok_or_else(|| invalid("Selected message was not found."))?,
         };
 
-        let version = saved.profile.version;
-        let diagnosis = diagnose(version, &row);
+        let dialect = saved.profile.dialect();
+        let diagnosis = diagnose(dialect, &row);
         let highlight_tag = diagnosis.as_ref().and_then(|d| d.ref_tag.map(|(t, _)| t));
-        let fields = decode_tree(version, &row.raw, highlight_tag)
+        let fields = decode_tree(dialect, &row.raw, highlight_tag)
             .unwrap_or_default()
             .into_iter()
             .map(FieldNodeDto::from_node)
             .collect();
-        let diff = diff_against_chain(version, &row, &rows).map(|d| {
+        let diff = diff_against_chain(dialect, &row, &rows).map(|d| {
             (
                 d.base_entry_id,
                 d.base_label,
@@ -846,7 +871,7 @@ impl Engine {
         };
 
         Ok(EntryInspection {
-            entry: TimelineEntryDto::from_entry(version, &row),
+            entry: TimelineEntryDto::from_entry(dialect, &row),
             pipe_text: format_pipe(&row.raw),
             raw_escaped: escape(&row.raw),
             diagnosis: diagnosis.map(DiagnosisDto::from),
@@ -854,7 +879,7 @@ impl Engine {
             diff_base_id,
             diff_base_label,
             diff_rows,
-            execution: execution_menu(version, &row),
+            execution: execution_menu(dialect, &row),
         })
     }
 
@@ -868,9 +893,9 @@ impl Engine {
         let guard = self.lock();
         let mut filter = filter.clone();
         if let Some(root) = chain {
-            let version = find_profile(&guard.store, id)?.profile.version;
+            let dialect = find_profile(&guard.store, id)?.profile.dialect();
             let rows = guard.store.history(id, &Filter::default(), None)?;
-            filter.chain = Some(export_chain_rows(&build_blotter(version, &rows), root)?);
+            filter.chain = Some(export_chain_rows(&build_blotter(dialect, &rows), root)?);
         }
         guard.store.export_bytes(id, &filter)
     }
@@ -1157,12 +1182,12 @@ fn populate_report(
     let row = find_entry(store, id, entry_id)?;
     let history = store.history(id, &Filter::default(), None)?;
     let defaults = store.load_execution_defaults(id).unwrap_or_default();
-    let context = Context::read(saved.profile.version, &row)?;
+    let context = Context::read(saved.profile.dialect(), &row)?;
     Report::draft_populated(&context, child, action, &history, &defaults)
 }
 
-fn execution_menu(version: Version, row: &Entry) -> Option<ExecutionMenuDto> {
-    let context = Context::read(version, row).ok()?;
+fn execution_menu(dialect: Dialect, row: &Entry) -> Option<ExecutionMenuDto> {
+    let context = Context::read(dialect, row).ok()?;
     Some(ExecutionMenuDto {
         actions: context
             .source()
@@ -1203,8 +1228,14 @@ fn build_profile_snapshots(guard: &EngineState) -> Result<Vec<ProfileSnapshot>> 
         let auto_match = guard.auto_match.get(&saved.id).copied().unwrap_or(false);
         out.push(ProfileSnapshot {
             id: saved.id,
+            standard_orders: saved.profile.dialect().standard_orders(),
             name: saved.profile.name,
             version: saved.profile.version.begin_string().to_owned(),
+            dictionary: saved
+                .profile
+                .dictionary
+                .as_ref()
+                .map(|dictionary| dictionary.name().to_owned()),
             sender: saved.profile.sender,
             target: saved.profile.target,
             role: match saved.profile.role {
@@ -1234,14 +1265,14 @@ fn build_profile_snapshots(guard: &EngineState) -> Result<Vec<ProfileSnapshot>> 
 }
 
 fn build_quick_report(
-    version: Version,
+    dialect: Dialect,
     row: &Entry,
     recent: &[Entry],
     action: Action,
     req: &QuickExecutionRequest,
     defaults: &ExecutionDefaults,
 ) -> Result<(Report, String)> {
-    let ctx = Context::read(version, row)?;
+    let ctx = Context::read(dialect, row)?;
     let mut populated = Report::draft_populated(&ctx, None, action, recent, defaults)?;
     let mut edited = BTreeSet::new();
     let mut needs_recalc = false;
@@ -1353,6 +1384,7 @@ mod tests {
                 role: "acceptor".into(),
                 address: addr.clone(),
                 heartbeat: 30,
+                dictionary: crate::engine::DictionaryInput::Keep,
             })
             .unwrap();
         let init = engine
@@ -1365,9 +1397,198 @@ mod tests {
                 role: "initiator".into(),
                 address: addr,
                 heartbeat: 30,
+                dictionary: crate::engine::DictionaryInput::Keep,
             })
             .unwrap();
         (acc, init)
+    }
+
+    /// Gives both sessions of a pair the dictionary of a venue that uses standard tags for other
+    /// purposes.
+    fn setup_venue_pair(engine: &Engine) -> (i64, i64) {
+        let (acc, init) = setup_pair(engine);
+        for id in [acc, init] {
+            let saved = engine.saved_profile(id).unwrap().profile;
+            assert!(saved.dictionary.is_none());
+            let mut input = ProfileInput {
+                id: Some(id),
+                name: saved.name,
+                version: "FIX.4.4".into(),
+                sender: saved.sender,
+                target: saved.target,
+                role: match saved.role {
+                    fix_session::Role::Initiator => "initiator".into(),
+                    fix_session::Role::Acceptor => "acceptor".into(),
+                },
+                address: saved.address.to_string(),
+                heartbeat: 30,
+                dictionary: DictionaryInput::Quickfix {
+                    name: "venue.xml".into(),
+                    xml: crate::dialect::tests::VENUE.into(),
+                },
+            };
+            engine.save_profile(&input).unwrap();
+            // An edit that does not name a dictionary keeps it.
+            input.dictionary = DictionaryInput::Keep;
+            engine.save_profile(&input).unwrap();
+        }
+        let venue = |p: &ProfileSnapshot| {
+            p.dictionary.as_deref() == Some("venue.xml") && !p.standard_orders
+        };
+        assert!(engine.profiles().unwrap().iter().all(venue));
+        (acc, init)
+    }
+
+    fn send_raw(engine: &Engine, id: i64, raw: &str, skip_dict_validation: bool) {
+        let raw = RawFixRequest {
+            raw: raw.into(),
+            skip_dict_validation,
+            ..RawFixRequest::default()
+        };
+        engine.send_raw_fix(id, &raw).unwrap();
+    }
+
+    /// The first `kind` message that session `id` receives.
+    fn received(engine: &Engine, id: i64, kind: &str) -> EntryInspection {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = unfiltered(engine, id);
+            let row = snap
+                .entries
+                .iter()
+                .find(|row| row.kind == kind && row.status == "Received");
+            if let Some(row) = row {
+                assert!(snap.blotter.is_empty());
+                return engine.inspect_entry(id, row.id).unwrap();
+            }
+            assert!(Instant::now() < deadline, "no {kind}");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    #[test]
+    fn a_session_with_its_own_dictionary_sends_and_reads_venue_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("venue.sqlite3")).unwrap();
+        let (acc, init) = setup_venue_pair(&engine);
+        start_active(&engine, acc, init);
+        send_raw(
+            &engine,
+            init,
+            "35=D|11=B7|54=2|55=2330|38=1000|95=T01|96=Taipei|50=P9",
+            false,
+        );
+        let read = received(&engine, acc, "D");
+        for value in ["|50=P9|", "|95=T01|96=Taipei|"] {
+            assert!(read.pipe_text.contains(value), "{}", read.pipe_text);
+        }
+        assert!(read.execution.is_none() && read.diagnosis.is_none());
+        assert!(read.fields.iter().any(|node| matches!(
+            node,
+            FieldNodeDto::Scalar { tag: 96, name, value, .. }
+                if name == "BranchName" && value == "Taipei"
+        )));
+        assert!(unfiltered(&engine, init).blotter.is_empty());
+
+        // An ExecutionReport with OrdStatus Rejected in the standard dictionary.
+        send_raw(&engine, init, "35=8|55=2330|38=1000|39=8", false);
+        let read = received(&engine, acc, "8");
+        assert_eq!(read.entry.severity, "normal");
+        assert_eq!(read.entry.badge, None);
+        let errors = Filter {
+            errors_only: true,
+            ..Filter::default()
+        };
+        let snap = engine.snapshot(Some(acc), &errors, None).unwrap();
+        assert!(snap.entries.is_empty(), "{:?}", snap.entries);
+        engine.shutdown();
+    }
+
+    /// The conformance checks use the venue rules: they accept the venue messages, and name the
+    /// venue field that a message lacks.
+    #[test]
+    fn conformance_checks_a_venue_session_with_its_own_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("rules.sqlite3")).unwrap();
+        let (acc, init) = setup_venue_pair(&engine);
+        start_active(&engine, acc, init);
+        send_raw(
+            &engine,
+            init,
+            "35=D|11=B7|54=2|55=2330|38=1000|95=T01",
+            false,
+        );
+        received(&engine, acc, "D");
+        send_raw(&engine, init, "35=U1|11=B7", true);
+        received(&engine, acc, "U1");
+        let lab = engine.counterparty_lab();
+        engine
+            .counterparty(crate::counterparty::Command::History {
+                profile: acc,
+                focus: None,
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lab.status().busy || lab.report().is_none() {
+            assert!(Instant::now() < deadline, "{:?}", lab.status());
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let titles: Vec<_> = lab
+            .report()
+            .unwrap()
+            .problems
+            .iter()
+            .filter(|p| p.rule.starts_with("field."))
+            .map(|p| p.title.clone())
+            .collect();
+        assert_eq!(titles.len(), 1, "{titles:?}");
+        assert!(titles[0].contains("ResultCode"), "{titles:?}");
+        engine.shutdown();
+    }
+
+    #[test]
+    fn order_features_refuse_a_session_without_standard_orders() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("refuse.sqlite3")).unwrap();
+        let (acc, init) = setup_venue_pair(&engine);
+        let refused = |result: Result<()>| {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("another meaning"), "{error}");
+        };
+        let mut rules = Settings {
+            enabled: true,
+            ..Settings::default()
+        };
+        rules.rules[0].response = crate::model::execution::automation::Response::Acknowledge;
+        refused(engine.set_automation(acc, rules));
+        let mut config = engine.new_load_config();
+        config.initiator_profile_ids = vec![init];
+        config.acceptor_profile_ids = vec![acc];
+        refused(engine.start_load_test(config));
+
+        start_active(&engine, acc, init);
+        let order = OrderRequest {
+            kind: "new".into(),
+            symbol: "2330".into(),
+            side: "1".into(),
+            order_type: "2".into(),
+            quantity: "100".into(),
+            price: "10.00".into(),
+            ..OrderRequest::default()
+        };
+        refused(engine.send_order(init, order));
+        // The actions of a timeline row go another way to the wire.
+        send_raw(&engine, init, "35=D|11=B7|54=2|55=2330|38=1000", false);
+        let row = received(&engine, acc, "D").entry.id;
+        refused(
+            engine
+                .execution_draft(acc, row, "acknowledge", None)
+                .map(|_| ()),
+        );
+        let sent = unfiltered(&engine, init).entries;
+        let sent = sent.iter().find(|row| row.kind == "D").unwrap().id;
+        refused(engine.send_order_action_from_entry(init, sent, OrderKind::Cancel, None, None, ""));
+        engine.shutdown();
     }
 
     /// Starts both sessions of `pair` and waits until they are active.

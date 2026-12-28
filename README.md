@@ -186,6 +186,31 @@ keeps the old message history.
 Use a test peer on a trusted network. The application does not require
 a FIXSim process, a database server, or an Internet connection.
 
+### Use the dictionary of a venue
+
+Some venues use standard tags and message types for other purposes. Give such a
+session its own dictionary: in **Add profile** or **Edit profile**, set
+**Dictionary** to **QuickFIX XML** and select the file (desktop and TUI: enter
+its path). In a [suite file](#run-it-from-the-command-line), add
+`"dictionary": "/path/to/venue.xml"` to a session.
+
+The file replaces the standard dictionary for that session. So it must be
+complete: list each message, field, group and enum value that the venue uses,
+not only the changes, and the session messages (Logon, Heartbeat and so on). FIXTester keeps a copy with the profile. Select the file
+again after you change it.
+
+- The timeline, the inspector, Raw FIX and the conformance checks use the names,
+  types, groups and required fields of the file.
+- If the file gives order messages or order fields another meaning, the order
+  forms, the blotter, automation, load tests and the OMS suite are off for the
+  session. They would show or send wrong data. Use **Raw FIX** to send.
+- The session layer stays standard: Logon, sequence numbers, resends, and the
+  tags that they use. Logon carries no extra fields of the venue.
+- The BeginString must be `FIX.4.2`, `FIX.4.3` or `FIX.4.4`, and equal to the FIX
+  version of the profile. The file must be UTF-8, at most 4 MiB.
+- A FIX log that you import for a conformance check is read with the standard
+  dictionary.
+
 ## Automate acceptor responses
 
 Select an acceptor profile and open **Automation off** (or use the inline

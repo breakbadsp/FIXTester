@@ -449,6 +449,7 @@ fn test_profile(engine: &Engine, listener: &TcpListener) -> i64 {
             role: "initiator".into(),
             address: listener.local_addr().unwrap().to_string(),
             heartbeat: 30,
+            dictionary: fixtester_desktop::engine::DictionaryInput::Keep,
         })
         .unwrap()
 }

@@ -404,6 +404,9 @@ impl Sessions {
         } else {
             None
         };
+        if rules.is_some() {
+            saved.profile.dialect().require_standard_orders()?;
+        }
         if self.count() == SESSIONS_MAX {
             return Err(invalid(
                 "Eight sessions are already running. Stop one to start another.",
@@ -673,7 +676,7 @@ fn run_initiator(store: &mut Store, saved: &SavedProfile, control: &Control) -> 
     let mut retries = 0;
     let mut prior_matched_outbound = None;
     let mut outbox = line::Outbox::default();
-    while line::wait_until_up(store, saved.id, control, &mut outbox)? {
+    while line::wait_until_up(store, saved, control, &mut outbox)? {
         let connected = TcpStream::connect_timeout(&saved.profile.address, Duration::from_secs(3))
             .map_err(crate::Error::from)
             .and_then(|stream| {
@@ -736,7 +739,7 @@ fn listen(
             Line::Down => {
                 // The peer must find a closed port, not a connection that never answers.
                 listener = None;
-                if !line::wait_until_up(store, saved.id, control, &mut outbox)? {
+                if !line::wait_until_up(store, saved, control, &mut outbox)? {
                     break;
                 }
             }

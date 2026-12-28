@@ -101,7 +101,7 @@ impl Workspace {
                 DockPanel::Sessions => self.sidebar(ui, true),
                 DockPanel::Orders => short_panel(ui, |ui| self.orders_panel(ui, saved)),
                 DockPanel::Timeline => short_panel(ui, |ui| self.timeline(ui, saved)),
-                DockPanel::Inspector => self.docked_inspector(ui, saved.profile.version),
+                DockPanel::Inspector => self.docked_inspector(ui, saved.profile.dialect()),
             });
             if self.dock.dragging == Some(panel) {
                 let veil = theme::with_alpha(p.bg, 150);

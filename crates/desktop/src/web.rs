@@ -276,7 +276,13 @@ pub(crate) fn build_router(state: WebState) -> Router {
         )
         .route("/api/tests/recording", get(api::tests_save))
         .route("/api/snapshot", get(api::get_snapshot))
-        .route("/api/profiles", post(api::save_profile))
+        .route(
+            "/api/profiles",
+            post(api::save_profile).layer(axum::extract::DefaultBodyLimit::max(
+                // The XML is in a JSON string, which escapes its quotes and line ends.
+                2 * crate::dialect::XML_MAX + 64 * 1024,
+            )),
+        )
         .route("/api/profiles/{id}", delete(api::delete_profile))
         .route("/api/sessions/{id}/start", post(api::start_session))
         .route("/api/sessions/{id}/stop", post(api::stop_session))
@@ -1452,6 +1458,7 @@ mod tests {
                 role: "initiator".into(),
                 address: "127.0.0.1:1".into(),
                 heartbeat: 30,
+                dictionary: crate::engine::DictionaryInput::Keep,
             })
             .unwrap();
         let none = serde_json::Value::Null;
@@ -2420,6 +2427,47 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or_else(|_| text()),
         )
+    }
+
+    #[tokio::test]
+    async fn web_api_saves_a_dictionary_larger_than_the_usual_request_and_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("dictionary.sqlite3")).unwrap();
+        let app = build_router(WebState::new(engine.clone(), None, true, false));
+        // The dictionary of a venue can be larger than the 2 MiB that the server takes by default.
+        let xml = format!(
+            "{}<!--{}-->",
+            crate::dialect::tests::VENUE,
+            "\"\n".repeat(1_500_000)
+        );
+        let input = |id: Option<i64>, dictionary: serde_json::Value| {
+            serde_json::json!({
+                "id": id, "name": "Venue", "version": "FIX.4.4", "sender": "A", "target": "B",
+                "role": "initiator", "address": "127.0.0.1:9876", "heartbeat": 30,
+                "dictionary": dictionary,
+            })
+        };
+        let file = serde_json::json!({"kind": "quickfix", "name": "venue.xml", "xml": xml});
+        let (status, reply) = call(&app, "POST", "/api/profiles", Some(input(None, file))).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let id = reply["id"].as_i64().unwrap();
+        assert_eq!(profile(&app, id).await["dictionary"], "venue.xml");
+        assert_eq!(profile(&app, id).await["standard_orders"], false);
+
+        let keep = serde_json::json!({"kind": "keep"});
+        post_ok(&app, "/api/profiles", Some(input(Some(id), keep))).await;
+        assert_eq!(profile(&app, id).await["dictionary"], "venue.xml");
+
+        let bad = serde_json::json!({"kind": "quickfix", "name": "venue.xml", "xml": "<fix>"});
+        let (status, reply) = call(&app, "POST", "/api/profiles", Some(input(Some(id), bad))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+        assert_eq!(profile(&app, id).await["dictionary"], "venue.xml");
+
+        let standard = serde_json::json!({"kind": "standard"});
+        post_ok(&app, "/api/profiles", Some(input(Some(id), standard))).await;
+        assert!(profile(&app, id).await["dictionary"].is_null());
+        assert_eq!(profile(&app, id).await["standard_orders"], true);
+        engine.shutdown();
     }
 
     async fn post_ok(app: &Router, uri: &str, body: Option<serde_json::Value>) {

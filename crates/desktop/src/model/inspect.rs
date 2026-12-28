@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
-use fix_codec::{Decoder, Fields, GroupDef, UtcMillis};
-use fix_dict::Version;
+use fix_codec::{Fields, GroupDef, UtcMillis};
 
-use super::{FIELDS_MAX, extract_customer};
+use super::extract_customer;
+use crate::dialect::Dialect;
 use crate::status::{self, OrdStatus, Tone, Unreported};
 use crate::store::{Direction, Entry, escape};
 
@@ -133,8 +133,10 @@ pub fn is_heartbeat(row: &Entry) -> bool {
     row.kind == "0"
 }
 
-pub fn entry_severity(row: &Entry) -> Severity {
-    if matches!(row.kind.as_str(), "3" | "j" | "9") {
+pub fn entry_severity(dialect: impl Into<Dialect>, row: &Entry) -> Severity {
+    let dialect = dialect.into();
+    let orders = dialect.standard_orders();
+    if row.kind == "3" || (orders && matches!(row.kind.as_str(), "j" | "9")) {
         return Severity::Error;
     }
     if row.status == "Automation skipped" {
@@ -150,8 +152,8 @@ pub fn entry_severity(row: &Entry) -> Severity {
     if matches!(row.kind.as_str(), "2" | "4") {
         return Severity::Warning;
     }
-    if row.kind == "8" {
-        let mut decoder = Decoder::new(FIELDS_MAX);
+    if row.kind == "8" && orders {
+        let mut decoder = dialect.decoder();
         if let Ok(msg) = decoder.decode(&row.raw) {
             let fields = msg.fields();
             let ord_status = fields.get(39);
@@ -175,12 +177,13 @@ pub fn entry_severity(row: &Entry) -> Severity {
 }
 
 /// The badge of a timeline message. An execution report shows its OrdStatus.
-pub fn entry_badge(row: &Entry) -> Option<(&'static str, Tone)> {
+pub fn entry_badge(dialect: impl Into<Dialect>, row: &Entry) -> Option<(&'static str, Tone)> {
+    let dialect = dialect.into();
     if row.status == "Automation skipped" {
         return Some(("AUTO SKIP", Tone::Warning));
     }
     if !matches!(row.status.as_str(), "Sent" | "Received") && !row.status.is_empty() {
-        let tone = if entry_severity(row) == Severity::Warning {
+        let tone = if entry_severity(dialect, row) == Severity::Warning {
             Tone::Warning
         } else {
             Tone::Negative
@@ -189,17 +192,18 @@ pub fn entry_badge(row: &Entry) -> Option<(&'static str, Tone)> {
     }
     match row.kind.as_str() {
         "3" => Some(("SESS REJ", Tone::Negative)),
+        "8" | "9" | "j" if !dialect.standard_orders() => None,
         "j" => Some(("BIZ REJ", Tone::Negative)),
         "9" => Some(("CXL REJ", Tone::Negative)),
         "2" => Some(("RESEND", Tone::Warning)),
         "4" => Some(("SEQ RST", Tone::Warning)),
-        "8" => exec_report_badge(row),
+        "8" => exec_report_badge(dialect, row),
         _ => None,
     }
 }
 
-fn exec_report_badge(row: &Entry) -> Option<(&'static str, Tone)> {
-    let mut decoder = Decoder::new(FIELDS_MAX);
+fn exec_report_badge(dialect: Dialect, row: &Entry) -> Option<(&'static str, Tone)> {
+    let mut decoder = dialect.decoder();
     let msg = decoder.decode(&row.raw).ok()?;
     let fields = msg.fields();
     match fields.get(150) {
@@ -228,8 +232,9 @@ pub fn format_pipe(raw: &[u8]) -> String {
     text
 }
 
-pub fn diagnose(version: Version, row: &Entry) -> Option<Diagnosis> {
-    let severity = entry_severity(row);
+pub fn diagnose(dialect: impl Into<Dialect>, row: &Entry) -> Option<Diagnosis> {
+    let dialect = dialect.into();
+    let severity = entry_severity(dialect, row);
     if !matches!(severity, Severity::Error | Severity::Warning) {
         return None;
     }
@@ -244,7 +249,7 @@ pub fn diagnose(version: Version, row: &Entry) -> Option<Diagnosis> {
             orig_cl_ord_id: None,
         });
     }
-    let mut decoder = Decoder::new(FIELDS_MAX);
+    let mut decoder = dialect.decoder();
     let Ok(msg) = decoder.decode(&row.raw) else {
         return Some(Diagnosis {
             title: format!("Frame issue: {}", row.status),
@@ -257,7 +262,7 @@ pub fn diagnose(version: Version, row: &Entry) -> Option<Diagnosis> {
         });
     };
     let fields = msg.fields();
-    let dict = version.dictionary();
+    let dict = dialect.dictionary();
     let str_tag = |tag| {
         fields
             .get(tag)
@@ -272,7 +277,7 @@ pub fn diagnose(version: Version, row: &Entry) -> Option<Diagnosis> {
         let field_name = dict.field(tag).map_or("Reason", |f| f.name);
         Some(format!(
             "{field_name} ({tag}) = {}",
-            enum_label(version, tag, raw)
+            enum_label(dialect, tag, raw)
         ))
     });
     let title = match row.kind.as_str() {
@@ -298,39 +303,40 @@ pub fn diagnose(version: Version, row: &Entry) -> Option<Diagnosis> {
 }
 
 pub fn decode_tree(
-    version: Version,
+    dialect: impl Into<Dialect>,
     raw: &[u8],
     highlight_tag: Option<u32>,
 ) -> Option<Vec<FieldNode>> {
-    let mut decoder = Decoder::new(FIELDS_MAX);
+    let dialect = dialect.into();
+    let mut decoder = dialect.decoder();
     let msg = decoder.decode(raw).ok()?;
-    let dict = version.dictionary();
+    let dict = dialect.dictionary();
     let kind = std::str::from_utf8(msg.msg_type()).unwrap_or_default();
     let def = dict.message(kind);
     let mut cursor = msg.fields();
     let mut nodes = Vec::new();
     while let Some((tag, val)) = cursor.iter().next() {
         if let Some(group_def) = def.and_then(|m| m.body.group(tag))
-            && let Some((node, consumed)) = decode_group(version, cursor, group_def, highlight_tag)
+            && let Some((node, consumed)) = decode_group(dialect, cursor, group_def, highlight_tag)
         {
             nodes.push(node);
             cursor = cursor.skip(consumed);
             continue;
         }
-        nodes.push(scalar_node(version, tag, val, highlight_tag));
+        nodes.push(scalar_node(dialect, tag, val, highlight_tag));
         cursor = cursor.skip(1);
     }
     Some(nodes)
 }
 
 fn decode_group(
-    version: Version,
+    dialect: Dialect,
     fields: Fields<'_>,
     def: &GroupDef<'_>,
     highlight_tag: Option<u32>,
 ) -> Option<(FieldNode, usize)> {
     let group = fields.group(def).ok()??;
-    let dict = version.dictionary();
+    let dict = dialect.dictionary();
     let count = fields.iter().next().map_or_default(|(_, raw)| escape(raw));
     let mut entries = Vec::new();
     let mut consumed = 1;
@@ -338,7 +344,7 @@ fn decode_group(
         consumed += entry.len();
         let mut children = Vec::new();
         for (tag, val) in entry.iter() {
-            children.push(scalar_node(version, tag, val, highlight_tag));
+            children.push(scalar_node(dialect, tag, val, highlight_tag));
         }
         entries.push(children);
     }
@@ -353,19 +359,19 @@ fn decode_group(
     ))
 }
 
-fn scalar_node(version: Version, tag: u32, raw: &[u8], highlight_tag: Option<u32>) -> FieldNode {
-    let dict = version.dictionary();
+fn scalar_node(dialect: Dialect, tag: u32, raw: &[u8], highlight_tag: Option<u32>) -> FieldNode {
+    let dict = dialect.dictionary();
     FieldNode::Scalar {
         tag,
         name: dict.field(tag).map_or("Custom", |f| f.name),
-        value: enum_label(version, tag, raw),
+        value: enum_label(dialect, tag, raw),
         highlight: highlight_tag == Some(tag),
     }
 }
 
-pub fn enum_label(version: Version, tag: u32, value: &[u8]) -> String {
+pub fn enum_label(dialect: impl Into<Dialect>, tag: u32, value: &[u8]) -> String {
     let raw = escape(value);
-    let name = version.dictionary().field(tag).and_then(|def| {
+    let name = dialect.into().dictionary().field(tag).and_then(|def| {
         def.values
             .iter()
             .find(|item| item.value.as_bytes() == value)
@@ -373,19 +379,29 @@ pub fn enum_label(version: Version, tag: u32, value: &[u8]) -> String {
     name.map_or_else(|| raw.clone(), |item| format!("{raw}  {}", item.name))
 }
 
-pub fn diff_against_chain(version: Version, row: &Entry, entries: &[Entry]) -> Option<MessageDiff> {
-    let mut decoder = Decoder::new(FIELDS_MAX);
+pub fn diff_against_chain(
+    dialect: impl Into<Dialect>,
+    row: &Entry,
+    entries: &[Entry],
+) -> Option<MessageDiff> {
+    let dialect = dialect.into();
+    let mut decoder = dialect.decoder();
     let current = decoder.decode(&row.raw).ok()?;
     let fields = current.fields();
-    let ref_seq = fields.get(45).and_then(|v| std::str::from_utf8(v).ok());
-    let orig_id = fields.get(41).and_then(|v| std::str::from_utf8(v).ok());
-    let cl_id = fields.get(11).and_then(|v| std::str::from_utf8(v).ok());
+    // A session Reject always refers to a message with tag 45.
+    let orders = dialect.standard_orders();
+    let text = |tag: u32| {
+        fields
+            .get(tag)
+            .filter(|_| orders || (tag == 45 && row.kind == "3"))
+            .and_then(|v| std::str::from_utf8(v).ok())
+    };
 
-    let base = find_base_entry(row, entries, ref_seq, orig_id, cl_id)?;
-    let mut base_dec = Decoder::new(FIELDS_MAX);
+    let base = find_base_entry(dialect, row, entries, text(45), text(41), text(11))?;
+    let mut base_dec = dialect.decoder();
     let base_msg = base_dec.decode(&base.raw).ok()?;
-    let rows = build_diff_rows(version, base_msg.fields(), fields);
-    let base_name = version
+    let rows = build_diff_rows(dialect, base_msg.fields(), fields);
+    let base_name = dialect
         .dictionary()
         .message(&base.kind)
         .map_or(base.kind.as_str(), |m| m.name);
@@ -397,13 +413,14 @@ pub fn diff_against_chain(version: Version, row: &Entry, entries: &[Entry]) -> O
 }
 
 fn find_base_entry<'a>(
+    dialect: Dialect,
     row: &Entry,
     entries: &'a [Entry],
     ref_seq: Option<&str>,
     orig_id: Option<&str>,
     cl_id: Option<&str>,
 ) -> Option<&'a Entry> {
-    let mut decoder = Decoder::new(FIELDS_MAX);
+    let mut decoder = dialect.decoder();
     if let Some(seq) = ref_seq {
         let wanted_dir = if row.direction == Direction::Received {
             Direction::Sent
@@ -438,15 +455,15 @@ fn find_base_entry<'a>(
     None
 }
 
-fn build_diff_rows(version: Version, left: Fields<'_>, right: Fields<'_>) -> Vec<DiffRow> {
-    let dict = version.dictionary();
+fn build_diff_rows(dialect: Dialect, left: Fields<'_>, right: Fields<'_>) -> Vec<DiffRow> {
+    let dict = dialect.dictionary();
     let skip = |tag: u32| matches!(tag, 8 | 9 | 10 | 34 | 49 | 52 | 56 | 60);
     let mut left_map: BTreeMap<u32, String> = BTreeMap::new();
     for (tag, val) in left.iter() {
         if !skip(tag) {
             left_map
                 .entry(tag)
-                .or_insert_with(|| enum_label(version, tag, val));
+                .or_insert_with(|| enum_label(dialect, tag, val));
         }
     }
     let mut right_map: BTreeMap<u32, String> = BTreeMap::new();
@@ -454,7 +471,7 @@ fn build_diff_rows(version: Version, left: Fields<'_>, right: Fields<'_>) -> Vec
         if !skip(tag) {
             right_map
                 .entry(tag)
-                .or_insert_with(|| enum_label(version, tag, val));
+                .or_insert_with(|| enum_label(dialect, tag, val));
         }
     }
     let mut all_tags: Vec<u32> = left_map.keys().chain(right_map.keys()).copied().collect();
@@ -482,12 +499,18 @@ fn build_diff_rows(version: Version, left: Fields<'_>, right: Fields<'_>) -> Vec
         .collect()
 }
 
-pub fn build_blotter(version: Version, entries: &[Entry]) -> Vec<BlotterOrder> {
+/// The orders of the session. It is empty when the dictionary gives the order messages another
+/// meaning.
+pub fn build_blotter(dialect: impl Into<Dialect>, entries: &[Entry]) -> Vec<BlotterOrder> {
+    let dialect = dialect.into();
+    if !dialect.standard_orders() {
+        return Vec::new();
+    }
     let mut chains: Vec<BlotterOrder> = Vec::new();
     let mut id_to_chain: BTreeMap<String, usize> = BTreeMap::new();
     // (sent, MsgSeqNum) of the newest order message with that number, for rejects.
     let mut seq_to_chain: BTreeMap<(bool, &str), usize> = BTreeMap::new();
-    let mut decoder = Decoder::new(FIELDS_MAX);
+    let mut decoder = dialect.decoder();
 
     for row in entries.iter().rev() {
         let reject = matches!(row.kind.as_str(), "3" | "j");
@@ -533,7 +556,7 @@ pub fn build_blotter(version: Version, entries: &[Entry]) -> Vec<BlotterOrder> {
 
         if matches!(row.kind.as_str(), "D" | "AB") && existing.is_none() {
             let idx = chains.len();
-            chains.push(new_blotter_order(version, row, msg, &cl_id, str_val));
+            chains.push(new_blotter_order(dialect, row, msg, &cl_id, str_val));
             id_to_chain.insert(cl_id, idx);
             seq_to_chain.insert((row.direction == Direction::Sent, &row.seq), idx);
         } else if let Some(idx) = existing {
@@ -553,7 +576,7 @@ pub fn build_blotter(version: Version, entries: &[Entry]) -> Vec<BlotterOrder> {
 }
 
 fn new_blotter_order(
-    version: Version,
+    dialect: Dialect,
     row: &Entry,
     msg: fix_codec::Message<'_>,
     cl_id: &str,
@@ -577,7 +600,7 @@ fn new_blotter_order(
     let mleg_asset = multileg.then(|| {
         super::multileg::MultilegTicket::from_sent(
             super::multileg::MultilegAction::New,
-            version,
+            dialect.version(),
             msg,
         )
         .map_or_else(|_| "options".to_owned(), |t| t.asset_class.key().to_owned())
@@ -588,7 +611,7 @@ fn new_blotter_order(
         latest_order_entry_id: row.id,
         latest_entry_id: row.id,
         symbol: str_val(55),
-        customer: extract_customer(version, msg),
+        customer: extract_customer(dialect.version(), msg),
         side: str_val(54),
         order_type: ord_type,
         quantity: qty.clone(),
@@ -692,6 +715,7 @@ pub(crate) mod tests {
     use fix_codec::Encoder;
 
     use super::*;
+    use fix_dict::Version;
 
     /// A stored message with session header tag 34 and `body`.
     pub(crate) fn entry(

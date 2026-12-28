@@ -8,7 +8,7 @@ use fix_session::{ResendRange, SequenceNumbers};
 
 use super::{Command, Control, Send};
 use crate::model::{Application, now};
-use crate::store::{Checkpoint, Store, Transition};
+use crate::store::{Checkpoint, SavedProfile, Store, Transition};
 use crate::{Result, invalid};
 
 /// What a running session does with its connection.
@@ -101,7 +101,7 @@ impl Outbox {
 /// Waits while the line is down. Returns false when the session stops.
 pub(super) fn wait_until_up(
     store: &mut Store,
-    id: i64,
+    saved: &SavedProfile,
     control: &Control,
     outbox: &mut Outbox,
 ) -> Result<bool> {
@@ -119,7 +119,7 @@ pub(super) fn wait_until_up(
         // The line can go up between the check and the command. The message then waits in the
         // outbox all the same, and the peer sees the gap at the next Logon.
         if let Ok(command) = control.commands.recv_timeout(super::POLL) {
-            keep(store, id, control, outbox, command)?;
+            keep(store, saved, control, outbox, command)?;
         }
     }
     Ok(false)
@@ -128,11 +128,12 @@ pub(super) fn wait_until_up(
 /// Gives each message of `command` its MsgSeqNum and keeps it for the resend.
 pub(super) fn keep(
     store: &mut Store,
-    id: i64,
+    saved: &SavedProfile,
     control: &Control,
     outbox: &mut Outbox,
     command: Command,
 ) -> Result<()> {
+    let (id, dialect) = (saved.id, saved.profile.dialect());
     let messages = match command {
         Command::Burst(messages) => messages,
         Command::App(request) => match request.message {
@@ -157,6 +158,7 @@ pub(super) fn keep(
             ..seq
         };
         let change = Transition {
+            dialect,
             time,
             checkpoint: Checkpoint { seq: next, reset },
             outgoing: &[],

@@ -21,6 +21,9 @@ pub(in crate::ui) struct GroupedDraft {
 
 impl Workspace {
     pub(in crate::ui) fn open_grouped(&mut self, multileg: bool) {
+        if !self.standard_orders() {
+            return;
+        }
         let Some(saved) = self.selected() else {
             return;
         };

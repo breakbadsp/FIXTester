@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
 use egui::RichText;
-use fix_dict::Version;
 use fixtester_desktop::design::{panel, space};
+use fixtester_desktop::dialect::Dialect;
 use fixtester_desktop::model::{
     TEXT_MAX,
     execution::{Action, Context, OrderCalculationBase, Report, Source},
@@ -32,10 +32,10 @@ pub(in crate::ui) struct ExecutionDraft {
 
 pub(in crate::ui) fn menu(
     ui: &mut egui::Ui,
-    version: Version,
+    dialect: Dialect,
     row: &Entry,
 ) -> Option<ExecutionSelection> {
-    let context = match Context::read(version, row) {
+    let context = match Context::read(dialect, row) {
         Ok(context) => context,
         Err(error) => {
             ui.label(error.to_string());
@@ -115,7 +115,7 @@ fn action_buttons(ui: &mut egui::Ui, actions: impl Iterator<Item = Action>) -> O
 impl Workspace {
     pub(in crate::ui) fn open_execution_for(
         &mut self,
-        version: Version,
+        dialect: Dialect,
         selection: Option<ExecutionSelection>,
     ) {
         let (Some(id), Some(selection)) = (self.selected, selection) else {
@@ -130,7 +130,7 @@ impl Workspace {
             .get(&id)
             .cloned()
             .unwrap_or_default();
-        let populated = Context::read(version, &selection.entry).and_then(|context| {
+        let populated = Context::read(dialect, &selection.entry).and_then(|context| {
             Report::draft_populated(
                 &context,
                 selection.child,
