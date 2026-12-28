@@ -70,7 +70,7 @@ impl Workspace {
             ui.label(
                 RichText::new(format!(
                     "{}  ·  {} -> {}  ·  {}",
-                    saved.profile.version.begin_string(),
+                    saved.profile.protocol(),
                     saved.profile.sender,
                     saved.profile.target,
                     saved.profile.address

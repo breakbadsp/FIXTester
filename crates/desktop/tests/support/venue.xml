@@ -1,0 +1,121 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A made-up settlement venue. It uses standard tags and message types for other purposes. -->
+<fix type="FIX" major="4" minor="4" servicepack="0">
+  <header>
+    <field name="BeginString" required="Y"/>
+    <field name="BodyLength" required="Y"/>
+    <field name="MsgType" required="Y"/>
+    <field name="SenderCompID" required="Y"/>
+    <field name="TargetCompID" required="Y"/>
+    <field name="MsgSeqNum" required="Y"/>
+    <field name="PossDupFlag" required="N"/>
+    <field name="PossResend" required="N"/>
+    <field name="SendingTime" required="Y"/>
+    <field name="OrigSendingTime" required="N"/>
+    <field name="ParticipantNo" required="N"/>
+  </header>
+  <messages>
+    <message name="Heartbeat" msgtype="0" msgcat="admin">
+      <field name="TestReqID" required="N"/>
+    </message>
+    <message name="TestRequest" msgtype="1" msgcat="admin">
+      <field name="TestReqID" required="Y"/>
+    </message>
+    <message name="ResendRequest" msgtype="2" msgcat="admin">
+      <field name="BeginSeqNo" required="Y"/>
+      <field name="EndSeqNo" required="Y"/>
+    </message>
+    <message name="Reject" msgtype="3" msgcat="admin">
+      <field name="RefSeqNum" required="Y"/>
+      <field name="RefTagID" required="N"/>
+      <field name="RefMsgType" required="N"/>
+      <field name="SessionRejectReason" required="N"/>
+      <field name="Text" required="N"/>
+    </message>
+    <message name="SequenceReset" msgtype="4" msgcat="admin">
+      <field name="GapFillFlag" required="N"/>
+      <field name="NewSeqNo" required="Y"/>
+    </message>
+    <message name="Logout" msgtype="5" msgcat="admin">
+      <field name="Text" required="N"/>
+    </message>
+    <message name="Logon" msgtype="A" msgcat="admin">
+      <field name="EncryptMethod" required="Y"/>
+      <field name="HeartBtInt" required="Y"/>
+      <field name="ResetSeqNumFlag" required="N"/>
+    </message>
+    <message name="SettlementInstruction" msgtype="D" msgcat="app">
+      <field name="BatchNo" required="Y"/>
+      <field name="TransferType" required="Y"/>
+      <field name="CutoffTime" required="N"/>
+      <component name="Security" required="Y"/>
+      <field name="BranchCode" required="N"/>
+      <field name="BranchName" required="N"/>
+      <group name="NoHolders" required="N">
+        <field name="HolderAccount" required="Y"/>
+        <field name="HolderBank" required="N"/>
+      </group>
+    </message>
+    <message name="PositionReport" msgtype="8" msgcat="app">
+      <component name="Security" required="Y"/>
+      <field name="ResultCode" required="N"/>
+    </message>
+    <message name="SettlementAnswer" msgtype="U1" msgcat="app">
+      <field name="BatchNo" required="Y"/>
+      <field name="ResultCode" required="Y"/>
+    </message>
+  </messages>
+  <trailer>
+    <field name="CheckSum" required="Y"/>
+  </trailer>
+  <components>
+    <component name="Security">
+      <field name="SecurityNo" required="Y"/>
+      <field name="UnitCount" required="Y"/>
+    </component>
+  </components>
+  <fields>
+    <field number="7" name="BeginSeqNo" type="SEQNUM"/>
+    <field number="8" name="BeginString" type="STRING"/>
+    <field number="9" name="BodyLength" type="LENGTH"/>
+    <field number="10" name="CheckSum" type="STRING"/>
+    <field number="11" name="BatchNo" type="STRING"/>
+    <field number="16" name="EndSeqNo" type="SEQNUM"/>
+    <field number="34" name="MsgSeqNum" type="SEQNUM"/>
+    <field number="35" name="MsgType" type="STRING"/>
+    <field number="36" name="NewSeqNo" type="SEQNUM"/>
+    <field number="38" name="UnitCount" type="QTY"/>
+    <field number="39" name="ResultCode" type="CHAR">
+      <value enum="0" description="ACCEPTED"/>
+      <value enum="8" description="NO_POSITION"/>
+    </field>
+    <field number="43" name="PossDupFlag" type="BOOLEAN"/>
+    <field number="45" name="RefSeqNum" type="SEQNUM"/>
+    <field number="49" name="SenderCompID" type="STRING"/>
+    <field number="50" name="ParticipantNo" type="STRING"/>
+    <field number="52" name="SendingTime" type="UTCTIMESTAMP"/>
+    <field number="54" name="TransferType" type="CHAR">
+      <value enum="1" description="DELIVERY"/>
+      <value enum="2" description="RECEIPT"/>
+    </field>
+    <field number="55" name="SecurityNo" type="STRING"/>
+    <field number="56" name="TargetCompID" type="STRING"/>
+    <field number="58" name="Text" type="STRING"/>
+    <field number="60" name="CutoffTime" type="UTCTIMESTAMP"/>
+    <field number="95" name="BranchCode" type="STRING"/>
+    <field number="96" name="BranchName" type="STRING"/>
+    <field number="97" name="PossResend" type="BOOLEAN"/>
+    <field number="98" name="EncryptMethod" type="INT"/>
+    <field number="108" name="HeartBtInt" type="INT"/>
+    <field number="112" name="TestReqID" type="STRING"/>
+    <field number="122" name="OrigSendingTime" type="UTCTIMESTAMP"/>
+    <field number="123" name="GapFillFlag" type="BOOLEAN"/>
+    <field number="141" name="ResetSeqNumFlag" type="BOOLEAN"/>
+    <field number="371" name="RefTagID" type="INT"/>
+    <field number="372" name="RefMsgType" type="STRING"/>
+    <field number="373" name="SessionRejectReason" type="INT"/>
+    <field number="447" name="HolderBank" type="STRING"/>
+    <field number="448" name="HolderAccount" type="STRING"/>
+    <field number="453" name="NoHolders" type="NUMINGROUP"/>
+  </fields>
+</fix>

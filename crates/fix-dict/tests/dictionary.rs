@@ -97,7 +97,7 @@ fn the_codec_knows_every_length_and_data_pair_of_the_dictionary() {
     for version in Version::ALL {
         for (length, data) in dictionary(version).data_pairs {
             assert_eq!(
-                tag::data_tag_for(*length),
+                tag::data_tag_for(&tag::DATA_FIELDS, *length),
                 Some(*data),
                 "{version:?}: the decoder cannot read data field {data} by its length field {length}"
             );

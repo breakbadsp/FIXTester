@@ -122,7 +122,7 @@ the background. The launcher prints the process ID and log path. Each
 launch writes stdout and stderr to `logs/fixtester-<UTC timestamp>-<PID>.log`
 beside the executable. Use `./fixtester --version` to check the version.
 The version ends with the git commit of the build, for example
-`FIXTester 0.22.0 (4b8ecbf)`. `-dirty` marks uncommitted changes, and the
+`FIXTester 0.23.0 (4b8ecbf)`. `-dirty` marks uncommitted changes, and the
 commit is `unknown` for a build without git. Each UI shows the same text.
 Run `./fixtester` to keep it in the foreground. To stop a packaged Linux
 instance, run `./kill.sh PID` with the process ID from the launcher.
@@ -185,6 +185,38 @@ keeps the old message history.
 
 Use a test peer on a trusted network. The application does not require
 a FIXSim process, a database server, or an Internet connection.
+
+### Use the dictionary of a venue
+
+Some venues use standard tags and message types for other purposes. Give such a
+session its own dictionary: in **Add profile** or **Edit profile**, set
+**Dictionary** to **QuickFIX XML** and select the file (desktop and TUI: enter
+its path). In a [suite file](#run-it-from-the-command-line), add
+`"dictionary": "/path/to/venue.xml"` to a session.
+
+The file replaces the standard dictionary for that session. So it must be
+complete: list each message, field, group and enum value that the venue uses,
+not only the changes, and the session messages (Logon, Heartbeat and so on). FIXTester keeps a copy with the profile. Select the file
+again after you change it.
+
+- The timeline, the inspector, Raw FIX and the conformance checks use the names,
+  types, groups and required fields of the file.
+- If the file gives an order message, or a field or code of one, another meaning,
+  the order forms, the blotter, automation, load tests, DMA history analysis and
+  the OMS suite are off for the session. They would show or send wrong data. Use
+  **Raw FIX** to send.
+- FIXTester compares the names of the fields and the descriptions of the codes
+  with the standard ones. If a code keeps its standard meaning, give it the
+  description of the public QuickFIX files, for example `GOOD_TILL_CANCEL`, or no
+  description. Another wording counts as another meaning.
+- Raw FIX puts the header fields of the file first. It cannot send a repeating
+  group in the header.
+- The session layer stays standard: Logon, sequence numbers, resends, and the
+  tags that they use. Logon carries no extra fields of the venue.
+- The BeginString must be `FIX.4.2`, `FIX.4.3` or `FIX.4.4`, and equal to the FIX
+  version of the profile. The file must be UTF-8, at most 4 MiB.
+- A FIX log that you import for a conformance check is read with the standard
+  dictionary.
 
 ## Automate acceptor responses
 

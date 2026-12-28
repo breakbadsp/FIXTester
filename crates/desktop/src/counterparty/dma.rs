@@ -4,6 +4,7 @@
 //! so only a request with neither a forward nor an answer is a drop.
 use super::oms::{Key, Msg, carries, in_group, leg_field, legs, same_time, value_of, writable};
 use super::problem::{Area, Direction, Hit, Problem, Severity};
+use crate::dialect::recorded_dialect;
 use crate::model::execution::parse_qty;
 use fix_dict::Version;
 use fixreagent::{EventKind, Flow, Recording};
@@ -114,8 +115,8 @@ pub(super) fn correlate(
     venue_rec: &Recording,
     scope: Scope,
 ) -> Vec<Problem> {
-    let client = extract(client_rec);
-    let venue = extract(venue_rec);
+    let client = extract(client_rec, scope.client);
+    let venue = extract(venue_rec, scope.venue);
     let pick = |frames: &[Frame], sent: bool, kinds: &[&str]| -> Vec<Frame> {
         frames
             .iter()
@@ -156,7 +157,8 @@ pub(super) fn correlate(
     group_issues(state.issues)
 }
 
-fn extract(rec: &Recording) -> Vec<Frame> {
+fn extract(rec: &Recording, version: Version) -> Vec<Frame> {
+    let dialect = recorded_dialect(&rec.header).unwrap_or_else(|| version.into());
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for event in &rec.events {
@@ -168,7 +170,7 @@ fn extract(rec: &Recording) -> Vec<Frame> {
             Flow::Received => false,
             _ => continue,
         };
-        let Some(msg) = Msg::parse(&m.bytes) else {
+        let Some(msg) = Msg::parse(dialect, &m.bytes) else {
             continue;
         };
         let frame = Frame {

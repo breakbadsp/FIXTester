@@ -9,7 +9,7 @@ use super::line::{Line, Outbox, Resend, keep};
 use super::sync::{TAG_NEXT_EXPECTED_MSG_SEQ_NUM, parse_expected_seq};
 use super::{Command, Control, POLL, Phase, Send, SendRequest};
 use crate::model::{
-    Application, FIELDS_MAX, MESSAGE_MAX, OrderKind, OrderValues, Profile,
+    Application, MESSAGE_MAX, OrderKind, OrderValues, Profile,
     execution::automation::{Automation, Plan, SKIPPED},
     now,
 };
@@ -104,7 +104,7 @@ pub(super) fn connect(
             matched_inbound: None,
             matched_outbound: prior_matched_outbound,
         },
-        decoder: Decoder::new(FIELDS_MAX),
+        decoder: profile.dialect().decoder(),
         input: Vec::with_capacity(MESSAGE_MAX + CHUNK),
         output: Vec::new(),
         store,
@@ -501,7 +501,7 @@ impl Peer<'_> {
             if sent.is_err() && self.control.line.get() != Line::Normal {
                 // The connection ended in the middle. The outbox has the failed message.
                 let rest = Command::Burst(left.collect());
-                keep(self.store, self.saved.id, self.control, self.outbox, rest)?;
+                keep(self.store, self.saved, self.control, self.outbox, rest)?;
                 return sent;
             }
             sent?;
@@ -514,6 +514,9 @@ impl Peer<'_> {
         command: Send,
         time: UtcMillis,
     ) -> Result<(crate::model::Application, Option<OrderValues>)> {
+        if !matches!(command, Send::Tags(_)) {
+            self.saved.profile.dialect().require_standard_orders()?;
+        }
         match command {
             Send::Tags(message) if message.version == self.saved.profile.version => {
                 Ok((message, None))
@@ -582,6 +585,7 @@ impl Peer<'_> {
             let pending = self.store.commit(
                 self.saved.id,
                 &Transition {
+                    dialect: self.saved.profile.dialect(),
                     time,
                     checkpoint: Checkpoint {
                         seq,
@@ -878,6 +882,7 @@ mod tests {
                 target: "PEER".into(),
                 address: listener.local_addr().unwrap(),
                 heartbeat: 30,
+                dictionary: None,
             };
             let id = store.save_profile(None, &profile).unwrap();
             if armed {
@@ -944,6 +949,7 @@ mod tests {
             target: "PEER".into(),
             address: "127.0.0.1:9876".parse().unwrap(),
             heartbeat: 30,
+            dictionary: None,
         };
         let id = store.save_profile(None, &profile).unwrap();
         let raw = b"8=FIX.4.4\x019=5\x0135=D\x0110=180\x01";
@@ -962,6 +968,7 @@ mod tests {
                     received: None,
                     outgoing: &[raw],
                     values: None,
+                    dialect: Version::Fix44.into(),
                 },
             )
             .unwrap();

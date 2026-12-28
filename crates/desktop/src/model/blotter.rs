@@ -2,13 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fix_codec::{Decoder, write_utc_timestamp};
-use fix_dict::Version;
+use fix_codec::{tag::msg_type, write_utc_timestamp};
 
-use super::{
-    FIELDS_MAX,
-    inspect::{BlotterOrder, enum_label},
-};
+use super::inspect::{BlotterOrder, enum_label};
+use crate::dialect::Dialect;
 use crate::store::{Entry, escape};
 
 pub trait Column: Copy + Ord + std::hash::Hash + 'static {
@@ -105,14 +102,26 @@ columns! { MessageColumn,
 
 pub type MessageDetails = BTreeMap<&'static str, String>;
 
+fn message_name(dialect: Dialect, kind: &str) -> &str {
+    if kind.is_empty() {
+        return "Unframed data";
+    }
+    dialect.dictionary().message(kind).map_or(kind, |m| m.name)
+}
+
 /// Decode each message independently. A report must never inherit fields from a later order.
-pub fn message_details(version: Version, row: &Entry) -> MessageDetails {
+/// A column stays empty when the dictionary of the session uses its tag for something else.
+pub fn message_details(dialect: impl Into<Dialect>, row: &Entry) -> MessageDetails {
     use MessageColumn as M;
+    let dialect = dialect.into();
     let mut details = MessageDetails::new();
     let mut buffer = [0; 21];
     let time = std::str::from_utf8(write_utc_timestamp(row.time, &mut buffer)).unwrap_or_default();
     details.insert(M::Time.key(), time.get(9..).unwrap_or(time).to_owned());
     let name = match row.kind.as_str() {
+        kind if !dialect.standard_orders() && !msg_type::is_admin(kind.as_bytes()) => {
+            message_name(dialect, kind)
+        }
         "D" => "New order",
         "G" => "Replace request",
         "F" => "Cancel request",
@@ -124,11 +133,10 @@ pub fn message_details(version: Version, row: &Entry) -> MessageDetails {
         "1" => "Test request",
         "2" => "Resend request",
         "4" => "Sequence reset",
-        "" => "Unframed data",
-        kind => version.dictionary().message(kind).map_or(kind, |m| m.name),
+        kind => message_name(dialect, kind),
     };
     details.insert(M::Message.key(), name.to_owned());
-    let mut decoder = Decoder::new(FIELDS_MAX);
+    let mut decoder = dialect.decoder();
     if let Ok(message) = decoder.decode(&row.raw) {
         let fields = message.fields();
         for (column, tag) in [
@@ -152,9 +160,9 @@ pub fn message_details(version: Version, row: &Entry) -> MessageDetails {
             (M::Target, 56),
             (M::Text, 58),
         ] {
-            if let Some(raw) = fields.get(tag) {
+            if let Some(raw) = fields.get(tag).filter(|_| dialect.keeps_field(tag)) {
                 let value = match tag {
-                    54 | 150 | 40 | 59 | 39 => enum_label(version, tag, raw),
+                    54 | 150 | 40 | 59 | 39 => enum_label(dialect, tag, raw),
                     _ => escape(raw),
                 };
                 details.insert(column.key(), value);
@@ -434,6 +442,7 @@ impl Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fix_dict::Version;
 
     #[test]
     fn message_values_keep_fix_codes_and_do_not_carry_forward() {

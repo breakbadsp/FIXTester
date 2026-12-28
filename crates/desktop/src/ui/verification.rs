@@ -277,6 +277,7 @@ fn load_sessions_are_chosen_by_order_direction() {
         version: Version::Fix44,
         address: "127.0.0.1:9500".parse().unwrap(),
         heartbeat: 30,
+        dictionary: None,
     };
     let broker = Profile {
         name: "Venue".into(),
@@ -522,6 +523,7 @@ fn saved_initiator(path: &Path, version: Version) -> (Driver, TcpListener, Profi
         target: "VENUE".into(),
         address: addr.local_addr().unwrap(),
         heartbeat: 30,
+        dictionary: None,
     };
     let mut ui = Driver::new(path);
     ui.click("Add profile");
@@ -1279,6 +1281,7 @@ fn acceptor_automation_from_workspace_handles_guided_order_chain() {
         target: "TRADER".into(),
         address,
         heartbeat: 30,
+        dictionary: None,
     };
     let initiator = Profile {
         name: "Test trader".into(),
@@ -1898,6 +1901,7 @@ fn acceptor_one_click_queue_acknowledges_incoming_order() {
         target: "TRADER".into(),
         address,
         heartbeat: 30,
+        dictionary: None,
     };
     let mut ui = workspace_with_profile(&dir.path().join("queue.db"), &acceptor);
     ui.key(Key::F5, Modifiers::NONE);
@@ -1967,6 +1971,7 @@ fn acceptor_queue_offers_every_execution_action() {
         target: "TRADER".into(),
         address,
         heartbeat: 30,
+        dictionary: None,
     };
     let mut ui = workspace_with_profile(&dir.path().join("queue-more.db"), &acceptor);
     ui.key(Key::F5, Modifiers::NONE);
@@ -2020,6 +2025,7 @@ fn acceptor_quick_actions_populate_calculate_and_persist_across_sessions() {
         target: "TRADER".into(),
         address,
         heartbeat: 30,
+        dictionary: None,
     };
     let mut ui = workspace_with_profile(&db, &acceptor);
     ui.key(Key::F5, Modifiers::NONE);
@@ -2730,6 +2736,7 @@ fn oms_regression_runs_from_the_conformance_tab_and_shows_each_verdict() {
         target: "OMSIN".into(),
         address: inbound.local_addr().unwrap(),
         heartbeat: 30,
+        dictionary: None,
     };
     let venue = Profile {
         name: "OMS venue".into(),
@@ -2739,6 +2746,7 @@ fn oms_regression_runs_from_the_conformance_tab_and_shows_each_verdict() {
         target: "OMSOUT".into(),
         address: venue_address,
         heartbeat: 30,
+        dictionary: None,
     };
     let mut saved = Vec::new();
     for profile in [&client, &venue] {
@@ -2924,6 +2932,7 @@ fn session_faults_run_from_the_conformance_tab_and_show_each_verdict() {
             role: "acceptor".into(),
             address: address.to_string(),
             heartbeat: 30,
+            dictionary: fixtester_desktop::engine::DictionaryInput::Keep,
         })
         .unwrap();
     peer.start_session(peer_id, false).unwrap();
@@ -2935,6 +2944,7 @@ fn session_faults_run_from_the_conformance_tab_and_show_each_verdict() {
         target: "VENUE".into(),
         address,
         heartbeat: 30,
+        dictionary: None,
     };
     let id = ui.workspace.store.save_profile(None, &profile).unwrap();
     ui.workspace.profiles = ui.workspace.store.profiles().unwrap();
@@ -3580,6 +3590,58 @@ fn profile_edit_saves_changes_and_delete_removes_the_session() {
     ui.click("Delete permanently");
     ui.wait_for(accesskit::Role::Label, "Set up a FIX session");
     assert!(ui.workspace.store.profiles().unwrap().is_empty());
+}
+
+/// A session with a venue dictionary sends Raw FIX with the names of the venue. Its order buttons
+/// stay off, and a venue message that looks like an order does not enter the blotter.
+#[test]
+fn a_session_with_a_venue_dictionary_offers_only_raw_fix() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("venue.xml");
+    std::fs::write(&file, include_str!("../../tests/support/venue.xml")).unwrap();
+    let (mut ui, listener, profile) = saved_initiator(&dir.path().join("venue.db"), Version::Fix44);
+    ui.click("Edit profile");
+    ui.click("QuickFIX XML");
+    ui.click("Save profile");
+    ui.wait_for(accesskit::Role::Label, "Enter the path of the QuickFIX XML");
+    ui.enter("Dictionary file", file.to_str().unwrap());
+    ui.click("Save profile");
+    ui.wait_for_workspace();
+    ui.wait_for(accesskit::Role::Label, "FIX.4.4 (venue.xml)");
+    // Another edit keeps the dictionary without its path.
+    ui.click("Edit profile");
+    ui.enter("Heartbeat (s)", "45");
+    ui.click("Save profile");
+    ui.wait_for_workspace();
+    let saved = ui.workspace.store.profiles().unwrap().remove(0).profile;
+    assert_eq!(saved.dictionary.unwrap().name(), "venue.xml");
+    assert_eq!(saved.heartbeat, 45);
+
+    ui.click("Connect");
+    let mut peer = Wire::new(accept_pumping(&mut ui, &listener), &profile);
+    peer.receive(b"A", 1);
+    peer.logon(1, false);
+    ui.wait_until("an active session", Workspace::active);
+    ui.key(Key::N, Modifiers::CTRL);
+    ui.wait_for(accesskit::Role::Label, "Use Raw FIX to send its messages.");
+    ui.click("Raw FIX");
+    assert!(ui.find(accesskit::Role::Button, "Sample D").is_none());
+    let editor = ui.wait_for(accesskit::Role::MultilineTextInput, "Raw FIX message");
+    ui.action(editor, accesskit::Action::Focus);
+    ui.frame(
+        vec![Event::Paste("35=D|11=B7|54=2|55=2330|38=1000".into())],
+        Modifiers::NONE,
+    );
+    ui.wait_for(accesskit::Role::Label, "35=D · SettlementInstruction");
+    ui.click("Send");
+    let wire = peer.receive(b"D", 2);
+    assert_eq!(field(&wire, 11), b"B7");
+    assert_eq!(field(&wire, 54), b"2");
+    ui.wait_for_workspace();
+    ui.wait_until("the sent message", |workspace| {
+        workspace.entries.iter().any(|row| row.kind == "D")
+    });
+    assert!(ui.workspace.blotter.is_empty());
 }
 
 /// Each ticket Side, OrdType, and TimeInForce choice puts its own FIX code on the wire.

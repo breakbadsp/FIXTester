@@ -3,8 +3,8 @@ use std::time::Instant;
 use super::dock::rows_height;
 use super::table::{self, Table};
 use egui::{self, Color32, RichText};
-use fix_dict::Version;
 use fixtester_desktop::design::{control, field, stroke};
+use fixtester_desktop::dialect::Dialect;
 use fixtester_desktop::model::blotter::{Column, MessageColumn, MessageDetails};
 use fixtester_desktop::model::dock::DockPanel;
 use fixtester_desktop::model::execution::Source;
@@ -20,7 +20,7 @@ use super::{Workspace, paint_left_accent};
 impl Workspace {
     pub(super) fn timeline(&mut self, ui: &mut egui::Ui, saved: &SavedProfile) {
         self.timeline_toolbar(ui);
-        self.rows(ui, saved.profile.version);
+        self.rows(ui, saved.profile.dialect());
     }
 
     /// Search, Direction, Categories, Errors only, and More. An order chip shows the order
@@ -121,7 +121,7 @@ impl Workspace {
         }
     }
 
-    fn rows(&mut self, ui: &mut egui::Ui, version: Version) {
+    fn rows(&mut self, ui: &mut egui::Ui, dialect: Dialect) {
         let p = self.palette();
         if self.entries.is_empty() {
             ui.label(RichText::new("No matching messages.").color(p.muted));
@@ -137,7 +137,7 @@ impl Workspace {
             .show(ui, |ui| {
                 let layout = &mut self.layout.timeline_columns;
                 let table = Table::measure(ui, layout, false, &rows, |&(row, details), col| {
-                    (message_text(row, details, col).to_owned(), 0.0)
+                    (message_text(dialect, row, details, col).to_owned(), 0.0)
                 });
                 let header = table.allocate(ui);
                 save = table.header(ui, header, layout, &p);
@@ -155,22 +155,22 @@ impl Workspace {
                             );
                             let rect = table.allocate(ui);
                             let response =
-                                message_button(ui, rect, row, details, version, selected);
-                            paint_message(ui, row, &response, selected, arrival_t, &p);
-                            let color = row_text_color(row, &p);
+                                message_button(ui, rect, row, details, dialect, selected);
+                            paint_message(ui, dialect, row, &response, selected, arrival_t, &p);
+                            let color = row_text_color(dialect, row, &p);
                             table.cells(ui, rect, &p, |cell, col| {
-                                let text = RichText::new(message_text(row, details, col))
+                                let text = RichText::new(message_text(dialect, row, details, col))
                                     .monospace()
                                     .color(color);
                                 cell.add(egui::Label::new(text).truncate().selectable(false));
                             });
-                            let can_report = active && Source::identify(version, row).is_some();
+                            let can_report = active && Source::identify(dialect, row).is_some();
                             if response.clicked() || (can_report && response.secondary_clicked()) {
                                 self.selected_row = Some(row.id);
                             }
                             if can_report {
                                 response.context_menu(|ui| {
-                                    if let Some(selection) = execution::menu(ui, version, row) {
+                                    if let Some(selection) = execution::menu(ui, dialect, row) {
                                         execution_selection = Some(selection);
                                     }
                                 });
@@ -181,7 +181,7 @@ impl Workspace {
         if save {
             self.persist_active_layout();
         }
-        self.open_execution_for(version, execution_selection);
+        self.open_execution_for(dialect, execution_selection);
     }
 
     fn timeline_pagination(&mut self, ui: &mut egui::Ui) {
@@ -231,7 +231,7 @@ fn message_button(
     rect: egui::Rect,
     row: &Entry,
     details: &MessageDetails,
-    version: Version,
+    dialect: Dialect,
     selected: bool,
 ) -> egui::Response {
     let response = ui
@@ -246,7 +246,7 @@ fn message_button(
             egui::Role::Button,
             true,
             selected,
-            row_label(row, version, details),
+            row_label(dialect, row, details),
         )
     });
     response
@@ -254,6 +254,7 @@ fn message_button(
 
 fn paint_message(
     ui: &egui::Ui,
+    dialect: Dialect,
     row: &Entry,
     response: &egui::Response,
     selected: bool,
@@ -261,13 +262,13 @@ fn paint_message(
     p: &Palette,
 ) {
     let rect = response.rect;
-    let stripe = row_stripe_color(row, p);
+    let stripe = row_stripe_color(dialect, row, p);
     let fill = if selected {
         Some(p.accent_fill)
     } else if response.hovered() {
         Some(p.surface_elevated)
     } else {
-        row_fill(row, arrival_t, stripe, p)
+        row_fill(dialect, row, arrival_t, stripe, p)
     };
     if let Some(fill) = fill {
         ui.painter()
@@ -276,7 +277,12 @@ fn paint_message(
     paint_left_accent(ui, rect, 0.0, stripe, stroke::THICK);
 }
 
-fn message_text<'a>(row: &'a Entry, details: &'a MessageDetails, column: MessageColumn) -> &'a str {
+fn message_text<'a>(
+    dialect: Dialect,
+    row: &'a Entry,
+    details: &'a MessageDetails,
+    column: MessageColumn,
+) -> &'a str {
     match column {
         MessageColumn::Direction => {
             if row.direction == Direction::Received {
@@ -289,16 +295,16 @@ fn message_text<'a>(row: &'a Entry, details: &'a MessageDetails, column: Message
         MessageColumn::Seq => &row.seq,
         MessageColumn::Summary => &row.summary,
         MessageColumn::Status => &row.status,
-        MessageColumn::Badge => entry_badge(row).map_or("", |(label, _)| label),
+        MessageColumn::Badge => entry_badge(dialect, row).map_or("", |(label, _)| label),
         _ => details.get(column.key()).map_or("", String::as_str),
     }
 }
 
-fn row_text_color(row: &Entry, p: &Palette) -> Color32 {
+fn row_text_color(dialect: Dialect, row: &Entry, p: &Palette) -> Color32 {
     if is_heartbeat(row) {
         return p.muted;
     }
-    match entry_severity(row) {
+    match entry_severity(dialect, row) {
         Severity::Error => p.sell_bright,
         Severity::Warning => p.warn,
         Severity::Success => p.buy,
@@ -312,11 +318,11 @@ fn row_text_color(row: &Entry, p: &Palette) -> Color32 {
     }
 }
 
-fn row_stripe_color(row: &Entry, p: &Palette) -> Color32 {
+fn row_stripe_color(dialect: Dialect, row: &Entry, p: &Palette) -> Color32 {
     if is_heartbeat(row) {
         return p.border;
     }
-    match entry_severity(row) {
+    match entry_severity(dialect, row) {
         Severity::Error => p.sell,
         Severity::Warning => p.warn,
         Severity::Success => p.buy,
@@ -330,8 +336,14 @@ fn row_stripe_color(row: &Entry, p: &Palette) -> Color32 {
     }
 }
 
-fn row_fill(row: &Entry, arrival_t: f32, stripe: Color32, p: &Palette) -> Option<Color32> {
-    let base = match entry_severity(row) {
+fn row_fill(
+    dialect: Dialect,
+    row: &Entry,
+    arrival_t: f32,
+    stripe: Color32,
+    p: &Palette,
+) -> Option<Color32> {
+    let base = match entry_severity(dialect, row) {
         Severity::Error => Some(p.sell_fill),
         Severity::Warning => Some(p.warn_fill),
         Severity::Success => Some(theme::lerp_color(p.bg, p.buy_fill, 0.55)),
@@ -344,10 +356,10 @@ fn row_fill(row: &Entry, arrival_t: f32, stripe: Color32, p: &Palette) -> Option
     base
 }
 
-fn row_label(row: &Entry, version: Version, details: &MessageDetails) -> String {
-    let clock = message_text(row, details, MessageColumn::Time);
-    let side = message_text(row, details, MessageColumn::Direction);
-    let message = message_name(version, &row.kind);
+fn row_label(dialect: Dialect, row: &Entry, details: &MessageDetails) -> String {
+    let clock = message_text(dialect, row, details, MessageColumn::Time);
+    let side = message_text(dialect, row, details, MessageColumn::Direction);
+    let message = message_name(dialect, &row.kind);
     format!(
         "{clock} {side}  {:>6}  {message} {} {}",
         row.seq, row.status, row.summary

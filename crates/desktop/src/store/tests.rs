@@ -14,6 +14,7 @@ fn profile(index: usize) -> Profile {
         role: Role::Initiator,
         address: "127.0.0.1:9876".parse().unwrap(),
         heartbeat: 30,
+        dictionary: None,
     }
 }
 
@@ -47,6 +48,7 @@ fn append(store: &mut Store, id: i64, time: UtcMillis, raw: &[u8], sequence: u64
             }),
             outgoing: &[],
             values: None,
+            dialect: Version::Fix44.into(),
         },
     )?;
     Ok(())
@@ -310,6 +312,7 @@ fn wire_text_and_payload_share_the_quota_with_transfer_metadata() {
                 received: None,
                 outgoing: &[raw],
                 values: None,
+                dialect: Version::Fix44.into(),
             },
         )
         .unwrap();
@@ -340,6 +343,7 @@ fn in_flight_rows_survive_retention_and_quota_from_another_connection() {
                 received: None,
                 outgoing: &[b"pending1", b"pending2", b"pending3"],
                 values: None,
+                dialect: Version::Fix44.into(),
             },
         )
         .unwrap();
@@ -417,6 +421,7 @@ fn outgoing_rows_are_pinned_before_the_commit_releases_the_write_lock() {
                 received: None,
                 outgoing: &[b"pending1"],
                 values: None,
+                dialect: Version::Fix44.into(),
             },
         )
         .unwrap();
@@ -451,6 +456,7 @@ fn interrupted_send_is_not_pinned_after_the_app_reopens() {
                 received: None,
                 outgoing: &[b"pending1"],
                 values: None,
+                dialect: Version::Fix44.into(),
             },
         )
         .unwrap();
@@ -903,7 +909,7 @@ fn message(
         direction,
         status,
     };
-    let row = insert(&tx, id, now(), &packet).unwrap();
+    let row = insert(&tx, id, Version::Fix44.into(), now(), &packet).unwrap();
     tx.commit().unwrap();
     row
 }
@@ -1121,4 +1127,64 @@ fn chain_filter_runs_in_the_query_so_page_one_count_and_export_hold_the_whole_ch
     };
     assert!(store.history(id, &empty, None).unwrap().is_empty());
     assert_eq!(store.export_bytes(id, &empty).unwrap().0, 0);
+}
+
+#[test]
+fn a_session_dictionary_is_saved_replaced_and_removed_with_its_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dictionary.db");
+    let count = |store: &Store| -> i64 {
+        store
+            .connection
+            .query_row("SELECT COUNT(*) FROM profile_dictionary", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+    let mut store = Store::open(&path).unwrap();
+    let mut custom = profile(1);
+    custom.dictionary = Some(crate::dialect::tests::venue());
+    let id = store.save_profile(None, &custom).unwrap();
+    let plain = store.save_profile(None, &profile(2)).unwrap();
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    let read = |store: &Store, id| {
+        let saved = store.profiles().unwrap().into_iter().find(|p| p.id == id);
+        saved.unwrap().profile
+    };
+    let saved = read(&store, id).dictionary.unwrap();
+    assert_eq!(saved.name(), "venue.xml");
+    assert_eq!(saved.xml(), crate::dialect::tests::VENUE);
+    assert!(read(&store, plain).dictionary.is_none());
+
+    custom.dictionary = None;
+    store.save_profile(Some(id), &custom).unwrap();
+    assert!(read(&store, id).dictionary.is_none());
+    assert_eq!(count(&store), 0);
+
+    custom.dictionary = Some(saved);
+    store.save_profile(Some(id), &custom).unwrap();
+    assert_eq!(count(&store), 1);
+    store.delete_profile(id).unwrap();
+    assert_eq!(count(&store), 0);
+}
+
+#[test]
+fn v3_database_gets_the_dictionary_table_and_keeps_its_profiles() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v3.db");
+    let mut store = Store::open(&path).unwrap();
+    let id = store.save_profile(None, &profile(1)).unwrap();
+    drop(store);
+    let old = Connection::open(&path).unwrap();
+    old.execute_batch("DROP TABLE profile_dictionary; PRAGMA user_version=3;")
+        .unwrap();
+    drop(old);
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(schema_version(&store.connection).unwrap(), SCHEMA_VERSION);
+    let saved = store.profiles().unwrap();
+    assert_eq!((saved.len(), saved[0].id), (1, id));
+    assert!(saved[0].profile.dictionary.is_none());
 }

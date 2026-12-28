@@ -2,6 +2,7 @@
 use super::run::{Act, Seqs, parse};
 use super::{Config, Options, Outcome, Run, Scenario, Side, masked};
 use crate::counterparty::{Area, Direction, Hit, Lab, Problem, Severity, input};
+use crate::dialect::Dialect;
 use crate::model::MESSAGE_MAX;
 use crate::store::SavedProfile;
 use crate::{Result, invalid};
@@ -91,6 +92,7 @@ pub(crate) struct Output {
 struct Capture {
     start: Instant,
     profile: i64,
+    dialect: Dialect,
     connection: u64,
     recording: Recording,
 }
@@ -269,6 +271,7 @@ pub(crate) fn run_all(
     let mut capture = Capture {
         start: Instant::now(),
         profile: saved.id,
+        dialect: saved.profile.dialect(),
         connection: 0,
         recording,
     };
@@ -362,7 +365,7 @@ impl<'a> Trace<'a> {
     fn receive(&mut self, run: &mut Run<'_>, now: u64, input: Input) {
         match input {
             Input::Frame(bytes) => {
-                let msg = parse(&bytes);
+                let msg = parse(self.capture.dialect, &bytes);
                 self.message(now, Flow::Received, bytes);
                 match msg {
                     Some(msg) => run.received(now, &msg),

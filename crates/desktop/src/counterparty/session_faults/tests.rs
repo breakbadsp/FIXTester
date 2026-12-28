@@ -61,7 +61,9 @@ fn play(options: &Options, scenario: Scenario, seqs: Seqs, peer: &mut Peer) -> P
             delivered += 1;
             closed_last = matches!(event, Sent::Close);
             match event {
-                Sent::Message(bytes) => run.received(now, &parse(&bytes).unwrap()),
+                Sent::Message(bytes) => {
+                    run.received(now, &parse(options.version.into(), &bytes).unwrap());
+                }
                 Sent::Close => {
                     open = false;
                     run.closed(now);
@@ -460,6 +462,26 @@ fn the_suite_sends_no_orders_and_never_shows_the_password() {
     .unwrap();
     assert_eq!(config.password.0, "s3cret");
     assert!(!format!("{config:?}").contains("s3cret"));
+}
+
+/// A data field of the venue can hold the separator.
+#[test]
+fn a_peer_message_is_read_with_the_length_fields_of_the_dictionary() {
+    use crate::dialect::SessionDictionary;
+    use crate::dialect::tests::{VENUE, frame};
+    let xml = VENUE.replace(
+        "  </fields>",
+        "    <field number=\"5000\" name=\"SealLen\" type=\"LENGTH\"/>\n    \
+         <field number=\"5001\" name=\"Seal\" type=\"DATA\"/>\n  </fields>",
+    );
+    let venue = SessionDictionary::load(Version::Fix44, "seal.xml", &xml).unwrap();
+    let bytes = frame("35=0|49=A|56=B|34=2|52=20260102-05:30:00.000|5000=3|5001=a\u{1}b");
+    let message = parse(venue.dialect(), &bytes).unwrap();
+    assert_eq!(message.get(5001), Some("a\u{1}b"));
+    assert!(parse(Version::Fix44.into(), &bytes).is_none());
+    // The fallback still reads what the codec refuses.
+    let empty = frame("35=0|49=A|56=B|34=2|52=20260102-05:30:00.000|112=");
+    assert_eq!(parse(venue.dialect(), &empty).unwrap().get(112), Some(""));
 }
 
 #[test]

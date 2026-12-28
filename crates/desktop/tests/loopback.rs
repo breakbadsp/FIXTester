@@ -34,6 +34,7 @@ fn profile(role: Role, version: Version, address: SocketAddr, index: usize) -> P
         role,
         address,
         heartbeat: 30,
+        dictionary: None,
     }
 }
 
@@ -922,6 +923,7 @@ fn bulk_cancel_and_replace_send_one_message_per_eligible_order() {
             role: "initiator".into(),
             address: address.to_string(),
             heartbeat: 30,
+            dictionary: fixtester_desktop::engine::DictionaryInput::Keep,
         })
         .unwrap();
     engine.start_session(id, false).unwrap();

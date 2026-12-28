@@ -12,15 +12,15 @@ use std::path::PathBuf;
 use std::sync::mpsc::sync_channel;
 
 use egui::{self, Key, Modifiers, RichText};
-use fix_codec::Decoder;
 use fix_dict::Version;
 use fix_session::Role;
 use fixtester_desktop::design::{field, radius, space};
+use fixtester_desktop::dialect::SessionDictionary;
 use fixtester_desktop::model::inspect::export_chain_rows;
 use fixtester_desktop::model::multileg::{MultilegAction, MultilegAssetClass, MultilegTicket};
 use fixtester_desktop::model::raw::RawFixOptions;
 use fixtester_desktop::model::templates::{LastOrderDraft, OrderTemplate};
-use fixtester_desktop::model::{FIELDS_MAX, Order, OrderKind, OrderValues, Profile};
+use fixtester_desktop::model::{Order, OrderKind, OrderValues, Profile};
 use fixtester_desktop::store::{Direction, Reset, SavedProfile};
 use fixtester_desktop::transport::Send;
 use fixtester_desktop::{Result, invalid};
@@ -57,6 +57,10 @@ pub(super) struct ProfileDraft {
     role: Role,
     address: String,
     heartbeat: String,
+    /// The profile uses a loaded dictionary: `path`, or `dictionary` when `path` is empty.
+    custom: bool,
+    path: String,
+    dictionary: Option<SessionDictionary>,
 }
 
 impl Default for ProfileDraft {
@@ -70,6 +74,9 @@ impl Default for ProfileDraft {
             role: Role::Initiator,
             address: "127.0.0.1:9876".into(),
             heartbeat: "30".into(),
+            custom: false,
+            path: String::new(),
+            dictionary: None,
         }
     }
 }
@@ -86,6 +93,9 @@ impl From<&SavedProfile> for ProfileDraft {
             role: profile.role,
             address: profile.address.to_string(),
             heartbeat: profile.heartbeat.to_string(),
+            custom: profile.dictionary.is_some(),
+            path: String::new(),
+            dictionary: profile.dictionary.clone(),
         }
     }
 }
@@ -148,6 +158,9 @@ pub(super) fn id_source_input(values: &OrderValues) -> PresetInput {
 
 impl Workspace {
     pub(super) fn open_order(&mut self, kind: OrderKind, from_row: bool) {
+        if !self.standard_orders() {
+            return;
+        }
         if from_row
             && kind != OrderKind::New
             && let Some(action) = match kind {
@@ -162,15 +175,13 @@ impl Workspace {
         let Some(saved) = self.selected() else {
             return;
         };
-        let id = saved.id;
-        let version = saved.profile.version;
+        let (id, version) = (saved.id, saved.profile.version);
         self.notice.clear();
         let mut order = Order::new(kind, OrderValues::default(), String::new());
         let mut selected_reference = false;
         let mut additional = String::new();
         let mut keep_open = false;
-        let mut template_name = String::new();
-        let mut save_name = String::new();
+        let (mut template_name, mut save_name) = (String::new(), String::new());
         if kind == OrderKind::New {
             self.reload_templates();
             match self.store.load_order_draft(id) {
@@ -220,6 +231,9 @@ impl Workspace {
     }
 
     pub(super) fn open_order_template(&mut self, tpl: &OrderTemplate) {
+        if !self.standard_orders() {
+            return;
+        }
         let Some(saved) = self.selected() else {
             return;
         };
@@ -285,7 +299,7 @@ impl Workspace {
         {
             return Ok(None);
         }
-        let mut decoder = Decoder::new(FIELDS_MAX);
+        let mut decoder = saved.profile.dialect().decoder();
         let message = decoder
             .decode(&entry.raw)
             .map_err(|error| invalid(format!("Cannot read selected order: {error:?}")))?;
@@ -297,6 +311,9 @@ impl Workspace {
         asset_class: MultilegAssetClass,
         action: MultilegAction,
     ) {
+        if !self.standard_orders() {
+            return;
+        }
         let Some(saved) = self.selected() else {
             return;
         };
@@ -332,7 +349,7 @@ impl Workspace {
         {
             return false;
         }
-        let mut decoder = Decoder::new(FIELDS_MAX);
+        let mut decoder = saved.profile.dialect().decoder();
         let Ok(message) = decoder.decode(&entry.raw) else {
             return false;
         };
@@ -355,7 +372,7 @@ impl Workspace {
         if let Some(saved) = self.selected() {
             self.open_dialog(Dialog::Raw(Box::new(raw::RawDraft {
                 id: saved.id,
-                version: saved.profile.version,
+                dialect: saved.profile.dialect(),
                 sender: saved.profile.sender.clone(),
                 target: saved.profile.target.clone(),
                 text: String::new(),
@@ -507,6 +524,13 @@ impl Workspace {
         if let Some(id) = draft.id {
             self.sessions.require_stopped(id)?;
         }
+        let dictionary = match (draft.custom, draft.path.trim()) {
+            (false, _) => None,
+            (true, "") => Some(draft.dictionary.clone().ok_or_else(|| {
+                invalid("Enter the path of the QuickFIX XML dictionary, or select Standard.")
+            })?),
+            (true, path) => Some(SessionDictionary::read(draft.version, path)?),
+        };
         let profile = Profile {
             name: draft.name.trim().into(),
             version: draft.version,
@@ -520,6 +544,7 @@ impl Workspace {
                 .heartbeat
                 .parse()
                 .map_err(|_| invalid("Enter the heartbeat in whole seconds."))?,
+            dictionary,
         };
         let id = self.store.save_profile(draft.id, &profile)?;
         self.profiles = self.store.profiles()?;
@@ -732,6 +757,27 @@ fn profile_fields(ui: &mut egui::Ui, p: &Palette, draft: &mut ProfileDraft) {
                 64,
             );
             field(ui, "Heartbeat (s)", &mut draft.heartbeat, 4);
+            ui.label("Dictionary").on_hover_text(
+                "What the tags and messages mean. A QuickFIX XML file replaces the standard \
+                 dictionary for this session. The session messages and header tags stay standard.",
+            );
+            let choices = [(false, "Standard"), (true, "QuickFIX XML")];
+            kit::segmented(ui, p, &mut draft.custom, &choices);
+            ui.end_row();
+            if draft.custom {
+                let label = ui.label("Dictionary file");
+                let hint = draft.dictionary.as_ref().map_or_else(
+                    || "/path/to/venue.xml".to_owned(),
+                    |saved| format!("Keep {}", saved.name()),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut draft.path)
+                        .desired_width(field::XL)
+                        .hint_text(hint),
+                )
+                .labelled_by(label.id);
+                ui.end_row();
+            }
         });
 }
 

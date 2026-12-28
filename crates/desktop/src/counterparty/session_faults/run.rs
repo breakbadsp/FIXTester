@@ -3,6 +3,7 @@ use super::judge::{Facts, Reject, Verdict, judge};
 use super::scenario::{Rule, Scenario};
 use super::{Options, Outcome, Side};
 use crate::counterparty::oms::Msg;
+use crate::dialect::Dialect;
 use crate::transport::sync::parse_expected_seq_text;
 use fix_codec::{UtcMillis, write_utc_timestamp};
 use std::fmt::Write as _;
@@ -140,8 +141,8 @@ pub struct Run<'a> {
 
 /// Reads the fields of a complete frame. A peer that repeats the fault, for example an empty
 /// value, still shows what it did, so this takes more than the codec does.
-pub(super) fn parse(bytes: &[u8]) -> Option<Msg> {
-    Msg::parse(bytes).or_else(|| {
+pub(super) fn parse(dialect: Dialect, bytes: &[u8]) -> Option<Msg> {
+    Msg::parse(dialect, bytes).or_else(|| {
         let fields = String::from_utf8_lossy(bytes)
             .split_terminator('\x01')
             .map(|field| {

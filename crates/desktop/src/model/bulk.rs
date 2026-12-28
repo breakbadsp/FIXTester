@@ -7,13 +7,13 @@ use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use fix_codec::{Decoder, UtcMillis};
-use fix_dict::Version;
+use fix_codec::UtcMillis;
 use serde::{Deserialize, Serialize};
 
 use super::inspect::{BlotterOrder, build_blotter};
 use super::multileg::{MultilegAction, MultilegTicket, fresh_multileg_id};
-use super::{FIELDS_MAX, Order, OrderKind, now};
+use super::{Order, OrderKind, now};
+use crate::dialect::Dialect;
 use crate::store::{Entry, Filter, Store};
 use crate::transport::{Handle, Send};
 use crate::{Result, invalid};
@@ -486,10 +486,10 @@ pub fn execute(plan: &BulkPlan, mut send: impl FnMut(&PlanRow, &Step) -> Result<
 pub fn sent_orders(
     store: &Store,
     id: i64,
-    version: Version,
+    dialect: impl Into<Dialect>,
 ) -> Result<(Vec<Entry>, Vec<BlotterOrder>)> {
     let rows = store.history(id, &Filter::default(), None)?;
-    let orders = build_blotter(version, &rows)
+    let orders = build_blotter(dialect, &rows)
         .into_iter()
         .filter(|order| !order.incoming)
         .collect();
@@ -535,7 +535,7 @@ impl Drop for BulkPass {
 /// until it is dropped.
 #[derive(Debug)]
 pub struct BulkJob {
-    version: Version,
+    dialect: Dialect,
     plan: BulkPlan,
     entries: Vec<Entry>,
     _pass: BulkPass,
@@ -548,19 +548,20 @@ impl BulkJob {
         gate: &BulkGate,
         store: &Store,
         id: i64,
-        version: Version,
+        dialect: impl Into<Dialect>,
         targets: &BTreeSet<String>,
         action: &BulkAction,
     ) -> Result<Self> {
+        let dialect = dialect.into();
         let pass = gate.enter(id)?;
-        let (rows, orders) = sent_orders(store, id, version)?;
+        let (rows, orders) = sent_orders(store, id, dialect)?;
         let plan = plan(&orders, targets, action);
         let entries = rows
             .into_iter()
             .filter(|entry| plan.rows.iter().any(|row| row.entry_id == entry.id))
             .collect();
         Ok(Self {
-            version,
+            dialect,
             plan,
             entries,
             _pass: pass,
@@ -580,7 +581,7 @@ impl BulkJob {
                 .iter()
                 .find(|entry| entry.id == row.entry_id)
                 .ok_or_else(|| invalid("The order message is no longer stored."))?;
-            send(message(self.version, entry, step, now())?)
+            send(message(self.dialect, entry, step, now())?)
         })
     }
 }
@@ -593,8 +594,16 @@ pub fn send_and_wait(session: &Handle, message: Send) -> Result<()> {
 
 /// Builds the message of `step` from the order's latest order message, with the same
 /// builders as the single-row Cancel and Replace.
-pub fn message(version: Version, entry: &Entry, step: &Step, time: UtcMillis) -> Result<Send> {
-    let mut decoder = Decoder::new(FIELDS_MAX);
+pub fn message(
+    dialect: impl Into<Dialect>,
+    entry: &Entry,
+    step: &Step,
+    time: UtcMillis,
+) -> Result<Send> {
+    let dialect = dialect.into();
+    dialect.require_standard_orders()?;
+    let version = dialect.version();
+    let mut decoder = dialect.decoder();
     let msg = decoder
         .decode(&entry.raw)
         .map_err(|_| invalid("Cannot decode selected order message."))?;

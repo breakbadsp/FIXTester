@@ -1,14 +1,13 @@
 use egui::{self, RichText, TextStyle};
-use fix_codec::Decoder;
-use fix_dict::Version;
 use fixtester_desktop::design::{radius, space, stroke};
+use fixtester_desktop::dialect::Dialect;
+use fixtester_desktop::model::OrderKind;
 use fixtester_desktop::model::dock::DockPanel;
 use fixtester_desktop::model::execution::Source;
 use fixtester_desktop::model::inspect::{
     Diagnosis, DiffKind, FieldNode, Severity, decode_tree, diagnose, diff_against_chain,
     enum_label, format_pipe,
 };
-use fixtester_desktop::model::{FIELDS_MAX, OrderKind};
 use fixtester_desktop::store::{Direction, Entry, escape};
 
 use super::blotter::severity_color;
@@ -43,13 +42,13 @@ pub(super) enum InspectorTab {
 }
 
 impl Workspace {
-    pub(super) fn docked_inspector(&mut self, ui: &mut egui::Ui, version: Version) {
+    pub(super) fn docked_inspector(&mut self, ui: &mut egui::Ui, dialect: Dialect) {
         let selected = self
             .selected_row
             .and_then(|id| self.entries.iter().find(|row| row.id == id))
             .cloned();
 
-        self.inspector_header(ui, version, selected.as_ref());
+        self.inspector_header(ui, dialect, selected.as_ref());
         ui.separator();
 
         let p = self.palette();
@@ -67,20 +66,20 @@ impl Workspace {
             return;
         };
 
-        self.inspector_actions(ui, version, entry);
+        self.inspector_actions(ui, dialect, entry);
         ui.separator();
 
         egui::ScrollArea::both()
             .auto_shrink(false)
             .id_salt(("inspector-scroll", entry.id, self.inspector.tab))
             .show(ui, |ui| match self.inspector.tab {
-                InspectorTab::Fields => self.inspector_fields_tab(ui, version, entry),
-                InspectorTab::Diff => self.inspector_diff_tab(ui, version, entry),
+                InspectorTab::Fields => self.inspector_fields_tab(ui, dialect, entry),
+                InspectorTab::Diff => self.inspector_diff_tab(ui, dialect, entry),
                 InspectorTab::Raw => self.inspector_raw_tab(ui, entry),
             });
     }
 
-    fn inspector_header(&mut self, ui: &mut egui::Ui, version: Version, row: Option<&Entry>) {
+    fn inspector_header(&mut self, ui: &mut egui::Ui, dialect: Dialect, row: Option<&Entry>) {
         let p = self.palette();
         ui.horizontal_wrapped(|ui| {
             self.grip(ui, DockPanel::Inspector, Some("Inspector"));
@@ -92,11 +91,11 @@ impl Workspace {
             kit::segmented(ui, &p, &mut self.inspector.tab, &tabs);
         });
         if let Some(entry) = row {
-            inspector_entry_meta(ui, version, entry, &p);
+            inspector_entry_meta(ui, dialect, entry, &p);
         }
     }
 
-    fn inspector_actions(&mut self, ui: &mut egui::Ui, version: Version, row: &Entry) {
+    fn inspector_actions(&mut self, ui: &mut egui::Ui, dialect: Dialect, row: &Entry) {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .small_button("Copy |")
@@ -114,17 +113,17 @@ impl Workspace {
                 ui.ctx().copy_text(escape(&row.raw));
                 self.notice = "Copied raw FIX bytes to clipboard.".into();
             }
-            if self.active() && Source::identify(version, row).is_some() {
+            if self.active() && Source::identify(dialect, row).is_some() {
                 let scope = egui::UiBuilder::new()
                     .scope_id(egui::Id::unique(("inspector-execution", row.id)));
                 let selection = ui
                     .scope_builder(scope, |ui| {
-                        ui.menu_button("Execution actions", |ui| execution::menu(ui, version, row))
+                        ui.menu_button("Execution actions", |ui| execution::menu(ui, dialect, row))
                             .inner
                             .flatten()
                     })
                     .inner;
-                self.open_execution_for(version, selection);
+                self.open_execution_for(dialect, selection);
             }
             if self.active()
                 && row.direction == Direction::Sent
@@ -141,16 +140,16 @@ impl Workspace {
         });
     }
 
-    fn inspector_fields_tab(&mut self, ui: &mut egui::Ui, version: Version, row: &Entry) {
+    fn inspector_fields_tab(&mut self, ui: &mut egui::Ui, dialect: Dialect, row: &Entry) {
         let p = self.palette();
-        let diagnosis = diagnose(version, row);
+        let diagnosis = diagnose(dialect, row);
         let highlight_tag = diagnosis.as_ref().and_then(|d| d.ref_tag.map(|(t, _)| t));
         if let Some(diag) = diagnosis.as_ref() {
             self.diagnosis_banner(ui, diag, row);
             ui.add_space(space::SM);
         }
-        exec_summary_chips(ui, version, row, &p);
-        let Some(nodes) = decode_tree(version, &row.raw, highlight_tag) else {
+        exec_summary_chips(ui, dialect, row, &p);
+        let Some(nodes) = decode_tree(dialect, &row.raw, highlight_tag) else {
             ui.label(
                 "These bytes do not decode as a complete FIX message. Open Raw to inspect them.",
             );
@@ -218,9 +217,9 @@ impl Workspace {
         }
     }
 
-    fn inspector_diff_tab(&mut self, ui: &mut egui::Ui, version: Version, row: &Entry) {
+    fn inspector_diff_tab(&mut self, ui: &mut egui::Ui, dialect: Dialect, row: &Entry) {
         let p = self.palette();
-        let Some(diff) = diff_against_chain(version, row, &self.entries) else {
+        let Some(diff) = diff_against_chain(dialect, row, &self.entries) else {
             ui.label(
                 RichText::new(
                     "No related order or referenced sequence found in the current timeline window.",
@@ -302,10 +301,10 @@ impl Workspace {
     }
 }
 
-fn inspector_entry_meta(ui: &mut egui::Ui, version: Version, entry: &Entry, p: &Palette) {
+fn inspector_entry_meta(ui: &mut egui::Ui, dialect: Dialect, entry: &Entry, p: &Palette) {
     ui.horizontal_wrapped(|ui| {
         ui.label(
-            RichText::new(message_name(version, &entry.kind))
+            RichText::new(message_name(dialect, &entry.kind))
                 .strong()
                 .color(p.accent_bright),
         );
@@ -321,11 +320,11 @@ fn inspector_entry_meta(ui: &mut egui::Ui, version: Version, entry: &Entry, p: &
     });
 }
 
-fn exec_summary_chips(ui: &mut egui::Ui, version: Version, row: &Entry, p: &Palette) {
-    if row.kind != "8" {
+fn exec_summary_chips(ui: &mut egui::Ui, dialect: Dialect, row: &Entry, p: &Palette) {
+    if row.kind != "8" || !dialect.standard_orders() {
         return;
     }
-    let mut decoder = Decoder::new(FIELDS_MAX);
+    let mut decoder = dialect.decoder();
     let Ok(msg) = decoder.decode(&row.raw) else {
         return;
     };
@@ -344,19 +343,19 @@ fn exec_summary_chips(ui: &mut egui::Ui, version: Version, row: &Entry, p: &Pale
                     ui,
                     p,
                     Tone::Accent,
-                    &format!("{label}: {}", enum_label(version, tag, value)),
+                    &format!("{label}: {}", enum_label(dialect, tag, value)),
                 );
             }
         }
     });
     for tag in [58, 102, 103, 373, 380] {
         if let Some(value) = fields.get(tag) {
-            let name = version
+            let name = dialect
                 .dictionary()
                 .field(tag)
                 .map_or("Text", |def| def.name);
             ui.label(
-                RichText::new(format!("{name}  {}", enum_label(version, tag, value))).color(p.warn),
+                RichText::new(format!("{name}  {}", enum_label(dialect, tag, value))).color(p.warn),
             );
         }
     }
@@ -435,11 +434,11 @@ fn render_field_nodes(
         });
 }
 
-pub(super) fn message_name(version: Version, kind: &str) -> &str {
+pub(super) fn message_name(dialect: Dialect, kind: &str) -> &str {
     if kind.is_empty() {
         return "Unframed data";
     }
-    version
+    dialect
         .dictionary()
         .message(kind)
         .map_or(kind, |message| message.name)

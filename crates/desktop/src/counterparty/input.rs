@@ -11,21 +11,13 @@ use fixreagent::{
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_EVENTS: usize = 20_000;
 
-pub(super) fn version(saved: &SavedProfile) -> Version {
-    match saved.profile.version {
-        fix_dict::Version::Fix42 => Version::Fix42,
-        fix_dict::Version::Fix43 => Version::Fix43,
-        fix_dict::Version::Fix44 => Version::Fix44,
-    }
-}
-
 pub(super) fn empty(saved: &SavedProfile) -> Recording {
     let policy = Policy {
         local_id: Some(saved.profile.sender.clone()),
         peer_id: Some(saved.profile.target.clone()),
         ..Policy::default()
     };
-    Recording::new(&Profile::standard(version(saved)), policy, 0, vec![])
+    Recording::new(&saved.profile.dialect().rules(), policy, 0, vec![])
 }
 
 pub(super) fn received(raw: Vec<u8>, status: &str) -> RecordedMessage {

@@ -1,6 +1,8 @@
 use super::{Results, Source, Tap, active, analyze, input, live, oms, session_faults};
 use crate::{
-    Result, invalid,
+    Result,
+    dialect::recorded_rules,
+    invalid,
     load::{LoadCoordinator, globals::load_book},
     store::{SavedProfile, Store},
     transport::Sessions,
@@ -165,10 +167,11 @@ impl Lab {
     fn replay(&self, generation: u64, tags: Option<&str>) -> Result<()> {
         let report = self.report_at(generation)?;
         let tags = tags.unwrap_or(&report.custom_tags);
-        let (profile, custom_tags) = agreed_profile(report.recording.header.version, tags)?;
+        let (profile, custom_tags) =
+            agreed_profile(recorded_rules(&report.recording.header), tags)?;
         let secondary = match &report.secondary {
             Some((_, venue_rec)) => {
-                let (vp, _) = agreed_profile(venue_rec.header.version, tags)?;
+                let (vp, _) = agreed_profile(recorded_rules(&venue_rec.header), tags)?;
                 Some((vp, venue_rec.clone()))
             }
             None => None,
@@ -351,7 +354,7 @@ impl Lab {
                 if output.recording.events.is_empty() {
                     return message;
                 }
-                let profile = Profile::standard(output.recording.header.version);
+                let profile = recorded_rules(&output.recording.header);
                 let problems = output.problems;
                 match super::analyze_faults(
                     output.recording,
@@ -402,10 +405,10 @@ impl Lab {
     }
 }
 
-/// The standard profile plus what both sides agreed: `9001` allows a custom
+/// The dictionary of the session plus what both sides agreed: `9001` allows a custom
 /// tag, `447=N` allows one more value of a standard field.
-fn agreed_profile(version: Version, list: &str) -> Result<(Profile, String)> {
-    let mut profile = Profile::standard(version);
+fn agreed_profile(mut profile: Profile, list: &str) -> Result<(Profile, String)> {
+    let version = profile.version();
     let mut tags = BTreeSet::new();
     let mut values = BTreeSet::new();
     for item in list.split(',').map(str::trim) {
@@ -517,8 +520,9 @@ impl Store {
             Ok(load_book(self)?.group(label).cloned())
         })?;
         let (client_rules, client_tags) =
-            agreed_profile(input::version(&client), &plan.allowed[0])?;
-        let (venue_rules, venue_tags) = agreed_profile(input::version(&venue), &plan.allowed[1])?;
+            agreed_profile(client.profile.dialect().rules(), &plan.allowed[0])?;
+        let (venue_rules, venue_tags) =
+            agreed_profile(venue.profile.dialect().rules(), &plan.allowed[1])?;
         let agreed: BTreeSet<_> = [&client_tags, &venue_tags]
             .into_iter()
             .flat_map(|list| list.split(", "))
@@ -563,6 +567,9 @@ impl Store {
                 }
                 let client_saved = profile(self, client)?;
                 let venue_saved = profile(self, venue)?;
+                // The pairing reads the standard order fields.
+                client_saved.profile.dialect().require_standard_orders()?;
+                venue_saved.profile.dialect().require_standard_orders()?;
                 let open = self.connector();
                 lab.start_pair(Source::DmaHistory, move |_| {
                     let (client_rec, venue_rec, cut) =

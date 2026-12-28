@@ -96,6 +96,16 @@ impl VenueDictionary {
         }
     }
 
+    /// A complete dictionary that replaces the standard tables of `version`.
+    /// Its group map is built here, so keep the result.
+    pub fn complete(version: Version, dictionary: &'static Dictionary) -> Self {
+        Self {
+            standard: dictionary,
+            reach: ReachMap::of(dictionary),
+            ..Self::standard(version)
+        }
+    }
+
     /// Returns true when `tag` can be in an entry of `group`, also in a
     /// nested group. `group` comes from this dictionary.
     pub(crate) fn group_has_tag(&self, group: &GroupDef<'_>, tag: u32) -> bool {

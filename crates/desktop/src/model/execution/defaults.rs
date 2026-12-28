@@ -1,14 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use fix_codec::Decoder;
-use fix_dict::Version;
 use serde::{Deserialize, Serialize};
 
-use super::super::FIELDS_MAX;
 use super::context::{Context, OrderContext, Source, read_order};
 use super::{Action, Report};
 use crate::Result;
+use crate::dialect::Dialect;
 use crate::store::{Direction, Entry};
+use fix_dict::Version;
 
 pub(crate) const DEC_SCALE: u128 = 1_000_000;
 const DEC_SCALE_I128: i128 = 1_000_000;
@@ -208,7 +207,7 @@ impl OrderChainState {
             .collect();
         sorted.sort_by_key(|e| e.id);
 
-        let decoded = decode_chain_candidates(context.version, &sorted);
+        let decoded = decode_chain_candidates(context.dialect, &sorted);
         let (cl_ids, order_ids) = collect_connected_ids(target, &decoded);
 
         let mut state = Self::default();
@@ -432,12 +431,13 @@ impl DecodedEntry {
     }
 }
 
-fn decode_chain_candidates(version: Version, entries: &[&Entry]) -> Vec<DecodedEntry> {
+fn decode_chain_candidates(dialect: Dialect, entries: &[&Entry]) -> Vec<DecodedEntry> {
+    let version = dialect.version();
     let dict = version.dictionary();
     let Some(report_def) = dict.message("8") else {
         return Vec::new();
     };
-    let mut decoder = Decoder::new(FIELDS_MAX);
+    let mut decoder = dialect.decoder();
     let mut out = Vec::new();
 
     for entry in entries {
@@ -451,7 +451,7 @@ fn decode_chain_candidates(version: Version, entries: &[&Entry]) -> Vec<DecodedE
             continue;
         };
         if entry.kind == "E" {
-            if let Ok(ctx) = Context::read(version, entry) {
+            if let Ok(ctx) = Context::read(dialect, entry) {
                 for (index, _) in ctx.children() {
                     if let Ok(child_order) = ctx.order(Some(index)) {
                         out.push(DecodedEntry {

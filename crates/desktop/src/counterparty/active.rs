@@ -37,7 +37,7 @@ fn target(saved: &SavedProfile) -> String {
     let p = &saved.profile;
     format!(
         "{} · {} → {} · {} · {}s",
-        input::version(saved).begin_string(),
+        p.version.begin_string(),
         p.sender,
         p.target,
         p.address,
@@ -59,7 +59,7 @@ fn plan(saved: &SavedProfile, scenario: Scenario, reply_ms: u64) -> Result<(Prof
     options.seed = now().0;
     options.reply_ms = reply_ms;
     options.isolated = scenario.specification().mode == Mode::Isolated;
-    let profile = Profile::standard(input::version(saved));
+    let profile = p.dialect().rules();
     let plan = profile.plan(scenario, &options).map_err(invalid)?;
     Ok((profile, plan))
 }

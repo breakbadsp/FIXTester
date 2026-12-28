@@ -1428,6 +1428,7 @@ fn collect_profiles(
                 saved.profile.name
             )));
         }
+        saved.profile.dialect().require_standard_orders()?;
         if !out.iter().any(|p: &SavedProfile| p.id == id) {
             out.push(saved);
         }
@@ -2869,6 +2870,7 @@ mod tests {
                     role: Role::Acceptor,
                     address: addr,
                     heartbeat: 30,
+                    dictionary: None,
                 },
             )
             .unwrap();
@@ -2883,6 +2885,7 @@ mod tests {
                     role: Role::Initiator,
                     address: addr,
                     heartbeat: 30,
+                    dictionary: None,
                 },
             )
             .unwrap();
@@ -3074,6 +3077,7 @@ mod tests {
                 role: Role::Initiator,
                 address,
                 heartbeat: 30,
+                dictionary: None,
             };
             let initiator_id = store.save_profile(None, &client).unwrap();
             let acceptor_id = store
@@ -3217,6 +3221,7 @@ mod tests {
                     role: Role::Acceptor,
                     address: addr,
                     heartbeat: 30,
+                    dictionary: None,
                 },
             )
             .unwrap();
@@ -3231,6 +3236,7 @@ mod tests {
                     role: Role::Initiator,
                     address: addr,
                     heartbeat: 30,
+                    dictionary: None,
                 },
             )
             .unwrap();
@@ -3302,6 +3308,7 @@ mod tests {
             role: Role::Acceptor,
             address: addr,
             heartbeat: 30,
+            dictionary: None,
         };
 
         // Persistent opposite system that stays up across all 3 runs and rejects duplicate ClOrdIDs.
@@ -3328,7 +3335,7 @@ mod tests {
                     },
                 )
                 .unwrap();
-                let mut receiver = wire::Receiver::new();
+                let mut receiver = wire::Receiver::new(Version::Fix44);
                 let deadline = Instant::now() + Duration::from_secs(10);
                 while !link.is_disconnected() && Instant::now() < deadline {
                     let closed = receiver
@@ -3417,6 +3424,7 @@ mod tests {
                     role: Role::Initiator,
                     address: addr,
                     heartbeat: 30,
+                    dictionary: None,
                 },
             )
             .unwrap();
@@ -3511,6 +3519,7 @@ mod tests {
                     role: Role::Acceptor,
                     address: addr,
                     heartbeat: 30,
+                    dictionary: None,
                 },
             )
             .unwrap();
@@ -3523,6 +3532,7 @@ mod tests {
             role: Role::Initiator,
             address: addr,
             heartbeat: 30,
+            dictionary: None,
         };
 
         let cfg = LoadConfig {
@@ -3576,7 +3586,7 @@ mod tests {
                 },
             )
             .unwrap();
-            let mut receiver = wire::Receiver::new();
+            let mut receiver = wire::Receiver::new(Version::Fix44);
             let logon_deadline = Instant::now() + Duration::from_secs(5);
             while !link.is_active() && Instant::now() < logon_deadline {
                 link.poll_once(Duration::from_millis(5)).unwrap();
@@ -3813,6 +3823,7 @@ mod tests {
                 role: Role::Acceptor,
                 address: oms_addr,
                 heartbeat: 30,
+                dictionary: None,
             };
             oms_listener.set_nonblocking(true).unwrap();
             let mut seq = fix_session::SequenceNumbers::default();
@@ -3832,7 +3843,7 @@ mod tests {
                         },
                     )
                     .unwrap();
-                    let mut receiver = wire::Receiver::new();
+                    let mut receiver = wire::Receiver::new(Version::Fix44);
                     while !stop_oms_c.load(Ordering::Relaxed)
                         && !link.is_disconnected()
                         && Instant::now() < deadline
@@ -3871,6 +3882,7 @@ mod tests {
                     role: Role::Initiator,
                     address: oms_addr,
                     heartbeat: 30,
+                    dictionary: None,
                 },
             )
             .unwrap();
@@ -3885,6 +3897,7 @@ mod tests {
                     role: Role::Acceptor,
                     address: broker_addr,
                     heartbeat: 30,
+                    dictionary: None,
                 },
             )
             .unwrap();
@@ -3953,6 +3966,7 @@ mod tests {
                 role: Role::Acceptor,
                 address: addr,
                 heartbeat: 30,
+                dictionary: None,
             };
             let (std_stream, _) = listener.accept().unwrap();
             std_stream.set_nonblocking(true).unwrap();
@@ -3968,7 +3982,7 @@ mod tests {
                 },
             )
             .unwrap();
-            let mut receiver = wire::Receiver::new();
+            let mut receiver = wire::Receiver::new(Version::Fix44);
             let deadline = Instant::now() + Duration::from_secs(10);
             while !link.is_disconnected() && Instant::now() < deadline {
                 let closed = receiver
@@ -4031,6 +4045,7 @@ mod tests {
                     role: Role::Initiator,
                     address: addr,
                     heartbeat: 30,
+                    dictionary: None,
                 },
             )
             .unwrap();
@@ -4197,6 +4212,7 @@ mod tests {
                 role: Role::Acceptor,
                 address: client_addr,
                 heartbeat: 30,
+                dictionary: None,
             };
             let brk_prof = Profile {
                 name: "OMS-Out".into(),
@@ -4206,6 +4222,7 @@ mod tests {
                 role: Role::Initiator,
                 address: broker_addr,
                 heartbeat: 30,
+                dictionary: None,
             };
             let batch = BatchingConfig {
                 batch_size: 1,
@@ -4215,8 +4232,8 @@ mod tests {
 
             let mut cli_link: Option<wire::FastLink> = None;
             let mut brk_link: Option<wire::FastLink> = None;
-            let mut cli_rx = wire::Receiver::new();
-            let mut brk_rx = wire::Receiver::new();
+            let mut cli_rx = wire::Receiver::new(Version::Fix44);
+            let mut brk_rx = wire::Receiver::new(Version::Fix44);
             let mut cli_seq = fix_session::SequenceNumbers::default();
             let mut brk_seq = fix_session::SequenceNumbers::default();
             let mut street_to_client: HashMap<String, String> = HashMap::new();
@@ -4239,7 +4256,7 @@ mod tests {
                         batch.clone(),
                         true,
                     ) {
-                        cli_rx = wire::Receiver::new();
+                        cli_rx = wire::Receiver::new(Version::Fix44);
                         cli_link = Some(l);
                     }
                 }
@@ -4254,7 +4271,7 @@ mod tests {
                         true,
                     )
                 {
-                    brk_rx = wire::Receiver::new();
+                    brk_rx = wire::Receiver::new(Version::Fix44);
                     brk_link = Some(l);
                 }
 
@@ -4485,6 +4502,7 @@ mod tests {
                     role: Role::Initiator,
                     address: oms.client_addr,
                     heartbeat: 30,
+                    dictionary: None,
                 },
             )
             .unwrap();
@@ -4499,6 +4517,7 @@ mod tests {
                     role: Role::Acceptor,
                     address: oms.broker_addr,
                     heartbeat: 30,
+                    dictionary: None,
                 },
             )
             .unwrap();

@@ -173,7 +173,7 @@ impl Workspace {
             &self.bulk_gate,
             &self.store,
             saved.id,
-            saved.profile.version,
+            saved.profile.dialect(),
             targets,
             action,
         ) {
@@ -400,8 +400,8 @@ impl Workspace {
             return;
         }
 
-        let version = saved.profile.version;
-        let source = entry.and_then(|row| Source::identify(version, row));
+        let dialect = saved.profile.dialect();
+        let source = entry.and_then(|row| Source::identify(dialect, row));
         let mut choice = None;
         for (label, action, tone) in [
             (
@@ -435,13 +435,13 @@ impl Workspace {
         ui.add_enabled_ui(source.is_some() && (eligible || pending_replace), |ui| {
             ui.menu_button("More…", |ui| {
                 if let Some(row) = entry {
-                    choice = execution::menu(ui, version, row);
+                    choice = execution::menu(ui, dialect, row);
                 }
             });
         });
         if let Some(choice) = choice {
             self.selected_row = Some(choice.entry.id);
-            self.open_execution_for(version, Some(choice));
+            self.open_execution_for(dialect, Some(choice));
         }
     }
 }

@@ -2,7 +2,7 @@
 use super::baseline;
 use super::suite_report::{Report, Suite, junit};
 use super::{Command, oms};
-use crate::engine::{Engine, ProfileInput, ProfileSnapshot};
+use crate::engine::{DictionaryInput, Engine, ProfileInput, ProfileSnapshot};
 use crate::model::now;
 use crate::store::SavedProfile;
 use crate::{Result, invalid};
@@ -61,6 +61,8 @@ struct Definition {
     address: String,
     #[serde(default = "heartbeat")]
     heartbeat: u16,
+    /// The path of a QuickFIX XML dictionary. Without it, a saved profile keeps its own.
+    dictionary: Option<String>,
 }
 
 fn heartbeat() -> u16 {
@@ -84,7 +86,7 @@ impl SessionRef {
     /// same version and CompIDs, because the database allows only one.
     fn resolve(&self, engine: &Engine, leg: &str, role: &str) -> Result<SavedProfile> {
         let saved = engine.profiles()?;
-        let (id, input) = match self {
+        let id = match self {
             Self::Saved(name) => {
                 let mut matches = saved.into_iter().filter(|p| p.name == *name);
                 let found = matches.next().ok_or_else(|| {
@@ -95,7 +97,7 @@ impl SessionRef {
                         "More than one saved profile has the {leg} name {name:?}."
                     )));
                 }
-                (found.id, input_of(found))
+                found.id
             }
             Self::Defined(session) => {
                 let mut input = ProfileInput {
@@ -107,7 +109,11 @@ impl SessionRef {
                     role: role.into(),
                     address: session.address.clone(),
                     heartbeat: session.heartbeat,
+                    dictionary: DictionaryInput::Keep,
                 };
+                if let Some(path) = &session.dictionary {
+                    input.dictionary = DictionaryInput::read(path)?;
+                }
                 let version = crate::engine::parse_version(&session.version)?.begin_string();
                 let same = saved.into_iter().find(|p| {
                     p.version == version
@@ -120,24 +126,10 @@ impl SessionRef {
                     .clone()
                     .or_else(|| same.map(|p| p.name))
                     .unwrap_or_else(|| format!("Suite {leg}"));
-                (engine.save_profile(&input)?, input)
+                engine.save_profile(&input)?
             }
         };
-        let profile = input.into_profile()?;
-        Ok(SavedProfile { id, profile })
-    }
-}
-
-fn input_of(p: ProfileSnapshot) -> ProfileInput {
-    ProfileInput {
-        id: Some(p.id),
-        name: p.name,
-        version: p.version,
-        sender: p.sender,
-        target: p.target,
-        role: p.role,
-        address: p.address,
-        heartbeat: p.heartbeat,
+        engine.saved_profile(id)
     }
 }
 

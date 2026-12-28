@@ -1,8 +1,9 @@
-use fix_codec::{Decoder, Fields, Group, GroupDef, Member};
+use fix_codec::{Fields, Group, GroupDef, Member};
 use fix_dict::{Version, schema::Section};
 
-use super::super::{FIELDS_MAX, retained};
+use super::super::retained;
 use super::action::{self, Action};
+use crate::dialect::Dialect;
 use crate::store::{Direction, Entry};
 use crate::{Result, invalid};
 
@@ -17,7 +18,12 @@ pub enum Source {
 }
 
 impl Source {
-    pub fn identify(version: Version, entry: &Entry) -> Option<Self> {
+    pub fn identify(dialect: impl Into<Dialect>, entry: &Entry) -> Option<Self> {
+        let dialect = dialect.into();
+        let version = dialect.version();
+        if !dialect.standard_orders() {
+            return None;
+        }
         version.dictionary().message(&entry.kind)?;
         let status = if entry.status.starts_with(super::automation::SKIPPED) {
             "Received"
@@ -31,7 +37,7 @@ impl Source {
             (Direction::Received, "Received", "G" | "AC") => Some(Self::Replace),
             (Direction::Received, "Received", "H") => Some(Self::Status),
             (Direction::Sent, "Sent", "8") => {
-                let mut decoder = Decoder::new(FIELDS_MAX);
+                let mut decoder = dialect.decoder();
                 let message = decoder.decode(&entry.raw).ok()?;
                 let fields = message.fields();
                 let trade = if version == Version::Fix42 {
@@ -67,6 +73,7 @@ impl Source {
 
 #[derive(Debug)]
 pub struct Context {
+    pub(super) dialect: Dialect,
     pub(super) version: Version,
     pub(super) source: Source,
     row: i64,
@@ -91,14 +98,17 @@ impl OrderContext {
 }
 
 impl Context {
-    pub fn read(version: Version, entry: &Entry) -> Result<Self> {
-        let source = Source::identify(version, entry)
+    pub fn read(dialect: impl Into<Dialect>, entry: &Entry) -> Result<Self> {
+        let dialect = dialect.into();
+        let version = dialect.version();
+        dialect.require_standard_orders()?;
+        let source = Source::identify(dialect, entry)
             .ok_or_else(|| invalid("Select a received order or a sent trade."))?;
         let dict = version.dictionary();
         let definition = dict
             .message(&entry.kind)
             .ok_or_else(|| invalid("Unknown message type."))?;
-        let mut decoder = Decoder::new(FIELDS_MAX);
+        let mut decoder = dialect.decoder();
         let message = decoder
             .decode(&entry.raw)
             .map_err(|_| invalid("Cannot decode the selected message."))?;
@@ -114,6 +124,7 @@ impl Context {
             .message("8")
             .ok_or_else(|| invalid("Missing report definition."))?;
         let mut context = Self {
+            dialect,
             version,
             source,
             row: entry.id,
@@ -218,7 +229,6 @@ fn read_fields(
     definitions: &[&GroupDef<'_>],
     target: &Section,
 ) -> Result<OrderContext> {
-    let dict = version.dictionary();
     let mut order = OrderContext::default();
     while let Some((tag, raw)) = fields.iter().next() {
         let group = definitions.iter().find(|group| group.count_tag == tag);
@@ -237,7 +247,7 @@ fn read_fields(
             continue;
         }
         if !order.fields.iter().any(|(number, _)| *number == tag)
-            && let Some(field) = retained(dict, tag, raw)
+            && let Some(field) = retained(version, tag, raw)
         {
             order.fields.push(field);
         }
@@ -270,7 +280,7 @@ fn project_group(
                     if source.members.iter().any(|member| matches!(member, Member::Field(number) if number == tag))
                         && let Some(raw) = entry.get(*tag)
                     {
-                        projected.push(retained(dict, *tag, raw)
+                        projected.push(retained(version, *tag, raw)
                             .ok_or_else(|| invalid(format!("Cannot carry group field {tag}.")))?);
                     }
                 }

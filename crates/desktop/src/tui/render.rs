@@ -88,7 +88,15 @@ fn draw_header(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
             ),
             Span::raw(format!(
                 "]  {} {}→{} {}  TX:{} RX:{}",
-                p.version, p.sender, p.target, p.address, p.next_sender, p.next_target
+                p.dictionary.as_ref().map_or_else(
+                    || p.version.clone(),
+                    |name| format!("{} ({name})", p.version)
+                ),
+                p.sender,
+                p.target,
+                p.address,
+                p.next_sender,
+                p.next_target
             )),
             Span::styled(
                 if p.role == "acceptor" && p.automation.enabled {

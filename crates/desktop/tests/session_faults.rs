@@ -44,6 +44,7 @@ fn profile(engine: &Engine, role: &str, version: &str, address: &str) -> i64 {
             role: role.into(),
             address: address.into(),
             heartbeat: 1,
+            dictionary: fixtester_desktop::engine::DictionaryInput::Keep,
         })
         .unwrap()
 }

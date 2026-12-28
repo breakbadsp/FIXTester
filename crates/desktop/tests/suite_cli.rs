@@ -80,6 +80,7 @@ impl Bench {
             role,
             address,
             heartbeat: 30,
+            dictionary: None,
         };
         let client = side(
             "CLIENT",
