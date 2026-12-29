@@ -1898,16 +1898,9 @@ fn encode_new_order_body(
     if !account.is_empty() && !extra_tags.iter().any(|(tag, _)| *tag == 1) {
         buf.field(1, account.as_bytes());
     }
-    if !customer.is_empty() && !extra_tags.iter().any(|(tag, _)| matches!(*tag, 109 | 453)) {
-        if version == Version::Fix42 {
-            buf.field(109, customer.as_bytes());
-        } else {
-            buf.field(453, b"1");
-            buf.field(448, customer.as_bytes());
-            buf.field(447, b"D");
-            buf.field(452, b"3");
-        }
-    }
+    crate::model::order_parties(version, customer, "", extra_tags, |tag, value| {
+        buf.field(tag, value.as_bytes());
+    });
     for (tag, val) in extra_tags {
         buf.field(*tag, val.as_bytes());
     }

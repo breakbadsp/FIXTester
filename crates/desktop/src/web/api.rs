@@ -886,6 +886,18 @@ pub async fn tests_oms(State(s): State<WebState>) -> Result<Json<serde_json::Val
     .await
 }
 
+pub async fn tests_oms_preview(
+    State(s): State<WebState>,
+    Json(config): Json<crate::counterparty::oms::Config>,
+) -> Result<Json<String>, ApiError> {
+    run_blocking(&s.engine, move |e| {
+        let client = e.saved_profile(config.client)?;
+        let venue = e.saved_profile(config.venue)?;
+        config.setup_preview(&client, &venue).map(Json)
+    })
+    .await
+}
+
 /// Checks an exported test profile and returns it as a form edits it. It saves nothing.
 pub async fn tests_oms_profile(text: String) -> Result<Json<LoadGlobals>, ApiError> {
     Ok(Json(LoadGlobals::from_json(&text)?.for_suite()))

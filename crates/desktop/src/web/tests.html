@@ -316,35 +316,50 @@
           <label>Venue <select id="ct-oms-venue" aria-label="Venue acceptor"></select></label>
         </div>
         <div class="row" style="flex-wrap: wrap">
-          <label>Test profile <select id="ct-oms-profile"></select></label>
-          <label>Label <input id="ct-oms-label" maxlength="80" style="width: var(--field-md)" /></label>
-          <button id="ct-oms-save">Save profile</button>
-          <button id="ct-oms-import">Import profile</button>
-          <button id="ct-oms-export">Export profile</button>
-          <input id="ct-oms-file" type="file" accept=".json,application/json" aria-label="Test profile file" hidden />
+          <label>Global profile <select id="ct-oms-profile"></select></label>
+          <button id="ct-oms-default" title="Reload the default group from Load &amp; Benchmark">Use default</button>
         </div>
-        <details>
-          <summary>System under test</summary>
-          <div id="ct-oms-system" class="oms-inputs"></div>
+        <div id="ct-oms-values" class="wrap"></div>
+        <details id="ct-oms-advanced">
+          <summary>Advanced settings</summary>
+          <div class="stack">
+            <div class="row" style="flex-wrap: wrap">
+              <label>Label <input id="ct-oms-label" maxlength="80" style="width: var(--field-md)" /></label>
+              <button id="ct-oms-save">Save profile</button>
+              <button id="ct-oms-import">Import profile</button>
+              <button id="ct-oms-export">Export profile</button>
+              <input id="ct-oms-file" type="file" accept=".json,application/json" aria-label="Test profile file" hidden />
+            </div>
+            <details>
+              <summary>System under test</summary>
+              <div id="ct-oms-system" class="oms-inputs"></div>
+            </details>
+            <label>Settings for <select id="ct-oms-level"></select></label>
+            <div id="ct-oms-layer" class="oms-inputs"></div>
+            <div class="row" style="flex-wrap: wrap">
+              <label title="Mixes the messages of up to 10 scenarios on the same two sessions."
+                >Orders at the same time
+                <input id="ct-oms-together" type="number" min="1" max="10" placeholder="1" style="width: var(--field-sm)"
+              /></label>
+              <label title="The seed in a result repeats its mix."
+                >Seed <input id="ct-oms-seed" type="number" min="0" placeholder="New" style="width: var(--field-sm)"
+              /></label>
+              <label title="Drops the connections or restarts the OMS while orders are open. It replaces the scenarios."
+                >Outage test <select id="ct-oms-outage"></select></label>
+              <label title="How long the OMS has to log on again after an outage."
+                >Reconnect (ms)
+                <input id="ct-oms-reconnect" type="number" min="0" max="3600000" placeholder="60000" style="width: var(--field-sm)"
+              /></label>
+            </div>
+          </div>
         </details>
-        <label>Settings for <select id="ct-oms-level"></select></label>
-        <div id="ct-oms-layer" class="oms-inputs"></div>
         <div class="row" style="flex-wrap: wrap">
           <select id="ct-oms-case" aria-label="OMS scenario"></select>
-          <label title="Mixes the messages of up to 10 scenarios on the same two sessions."
-            >Orders at the same time
-            <input id="ct-oms-together" type="number" min="1" max="10" placeholder="1" style="width: var(--field-sm)"
-          /></label>
-          <label title="The seed in a result repeats its mix."
-            >Seed <input id="ct-oms-seed" type="number" min="0" placeholder="New" style="width: var(--field-sm)"
-          /></label>
-          <label title="Drops the connections or restarts the OMS while orders are open. It replaces the scenarios."
-            >Outage test <select id="ct-oms-outage"></select></label>
-          <label title="How long the OMS has to log on again after an outage."
-            >Reconnect (ms)
-            <input id="ct-oms-reconnect" type="number" min="0" max="3600000" placeholder="60000" style="width: var(--field-sm)"
-          /></label>
-          <span id="ct-oms-command" class="mono wrap"></span>
+        </div>
+        <div id="ct-oms-command" class="mono wrap"></div>
+        <div>Check setup order</div>
+        <div id="ct-oms-preview" class="mono wrap"></div>
+        <div class="row" style="flex-wrap: wrap">
           <button
             id="ct-oms-check"
             title="Sends one order, closes it, and shows the reason if the OMS refuses it."

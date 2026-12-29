@@ -16,6 +16,7 @@ use fix_session::Role;
 use fixreagent::{ConnectionId, Event, EventId, EventKind, Flow, Recording};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt::Write as _;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -138,6 +139,35 @@ impl Plan {
 }
 
 impl Config {
+    /// Build the setup order without touching the sessions or allocating live IDs.
+    pub fn setup_preview(mut self, client: &SavedProfile, venue: &SavedProfile) -> Result<String> {
+        self.preflight = true;
+        let plan = self.plan(client, venue, |_| Ok(None))?;
+        let Some((scenario, options)) = plan.cases.first() else {
+            return Err(invalid("Select a scenario."));
+        };
+        let options = options
+            .as_ref()
+            .map_err(|why| invalid(format!("{} · {why}", scenario.title())))?;
+        let mut run = Run::preflight(options, *scenario, 0);
+        let order = run
+            .poll(0)
+            .into_iter()
+            .next()
+            .ok_or_else(|| invalid("No setup order."))?;
+        let message = Application::scripted(options.client, order.kind, order.fields)?;
+        let mut text = format!("35={}|", order.kind);
+        for (tag, value) in message.fields {
+            let value = match tag {
+                11 => "<generated>",
+                60 => "<send time>",
+                _ => &value,
+            };
+            let _ = write!(text, "{tag}={value}|");
+        }
+        Ok(text)
+    }
+
     /// The test profile of the run, with the operator's own symbol on top.
     fn group(
         &self,

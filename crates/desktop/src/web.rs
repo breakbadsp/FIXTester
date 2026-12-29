@@ -263,6 +263,7 @@ pub(crate) fn build_router(state: WebState) -> Router {
         )
         .route("/api/tests/results", get(api::tests_results))
         .route("/api/tests/oms", get(api::tests_oms))
+        .route("/api/tests/oms/preview", post(api::tests_oms_preview))
         .route("/api/tests/oms/profile", post(api::tests_oms_profile))
         .route("/api/tests/detail", get(api::tests_detail))
         .route("/api/tests/preview", get(api::tests_preview))
@@ -2687,7 +2688,12 @@ mod tests {
         })
         .await;
 
-        let kept = numbers(&profile(&app, init).await);
+        // The peer can receive the heartbeat before the sender publishes its new sequence.
+        let sent = wait_profile(&app, init, "heartbeat not committed", |p| {
+            p["next_sender"] == 4
+        })
+        .await;
+        let kept = numbers(&sent);
         post_ok(&app, &session("clear-history"), None).await;
         let (_, snap) = call(&app, "GET", &format!("/api/snapshot?profile={init}"), None).await;
         assert_eq!(snap["entries"].as_array().unwrap().len(), 0, "{snap}");

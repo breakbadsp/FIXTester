@@ -1,7 +1,7 @@
 //! The saved settings of one system under test. A value is entered once and applies to each
 //! scenario, unless a scenario group or a single scenario has its own value.
 use super::{Leg, Options, SCALE, Scenario, ScenarioGroup};
-use crate::load::LoadGlobals;
+use crate::load::{LoadGlobals, globals::first};
 use crate::model::execution::parse_qty;
 use crate::{Result, invalid};
 use fix_codec::{GroupDef, Member};
@@ -452,6 +452,115 @@ pub(super) fn tags_for(tags: &[TagValue], version: Version, kind: &str) -> Vec<(
     out
 }
 
+pub(super) fn party_tag(tag: u32) -> bool {
+    matches!(tag, 453 | 448 | 447 | 452 | 523 | 802 | 803)
+}
+
+/// Identity follows the last applicable override, including an empty removal.
+/// A count and its members travel together even on venues using nonstandard tags.
+pub(super) fn client_tags(tags: &[TagValue], version: Version, kind: &str) -> Vec<(u32, String)> {
+    let mut fields = tags_for(tags, version, kind);
+    fields.retain(|(tag, _)| *tag != 109 && !party_tag(*tag));
+    let identity = carries(version, kind, Key::Customer);
+    let applicable = |t: &&TagValue| applies(&t.kinds, kind) && (identity || !t.kinds.is_empty());
+    if let Some(id) = tags.iter().filter(applicable).rfind(|t| t.tag == 109)
+        && !id.value.is_empty()
+    {
+        fields.push((109, id.value.clone()));
+    }
+    fields.extend(
+        parties(tags, kind, identity)
+            .into_iter()
+            .map(|t| (t.tag, t.value.clone())),
+    );
+    fields
+}
+
+fn parties<'a>(tags: &'a [TagValue], kind: &str, identity: bool) -> Vec<&'a TagValue> {
+    let mut block = Vec::new();
+    let mut selected = false;
+    for entry in tags.iter().filter(|t| party_tag(t.tag)) {
+        if entry.tag == 453 {
+            selected = applies(&entry.kinds, kind) && (identity || !entry.kinds.is_empty());
+            if selected {
+                block.clear();
+            }
+        }
+        if selected && applies(&entry.kinds, kind) && !entry.value.is_empty() {
+            block.push(entry);
+        }
+    }
+    block
+}
+
+fn group_count(value: &str, actual: usize) -> bool {
+    actual > 0 && value.bytes().all(|b| b.is_ascii_digit()) && value.parse::<usize>() == Ok(actual)
+}
+
+fn valid_parties(mut fields: &[&TagValue], version: Version) -> bool {
+    let Some((count, body)) = fields.split_first() else {
+        return true;
+    };
+    if count.tag != 453 {
+        return false;
+    }
+    fields = body;
+    let mut entries = 0;
+    while let [id, source, role, rest @ ..] = fields {
+        if (id.tag, source.tag, role.tag) != (448, 447, 452) {
+            return false;
+        }
+        entries += 1;
+        fields = rest;
+        if let [sub, tail @ ..] = fields {
+            match (version, sub.tag) {
+                (Version::Fix43, 523) => fields = tail,
+                (Version::Fix44, 802) => {
+                    fields = tail;
+                    let mut subs = 0;
+                    while let [value, ty, remaining @ ..] = fields {
+                        if (value.tag, ty.tag) != (523, 803) {
+                            break;
+                        }
+                        subs += 1;
+                        fields = remaining;
+                    }
+                    if !group_count(&sub.value, subs) {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    fields.is_empty() && group_count(&count.value, entries)
+}
+
+fn check_parties(tags: &[TagValue], version: Version) -> Result<()> {
+    let mut count = None;
+    for entry in tags.iter().filter(|entry| party_tag(entry.tag)) {
+        if entry.tag == 453 {
+            count = Some(entry);
+        } else if count.is_none_or(|c| entry.kinds.iter().any(|kind| !applies(&c.kinds, kind))) {
+            return Err(invalid(
+                "Start the Parties group with a matching count (453), before PartyID (448).",
+            ));
+        }
+    }
+    if count.is_none() {
+        return Ok(());
+    }
+    for kind in ["D", "G", "F", "H", "q", "AB", "AC"] {
+        let block = parties(tags, kind, carries(version, kind, Key::Customer));
+        if !valid_parties(&block, version) {
+            return Err(invalid(format!(
+                "Incomplete Parties group on {kind}. Check 453 and each 448, 447, 452 entry. In FIX 4.4, 802 must count 523, 803 pairs."
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Splits `D,G:9001=X;1=Y` into message types, name and value.
 fn entries(text: &str) -> Result<Vec<(Vec<String>, &str, &str)>> {
     text.split([';', '\n'])
@@ -531,6 +640,14 @@ fn instrument(text: &str) -> Result<(String, Vec<TagValue>)> {
         return Ok((text.trim().to_owned(), Vec::new()));
     }
     let mut tags = parse_tags(text)?;
+    if tags
+        .iter()
+        .any(|entry| party_tag(entry.tag) || entry.tag == 109)
+    {
+        return Err(invalid(
+            "Enter client identity in Customer or Client tags, outside the instrument.",
+        ));
+    }
     let at = tags
         .iter()
         .position(|entry| entry.tag == 55)
@@ -576,10 +693,6 @@ fn legs(text: &str) -> Result<Vec<Vec<(u32, String)>>> {
         return Err(invalid("Enter at least two legs, one per line."));
     }
     Ok(out)
-}
-
-fn first(list: &str) -> &str {
-    list.split(',').next().unwrap_or_default().trim()
 }
 
 fn whole(label: &str, text: &str) -> Result<u64> {
@@ -654,6 +767,15 @@ pub(super) fn resolve(
         _ if system.normal.trim().is_empty() => first(&group.symbols),
         _ => &system.normal,
     };
+    if chosen.trim().is_empty()
+        && layer.instrument != "normal"
+        && layer.instrument != suite.all.instrument
+    {
+        return Ok(Err(format!(
+            "The test profile has no {} instrument.",
+            layer.instrument
+        )));
+    }
     if chosen.trim().is_empty() {
         return Err(invalid(format!(
             "Enter a symbol for the {} instrument.",
@@ -748,19 +870,7 @@ pub(super) fn check_tags(options: &Options) -> Result<()> {
         }
         sendable(options.venue, entry)?;
     }
-    let party = |tag: u32| {
-        options
-            .extra
-            .iter()
-            .any(|entry| entry.tag == tag && !entry.value.is_empty())
-    };
-    if !options.customer.is_empty() && (party(109) || party(453))
-        || !options.trader.is_empty() && party(453)
-    {
-        return Err(invalid(
-            "Remove tag 109 or 453, or clear Customer and Trader. Both set the same parties.",
-        ));
-    }
+    check_parties(&options.extra, options.client)?;
     if options.client == Version::Fix42 && !options.trader.is_empty() {
         return Err(invalid(
             "FIX 4.2 has no order field for a trader. Clear Trader and use a client tag.",
@@ -810,7 +920,13 @@ pub(super) fn allowed(group: &LoadGlobals, direct: &Layer, version: Version) -> 
         .iter()
         .filter_map(|text| parse_tags(text).ok())
         .flatten()
-        .map(|entry| (entry.tag, entry.kinds.is_empty()));
+        // New orders also carry explicit client identity tags outside their native FIX version.
+        .map(|entry| {
+            (
+                entry.tag,
+                entry.kinds.is_empty() && entry.tag != 109 && !party_tag(entry.tag),
+            )
+        });
     let wanted = expected
         .iter()
         .filter_map(|text| parse_rules(text).ok())
@@ -820,7 +936,6 @@ pub(super) fn allowed(group: &LoadGlobals, direct: &Layer, version: Version) -> 
             Key::Customer | Key::Trader => None,
         });
     for (tag, every_type) in sent.chain(wanted) {
-        // Only an entry with message types puts a tag of another FIX version on this leg.
         if dict.field(tag).is_none() && (custom(tag) || !every_type) {
             items.insert(tag.to_string());
         }

@@ -505,6 +505,145 @@ fn a_put_and_a_future_are_read_from_cfi_code() {
 }
 
 #[test]
+fn saved_global_identity_reaches_setup_and_regression_once() {
+    let parties = "453=2;448=CLIENT;447=N;452=3;448=TRADER;447=D;452=11";
+    for version in [Version::Fix42, Version::Fix43, Version::Fix44] {
+        for identity in ["", "109=MANUAL", parties] {
+            let mut saved = group(serde_json::json!({}));
+            saved.suite = None;
+            saved.additional_tags = format!("9001=DESK;{identity}");
+            let form = saved.clone().for_suite();
+            if identity == "109=MANUAL" && version != Version::Fix42 {
+                assert!(
+                    profile::allowed(&form, &Layer::default(), version)
+                        .split(", ")
+                        .any(|tag| tag == "109")
+                );
+            }
+            for scenario in Scenario::ALL {
+                resolve(&form, scenario, [version; 2])
+                    .unwrap_or_else(|error| panic!("{scenario:?}: {error}"))
+                    .ok();
+            }
+            let options = resolve(&form, Scenario::NewAck, [version; 2])
+                .unwrap()
+                .unwrap();
+            let setup = Run::preflight(&options, Scenario::NewAck, 0).poll(0);
+            let run = Run::new(&options, Scenario::NewAck, 0).poll(0);
+            assert_eq!(setup, run);
+            let fields = &run[0].fields;
+            for (tag, value) in [(55, "ACME"), (1, "ACC-1"), (9001, "DESK")] {
+                assert_eq!(get(fields, tag), Some(value));
+            }
+            let actual = fields
+                .iter()
+                .filter(|(tag, _)| *tag == 109 || profile::party_tag(*tag))
+                .map(|(tag, value)| format!("{tag}={value}"))
+                .collect::<Vec<_>>()
+                .join(";");
+            let expected = match (identity, version) {
+                ("", Version::Fix42) => "109=CUST-1",
+                ("", _) => "453=1;448=CUST-1;447=D;452=3",
+                _ => identity,
+            };
+            assert_eq!(actual, expected);
+            assert_eq!(saved.customer, "CUST-1,CUST-2");
+        }
+    }
+}
+
+#[test]
+fn explicit_identity_can_be_overridden_or_removed_across_scopes() {
+    for (base, over, expected) in [
+        ("D:109=OLD", "109=NEW", "NEW"),
+        ("D:109=OLD", "109=", "CUST-1"),
+        ("453=1;448=OLD;447=D;452=3", "453=", "CUST-1"),
+    ] {
+        let form = group(serde_json::json!({
+            "all": {"client_tags":base},
+            "scenarios":{"new_ack":{"client_tags":over}}
+        }))
+        .for_suite();
+        let options = resolve(&form, Scenario::NewAck, FIX44).unwrap().unwrap();
+        let order = Run::new(&options, Scenario::NewAck, 0).poll(0);
+        assert_eq!(value_of(&order[0].fields, Key::Customer), Some(expected));
+    }
+}
+
+#[test]
+fn fix42_keeps_explicit_parties_on_cancel() {
+    let mut form = group(serde_json::json!({})).for_suite();
+    form.additional_tags = "453=1;448=DESK;447=D;452=3".into();
+    let options = resolve(&form, Scenario::Cancel, [Version::Fix42; 2])
+        .unwrap()
+        .unwrap();
+    let run = Run::new(&options, Scenario::Cancel, 0);
+    for kind in ["D", "F", "G"] {
+        let mut fields = Vec::new();
+        run.append_extra(kind, &mut fields);
+        assert_eq!(value_of(&fields, Key::Customer), Some("DESK"), "{kind}");
+        assert_eq!(get(&fields, 109), None);
+    }
+}
+
+#[test]
+fn validate_explicit_parties_before_sending() {
+    let mut form = group(serde_json::json!({})).for_suite();
+    for tags in [
+        "448=DESK;447=D;452=3",
+        "453=+1;448=DESK;447=D;452=3",
+        "453=1;448=DESK;447=D;452=3;802=+1;523=ONE;803=1",
+        "D:453=1;448=DESK;447=D;452=3;F:448=OTHER",
+        "453=1;448=DESK;447=D;452=3;802=2;523=ONE;803=1",
+        "453=1;448=DESK;447=D;452=3;802=1;803=1;523=ONE",
+    ] {
+        form.additional_tags = tags.into();
+        assert!(
+            resolve(&form, Scenario::NewAck, FIX44)
+                .unwrap_err()
+                .to_string()
+                .contains("Parties group")
+        );
+    }
+    form.additional_tags = "453=1;448=DESK;447=D;452=3;802=2;523=ONE;803=1;523=TWO;803=2".into();
+    let options = resolve(&form, Scenario::NewAck, FIX44).unwrap().unwrap();
+    let sent = Run::new(&options, Scenario::NewAck, 0).poll(0);
+    assert_eq!(
+        sent[0].fields.iter().filter(|(tag, _)| *tag == 523).count(),
+        2
+    );
+    assert!(resolve(&form, Scenario::NewAck, [Version::Fix43; 2]).is_err());
+}
+
+#[test]
+fn scoped_identity_only_overrides_matching_requests() {
+    let mut saved = group(serde_json::json!({})).for_suite();
+    saved.additional_tags = "D:109=MANUAL".into();
+    let options = resolve(&saved, Scenario::Cancel, FIX44).unwrap().unwrap();
+    let run = Run::new(&options, Scenario::Cancel, 0);
+    let mut fields = Vec::new();
+    run.append_extra("D", &mut fields);
+    assert_eq!(value_of(&fields, Key::Customer), Some("MANUAL"));
+    assert_eq!(get(&fields, 453), None);
+    fields.clear();
+    run.append_extra("F", &mut fields);
+    assert_eq!(value_of(&fields, Key::Customer), Some("CUST-1"));
+}
+
+#[test]
+fn a_missing_scenario_instrument_does_not_block_other_orders() {
+    let form =
+        group(serde_json::json!({"scenarios":{"cancel":{"instrument":"option"}}})).for_suite();
+    assert!(
+        resolve(&form, Scenario::Cancel, FIX44)
+            .unwrap()
+            .unwrap_err()
+            .contains("option instrument")
+    );
+    assert!(resolve(&form, Scenario::NewAck, FIX44).unwrap().is_ok());
+}
+
+#[test]
 fn a_client_tag_can_carry_the_customer() {
     let mut group = group(serde_json::json!({
         "all": { "qty": "100", "price": "10", "client_tags": "109=DESK" },
@@ -1005,7 +1144,7 @@ fn a_wrong_setting_is_refused_before_anything_is_sent() {
         ),
         (
             serde_json::json!({"all": {"client_tags": "453=1"}}),
-            "Both set the same parties",
+            "Incomplete Parties group",
         ),
         (serde_json::json!({"all": {"side": "9"}}), "Side cannot be"),
         (
@@ -1052,6 +1191,14 @@ fn a_wrong_setting_is_refused_before_anything_is_sent() {
         (
             serde_json::json!({"system": {"legs": "623=1\n600=B"}}),
             "needs its symbol",
+        ),
+        (
+            serde_json::json!({"system": {"normal": "55=ACME;D:453=1"}}),
+            "Customer or Client tags",
+        ),
+        (
+            serde_json::json!({"system": {"restricted": "55=TEST;448=DESK"}}),
+            "Customer or Client tags",
         ),
         (
             serde_json::json!({"system": {"normal": "48=X"}}),
