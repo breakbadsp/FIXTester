@@ -323,12 +323,13 @@ impl Exchange {
     }
 }
 
+/// A failed test still has the messages up to its failure.
 pub(super) fn run(
     lab: &Lab,
     saved: &SavedProfile,
     scenario: Scenario,
     reply_ms: u64,
-) -> Result<(Recording, End)> {
+) -> Result<(Recording, Result<End>)> {
     lab.progress("Connecting to test initiator target");
     if lab.stopped() {
         return Err(invalid("Stopped before connecting."));
@@ -345,9 +346,7 @@ pub(super) fn run(
         utc: vec![],
         log: plan.recording(),
     };
-    let end = exchange
-        .drive(lab, &profile, &plan, scenario)
-        .unwrap_or_else(|e| End::early(format!("Test error · {e}")));
+    let end = exchange.drive(lab, &profile, &plan, scenario);
     Ok((exchange.finish(saved.id)?, end))
 }
 
@@ -378,7 +377,7 @@ pub(super) fn run_all(
         ));
         match run(lab, saved, scenario, reply_ms) {
             Ok((log, end)) => {
-                if end.scored {
+                if end.is_ok_and(|end| end.scored) {
                     ran += 1;
                 } else {
                     unscored += 1;

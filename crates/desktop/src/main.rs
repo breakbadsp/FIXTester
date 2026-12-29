@@ -9,7 +9,8 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use fixtester_desktop::counterparty::headless;
-use fixtester_desktop::{Result, invalid};
+use fixtester_desktop::logging::{self, Levels};
+use fixtester_desktop::{DATABASE, Result, invalid};
 
 #[cfg(feature = "gui")]
 use std::sync::{
@@ -34,6 +35,13 @@ Modes:
   --suite-config PATH   Headless OMS regression suite from a suite JSON file
   --smoke               Verify rendered desktop frame and exit
   --smoke-resize        Verify desktop resize/maximize lifecycle and exit
+
+Log options:
+  --log-level LEVELS      Log level at start (default: info)
+  --set-log-level LEVELS  Change the log level of the running FIXTester and exit
+                          LEVELS: error, warn, info, debug, trace or off, for all areas
+                          or for one: info,session=debug
+                          Areas: app, session, load, conformance, storage, web
 
 Load options (with --load-config):
   --load-report-out PATH  Write standalone report (.html, .json, or .csv)
@@ -94,6 +102,8 @@ struct CliArgs {
     tls_key: Option<PathBuf>,
     load_config: Option<PathBuf>,
     load_report_out: Option<PathBuf>,
+    log_level: Levels,
+    set_log_level: Option<Levels>,
     suite: headless::Options,
     show_help: bool,
 }
@@ -117,6 +127,8 @@ fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<CliArgs> 
         tls_key: None,
         load_config: None,
         load_report_out: None,
+        log_level: Levels::default(),
+        set_log_level: None,
         suite: headless::Options::default(),
         show_help: false,
     };
@@ -132,6 +144,11 @@ fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<CliArgs> 
         )?;
     }
 
+    if cli.set_log_level.is_some() && (requested_mode.is_some() || cli.smoke != SmokeMode::None) {
+        return Err(invalid(
+            "--set-log-level cannot be combined with a startup mode.",
+        ));
+    }
     if cli.smoke != SmokeMode::None {
         if cli.mode != AppMode::Gui {
             return Err(invalid("--smoke cannot be combined with --web or --tui."));
@@ -179,22 +196,7 @@ fn apply_flag(
     } else if arg == "--tui" {
         set_mode(cli, requested_mode, AppMode::Tui)?;
     } else if arg == "--listen" {
-        let raw = next_arg(iter, "--listen")?;
-        let text = raw
-            .to_str()
-            .ok_or_else(|| invalid("--listen must be valid UTF-8."))?;
-        let local;
-        let address = if let Some(port) = text.strip_prefix("localhost:") {
-            local = format!("127.0.0.1:{port}");
-            &local
-        } else if text == "localhost" {
-            LOCAL_WEB
-        } else {
-            text
-        };
-        cli.listen = address
-            .parse()
-            .map_err(|_| invalid("Invalid --listen address (use IP:PORT, e.g. 0.0.0.0:8080)."))?;
+        cli.listen = next_listen_address(iter)?;
         set_mode(cli, requested_mode, AppMode::Web)?;
     } else if arg == "--token" {
         let raw = next_arg(iter, "--token")?;
@@ -218,6 +220,10 @@ fn apply_flag(
         set_mode(cli, requested_mode, AppMode::Load)?;
     } else if arg == "--load-report-out" {
         cli.load_report_out = Some(PathBuf::from(next_arg(iter, "--load-report-out")?));
+    } else if arg == "--log-level" {
+        cli.log_level = next_levels(iter, "--log-level")?;
+    } else if arg == "--set-log-level" {
+        cli.set_log_level = Some(next_levels(iter, "--set-log-level")?);
     } else if arg == "--suite-config" {
         cli.suite.config = suite_path(iter, "--suite-config")?;
         set_mode(cli, requested_mode, AppMode::Suite)?;
@@ -253,6 +259,29 @@ fn set_mode(cli: &mut CliArgs, requested: &mut Option<AppMode>, mode: AppMode) -
 fn next_arg(iter: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<OsString> {
     iter.next()
         .ok_or_else(|| invalid(format!("{flag} requires a value.")))
+}
+
+fn next_listen_address(iter: &mut impl Iterator<Item = OsString>) -> Result<SocketAddr> {
+    let raw = next_arg(iter, "--listen")?;
+    let text = raw
+        .to_str()
+        .ok_or_else(|| invalid("--listen must be valid UTF-8."))?;
+    let local;
+    let address = if let Some(port) = text.strip_prefix("localhost:") {
+        local = format!("127.0.0.1:{port}");
+        &local
+    } else if text == "localhost" {
+        LOCAL_WEB
+    } else {
+        text
+    };
+    address
+        .parse()
+        .map_err(|_| invalid("Invalid --listen address (use IP:PORT, e.g. 0.0.0.0:8080)."))
+}
+
+fn next_levels(iter: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<Levels> {
+    next_arg(iter, flag)?.to_string_lossy().parse()
 }
 
 /// An empty shell variable must not turn the next option, for example `--suite-strict`, into a
@@ -368,17 +397,28 @@ fn run() -> Result<std::process::ExitCode> {
         println!("{USAGE}");
         return Ok(std::process::ExitCode::SUCCESS);
     }
+    if let Some(levels) = &cli.set_log_level {
+        logging::request(&cli.directory, levels)?;
+        println!("The log level is now {levels}.");
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&cli.directory)?;
-    let (database, _lock) = lock_database(&cli.directory.join("fixtester.sqlite3"))?;
+    let (database, _lock) = lock_database(&cli.directory.join(DATABASE))?;
 
-    eprintln!(
-        "{} starting {:?} (PID {})",
+    // Log lines on the terminal would draw over the terminal UI.
+    let to_file = cli.mode == AppMode::Tui;
+    logging::start(&cli.log_level, &cli.directory, to_file)?;
+    tracing::info!(
+        target: logging::APP,
+        "{} starting {:?} (PID {}), log level {}, data directory {}",
         fixtester_desktop::VERSION,
         cli.mode,
-        std::process::id()
+        std::process::id(),
+        cli.log_level,
+        cli.directory.display()
     );
     let result = match cli.mode {
         AppMode::Gui => run_gui(&database, cli.smoke),
@@ -387,11 +427,11 @@ fn run() -> Result<std::process::ExitCode> {
         AppMode::Load => run_headless_load(&database, &cli),
         AppMode::Suite => {
             let exit = headless::run(&database, &cli.suite);
-            eprintln!("FIXTester stopped");
+            tracing::info!(target: logging::APP, "FIXTester stopped");
             return exit.map(|exit| (exit as u8).into());
         }
     };
-    eprintln!("FIXTester stopped");
+    tracing::info!(target: logging::APP, "FIXTester stopped");
     result.map(|()| std::process::ExitCode::SUCCESS)
 }
 

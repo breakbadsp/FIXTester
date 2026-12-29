@@ -1,9 +1,10 @@
 use super::{Results, Source, Tap, active, analyze, input, live, oms, session_faults};
 use crate::{
-    Result,
+    Error, Result,
     dialect::recorded_rules,
     invalid,
     load::{LoadCoordinator, globals::load_book},
+    logging,
     store::{SavedProfile, Store},
     transport::Sessions,
 };
@@ -161,7 +162,10 @@ impl Lab {
     }
     pub fn import(&self, data: Vec<u8>, version: Version) -> Result<()> {
         self.start(Source::Import, None, move |_| {
-            Ok((input::import(&data, version)?, "Imported offline".into()))
+            Ok((
+                input::import(&data, version)?,
+                Ok("Imported offline".into()),
+            ))
         })
     }
     fn replay(&self, generation: u64, tags: Option<&str>) -> Result<()> {
@@ -182,7 +186,7 @@ impl Lab {
             |_| {},
             move |lab| {
                 if lab.status().generation != generation {
-                    return "The recording changed. Select it again.".into();
+                    return Ok("The recording changed. Select it again.".into());
                 }
                 let result = match secondary {
                     None if report.faults => super::analyze_faults(
@@ -210,13 +214,8 @@ impl Lab {
                         custom_tags,
                     ),
                 };
-                match result {
-                    Ok(result) => {
-                        lab.publish(result);
-                        "Replayed offline".into()
-                    }
-                    Err(e) => format!("Test error · {e}"),
-                }
+                lab.publish(result?);
+                Ok("Replayed offline".into())
             },
         )
     }
@@ -241,7 +240,7 @@ impl Lab {
         &self,
         source: Source,
         active: Option<i64>,
-        work: impl FnOnce(&Self) -> Result<(Recording, String)> + Send + 'static,
+        work: impl FnOnce(&Self) -> Result<(Recording, Result<String>)> + Send + 'static,
     ) -> Result<()> {
         let reset = |s: &mut State| {
             s.report = None;
@@ -252,14 +251,10 @@ impl Lab {
             active,
             format!("{source:?} in progress"),
             reset,
-            move |lab| match work(lab)
-                .and_then(|(log, message)| Ok((analyze(log, source)?, message)))
-            {
-                Ok((report, message)) => {
-                    lab.publish(report);
-                    message
-                }
-                Err(e) => format!("Test error · {e}"),
+            move |lab| {
+                let (log, message) = work(lab)?;
+                lab.publish(analyze(log, source)?);
+                message
             },
         )
     }
@@ -274,18 +269,11 @@ impl Lab {
             s.status.generation += 1;
             s.status.comparison.clear();
         };
-        self.spawn(
-            None,
-            format!("{source:?} in progress"),
-            reset,
-            move |lab| match work(lab) {
-                Ok((report, message)) => {
-                    lab.publish(report);
-                    message
-                }
-                Err(e) => format!("Test error · {e}"),
-            },
-        )
+        self.spawn(None, format!("{source:?} in progress"), reset, move |lab| {
+            let (report, message) = work(lab)?;
+            lab.publish(report);
+            Ok(message)
+        })
     }
 
     fn start_suite(
@@ -320,7 +308,7 @@ impl Lab {
                     Err(e) => message = format!("{message} · Messages not analyzed · {e}"),
                 }
             }
-            message
+            Ok(message)
         })
     }
 
@@ -343,16 +331,12 @@ impl Lab {
             "Session faults starting".into(),
             reset,
             move |lab| {
-                let run =
-                    session_faults::drive::run_all(lab, &saved, &config, &options, &scenarios);
-                let output = match run {
-                    Ok(output) => output,
-                    Err(e) => return format!("Test error · {e}"),
-                };
+                let output =
+                    session_faults::drive::run_all(lab, &saved, &config, &options, &scenarios)?;
                 let message = output.report.summary();
                 lab.state().faults = Some(Arc::new(output.report));
                 if output.recording.events.is_empty() {
-                    return message;
+                    return Ok(message);
                 }
                 let profile = recorded_rules(&output.recording.header);
                 let problems = output.problems;
@@ -365,9 +349,9 @@ impl Lab {
                 ) {
                     Ok(results) => {
                         lab.publish(results);
-                        message
+                        Ok(message)
                     }
-                    Err(e) => format!("{message} · Messages not analyzed · {e}"),
+                    Err(e) => Ok(format!("{message} · Messages not analyzed · {e}")),
                 }
             },
         )
@@ -380,7 +364,7 @@ impl Lab {
         active: Option<i64>,
         message: String,
         reset: impl FnOnce(&mut State),
-        job: impl FnOnce(&Self) -> String + Send + 'static,
+        job: impl FnOnce(&Self) -> Result<String> + Send + 'static,
     ) -> Result<()> {
         let mut s = self.state();
         if s.status.busy {
@@ -388,10 +372,21 @@ impl Lab {
         }
         reset(&mut s);
         let lab = self.clone();
+        let task = message.clone();
         std::thread::Builder::new()
             .name("counterparty".into())
             .spawn(move || {
-                let message = job(&lab);
+                tracing::info!(target: logging::CONFORMANCE, "{task}");
+                let message = match job(&lab) {
+                    Ok(message) => {
+                        tracing::info!(target: logging::CONFORMANCE, "Finished");
+                        message
+                    }
+                    Err(error) => {
+                        log_failure(&error);
+                        format!("Test error · {error}")
+                    }
+                };
                 let mut state = lab.state();
                 state.status.busy = false;
                 state.status.active = None;
@@ -402,6 +397,16 @@ impl Lab {
         s.status.active = active;
         s.status.message = message;
         Ok(())
+    }
+}
+
+/// The reason for `Invalid` can quote a recorded message, so only the page shows it.
+fn log_failure(error: &Error) {
+    match error {
+        Error::Invalid(_) => {
+            tracing::error!(target: logging::CONFORMANCE, "Failed; the FIX Conformance page shows the reason");
+        }
+        error => tracing::error!(target: logging::CONFORMANCE, "Failed: {error}"),
     }
 }
 
@@ -557,7 +562,7 @@ impl Store {
                 lab.start(Source::History, None, move |_| {
                     Ok((
                         input::history(&open()?, &saved, focus)?,
-                        "Saved history · offline".into(),
+                        Ok("Saved history · offline".into()),
                     ))
                 })
             }
@@ -594,7 +599,8 @@ impl Store {
                     return Err(invalid("Start this session in Workstation first."));
                 }
                 lab.start(Source::Live, None, move |lab| {
-                    Ok(live::observe(lab, &saved))
+                    let (log, message) = live::observe(lab, &saved);
+                    Ok((log, Ok(message)))
                 })
             }
             Command::Run {
@@ -612,7 +618,8 @@ impl Store {
                     return Err(invalid("Profile changed. Preview the test again."));
                 }
                 lab.start(Source::Active, Some(id), move |lab| {
-                    active::run(lab, &saved, scenario, reply_ms).map(|(log, end)| (log, end.text))
+                    active::run(lab, &saved, scenario, reply_ms)
+                        .map(|(log, end)| (log, end.map(|end| end.text)))
                 })
             }
             Command::RunAll {
@@ -631,6 +638,7 @@ impl Store {
                 }
                 lab.start(Source::Active, Some(id), move |lab| {
                     active::run_all(lab, &saved, include_isolated, reply_ms)
+                        .map(|(log, message)| (log, Ok(message)))
                 })
             }
             Command::Replay {
