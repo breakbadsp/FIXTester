@@ -456,66 +456,101 @@ pub(super) fn party_tag(tag: u32) -> bool {
     matches!(tag, 453 | 448 | 447 | 452 | 523 | 802 | 803)
 }
 
-/// Keep a repeating Parties block intact. A more specific count replaces the whole block.
-/// New orders also accept an explicit ClientID for venues using 109 on later FIX versions.
+/// Identity follows the last applicable override, including an empty removal.
+/// A count and its members travel together even on venues using nonstandard tags.
 pub(super) fn client_tags(tags: &[TagValue], version: Version, kind: &str) -> Vec<(u32, String)> {
     let mut fields = tags_for(tags, version, kind);
-    let applies_here = |entry: &&TagValue| applies(&entry.kinds, kind);
-    if (kind == "D" || carries(version, kind, Key::Customer))
-        && let Some(id) = tags.iter().filter(applies_here).rfind(|t| t.tag == 109)
+    fields.retain(|(tag, _)| *tag != 109 && !party_tag(*tag));
+    let identity = carries(version, kind, Key::Customer);
+    let applicable = |t: &&TagValue| applies(&t.kinds, kind) && (identity || !t.kinds.is_empty());
+    if let Some(id) = tags.iter().filter(applicable).rfind(|t| t.tag == 109)
         && !id.value.is_empty()
-        && !fields.iter().any(|(tag, _)| *tag == 109)
     {
         fields.push((109, id.value.clone()));
     }
-    let Some(start) = tags
-        .iter()
-        .rposition(|t| t.tag == 453 && applies(&t.kinds, kind))
-    else {
-        return fields;
-    };
-    if kind == "D" || fields.iter().any(|(tag, _)| *tag == 453) {
-        fields.retain(|(tag, _)| !party_tag(*tag));
-        if !tags[start].value.is_empty() {
-            fields.extend(
-                tags[start..]
-                    .iter()
-                    .filter(applies_here)
-                    .filter(|t| party_tag(t.tag) && !t.value.is_empty())
-                    .map(|t| (t.tag, t.value.clone())),
-            );
-        }
-    }
+    fields.extend(
+        parties(tags, kind, identity)
+            .into_iter()
+            .map(|t| (t.tag, t.value.clone())),
+    );
     fields
 }
 
+fn parties<'a>(tags: &'a [TagValue], kind: &str, identity: bool) -> Vec<&'a TagValue> {
+    let mut block = Vec::new();
+    let mut selected = false;
+    for entry in tags.iter().filter(|t| party_tag(t.tag)) {
+        if entry.tag == 453 {
+            selected = applies(&entry.kinds, kind) && (identity || !entry.kinds.is_empty());
+            if selected {
+                block.clear();
+            }
+        }
+        if selected && applies(&entry.kinds, kind) && !entry.value.is_empty() {
+            block.push(entry);
+        }
+    }
+    block
+}
+
+fn valid_parties(mut fields: &[&TagValue], version: Version) -> bool {
+    let Some((count, body)) = fields.split_first() else {
+        return true;
+    };
+    if count.tag != 453 {
+        return false;
+    }
+    fields = body;
+    let mut entries = 0;
+    while let [id, source, role, rest @ ..] = fields {
+        if (id.tag, source.tag, role.tag) != (448, 447, 452) {
+            return false;
+        }
+        entries += 1;
+        fields = rest;
+        if let [sub, tail @ ..] = fields {
+            match (version, sub.tag) {
+                (Version::Fix43, 523) => fields = tail,
+                (Version::Fix44, 802) => {
+                    fields = tail;
+                    let mut subs = 0;
+                    while let [value, ty, remaining @ ..] = fields {
+                        if (value.tag, ty.tag) != (523, 803) {
+                            break;
+                        }
+                        subs += 1;
+                        fields = remaining;
+                    }
+                    if subs == 0 || sub.value.parse::<usize>() != Ok(subs) {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    fields.is_empty() && entries > 0 && count.value.parse::<usize>() == Ok(entries)
+}
+
 fn check_parties(tags: &[TagValue], version: Version) -> Result<()> {
-    if !tags.iter().any(|t| party_tag(t.tag)) {
+    let mut count = None;
+    for entry in tags.iter().filter(|entry| party_tag(entry.tag)) {
+        if entry.tag == 453 {
+            count = Some(entry);
+        } else if count.is_none_or(|c| entry.kinds.iter().any(|kind| !applies(&c.kinds, kind))) {
+            return Err(invalid(
+                "Start the Parties group with a matching count (453), before PartyID (448).",
+            ));
+        }
+    }
+    if count.is_none() {
         return Ok(());
     }
     for kind in ["D", "G", "F", "H", "q", "AB", "AC"] {
-        let fields = client_tags(tags, version, kind);
-        let mut parties = fields.iter().filter(|(tag, _)| party_tag(*tag));
-        let Some((tag, count)) = parties.next() else {
-            continue;
-        };
-        let mut entries = 0;
-        let mut expected = 448;
-        for (field, _) in parties {
-            expected = match (expected, field) {
-                (448, 448) => 447,
-                (447, 447) => 452,
-                (452, 452) => {
-                    entries += 1;
-                    448
-                }
-                (448, 523 | 802 | 803) if entries > 0 => 448,
-                _ => 0,
-            };
-        }
-        if *tag != 453 || entries == 0 || expected != 448 || count.parse::<usize>() != Ok(entries) {
+        let block = parties(tags, kind, carries(version, kind, Key::Customer));
+        if !valid_parties(&block, version) {
             return Err(invalid(format!(
-                "Incomplete Parties group on {kind}. Set 453 to the number of 448, 447, 452 entries or use Customer alone."
+                "Incomplete Parties group on {kind}. Check 453 and each 448, 447, 452 entry. In FIX 4.4, 802 must count 523, 803 pairs."
             )));
         }
     }

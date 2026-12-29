@@ -2720,6 +2720,35 @@ fn problem_report_names_the_message_and_hides_values_in_private_mode() {
 }
 
 #[test]
+fn unreadable_global_groups_leave_the_oms_tools_available() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broken.db");
+    let mut ui = Driver::new(&path);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute(
+        "INSERT INTO workstation_store(kind,name,payload) VALUES('load_globals','book','broken')",
+        [],
+    )
+    .unwrap();
+    ui.click("FIX Conformance");
+    ui.click("OMS regression (DMA) · sends FIX");
+    ui.wait_for(accesskit::Role::Label, "Saved global groups are unreadable");
+    ui.wait_for(accesskit::Role::Button, "Analyze DMA pair");
+    ui.wait_for(accesskit::Role::Button, "Check setup");
+    ui.click("Advanced settings");
+    let files = ui.wait_for(accesskit::Role::DisclosureTriangle, "Import or export");
+    ui.action(files, accesskit::Action::Click);
+    ui.wait_for(accesskit::Role::Button, "Import profile");
+    db.execute(
+        "DELETE FROM workstation_store WHERE kind='load_globals'",
+        [],
+    )
+    .unwrap();
+    ui.click("Use default");
+    ui.wait_for(accesskit::Role::Label, "Loaded default settings.");
+}
+
+#[test]
 fn oms_regression_runs_from_the_conformance_tab_and_shows_each_verdict() {
     let dir = tempfile::tempdir().unwrap();
     let mut ui = Driver::new(&dir.path().join("oms.db"));

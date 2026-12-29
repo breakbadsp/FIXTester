@@ -509,9 +509,6 @@ fn saved_global_identity_reaches_setup_and_regression_once() {
     let parties = "453=2;448=CLIENT;447=N;452=3;448=TRADER;447=D;452=11";
     for version in [Version::Fix42, Version::Fix43, Version::Fix44] {
         for identity in ["", "109=MANUAL", parties] {
-            if identity == parties && version == Version::Fix42 {
-                continue;
-            }
             let mut saved = group(serde_json::json!({}));
             saved.suite = None;
             saved.additional_tags = format!("9001=DESK;{identity}");
@@ -553,6 +550,67 @@ fn saved_global_identity_reaches_setup_and_regression_once() {
             assert_eq!(saved.customer, "CUST-1,CUST-2");
         }
     }
+}
+
+#[test]
+fn explicit_identity_can_be_overridden_or_removed_across_scopes() {
+    for (base, over, expected) in [
+        ("D:109=OLD", "109=NEW", "NEW"),
+        ("D:109=OLD", "109=", "CUST-1"),
+        ("453=1;448=OLD;447=D;452=3", "453=", "CUST-1"),
+    ] {
+        let form = group(serde_json::json!({
+            "all": {"client_tags":base},
+            "scenarios":{"new_ack":{"client_tags":over}}
+        }))
+        .for_suite();
+        let options = resolve(&form, Scenario::NewAck, FIX44).unwrap().unwrap();
+        let order = Run::new(&options, Scenario::NewAck, 0).poll(0);
+        assert_eq!(value_of(&order[0].fields, Key::Customer), Some(expected));
+    }
+}
+
+#[test]
+fn fix42_keeps_explicit_parties_on_cancel() {
+    let mut form = group(serde_json::json!({})).for_suite();
+    form.additional_tags = "453=1;448=DESK;447=D;452=3".into();
+    let options = resolve(&form, Scenario::Cancel, [Version::Fix42; 2])
+        .unwrap()
+        .unwrap();
+    let run = Run::new(&options, Scenario::Cancel, 0);
+    for kind in ["D", "F", "G"] {
+        let mut fields = Vec::new();
+        run.append_extra(kind, &mut fields);
+        assert_eq!(value_of(&fields, Key::Customer), Some("DESK"), "{kind}");
+        assert_eq!(get(&fields, 109), None);
+    }
+}
+
+#[test]
+fn validate_explicit_parties_before_sending() {
+    let mut form = group(serde_json::json!({})).for_suite();
+    for tags in [
+        "448=DESK;447=D;452=3",
+        "D:453=1;448=DESK;447=D;452=3;F:448=OTHER",
+        "453=1;448=DESK;447=D;452=3;802=2;523=ONE;803=1",
+        "453=1;448=DESK;447=D;452=3;802=1;803=1;523=ONE",
+    ] {
+        form.additional_tags = tags.into();
+        assert!(
+            resolve(&form, Scenario::NewAck, FIX44)
+                .unwrap_err()
+                .to_string()
+                .contains("Parties group")
+        );
+    }
+    form.additional_tags = "453=1;448=DESK;447=D;452=3;802=2;523=ONE;803=1;523=TWO;803=2".into();
+    let options = resolve(&form, Scenario::NewAck, FIX44).unwrap().unwrap();
+    let sent = Run::new(&options, Scenario::NewAck, 0).poll(0);
+    assert_eq!(
+        sent[0].fields.iter().filter(|(tag, _)| *tag == 523).count(),
+        2
+    );
+    assert!(resolve(&form, Scenario::NewAck, [Version::Fix43; 2]).is_err());
 }
 
 #[test]

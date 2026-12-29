@@ -405,7 +405,7 @@ impl Workspace {
             && let Err(e) = form.load_default(&self.store)
         {
             self.tests.notice = e.to_string();
-            return;
+            form.load(LoadGlobals::default());
         }
         if let Some(done) = form.profile(ui, &self.store) {
             self.tests.notice = done.map_or_else(|e| e.to_string(), str::to_owned);
