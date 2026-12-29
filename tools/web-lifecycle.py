@@ -1861,7 +1861,7 @@ def check_conformance_tools(page):
     page.locator("#ct-oms-layer-client_tags").fill("9001=GROUP")
     page.locator("#ct-oms-level").select_option(case.get_attribute("value"))
     expect(page.locator("#ct-oms-layer-account")).to_have_attribute("placeholder", "ACC-ALL")
-    expect(page.locator("#ct-oms-layer-client_tags")).to_have_attribute("placeholder", "9001=GROUP")
+    expect(page.locator("#ct-oms-layer-client_tags")).to_have_attribute("placeholder", "453=1;448=DESK;447=D;452=3;9001=GROUP")
     page.locator("#ct-oms-layer-side").select_option("2")
     page.locator("#ct-oms-label").fill("Regression")
     with page.expect_response("**/api/load/globals"):
