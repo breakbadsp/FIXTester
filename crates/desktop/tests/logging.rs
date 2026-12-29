@@ -209,7 +209,7 @@ fn the_level_changes_while_a_session_stays_connected() {
 
 #[test]
 fn a_live_area_change_preserves_other_overrides_and_the_base() {
-    let app = App::start(&["--log-level", "error,web=off,session=off"]);
+    let app = App::start(&["--log-level", "error,web=warn,session=off"]);
     change_level(app.directory.path(), "session=trace");
     let mut wire = app.peer();
     wire.logon(1, false);
@@ -218,7 +218,7 @@ fn a_live_area_change_preserves_other_overrides_and_the_base() {
     app.post("/api/auth/login", r#"{"token":"wrong-token"}"#);
     let log = app.log();
     assert!(!log.contains("fixtester::app"), "{log}");
-    assert!(!log.contains("fixtester::web"), "{log}");
+    assert!(log.contains("WARN fixtester::web: Login refused"), "{log}");
 }
 
 #[test]

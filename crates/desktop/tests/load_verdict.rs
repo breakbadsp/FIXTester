@@ -236,12 +236,20 @@ fn is_log_line(line: &str, level: &str, area: &str, message: &str) -> bool {
 
 #[test]
 fn a_load_run_logs_lines_with_a_time_a_level_and_an_area() {
-    let (output, _) = run_cli(|_| {}, "report.json");
+    let (output, report) = run_cli(|_| {}, "report.json");
     let log = stderr(&output);
-    for message in [
-        "Load test starting (1 initiators, 1 acceptors)",
-        "Load test finished: Passed, 20 orders sent, 20 acknowledged, 0 rejected",
-    ] {
+    assert!(output.status.success(), "{log}");
+    // The same 20 acknowledgements can have a latency warning on a busy host.
+    let report: serde_json::Value = serde_json::from_slice(&report.unwrap()).unwrap();
+    let expected = if report["warnings"].as_array().unwrap().is_empty() {
+        "Passed"
+    } else {
+        "Completed with Warnings"
+    };
+    assert_eq!(report["status"], expected);
+    let finished =
+        format!("Load test finished: {expected}, 20 orders sent, 20 acknowledged, 0 rejected");
+    for message in ["Load test starting (1 initiators, 1 acceptors)", &finished] {
         assert!(
             log.lines()
                 .any(|line| is_log_line(line, "INFO", "fixtester::load", message)),
