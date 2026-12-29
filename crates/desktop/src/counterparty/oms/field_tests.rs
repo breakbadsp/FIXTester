@@ -516,6 +516,18 @@ fn saved_global_identity_reaches_setup_and_regression_once() {
             saved.suite = None;
             saved.additional_tags = format!("9001=DESK;{identity}");
             let form = saved.clone().for_suite();
+            if identity == "109=MANUAL" && version != Version::Fix42 {
+                assert!(
+                    profile::allowed(&form, &Layer::default(), version)
+                        .split(", ")
+                        .any(|tag| tag == "109")
+                );
+            }
+            for scenario in Scenario::ALL {
+                resolve(&form, scenario, [version; 2])
+                    .unwrap_or_else(|error| panic!("{scenario:?}: {error}"))
+                    .ok();
+            }
             let options = resolve(&form, Scenario::NewAck, [version; 2])
                 .unwrap()
                 .unwrap();

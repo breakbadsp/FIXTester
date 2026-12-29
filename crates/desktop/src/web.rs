@@ -2678,7 +2678,12 @@ mod tests {
         let (_, beat) = wait_message(&app, acc, "0", "Received", last, "|35=0|").await;
         assert!(!beat.contains("|112="), "{beat}");
 
-        let kept = numbers(&profile(&app, init).await);
+        // The peer can receive the heartbeat before the sender publishes its new sequence.
+        let sent = wait_profile(&app, init, "heartbeat not committed", |p| {
+            p["next_sender"] == 4
+        })
+        .await;
+        let kept = numbers(&sent);
         post_ok(&app, &session("clear-history"), None).await;
         let (_, snap) = call(&app, "GET", &format!("/api/snapshot?profile={init}"), None).await;
         assert_eq!(snap["entries"].as_array().unwrap().len(), 0, "{snap}");

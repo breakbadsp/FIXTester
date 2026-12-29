@@ -873,7 +873,13 @@ pub(super) fn allowed(group: &LoadGlobals, direct: &Layer, version: Version) -> 
         .iter()
         .filter_map(|text| parse_tags(text).ok())
         .flatten()
-        .map(|entry| (entry.tag, entry.kinds.is_empty()));
+        // New orders also carry explicit client identity tags outside their native FIX version.
+        .map(|entry| {
+            (
+                entry.tag,
+                entry.kinds.is_empty() && entry.tag != 109 && !party_tag(entry.tag),
+            )
+        });
     let wanted = expected
         .iter()
         .filter_map(|text| parse_rules(text).ok())
@@ -883,7 +889,6 @@ pub(super) fn allowed(group: &LoadGlobals, direct: &Layer, version: Version) -> 
             Key::Customer | Key::Trader => None,
         });
     for (tag, every_type) in sent.chain(wanted) {
-        // Only an entry with message types puts a tag of another FIX version on this leg.
         if dict.field(tag).is_none() && (custom(tag) || !every_type) {
             items.insert(tag.to_string());
         }
