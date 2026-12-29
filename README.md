@@ -64,7 +64,8 @@ The log goes to stderr. The terminal UI draws on its terminal, so it writes to
 ```
 
 Levels are `error`, `warn`, `info`, `debug`, `trace`, and `off`. A level alone
-applies to all areas. `AREA=LEVEL` changes one area: `app`, `session`, `load`,
+resets all areas to that level. With no base level, `--set-log-level AREA=LEVEL`
+changes only the named area. Available areas are `app`, `session`, `load`,
 `conformance`, `storage`, or `web`. If the running FIXTester uses `--data-dir`,
 give the same one with `--set-log-level`. The change lasts until FIXTester stops.
 There is no web control for the level: it needs a shell on the host, as the log does.

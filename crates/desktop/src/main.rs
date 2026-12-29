@@ -5,7 +5,6 @@ mod ui;
 
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -410,7 +409,7 @@ fn run() -> Result<std::process::ExitCode> {
     let (database, _lock) = lock_database(&cli.directory.join(DATABASE))?;
 
     // Log lines on the terminal would draw over the terminal UI.
-    let to_file = cli.mode == AppMode::Tui && std::io::stderr().is_terminal();
+    let to_file = cli.mode == AppMode::Tui;
     logging::start(&cli.log_level, &cli.directory, to_file)?;
     tracing::info!(
         target: logging::APP,

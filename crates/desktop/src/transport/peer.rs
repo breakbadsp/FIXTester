@@ -603,8 +603,11 @@ impl Peer<'_> {
                     values,
                 },
             )?;
-            log_messages(self.saved.id, received, &outgoing);
+            if let Some((raw, note)) = received {
+                log_received(self.saved.id, raw, note);
+            }
             let result = write_outgoing(
+                self.saved.id,
                 &mut self.stream,
                 self.store,
                 outgoing.into_iter().zip(pending.ids().iter().copied()),
@@ -782,6 +785,7 @@ fn check_receive(
 }
 
 fn write_outgoing<'a>(
+    session: i64,
     stream: &mut impl Write,
     store: &Store,
     frames: impl IntoIterator<Item = (&'a [u8], i64)>,
@@ -791,6 +795,14 @@ fn write_outgoing<'a>(
         let (count, result) = write_frame(stream, raw);
         if let Some(c) = capture {
             c.write(raw, count);
+        }
+        if tracing::enabled!(target: logging::SESSION, tracing::Level::TRACE) {
+            let (kind, seq) = envelope(raw);
+            if result.is_ok() {
+                tracing::trace!(target: logging::SESSION, "Session {session} TX 35={kind} 34={seq} ({count} bytes)");
+            } else {
+                tracing::trace!(target: logging::SESSION, "Session {session} TX failed 35={kind} 34={seq} ({count}/{} bytes)", raw.len());
+            }
         }
         store.finish_write(id, count, result.is_ok())?;
         result?;
@@ -816,25 +828,15 @@ fn write_frame(stream: &mut impl Write, raw: &[u8]) -> (usize, std::io::Result<(
     (count, Ok(()))
 }
 
-/// One `trace` line for each message, and a `warn` line for input that the session did not accept.
-fn log_messages(id: i64, received: Option<(&[u8], &str)>, outgoing: &[&[u8]]) {
-    if let Some((raw, note)) = received {
-        if note.starts_with(SKIPPED) {
-            tracing::warn!(target: logging::SESSION, "Session {id}: a request got no automatic reply; the timeline has the reason");
-        } else if note != "Received" {
-            tracing::warn!(target: logging::SESSION, "Session {id}: {note} ({} bytes received)", raw.len());
-        }
+fn log_received(id: i64, raw: &[u8], note: &str) {
+    if note.starts_with(SKIPPED) {
+        tracing::warn!(target: logging::SESSION, "Session {id}: a request got no automatic reply; the timeline has the reason");
+    } else if note != "Received" {
+        tracing::warn!(target: logging::SESSION, "Session {id}: {note} ({} bytes received)", raw.len());
     }
-    if !tracing::enabled!(target: logging::SESSION, tracing::Level::TRACE) {
-        return;
-    }
-    let received = received.map(|(raw, _)| ("RX", raw));
-    for (direction, raw) in received
-        .into_iter()
-        .chain(outgoing.iter().map(|raw| ("TX", *raw)))
-    {
+    if tracing::enabled!(target: logging::SESSION, tracing::Level::TRACE) {
         let (kind, seq) = envelope(raw);
-        tracing::trace!(target: logging::SESSION, "Session {id} {direction} 35={kind} 34={seq} ({} bytes)", raw.len());
+        tracing::trace!(target: logging::SESSION, "Session {id} RX 35={kind} 34={seq} ({} bytes)", raw.len());
     }
 }
 
@@ -887,12 +889,8 @@ fn log_event(id: i64, event: Event) {
         Event::GapClosed => {
             tracing::info!(target: logging::SESSION, "Session {id} sequence gap closed");
         }
-        Event::ResendRequested {
-            begin,
-            end,
-            new_seq,
-        } => {
-            tracing::warn!(target: logging::SESSION, "Session {id}: the peer asked for a resend of {begin} to {end}; sent a gap fill to {new_seq}");
+        Event::ResendRequested { begin, end, .. } => {
+            tracing::warn!(target: logging::SESSION, "Session {id}: the peer asked for a resend of {begin} to {end}");
         }
         Event::SequenceReset { new_seq } => {
             tracing::debug!(target: logging::SESSION, "Session {id}: the peer set its next sequence number to {new_seq}");
@@ -1073,8 +1071,20 @@ mod tests {
         let mut wire = BrokenWire {
             written: Vec::new(),
         };
+        let trace = dir.path().join("trace");
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(std::fs::File::create(&trace).unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let frames = [(raw.as_slice(), rows.ids()[0]); 2];
+            assert!(write_outgoing(id, &mut wire, &store, frames, None).is_err());
+        });
+        let logged = std::fs::read_to_string(trace).unwrap();
+        assert_eq!(logged.matches(" TX ").count(), 1, "{logged}");
         assert!(
-            write_outgoing(&mut wire, &store, [(raw.as_slice(), rows.ids()[0])], None).is_err()
+            logged.contains(&format!("TX failed 35=D 34=0 (6/{} bytes)", raw.len())),
+            "{logged}"
         );
         drop(rows);
         drop(store);

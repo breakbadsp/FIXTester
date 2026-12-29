@@ -69,7 +69,7 @@ impl Bench {
 
     /// Runs the binary and checks its exit code and output.
     #[track_caller]
-    fn run(&self, config: &Value, args: &[&str], code: i32, texts: &[&str]) {
+    fn run(&self, config: &Value, args: &[&str], code: i32, texts: &[&str]) -> String {
         std::fs::write(self.path("suite.json"), config.to_string()).unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_fixtester"))
             .current_dir(self.dir.path())
@@ -84,6 +84,7 @@ impl Bench {
         for part in texts {
             assert!(text.contains(part), "missing {part:?} in:\n{text}");
         }
+        text
     }
 
     fn suite(&self) -> Value {
@@ -112,7 +113,13 @@ fn an_oms_that_keeps_its_messages_passes_each_outage_in_every_version() {
             scope.spawn(move || {
                 let bench = Bench::new(version, Habit::Correct);
                 let good = "4 passed · 0 failed · 0 inconclusive · 0 skipped";
-                bench.run(&bench.config("all", ""), &[], 0, &["OMS outage test", good]);
+                let output = bench.run(
+                    &bench.config("all", ""),
+                    &[],
+                    0,
+                    &["OMS outage test", good, "the peer asked for a resend"],
+                );
+                assert!(!output.contains("sent a gap fill"), "{output}");
                 let suite = bench.suite();
                 assert_eq!(suite["name"], "oms_outage");
                 let results = suite["results"].as_array().unwrap();

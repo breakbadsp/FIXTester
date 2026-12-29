@@ -52,23 +52,28 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone)]
 pub struct Levels {
     text: String,
-    targets: Targets,
+    base: Option<LevelFilter>,
+    areas: Vec<(&'static str, LevelFilter)>,
 }
 
 impl Default for Levels {
     fn default() -> Self {
-        Self::new("info".into(), LevelFilter::INFO, &[])
+        Self {
+            text: "info".into(),
+            base: Some(LevelFilter::INFO),
+            areas: Vec::new(),
+        }
     }
 }
 
 impl Levels {
-    fn new(text: String, base: LevelFilter, areas: &[(&'static str, LevelFilter)]) -> Self {
+    fn targets(&self) -> Targets {
+        let base = self.base.unwrap_or(LevelFilter::INFO);
         // Libraries log below `warn` for their own developers.
-        let targets = Targets::new()
+        Targets::new()
             .with_default(base.min(LevelFilter::WARN))
             .with_target(PREFIX, base)
-            .with_targets(areas.iter().copied());
-        Self { text, targets }
+            .with_targets(self.areas.iter().copied())
     }
 }
 
@@ -96,11 +101,11 @@ impl FromStr for Levels {
                 return Err(usage("Give one level for all areas."));
             }
         }
-        Ok(Self::new(
-            text.trim().to_owned(),
-            base.unwrap_or(LevelFilter::INFO),
-            &areas,
-        ))
+        Ok(Self {
+            text: text.trim().to_owned(),
+            base,
+            areas,
+        })
     }
 }
 
@@ -158,7 +163,7 @@ pub fn start(levels: &Levels, directory: &Path, to_file: bool) -> Result<()> {
     } else {
         BoxMakeWriter::new(std::io::stderr)
     };
-    let (filter, handle) = reload::Layer::new(levels.targets.clone());
+    let (filter, handle) = reload::Layer::new(levels.targets());
     tracing_subscriber::registry()
         .with(filter)
         .with(fmt::layer().with_writer(writer))
@@ -216,7 +221,13 @@ fn apply(levels: &Levels, handle: &reload::Handle<Targets, Registry>) -> Result<
         tracing::info!(target: APP, "Log level changes to {levels}");
     }
     handle
-        .reload(levels.targets.clone())
+        .modify(|current| {
+            if levels.base.is_some() {
+                *current = levels.targets();
+            } else {
+                current.extend(levels.areas.iter().copied());
+            }
+        })
         .map_err(|error| invalid(error.to_string()))?;
     if !before {
         tracing::info!(target: APP, "Log level changed to {levels}");
@@ -304,7 +315,7 @@ mod tests {
 
     fn shows(levels: &str, target: &str, level: Level) -> bool {
         let levels: Levels = levels.parse().unwrap();
-        levels.targets.would_enable(target, &level)
+        levels.targets().would_enable(target, &level)
     }
 
     #[test]

@@ -208,6 +208,20 @@ fn the_level_changes_while_a_session_stays_connected() {
 }
 
 #[test]
+fn a_live_area_change_preserves_other_overrides_and_the_base() {
+    let app = App::start(&["--log-level", "error,web=off,session=off"]);
+    change_level(app.directory.path(), "session=trace");
+    let mut wire = app.peer();
+    wire.logon(1, false);
+    wire.receive(b"A", 1);
+    app.wait_for_log("TRACE fixtester::session: Session 1 RX 35=A");
+    app.post("/api/auth/login", r#"{"token":"wrong-token"}"#);
+    let log = app.log();
+    assert!(!log.contains("fixtester::app"), "{log}");
+    assert!(!log.contains("fixtester::web"), "{log}");
+}
+
+#[test]
 fn a_sequence_gap_a_resend_and_a_logout_each_log_one_line() {
     let app = App::start(&[]);
     let mut wire = app.peer();
@@ -225,7 +239,7 @@ fn a_sequence_gap_a_resend_and_a_logout_each_log_one_line() {
     for line in [
         "WARN fixtester::session: Session 1 sequence gap: expected 2, received 5;",
         "INFO fixtester::session: Session 1 sequence gap closed",
-        "WARN fixtester::session: Session 1: the peer asked for a resend of 1 to 0;",
+        "WARN fixtester::session: Session 1: the peer asked for a resend of 1 to 0\n",
         "INFO fixtester::session: Session 1 logged out",
     ] {
         assert_eq!(log.matches(line).count(), 1, "{line:?} in:\n{log}");
@@ -479,6 +493,11 @@ fn a_failed_conformance_test_logs_one_error_line() {
     });
     assert!(status.contains("Test error"), "{status}");
     let log = app.log();
+    assert_eq!(
+        log.matches("ERROR fixtester::conformance:").count(),
+        1,
+        "{log}"
+    );
     assert!(!log.contains("Finished"), "{log}");
     // The page still gets the messages up to the failure.
     let results = app.request("GET", "/api/tests/results", "");
@@ -544,6 +563,11 @@ fn open_terminal() -> (File, File) {
 
 #[test]
 fn the_terminal_ui_logs_to_a_private_file_and_not_on_its_terminal() {
+    check_tui_log(false);
+    check_tui_log(true);
+}
+
+fn check_tui_log(redirect: bool) {
     let (mut keyboard, terminal) = open_terminal();
     let mut screen = keyboard.try_clone().unwrap();
     // The read fails with EIO when no process has the terminal open.
@@ -555,11 +579,17 @@ fn the_terminal_ui_logs_to_a_private_file_and_not_on_its_terminal() {
 
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("fixtester.log");
+    let stderr = directory.path().join("stderr");
+    let destination = if redirect {
+        File::create(&stderr).unwrap()
+    } else {
+        terminal.try_clone().unwrap()
+    };
     let mut process = fixtester(directory.path())
         .arg("--tui")
         .stdin(terminal.try_clone().unwrap())
-        .stdout(terminal.try_clone().unwrap())
-        .stderr(terminal)
+        .stdout(terminal)
+        .stderr(destination)
         .spawn()
         .unwrap();
     let log = || std::fs::read_to_string(&path).unwrap_or_default();
@@ -577,6 +607,10 @@ fn the_terminal_ui_logs_to_a_private_file_and_not_on_its_terminal() {
     assert!(!log().contains("Database updated"), "{}", log());
     let mode = std::fs::metadata(&path).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
+    if redirect {
+        let errors = std::fs::read_to_string(stderr).unwrap();
+        assert!(!errors.contains("fixtester::"), "{errors}");
+    }
     let shown = reader.join().unwrap();
     assert_ne!(shown, "");
     assert!(!shown.contains("fixtester::app"), "{shown}");
