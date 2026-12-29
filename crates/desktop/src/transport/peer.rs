@@ -7,10 +7,11 @@ use fix_session::{
     Config, DisconnectReason, Disposition, Event, Role, Session, SessionTime, State,
 };
 
+use super::line::{Line, Outbox, Resend, keep};
 use super::sync::{TAG_NEXT_EXPECTED_MSG_SEQ_NUM, parse_expected_seq};
 use super::{Command, Control, POLL, Phase, Send, SendRequest};
 use crate::model::{
-    Application, FIELDS_MAX, MESSAGE_MAX, OrderKind, OrderValues, Profile,
+    Application, MESSAGE_MAX, OrderKind, OrderValues, Profile,
     execution::automation::{Automation, Plan, SKIPPED},
     now,
 };
@@ -54,6 +55,7 @@ struct Peer<'a> {
     store: &'a mut Store,
     saved: &'a SavedProfile,
     control: &'a Control,
+    outbox: &'a mut Outbox,
     automation: Option<Automation<'a>>,
 }
 
@@ -63,6 +65,7 @@ pub(super) fn connect(
     saved: &SavedProfile,
     control: &Control,
     prior_matched_outbound: Option<u64>,
+    outbox: &mut Outbox,
 ) -> Result<ConnectOutcome> {
     stream.set_read_timeout(Some(POLL))?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
@@ -75,7 +78,8 @@ pub(super) fn connect(
     }
     let armed = !auto_match && checkpoint.reset == Reset::Armed;
     let sends_reset = armed && profile.role == Role::Initiator;
-    let config = session_config(profile, sends_reset);
+    let mut config = session_config(profile, sends_reset);
+    config.host_resends = control.line.get() != Line::Normal;
     let sent_logon_seq = (profile.role == Role::Initiator).then_some(if sends_reset {
         1
     } else {
@@ -102,12 +106,13 @@ pub(super) fn connect(
             matched_inbound: None,
             matched_outbound: prior_matched_outbound,
         },
-        decoder: Decoder::new(FIELDS_MAX),
+        decoder: profile.dialect().decoder(),
         input: Vec::with_capacity(MESSAGE_MAX + CHUNK),
         output: Vec::new(),
         store,
         saved,
         control,
+        outbox,
         automation: control.rules.as_ref().map(Automation::new),
     };
     control.update(|status| status.notice.clear());
@@ -166,12 +171,19 @@ impl Peer<'_> {
             if self.control.stopping() && !self.stop()? {
                 break;
             }
-            if let Ok(command) = self.control.commands.try_recv() {
+            // Read it before the queue, so that a message which came first still goes out. A kept
+            // line leaves a command in the queue until the Logon.
+            let line = self.control.line.get();
+            let ready = line == Line::Normal || self.session.state() == State::Active;
+            if ready && let Ok(command) = self.control.commands.try_recv() {
                 match command {
                     Command::App(request) => self.send(*request)?,
+                    Command::Burst(messages) => self.send_burst(messages)?,
                     Command::TestRequest => self.send_admin_command(true)?,
                     Command::Heartbeat => self.send_admin_command(false)?,
                 }
+            } else if line == Line::Down {
+                break;
             }
             let time = self.time();
             if self
@@ -325,6 +337,7 @@ impl Peer<'_> {
             _ => "Received".into(),
         };
         self.commit_transition(time.utc, Some((raw, &note)), None, reset_mode_target)?;
+        self.answer_resend_request(time)?;
         match plan {
             Ok(Some(plan)) => self.send_automatic(time, plan),
             Err(Error::Invalid(_)) => {
@@ -334,6 +347,37 @@ impl Peer<'_> {
             Ok(None) => Ok(()),
             Err(error) => Err(error),
         }
+    }
+
+    /// Sends the kept messages of the range again and skips the others.
+    fn answer_resend_request(&mut self, time: SessionTime) -> Result<()> {
+        let Some(range) = self.session.take_resend_request() else {
+            return Ok(());
+        };
+        let outbox = std::mem::take(self.outbox);
+        let mut result = Ok(());
+        for part in outbox.answer(range) {
+            let written = match part {
+                Resend::Message(seq, original, message) => {
+                    let kind = message.kind.as_bytes();
+                    self.session
+                        .resend_app_at(time, seq, original, kind, |body| {
+                            for (tag, value) in &message.fields {
+                                body.field(*tag, value.as_bytes());
+                            }
+                        })
+                }
+                Resend::GapFill(from, to) => self.session.gap_fill_at(time, from, to),
+            };
+            result = written
+                .map_err(|error| invalid(format!("Cannot answer the ResendRequest: {error:?}")))
+                .and_then(|()| self.commit(time.utc, None, None));
+            if result.is_err() {
+                break;
+            }
+        }
+        *self.outbox = outbox;
+        result
     }
 
     fn send_admin_command(&mut self, test_request: bool) -> Result<()> {
@@ -400,7 +444,11 @@ impl Peer<'_> {
                     body.field(*tag, value.as_bytes());
                 }
             })
-            .map(|_| ())
+            .map(|seq| {
+                if self.control.line.get() != Line::Normal {
+                    self.outbox.push(seq, time.utc, application);
+                }
+            })
             .map_err(|error| invalid(format!("Cannot send application message: {error:?}")))
     }
 
@@ -445,11 +493,33 @@ impl Peer<'_> {
         result
     }
 
+    fn send_burst(&mut self, messages: Vec<Application>) -> Result<()> {
+        let mut left = messages.into_iter();
+        while let Some(message) = left.next() {
+            let sent = self.send(SendRequest {
+                message: Send::Tags(message),
+                additional: String::new(),
+                ack: None,
+            });
+            if sent.is_err() && self.control.line.get() != Line::Normal {
+                // The connection ended in the middle. The outbox has the failed message.
+                let rest = Command::Burst(left.collect());
+                keep(self.store, self.saved, self.control, self.outbox, rest)?;
+                return sent;
+            }
+            sent?;
+        }
+        Ok(())
+    }
+
     fn prepare(
         &self,
         command: Send,
         time: UtcMillis,
     ) -> Result<(crate::model::Application, Option<OrderValues>)> {
+        if !matches!(command, Send::Tags(_)) {
+            self.saved.profile.dialect().require_standard_orders()?;
+        }
         match command {
             Send::Tags(message) if message.version == self.saved.profile.version => {
                 Ok((message, None))
@@ -518,6 +588,7 @@ impl Peer<'_> {
             let pending = self.store.commit(
                 self.saved.id,
                 &Transition {
+                    dialect: self.saved.profile.dialect(),
                     time,
                     checkpoint: Checkpoint {
                         seq,
@@ -909,6 +980,7 @@ mod tests {
                 target: "PEER".into(),
                 address: listener.local_addr().unwrap(),
                 heartbeat: 30,
+                dictionary: None,
             };
             let id = store.save_profile(None, &profile).unwrap();
             if armed {
@@ -932,6 +1004,7 @@ mod tests {
                 stop: Arc::new(AtomicBool::new(false)),
                 force_stop: Arc::new(AtomicBool::new(false)),
                 status: Arc::new(Mutex::new(super::super::Status::default())),
+                line: Arc::default(),
                 commands: receiver,
                 rules: None,
                 auto_match: AtomicBool::new(false),
@@ -943,6 +1016,7 @@ mod tests {
                 &SavedProfile { id, profile },
                 &control,
                 None,
+                &mut Outbox::default(),
             )
             .err()
             .unwrap();
@@ -973,6 +1047,7 @@ mod tests {
             target: "PEER".into(),
             address: "127.0.0.1:9876".parse().unwrap(),
             heartbeat: 30,
+            dictionary: None,
         };
         let id = store.save_profile(None, &profile).unwrap();
         let raw = b"8=FIX.4.4\x019=5\x0135=D\x0110=180\x01";
@@ -991,6 +1066,7 @@ mod tests {
                     received: None,
                     outgoing: &[raw],
                     values: None,
+                    dialect: Version::Fix44.into(),
                 },
             )
             .unwrap();

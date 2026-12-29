@@ -8,13 +8,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use fix_codec::{Decoder, UtcMillis, tag};
+use fix_codec::{UtcMillis, tag};
 use fix_dict::Version;
 use fix_session::{Role, SequenceNumbers};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, ffi, params};
 
+use crate::dialect::{Dialect, SessionDictionary};
 use crate::model::templates::{decode_optional_tags, encode_optional_tags};
-use crate::model::{FIELDS_MAX, OrderValues, Profile, now};
+use crate::model::{OrderValues, Profile, now};
 use crate::{Result, invalid, logging};
 
 const RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
@@ -23,7 +24,7 @@ pub const SEQ_MAX: u64 = (i64::MAX - 1) as u64;
 const PROFILES_MAX: i64 = 128;
 const SCHEMA: &str = include_str!("schema.sql");
 const QUOTA_SCHEMA: &str = include_str!("store/history-quota.sql");
-const SCHEMA_VERSION: u32 = 3;
+const SCHEMA_VERSION: u32 = 4;
 const CUSTOMER_SCHEMA: &str = "
 ALTER TABLE order_values ADD COLUMN customer TEXT NOT NULL DEFAULT '';
 PRAGMA user_version=2;
@@ -42,9 +43,22 @@ CREATE TABLE IF NOT EXISTS workstation_store (
 ) WITHOUT ROWID;
 PRAGMA user_version=3;
 ";
+/// `orders` is 1 when the order messages keep their standard meaning.
+const DICTIONARY_SCHEMA: &str = "
+CREATE TABLE profile_dictionary (
+    profile INTEGER PRIMARY KEY REFERENCES profile(id),
+    name TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    orders INTEGER NOT NULL,
+    xml TEXT NOT NULL
+);
+PRAGMA user_version=4;
+";
 const TRIM_ROWS: usize = 256;
 const MIGRATION_TRIM_ROWS: usize = 8;
 const MIB: usize = 1024 * 1024;
+/// The most raw bytes that one evidence read returns.
+pub(crate) const EVIDENCE_BYTES: usize = 6 * MIB;
 
 #[derive(Debug, Clone, Copy)]
 struct HistoryLimits {
@@ -299,6 +313,7 @@ pub(crate) struct Packet<'a> {
 }
 
 pub(crate) struct Transition<'a> {
+    pub dialect: Dialect,
     pub time: UtcMillis,
     pub checkpoint: Checkpoint,
     pub received: Option<Packet<'a>>,
@@ -403,6 +418,10 @@ impl Store {
                     tx.execute_batch(WORKSTATION_SCHEMA)?;
                     tx.commit()?;
                 }
+                3 => {
+                    tx.execute_batch(DICTIONARY_SCHEMA)?;
+                    tx.commit()?;
+                }
                 SCHEMA_VERSION => return Ok(()),
                 _ => return Err(invalid("This FIXTester database uses a newer schema.")),
             }
@@ -487,10 +506,33 @@ impl Store {
 
     pub fn profiles(&self) -> Result<Vec<SavedProfile>> {
         let mut query = self.connection.prepare(
-            "SELECT id,name,version,sender,target,role,address,heartbeat FROM profile ORDER BY name,id",
+            "SELECT p.id,p.name,p.version,p.sender,p.target,p.role,p.address,p.heartbeat,
+                    d.name,d.digest
+             FROM profile p LEFT JOIN profile_dictionary d ON d.profile=p.id
+             ORDER BY p.name,p.id",
         )?;
-        let rows = query.query_map([], read_profile)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let rows = query.query_map([], |row| {
+            let dictionary: Option<String> = row.get(8)?;
+            let digest: Option<String> = row.get(9)?;
+            Ok((read_profile(row)?, dictionary.zip(digest)))
+        })?;
+        rows.map(|row| {
+            let (mut saved, dictionary) = row?;
+            if let Some((name, digest)) = dictionary {
+                let xml = || {
+                    Ok(self.connection.query_row(
+                        "SELECT xml FROM profile_dictionary WHERE profile=?1",
+                        [saved.id],
+                        |row| row.get(0),
+                    )?)
+                };
+                let version = saved.profile.version;
+                saved.profile.dictionary =
+                    Some(SessionDictionary::stored(version, name, digest, xml)?);
+            }
+            Ok(saved)
+        })
+        .collect()
     }
 
     pub fn save_profile(&mut self, id: Option<i64>, profile: &Profile) -> Result<i64> {
@@ -522,6 +564,7 @@ impl Store {
                 role: Role::Initiator,
                 address,
                 heartbeat: 30,
+                dictionary: None,
             };
             let broker = Profile {
                 name: format!("Loopback Broker {port}"),
@@ -567,6 +610,7 @@ impl Store {
                     "The FIX version and CompIDs of a saved profile are fixed.",
                 ));
             }
+            save_dictionary(tx, id, profile.dictionary.as_ref())?;
             return Ok(id);
         }
         let count: i64 = tx.query_row("SELECT count(*) FROM profile", [], |row| row.get(0))?;
@@ -593,7 +637,9 @@ impl Store {
                 "A profile already uses this FIX version and CompID pair.",
             ));
         }
-        Ok(tx.last_insert_rowid())
+        let id = tx.last_insert_rowid();
+        save_dictionary(tx, id, profile.dictionary.as_ref())?;
+        Ok(id)
     }
 
     pub fn checkpoint(&self, id: i64) -> Result<Checkpoint> {
@@ -785,13 +831,14 @@ impl Store {
             params![seq.next_sender, seq.next_target, reset, id],
         )?;
         if let Some(packet) = &change.received {
-            insert(tx, id, change.time, packet)?;
+            insert(tx, id, change.dialect, change.time, packet)?;
         }
         let mut outgoing = Vec::with_capacity(change.outgoing.len());
         for raw in change.outgoing {
             outgoing.push(insert(
                 tx,
                 id,
+                change.dialect,
                 change.time,
                 &Packet {
                     raw,
@@ -911,7 +958,7 @@ impl Store {
         for row in stmt.query_map(params![profile, focus, limit], read_entry)? {
             let row = row?;
             bytes += row.raw.len();
-            if bytes > 6 * MIB {
+            if bytes > EVIDENCE_BYTES {
                 break;
             }
             rows.push(row);
@@ -1087,9 +1134,11 @@ const WHERE_HISTORY: &str = "FROM history WHERE profile=?1 AND (?2 IS NULL OR di
  AND (?4 & CASE WHEN kind='0' THEN 4 WHEN kind IN ('1','2','3','4','5','A') THEN 2 ELSE 1 END)<>0
  AND time_ms>=?5
  AND (?6 IS NULL OR id IN (SELECT value FROM json_each(?6)))
- AND (?7=0 OR kind IN ('3','j','9') OR status NOT IN ('Sent','Received')
-     OR (kind='8' AND (instr(CAST(raw AS TEXT), char(1)||'39=8'||char(1))>0
-         OR instr(CAST(raw AS TEXT), char(1)||'150=8'||char(1))>0)))";
+ AND (?7=0 OR kind='3' OR status NOT IN ('Sent','Received')
+     OR (kind IN ('8','9','j')
+         AND NOT EXISTS (SELECT 1 FROM profile_dictionary WHERE profile=?1 AND orders=0)
+         AND (kind<>'8' OR (instr(CAST(raw AS TEXT), char(1)||'39=8'||char(1))>0
+         OR instr(CAST(raw AS TEXT), char(1)||'150=8'||char(1))>0))))";
 
 fn retention_cutoff() -> u64 {
     now().0.saturating_sub(RETENTION_MS)
@@ -1142,8 +1191,30 @@ fn read_profile(row: &Row<'_>) -> rusqlite::Result<SavedProfile> {
             },
             address: address.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
             heartbeat: row.get(7)?,
+            dictionary: None,
         },
     })
+}
+
+fn save_dictionary(
+    tx: &Transaction<'_>,
+    id: i64,
+    dictionary: Option<&SessionDictionary>,
+) -> Result<()> {
+    tx.execute("DELETE FROM profile_dictionary WHERE profile=?1", [id])?;
+    if let Some(dictionary) = dictionary {
+        tx.execute(
+            "INSERT INTO profile_dictionary(profile,name,digest,orders,xml) VALUES(?1,?2,?3,?4,?5)",
+            params![
+                id,
+                dictionary.name(),
+                dictionary.digest(),
+                dictionary.dialect().standard_orders(),
+                dictionary.xml()
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 fn remember(tx: &Transaction<'_>, id: i64, recent: i64, values: &OrderValues) -> Result<()> {
@@ -1183,8 +1254,14 @@ fn remember(tx: &Transaction<'_>, id: i64, recent: i64, values: &OrderValues) ->
     Ok(())
 }
 
-fn insert(tx: &Transaction<'_>, id: i64, time: UtcMillis, packet: &Packet<'_>) -> Result<i64> {
-    let mut decoder = Decoder::new(FIELDS_MAX);
+fn insert(
+    tx: &Transaction<'_>,
+    id: i64,
+    dialect: Dialect,
+    time: UtcMillis,
+    packet: &Packet<'_>,
+) -> Result<i64> {
+    let mut decoder = dialect.decoder();
     let message = decoder.decode(packet.raw).ok();
     let fields = message.map(|msg| msg.fields());
     let kind = message.map_or(&[][..], |msg| msg.msg_type());

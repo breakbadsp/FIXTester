@@ -223,7 +223,7 @@ impl Report {
                 return Err(invalid(format!("Enter {} ({}).", field.label, field.tag)));
             }
             if !field.value.is_empty()
-                && retained(self.version.dictionary(), field.tag, field.value.as_bytes()).is_none()
+                && retained(self.version, field.tag, field.value.as_bytes()).is_none()
             {
                 return Err(invalid(format!("Check {} ({}).", field.label, field.tag)));
             }

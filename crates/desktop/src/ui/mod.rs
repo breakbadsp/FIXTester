@@ -1,10 +1,12 @@
 mod blotter;
 mod dialogs;
 mod dock;
+mod help;
 mod inspector;
 mod kit;
 mod load;
 mod session_controls;
+mod session_faults;
 mod sidebar;
 mod table;
 mod tests;
@@ -201,6 +203,7 @@ pub struct Workspace {
     search_changed: Option<Instant>,
     search_focus: bool,
     dialog: Option<Dialog>,
+    help_open: bool,
     notice: String,
     applied_theme: Option<ThemeId>,
     motion: MotionState,
@@ -273,6 +276,7 @@ impl Workspace {
             search_changed: None,
             search_focus: false,
             dialog: None,
+            help_open: false,
             notice: String::new(),
             applied_theme: None,
             motion: MotionState::default(),
@@ -408,7 +412,7 @@ impl Workspace {
         } else {
             egui::Button::new("Automation off")
         };
-        if ui.add(button).clicked() {
+        if ui.add(button).clicked() && self.standard_orders() {
             self.open_dialog(Dialog::Automation(id));
         }
     }
@@ -533,11 +537,11 @@ impl Workspace {
     /// Reads the orders from the newest unfiltered page, then the timeline page. The order
     /// chain resolves again each time, so new messages of the order show.
     fn load_history(&mut self, id: i64) -> Result<()> {
-        let version = self
+        let dialect = self
             .selected()
-            .map_or(Version::Fix44, |saved| saved.profile.version);
+            .map_or(Version::Fix44.into(), |saved| saved.profile.dialect());
         let newest = self.store.history(id, &Filter::default(), None)?;
-        self.blotter = build_blotter(version, &newest);
+        self.blotter = build_blotter(dialect, &newest);
         self.order_book = self
             .blotter
             .iter()
@@ -570,7 +574,7 @@ impl Workspace {
         }
         self.message_details = rows
             .iter()
-            .map(|row| fixtester_desktop::model::blotter::message_details(version, row))
+            .map(|row| fixtester_desktop::model::blotter::message_details(dialect, row))
             .collect();
         self.entries = rows;
         Ok(())
@@ -749,9 +753,27 @@ impl Workspace {
         }
     }
 
+    /// Refuses an order dialog when the dictionary of the session changes the order fields.
+    fn standard_orders(&mut self) -> bool {
+        let Some(saved) = self.selected() else {
+            return false;
+        };
+        match saved.profile.dialect().require_standard_orders() {
+            Ok(()) => true,
+            Err(error) => {
+                self.notice = error.to_string();
+                false
+            }
+        }
+    }
+
     fn actions(&mut self, ui: &mut egui::Ui) {
         let p = self.palette();
         let active = self.active();
+        let orders = active
+            && self
+                .selected()
+                .is_some_and(|saved| saved.profile.dialect().standard_orders());
         ui.horizontal_wrapped(|ui| {
             for (kind, name, key, button_kind) in [
                 (OrderKind::New, "New limit", "Ctrl+N", ButtonKind::Primary),
@@ -768,18 +790,18 @@ impl Workspace {
                     ButtonKind::Destructive,
                 ),
             ] {
-                let button = if active {
+                let button = if orders {
                     kit::button(&p, button_kind, RichText::new(name).strong())
                 } else {
                     egui::Button::new(name)
                 };
-                if ui.add_enabled(active, button).on_hover_text(key).clicked() {
+                if ui.add_enabled(orders, button).on_hover_text(key).clicked() {
                     self.open_order(kind, true);
                 }
             }
-            self.multileg_action_buttons(ui, active);
+            self.multileg_action_buttons(ui, orders);
             if ui
-                .add_enabled(active, egui::Button::new("Order list"))
+                .add_enabled(orders, egui::Button::new("Order list"))
                 .clicked()
             {
                 self.open_grouped(false);
@@ -994,6 +1016,7 @@ impl Workspace {
         self.poll();
         // Escape cancels a drag first; only the next one clears the order filter.
         self.settle_dock(&ctx);
+        self.help_keys(&ctx);
         self.keyboard(&ctx);
 
         egui::CentralPanel::default()
@@ -1008,6 +1031,7 @@ impl Workspace {
             });
 
         self.show_dialog(&ctx);
+        self.draw_help(&ctx);
         self.smoke_frame(&ctx);
         let animating = self.sessions.count() > 0
             || self.load_panel.coordinator.is_running()

@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -74,6 +74,7 @@ impl App {
         let profile = Profile {
             name: "Log".into(),
             version: Version::Fix44,
+            dictionary: None,
             sender: "TESTER".into(),
             target: "PEER".into(),
             role: Role::Acceptor,
@@ -389,6 +390,42 @@ fn a_paused_terminal_delays_a_level_change_and_the_next_one_works() {
 }
 
 #[test]
+fn discarding_a_pending_request_during_restart_is_not_success() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    File::create(dir.join("fixtester.sqlite3")).unwrap();
+    let lock = File::create(dir.join("fixtester.sqlite3.lock")).unwrap();
+    lock.lock().unwrap();
+    let mut command = fixtester(dir)
+        .args(["--set-log-level", "debug"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let request = dir.join("log-level");
+    wait("pending request", || request.exists());
+    drop(lock);
+    // A fresh process discards the previous process's pending request on startup.
+    fixtester(dir)
+        .args(["--load-config", "/nonexistent.json"])
+        .output()
+        .unwrap();
+    assert!(!request.exists());
+    assert!(!command.wait().unwrap().success());
+}
+
+#[test]
+fn a_level_change_cannot_stand_in_for_a_suite_run() {
+    let app = App::start(&[]);
+    let output = fixtester(app.directory.path())
+        .args(["--set-log-level", "trace", "--suite-config", "suite.json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!app.log().contains("changes to trace"));
+}
+
+#[test]
 fn a_stopped_process_leaves_the_level_unchanged() {
     let app = App::start(&[]);
     let signal = |name: &str| {
@@ -517,6 +554,7 @@ fn the_terminal_ui_logs_to_a_private_file_and_not_on_its_terminal() {
     });
 
     let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("fixtester.log");
     let mut process = fixtester(directory.path())
         .arg("--tui")
         .stdin(terminal.try_clone().unwrap())
@@ -524,7 +562,6 @@ fn the_terminal_ui_logs_to_a_private_file_and_not_on_its_terminal() {
         .stderr(terminal)
         .spawn()
         .unwrap();
-    let path: PathBuf = directory.path().join("fixtester.log");
     let log = || std::fs::read_to_string(&path).unwrap_or_default();
     wait("start line", || log().contains("starting Tui"));
     wait("database", || {

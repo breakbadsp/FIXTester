@@ -120,6 +120,22 @@ fn decode_reads_a_data_field_that_contains_soh() {
     assert_eq!(message.fields().get_u64(108), Some(30));
 }
 
+/// A venue dictionary can use tag 95 for something else than a length, and have its own pairs.
+#[test]
+fn decode_uses_the_data_fields_of_the_dictionary() {
+    let raw = wire("FIX.4.4", "35=D|95=T01|96=Taipei|5000=3|5001=a|b|58=end|");
+    let mut decoder = Decoder::with_data_fields(64, &[(5000, 5001)]);
+    let fields = decoder
+        .decode(&raw)
+        .unwrap_or_else(|error| panic!("{error:?}"))
+        .fields();
+    assert_eq!(fields.get(95), Some(&b"T01"[..]));
+    assert_eq!(fields.get(96), Some(&b"Taipei"[..]));
+    assert_eq!(fields.get(5001), Some(&b"a\x01b"[..]));
+    assert_eq!(fields.get(58), Some(&b"end"[..]));
+    assert!(Decoder::new(64).decode(&raw).is_err());
+}
+
 #[test]
 fn encoder_writes_data_fields_that_the_decoder_reads_back() {
     let mut encoder = Encoder::new(4096);

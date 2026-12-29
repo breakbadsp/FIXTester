@@ -1,7 +1,9 @@
-use super::{Results, Source, Tap, active, analyze, input, live, oms};
+use super::{Results, Source, Tap, active, analyze, input, live, oms, session_faults};
 use crate::{
-    Error, Result, invalid,
-    load::LoadCoordinator,
+    Error, Result,
+    dialect::recorded_rules,
+    invalid,
+    load::{LoadCoordinator, globals::load_book},
     logging,
     store::{SavedProfile, Store},
     transport::Sessions,
@@ -20,12 +22,23 @@ pub enum Command {
         profile: i64,
         focus: Option<i64>,
     },
+    DmaHistory {
+        client: i64,
+        venue: i64,
+    },
     Observe {
         profile: i64,
     },
     Run {
         profile: i64,
         scenario: Scenario,
+        target: String,
+        reply_ms: u64,
+    },
+    RunAll {
+        profile: i64,
+        #[serde(default)]
+        include_isolated: bool,
         target: String,
         reply_ms: u64,
     },
@@ -37,6 +50,7 @@ pub enum Command {
         generation: u64,
     },
     Suite(oms::Config),
+    SessionFaults(session_faults::Config),
     Stop,
     Clear,
 }
@@ -57,6 +71,7 @@ struct State {
     report: Option<Arc<Results>>,
     baseline: Option<fixreagent::Coverage>,
     suite: Option<Arc<oms::SuiteReport>>,
+    faults: Option<Arc<session_faults::Report>>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -87,6 +102,9 @@ impl Lab {
     }
     pub fn suite(&self) -> Option<Arc<oms::SuiteReport>> {
         self.state().suite.clone()
+    }
+    pub fn faults(&self) -> Option<Arc<session_faults::Report>> {
+        self.state().faults.clone()
     }
     pub fn stop(&self) {
         self.state().stop = true;
@@ -140,10 +158,7 @@ impl Lab {
         r.ok_or_else(|| invalid("No recording."))
     }
     pub fn save(&self, generation: u64) -> Result<Vec<u8>> {
-        let r = self.report_at(generation)?;
-        let mut data = vec![];
-        r.recording.write(&mut data)?;
-        Ok(data)
+        self.report_at(generation)?.export_recording()
     }
     pub fn import(&self, data: Vec<u8>, version: Version) -> Result<()> {
         self.start(Source::Import, None, move |_| {
@@ -156,7 +171,15 @@ impl Lab {
     fn replay(&self, generation: u64, tags: Option<&str>) -> Result<()> {
         let report = self.report_at(generation)?;
         let tags = tags.unwrap_or(&report.custom_tags);
-        let (profile, custom_tags) = agreed_profile(report.recording.header.version, tags)?;
+        let (profile, custom_tags) =
+            agreed_profile(recorded_rules(&report.recording.header), tags)?;
+        let secondary = match &report.secondary {
+            Some((_, venue_rec)) => {
+                let (vp, _) = agreed_profile(recorded_rules(&venue_rec.header), tags)?;
+                Some((vp, venue_rec.clone()))
+            }
+            None => None,
+        };
         self.spawn(
             None,
             "Replaying offline".into(),
@@ -165,12 +188,33 @@ impl Lab {
                 if lab.status().generation != generation {
                     return Ok("The recording changed. Select it again.".into());
                 }
-                lab.publish(super::analyze_with(
-                    report.recording.clone(),
-                    Source::Replay,
-                    profile,
-                    custom_tags,
-                )?);
+                let result = match secondary {
+                    None if report.faults => super::analyze_faults(
+                        report.recording.clone(),
+                        Source::Replay,
+                        profile,
+                        custom_tags,
+                        report.extra_problems.clone(),
+                    ),
+                    Some((vp, venue_rec)) => super::analyze_pair_with(
+                        report.recording.clone(),
+                        venue_rec,
+                        Source::Replay,
+                        profile,
+                        vp,
+                        custom_tags,
+                        report.extra_problems.clone(),
+                        report.dma,
+                    )
+                    .map(|results| results.without_deliberate(report.deliberate.clone())),
+                    None => super::analyze_with(
+                        report.recording.clone(),
+                        Source::Replay,
+                        profile,
+                        custom_tags,
+                    ),
+                };
+                lab.publish(result?);
                 Ok("Replayed offline".into())
             },
         )
@@ -215,19 +259,102 @@ impl Lab {
         )
     }
 
+    fn start_pair(
+        &self,
+        source: Source,
+        work: impl FnOnce(&Self) -> Result<(Results, String)> + Send + 'static,
+    ) -> Result<()> {
+        let reset = |s: &mut State| {
+            s.report = None;
+            s.status.generation += 1;
+            s.status.comparison.clear();
+        };
+        self.spawn(None, format!("{source:?} in progress"), reset, move |lab| {
+            let (report, message) = work(lab)?;
+            lab.publish(report);
+            Ok(message)
+        })
+    }
+
     fn start_suite(
         &self,
         legs: oms::Legs,
-        options: oms::Options,
-        scenarios: Vec<oms::Scenario>,
+        plan: oms::Plan,
+        profiles: (Profile, Profile),
+        agreed: String,
     ) -> Result<()> {
-        let reset = |s: &mut State| s.suite = None;
+        let reset = |s: &mut State| {
+            s.suite = None;
+            s.report = None;
+            s.status.generation += 1;
+            s.status.comparison.clear();
+        };
         self.spawn(None, "OMS regression starting".into(), reset, move |lab| {
-            let report = oms::run_suite(lab, &legs, &options, &scenarios);
-            let message = report.summary();
-            lab.state().suite = Some(Arc::new(report));
+            let output = oms::run_suite(lab, &legs, &plan);
+            let mut message = output.report.summary();
+            lab.state().suite = Some(Arc::new(output.report));
+            if !output.client_rec.events.is_empty() || !output.venue_rec.events.is_empty() {
+                match super::analyze_pair_with(
+                    output.client_rec,
+                    output.venue_rec,
+                    Source::OmsSuite,
+                    profiles.0,
+                    profiles.1,
+                    agreed,
+                    output.problems,
+                    None,
+                ) {
+                    Ok(results) => lab.publish(results.without_deliberate(output.deliberate)),
+                    Err(e) => message = format!("{message} · Messages not analyzed · {e}"),
+                }
+            }
             Ok(message)
         })
+    }
+
+    fn start_faults(
+        &self,
+        saved: SavedProfile,
+        config: session_faults::Config,
+        options: session_faults::Options,
+        scenarios: Vec<session_faults::Scenario>,
+    ) -> Result<()> {
+        let reset = |s: &mut State| {
+            s.faults = None;
+            s.report = None;
+            s.status.generation += 1;
+            s.status.comparison.clear();
+        };
+        let id = saved.id;
+        self.spawn(
+            Some(id),
+            "Session faults starting".into(),
+            reset,
+            move |lab| {
+                let output =
+                    session_faults::drive::run_all(lab, &saved, &config, &options, &scenarios)?;
+                let message = output.report.summary();
+                lab.state().faults = Some(Arc::new(output.report));
+                if output.recording.events.is_empty() {
+                    return Ok(message);
+                }
+                let profile = recorded_rules(&output.recording.header);
+                let problems = output.problems;
+                match super::analyze_faults(
+                    output.recording,
+                    Source::SessionFaults,
+                    profile,
+                    String::new(),
+                    problems,
+                ) {
+                    Ok(results) => {
+                        lab.publish(results);
+                        Ok(message)
+                    }
+                    Err(e) => Ok(format!("{message} · Messages not analyzed · {e}")),
+                }
+            },
+        )
     }
 
     /// Runs one task on a background thread. `reset` runs under the state lock before the task
@@ -252,7 +379,7 @@ impl Lab {
                 tracing::info!(target: logging::CONFORMANCE, "{task}");
                 let message = match job(&lab) {
                     Ok(message) => {
-                        tracing::info!(target: logging::CONFORMANCE, "Finished: {message}");
+                        tracing::info!(target: logging::CONFORMANCE, "Finished");
                         message
                     }
                     Err(error) => {
@@ -283,10 +410,10 @@ fn log_failure(error: &Error) {
     }
 }
 
-/// The standard profile plus what both sides agreed: `9001` allows a custom
+/// The dictionary of the session plus what both sides agreed: `9001` allows a custom
 /// tag, `447=N` allows one more value of a standard field.
-fn agreed_profile(version: Version, list: &str) -> Result<(Profile, String)> {
-    let mut profile = Profile::standard(version);
+fn agreed_profile(mut profile: Profile, list: &str) -> Result<(Profile, String)> {
+    let version = profile.version();
     let mut tags = BTreeSet::new();
     let mut values = BTreeSet::new();
     for item in list.split(',').map(str::trim) {
@@ -356,13 +483,57 @@ impl Store {
     ) -> Result<active::Preview> {
         active::preview(self, &profile(self, id)?, scenario, reply_ms)
     }
+    pub fn preview_all(
+        &self,
+        id: i64,
+        include_isolated: bool,
+        reply_ms: u64,
+    ) -> Result<active::Preview> {
+        active::preview_all(self, &profile(self, id)?, include_isolated, reply_ms)
+    }
+    pub fn preview_faults(
+        &self,
+        config: &session_faults::Config,
+    ) -> Result<session_faults::Preview> {
+        session_faults::preview(self, &profile(self, config.profile)?, config)
+    }
+    fn session_faults(
+        &self,
+        sessions: &Sessions,
+        load: &LoadCoordinator,
+        config: session_faults::Config,
+    ) -> Result<()> {
+        let saved = profile(self, config.profile)?;
+        sessions.require_stopped(saved.id)?;
+        if load.uses_profile(saved.id) {
+            return Err(invalid("Stop the load test first."));
+        }
+        if session_faults::preview(self, &saved, &config)?.target != config.target {
+            return Err(invalid("Profile changed. Preview the test again."));
+        }
+        let options = config.options(&saved)?;
+        let scenarios = config.scenarios(options.side)?;
+        self.lab.start_faults(saved, config, options, scenarios)
+    }
     fn suite(&self, sessions: &Sessions, config: &oms::Config) -> Result<()> {
         if config.client == config.venue {
             return Err(invalid("Choose two different sessions."));
         }
         let client = profile(self, config.client)?;
         let venue = profile(self, config.venue)?;
-        let options = config.options(&client, &venue)?;
+        let plan = config.plan(&client, &venue, |label| {
+            Ok(load_book(self)?.group(label).cloned())
+        })?;
+        let (client_rules, client_tags) =
+            agreed_profile(client.profile.dialect().rules(), &plan.allowed[0])?;
+        let (venue_rules, venue_tags) =
+            agreed_profile(venue.profile.dialect().rules(), &plan.allowed[1])?;
+        let agreed: BTreeSet<_> = [&client_tags, &venue_tags]
+            .into_iter()
+            .flat_map(|list| list.split(", "))
+            .filter(|item| !item.is_empty())
+            .collect();
+        let agreed = agreed.into_iter().collect::<Vec<_>>().join(", ");
         if sessions.is_automated(venue.id) {
             return Err(invalid(
                 "Restart the venue session without execution automation. The suite sends each venue reply.",
@@ -372,9 +543,11 @@ impl Store {
             client: (client, sessions.handle(config.client)?),
             venue: (venue, sessions.handle(config.venue)?),
         };
-        self.lab.start_suite(legs, options, config.scenarios())
+        self.lab
+            .start_suite(legs, plan, (client_rules, venue_rules), agreed)
     }
 
+    #[allow(clippy::too_many_lines)] // One arm for each command.
     pub fn counterparty(
         &self,
         sessions: &Sessions,
@@ -391,6 +564,33 @@ impl Store {
                         input::history(&open()?, &saved, focus)?,
                         Ok("Saved history · offline".into()),
                     ))
+                })
+            }
+            Command::DmaHistory { client, venue } => {
+                if client == venue {
+                    return Err(invalid("Choose two different sessions."));
+                }
+                let client_saved = profile(self, client)?;
+                let venue_saved = profile(self, venue)?;
+                // The pairing reads the standard order fields.
+                client_saved.profile.dialect().require_standard_orders()?;
+                venue_saved.profile.dialect().require_standard_orders()?;
+                let open = self.connector();
+                lab.start_pair(Source::DmaHistory, move |_| {
+                    let (client_rec, venue_rec, cut) =
+                        input::history_pair(&open()?, &client_saved, &venue_saved)?;
+                    let results = super::analyze_pair(
+                        client_rec,
+                        venue_rec,
+                        Source::DmaHistory,
+                        vec![],
+                        Some(super::dma::Scope {
+                            client: client_saved.profile.version,
+                            venue: venue_saved.profile.version,
+                            cut,
+                        }),
+                    )?;
+                    Ok((results, "Saved DMA history · offline".into()))
                 })
             }
             Command::Observe { profile: id } => {
@@ -419,6 +619,26 @@ impl Store {
                 }
                 lab.start(Source::Active, Some(id), move |lab| {
                     active::run(lab, &saved, scenario, reply_ms)
+                        .map(|(log, end)| (log, end.map(|end| end.text)))
+                })
+            }
+            Command::RunAll {
+                profile: id,
+                include_isolated,
+                target,
+                reply_ms,
+            } => {
+                let saved = profile(self, id)?;
+                sessions.require_stopped(id)?;
+                if load.uses_profile(id) {
+                    return Err(invalid("Stop the load test first."));
+                }
+                if active::preview_all(self, &saved, include_isolated, reply_ms)?.target != target {
+                    return Err(invalid("Profile changed. Preview the test again."));
+                }
+                lab.start(Source::Active, Some(id), move |lab| {
+                    active::run_all(lab, &saved, include_isolated, reply_ms)
+                        .map(|(log, message)| (log, Ok(message)))
                 })
             }
             Command::Replay {
@@ -427,6 +647,7 @@ impl Store {
             } => lab.replay(generation, custom_tags.as_deref()),
             Command::Baseline { generation } => lab.baseline(generation),
             Command::Suite(config) => self.suite(sessions, &config),
+            Command::SessionFaults(config) => self.session_faults(sessions, load, config),
             Command::Stop => {
                 lab.stop();
                 Ok(())
@@ -437,6 +658,7 @@ impl Store {
                     return Err(invalid("Stop the current task first."));
                 }
                 s.report = None;
+                s.faults = None;
                 s.status.generation += 1;
                 s.status.message.clear();
                 s.baseline = None;

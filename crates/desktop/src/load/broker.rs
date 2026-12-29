@@ -186,7 +186,7 @@ fn run_broker_inner(
                 let conn_res = serve_connection(
                     &mut link,
                     &mut engine,
-                    saved.id,
+                    saved,
                     readiness,
                     paired_with_initiators,
                     stop,
@@ -276,7 +276,7 @@ pub fn run_persistent_broker_loop(
         ..BatchingConfig::default()
     };
     let mut link: Option<FastLink> = None;
-    let mut receiver = Receiver::new();
+    let mut receiver = Receiver::new(saved.profile.dialect());
     update_broker_state(state, "Listening", false, seq, None);
 
     while !shutdown.load(Ordering::Relaxed) {
@@ -311,7 +311,7 @@ pub fn run_persistent_broker_loop(
                         engine.stats.disconnects += 1;
                         engine.stats.error = Some("Peer closed connection during run.".into());
                         link = None;
-                        receiver = Receiver::new();
+                        receiver = Receiver::new(saved.profile.dialect());
                         update_broker_state(state, "Listening", false, seq, None);
                     }
                     Ok(false) => {
@@ -330,7 +330,7 @@ pub fn run_persistent_broker_loop(
                     Err(err) => {
                         engine.stats.error = Some(err.to_string());
                         link = None;
-                        receiver = Receiver::new();
+                        receiver = Receiver::new(saved.profile.dialect());
                         update_broker_state(state, "Listening", false, seq, Some(err.to_string()));
                     }
                 }
@@ -364,7 +364,7 @@ pub fn run_persistent_broker_loop(
                 Ok(true) => {
                     seq = active_link.session.sequence_numbers();
                     link = None;
-                    receiver = Receiver::new();
+                    receiver = Receiver::new(saved.profile.dialect());
                     update_broker_state(state, "Listening", false, seq, None);
                     continue;
                 }
@@ -372,7 +372,7 @@ pub fn run_persistent_broker_loop(
                 Err(err) => {
                     seq = active_link.session.sequence_numbers();
                     link = None;
-                    receiver = Receiver::new();
+                    receiver = Receiver::new(saved.profile.dialect());
                     update_broker_state(state, "Listening", false, seq, Some(err.to_string()));
                     continue;
                 }
@@ -380,7 +380,7 @@ pub fn run_persistent_broker_loop(
             if active_link.flush_tx().is_err() || active_link.is_disconnected() {
                 seq = active_link.session.sequence_numbers();
                 link = None;
-                receiver = Receiver::new();
+                receiver = Receiver::new(saved.profile.dialect());
                 update_broker_state(state, "Listening", false, seq, None);
                 continue;
             }
@@ -405,7 +405,7 @@ pub fn run_persistent_broker_loop(
                         auto_match,
                     ) {
                         Ok(new_link) => {
-                            receiver = Receiver::new();
+                            receiver = Receiver::new(saved.profile.dialect());
                             seq = new_link.session.sequence_numbers();
                             update_broker_state(state, "Logon", false, seq, None);
                             link = Some(new_link);
@@ -464,13 +464,13 @@ fn update_broker_state(
 fn serve_connection(
     link: &mut FastLink,
     engine: &mut BrokerEngine,
-    profile_id: i64,
+    saved: &SavedProfile,
     readiness: Option<&BrokerReadiness>,
     paired_with_initiators: bool,
     stop: &AtomicBool,
     abort: &AtomicBool,
 ) -> Result<()> {
-    let mut receiver = Receiver::new();
+    let mut receiver = Receiver::new(saved.profile.dialect());
     let mut signaled_active = false;
     while !abort.load(Ordering::Relaxed) && !link.is_disconnected() {
         let closed = receiver.read_and_process(link, |msg_type, fields, link_ref| {
@@ -482,7 +482,7 @@ fn serve_connection(
         if !signaled_active && link.is_active() {
             signaled_active = true;
             if let Some(r) = readiness {
-                r.set_active(profile_id, true);
+                r.set_active(saved.id, true);
             }
         }
         if stop.load(Ordering::Relaxed) && paired_with_initiators {

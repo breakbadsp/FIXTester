@@ -88,7 +88,15 @@ fn draw_header(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
             ),
             Span::raw(format!(
                 "]  {} {}→{} {}  TX:{} RX:{}",
-                p.version, p.sender, p.target, p.address, p.next_sender, p.next_target
+                p.dictionary.as_ref().map_or_else(
+                    || p.version.clone(),
+                    |name| format!("{} ({name})", p.version)
+                ),
+                p.sender,
+                p.target,
+                p.address,
+                p.next_sender,
+                p.next_target
             )),
             Span::styled(
                 if p.role == "acceptor" && p.automation.enabled {
@@ -438,6 +446,9 @@ fn draw_modal(frame: &mut Frame<'_>, modal: &FormModal, area: Rect) {
     let mut lines = Vec::new();
     if modal.kind == ModalKind::Help {
         for help in [
+            crate::VERSION,
+            crate::ABOUT,
+            "",
             "Tab / Shift+Tab : Switch pane (Profiles / Blotter / Timeline / Inspector)",
             "j/k or Up/Down  : Move selection or scroll Inspector",
             "s or F5         : Connect / Listen / Stop selected profile",

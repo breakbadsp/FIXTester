@@ -548,7 +548,7 @@ fn connect_and_logon(
             batching.clone(),
             auto_match,
         )?;
-        let mut receiver = Receiver::new();
+        let mut receiver = Receiver::new(saved.profile.dialect());
         let logon_deadline = Instant::now() + Duration::from_secs(5);
         let mut closed_during_logon = false;
         while !link.is_active() && !link.is_disconnected() && !abort.load(Ordering::Relaxed) {
@@ -808,7 +808,7 @@ pub fn run_persistent_initiator_loop(
         ..BatchingConfig::default()
     };
     let mut link: Option<FastLink> = None;
-    let mut receiver = Receiver::new();
+    let mut receiver = Receiver::new(saved.profile.dialect());
     let mut next_reconnect = Instant::now();
     update_init_state(state, "Connecting", false, seq, None);
 
@@ -839,7 +839,7 @@ pub fn run_persistent_initiator_loop(
                 active_link.set_batching(idle_batching.clone());
                 if active_link.is_disconnected() {
                     link = None;
-                    receiver = Receiver::new();
+                    receiver = Receiver::new(saved.profile.dialect());
                     next_reconnect = Instant::now() + Duration::from_secs(1);
                     update_init_state(
                         state,
@@ -881,7 +881,7 @@ pub fn run_persistent_initiator_loop(
                         next_reconnect = Instant::now() + Duration::from_secs(1);
                     }
                     link = None;
-                    receiver = Receiver::new();
+                    receiver = Receiver::new(saved.profile.dialect());
                     update_init_state(state, "Disconnected", false, seq, None);
                     continue;
                 }
@@ -889,7 +889,7 @@ pub fn run_persistent_initiator_loop(
                 Err(err) => {
                     seq = active_link.session.sequence_numbers();
                     link = None;
-                    receiver = Receiver::new();
+                    receiver = Receiver::new(saved.profile.dialect());
                     next_reconnect = Instant::now() + Duration::from_secs(1);
                     update_init_state(state, "Error", false, seq, Some(err.to_string()));
                     continue;
@@ -904,7 +904,7 @@ pub fn run_persistent_initiator_loop(
                     next_reconnect = Instant::now() + Duration::from_secs(1);
                 }
                 link = None;
-                receiver = Receiver::new();
+                receiver = Receiver::new(saved.profile.dialect());
                 update_init_state(state, "Disconnected", false, seq, None);
                 continue;
             }
@@ -930,7 +930,7 @@ pub fn run_persistent_initiator_loop(
                         auto_match,
                     ) {
                         Ok(new_link) => {
-                            receiver = Receiver::new();
+                            receiver = Receiver::new(saved.profile.dialect());
                             seq = new_link.session.sequence_numbers();
                             update_init_state(state, "Logon", false, seq, None);
                             link = Some(new_link);

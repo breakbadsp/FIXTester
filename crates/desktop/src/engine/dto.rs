@@ -7,6 +7,7 @@ use fix_dict::Version;
 use fix_session::Role;
 use serde::{Deserialize, Serialize};
 
+use crate::dialect::{Dialect, SessionDictionary, read_file};
 use crate::model::bulk::{self, BulkAction, BulkPlan, BulkReport, ReplaceTicket, Step};
 use crate::model::execution::Action;
 use crate::model::execution::automation::{Response, Rule, Settings};
@@ -31,6 +32,31 @@ pub struct ProfileInput {
     pub role: String,
     pub address: String,
     pub heartbeat: u16,
+    #[serde(default)]
+    pub dictionary: DictionaryInput,
+}
+
+/// The dictionary of a saved profile.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DictionaryInput {
+    /// The one that the profile has. A new profile has the standard dictionary.
+    #[default]
+    Keep,
+    Standard,
+    /// A complete QuickFIX XML dictionary. `name` is a label.
+    Quickfix {
+        name: String,
+        xml: String,
+    },
+}
+
+impl DictionaryInput {
+    /// Reads a dictionary file of this computer. Never call it with a path from the web API.
+    pub(crate) fn read(path: &str) -> Result<Self> {
+        let (name, xml) = read_file(path)?;
+        Ok(Self::Quickfix { name, xml })
+    }
 }
 
 impl ProfileInput {
@@ -49,6 +75,12 @@ impl ProfileInput {
             role,
             address,
             heartbeat: self.heartbeat,
+            dictionary: match &self.dictionary {
+                DictionaryInput::Keep | DictionaryInput::Standard => None,
+                DictionaryInput::Quickfix { name, xml } => {
+                    Some(SessionDictionary::load(version, name, xml)?)
+                }
+            },
         };
         profile.validate()?;
         Ok(profile)
@@ -146,10 +178,15 @@ impl AutomationPresetDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)] // Independent facts.
 pub struct ProfileSnapshot {
     pub id: i64,
     pub name: String,
     pub version: String,
+    /// The name of the loaded dictionary; none for the standard one.
+    pub dictionary: Option<String>,
+    /// False when the dictionary gives the order messages or fields another meaning.
+    pub standard_orders: bool,
     pub sender: String,
     pub target: String,
     pub role: String,
@@ -394,9 +431,10 @@ pub struct TimelineEntryDto {
 }
 
 impl TimelineEntryDto {
-    pub fn from_entry(version: Version, row: &Entry) -> Self {
-        let sev = entry_severity(row);
-        let badge = entry_badge(row);
+    pub fn from_entry(dialect: impl Into<Dialect>, row: &Entry) -> Self {
+        let dialect = dialect.into();
+        let sev = entry_severity(dialect, row);
+        let badge = entry_badge(dialect, row);
         Self {
             id: row.id,
             time_ms: row.time.0,
@@ -408,7 +446,7 @@ impl TimelineEntryDto {
             seq: row.seq.clone(),
             summary: row.summary.clone(),
             status: row.status.clone(),
-            details: crate::model::blotter::message_details(version, row),
+            details: crate::model::blotter::message_details(dialect, row),
             severity: severity_str(sev).into(),
             badge: badge.map(|(text, _)| text.to_owned()),
             badge_tone: badge.map(|(_, tone)| tone.key()),

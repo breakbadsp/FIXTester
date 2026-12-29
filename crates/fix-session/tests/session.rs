@@ -5,8 +5,8 @@
 
 use fix_codec::{Decoder, Encoder, UtcMillis, frame, write_utc_timestamp};
 use fix_session::{
-    Config, DisconnectReason, Disposition, Event, Role, SendError, SequenceNumbers, Session,
-    SessionTime, State,
+    Config, DisconnectReason, Disposition, Event, ResendRange, Role, SendError, SequenceNumbers,
+    Session, SessionTime, State,
 };
 
 const T0: UtcMillis = UtcMillis(1_700_000_000_000);
@@ -792,6 +792,106 @@ fn resend_request_from_the_middle_of_the_range_starts_the_gap_fill_there() {
     assert_eq!(kinds(&wires), ["4"]);
     assert_eq!(wires[0].num(34), Some(3));
     assert_eq!(wires[0].num(36), Some(5));
+}
+
+/// The time in both clocks, as the tests of this file count it.
+fn both(now: UtcMillis) -> SessionTime {
+    SessionTime {
+        elapsed_ms: now.0,
+        utc: now,
+    }
+}
+
+/// An initiator whose host answers a ResendRequest. It sent 2 to 4 at `T0`.
+fn session_with_host_resends() -> Session {
+    let mut config = config(Role::Initiator, V44);
+    config.host_resends = true;
+    let mut session = Session::new(config, SequenceNumbers::default());
+    session.on_connected(T0);
+    feed(&mut session, T0, &logon_reply(V44, 1, "30"));
+    for _ in 0..3 {
+        session.send_app(T0, b"D", |_| {}).unwrap();
+    }
+    drain(&mut session);
+    events(&mut session);
+    session
+}
+
+#[test]
+fn a_host_that_keeps_its_messages_answers_the_resend_request_itself() {
+    let mut session = session_with_host_resends();
+    let now = UtcMillis(T0.0 + 5_000);
+    feed(
+        &mut session,
+        now,
+        &from_peer("2", 2, now, &[(7, "1"), (16, "0")]),
+    );
+    assert!(drain(&mut session).is_empty(), "the host answers");
+    let range = session.take_resend_request();
+    assert_eq!(
+        range,
+        Some(ResendRange {
+            begin: 1,
+            new_seq: 5
+        })
+    );
+    assert_eq!(session.take_resend_request(), None, "one answer");
+
+    session.gap_fill_at(both(now), 1, 3).unwrap();
+    session
+        .resend_app_at(both(now), 3, T0, b"D", |body| {
+            body.field(11, b"B");
+        })
+        .unwrap();
+    session.gap_fill_at(both(now), 4, 5).unwrap();
+    let wires = drain(&mut session);
+    assert_eq!(kinds(&wires), ["4", "D", "4"]);
+    for (wire, seq) in wires.iter().zip([1, 3, 4]) {
+        assert_eq!(wire.num(34), Some(seq));
+        assert_eq!(wire.get(43), Some("Y"), "PossDupFlag");
+    }
+    assert_eq!((wires[0].num(36), wires[2].num(36)), (Some(3), Some(5)));
+    assert_eq!(wires[0].get(123), Some("Y"));
+    // OrigSendingTime is the time of the first copy, SendingTime is now.
+    assert_eq!(wires[1].get(122), Some(timestamp(T0).as_str()));
+    assert_eq!(wires[1].get(52), Some(timestamp(now).as_str()));
+    assert_eq!(wires[1].get(11), Some("B"));
+    // A copy takes no new number.
+    assert_eq!(session.send_app(now, b"D", |_| {}), Ok(5));
+}
+
+#[test]
+fn the_host_gets_a_finite_range_and_loses_it_with_the_connection() {
+    let mut session = session_with_host_resends();
+    let now = UtcMillis(T0.0 + 1_000);
+    let ask = |seq, end| from_peer("2", seq, now, &[(7, "2"), (16, end)]);
+    feed(&mut session, now, &ask(2, "3"));
+    let range = ResendRange {
+        begin: 2,
+        new_seq: 4,
+    };
+    assert_eq!(session.take_resend_request(), Some(range));
+    feed(&mut session, now, &ask(3, "3"));
+    session.on_disconnected(now);
+    assert_eq!(session.take_resend_request(), None);
+    let late = session.resend_app_at(both(now), 2, T0, b"D", |_| {});
+    assert_eq!(late, Err(SendError::NotActive));
+    assert_eq!(
+        session.gap_fill_at(both(now), 2, 4),
+        Err(SendError::NotActive)
+    );
+    assert!(drain(&mut session).is_empty());
+}
+
+#[test]
+fn a_later_clock_does_not_make_orig_sending_time_later_than_sending_time() {
+    let mut session = session_with_host_resends();
+    let early = UtcMillis(T0.0 - 1_000);
+    session
+        .resend_app_at(both(early), 2, T0, b"D", |_| {})
+        .unwrap();
+    let wires = drain(&mut session);
+    assert_eq!(wires[0].get(122), wires[0].get(52));
 }
 
 // ---- SequenceReset ----

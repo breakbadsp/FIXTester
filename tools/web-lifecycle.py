@@ -624,6 +624,71 @@ def check_main_flow_clicks(page):
     assert profile["name"] == "Click count edited", profile
 
 
+@journey
+def check_venue_dictionary(page):
+    """A session with a venue dictionary: the file replaces the names, turns the order actions
+    off, and stays with the profile after an edit."""
+    venue = Path(__file__).parent.parent / "crates/desktop/tests/support/venue.xml"
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(6)
+        page.locator("#btn-add-profile").click()
+        expect(page.locator("#p-dict-file")).to_be_hidden()
+        page.locator("#p-name").fill("Settlement venue")
+        page.locator("#p-snd").fill("MEMBER")
+        page.locator("#p-tgt").fill("DEPOSIT")
+        page.locator("#p-addr").fill(f"127.0.0.1:{listener.getsockname()[1]}")
+        page.locator("#modal-bg").get_by_role("button", name="QuickFIX XML").click()
+        page.get_by_role("button", name="Save Profile").click()
+        expect(page.locator("#toast")).to_contain_text("Select the QuickFIX XML file")
+        page.locator("#p-dict-file").set_input_files({
+            "name": "big5.xml", "mimeType": "text/xml", "buffer": b"<fix>\xa5\xfe\xff</fix>"})
+        page.get_by_role("button", name="Save Profile").click()
+        expect(page.locator("#toast")).to_contain_text("save the file as UTF-8")
+        page.locator("#p-dict-file").set_input_files(venue)
+        page.get_by_role("button", name="Save Profile").click()
+        expect(page.locator("#modal-bg")).to_be_hidden()
+        bar = page.locator("#session-bar")
+        expect(bar).to_contain_text("FIX.4.4 (venue.xml)")
+
+        bar.get_by_role("button", name="Edit", exact=True).click()
+        page.locator("#p-hb").fill("45")
+        page.get_by_role("button", name="Save Profile").click()
+        expect(page.locator("#modal-bg")).to_be_hidden()
+        pid = int(page.evaluate("S.selectedProfile"))
+        profile = next(p for p in snapshot(page, pid)["profiles"] if p["id"] == pid)
+        assert (profile["dictionary"], profile["heartbeat"]) == ("venue.xml", 45), profile
+
+        page.get_by_role("button", name="Connect", exact=True).click()
+        stream, _ = listener.accept()
+        with stream:
+            stream.settimeout(6)
+            buffer = [b""]
+            read_message(stream, buffer, "A")
+            stream.sendall(peer_frame(
+                f"35=A|49=DEPOSIT|56=MEMBER|34=1|52={peer_now()}|98=0|108=45|"))
+            expect(bar).to_contain_text("Active")
+            for name in ["+ New Order", "Replace (35=G)", "MLEG Options", "MLEG Futures"]:
+                expect(bar.get_by_role("button", name=name)).to_be_disabled()
+            page.locator("#sb-raw").click()
+            expect(page.get_by_role("button", name="Sample D")).to_have_count(0)
+            page.locator("#raw-input").fill("35=D|11=B7|54=2|55=2330|38=1000|95=T01|96=Taipei")
+            expect(page.locator("#raw-msg-pill")).to_contain_text("SettlementInstruction")
+            page.locator("#raw-send-btn").click()
+            sent = read_message(stream, buffer, "D").decode()
+            assert "\x0195=T01\x0196=Taipei\x01" in sent, sent
+            stream.sendall(peer_frame(
+                f"35=U1|49=DEPOSIT|56=MEMBER|34=2|52={peer_now()}|11=B7|39=8|"))
+            row = page.locator("tr.clickable").filter(has_text="U1")
+            row.first.click()
+            page.locator('[data-insp="fields"]').click()
+            expect(page.locator("#insp-body")).to_contain_text("ResultCode")
+            expect(page.locator("#insp-body")).to_contain_text("BatchNo")
+        page.request.post(f"{url}/api/sessions/{pid}/stop")
+    wait_until(lambda: page.request.delete(f"{url}/api/profiles/{pid}").ok)
+
+
 def post_retry(page, path, body):
     """POSTs, and retries while the session still runs the previous command."""
     deadline = time.monotonic() + 8
@@ -1774,17 +1839,116 @@ def check_conformance_tools(page):
     wait_until(lambda: all(p["active"] for p in page.request.get(url + "/api/snapshot").json()["profiles"]
                            if p["id"] in pair.values()))
     if page.locator("#ct-oms").get_attribute("open") is None:
-        page.locator("#ct-oms summary").click()
+        page.locator("#ct-oms > summary").click()
     page.locator("#ct-oms-client").select_option(str(pair["initiator_id"]))
     page.locator("#ct-oms-venue").select_option(str(pair["acceptor_id"]))
     case = page.locator("#ct-oms-case option").nth(1)
     page.locator("#ct-oms-case").select_option(case.get_attribute("value"))
+    page.locator("#ct-oms-layer-account").fill("ACC-ALL")
+    page.locator("#ct-oms-level").select_option(":entry")
+    page.locator("#ct-oms-layer-client_tags").fill("9001=GROUP")
+    page.locator("#ct-oms-level").select_option(case.get_attribute("value"))
+    expect(page.locator("#ct-oms-layer-account")).to_have_attribute("placeholder", "ACC-ALL")
+    expect(page.locator("#ct-oms-layer-client_tags")).to_have_attribute("placeholder", "9001=GROUP")
+    page.locator("#ct-oms-layer-side").select_option("2")
+    page.locator("#ct-oms-label").fill("Regression")
+    with page.expect_response("**/api/load/globals"):
+        page.locator("#ct-oms-save").click()
+    expect(page.locator("#ct-oms-profile")).to_have_value("Regression")
+    with page.expect_download() as download:
+        page.locator("#ct-oms-export").click()
+    exported = download.value.path().read_bytes()
+    assert json.loads(exported)["suite"]["groups"] == {"entry": {"client_tags": "9001=GROUP"}}, exported
+    page.locator("#ct-oms-profile").select_option("")
+    expect(page.locator("#ct-oms-layer-account")).to_have_value("")
+    page.locator("#ct-oms-file").set_input_files(
+        {"name": "p.json", "mimeType": "application/json", "buffer": exported.replace(b"GROUP", b"FILE")})
+    expect(page.locator("#ct-oms-layer-account")).to_have_value("ACC-ALL")
+    expect(page.locator("#ct-oms-label")).to_have_value("Regression")
+    page.locator("#ct-oms-check").click()
+    expect(page.locator("#ct-oms-summary")).to_contain_text("Setup check · ready.", timeout=15000)
+    expect(page.locator("#ct-oms-run")).to_be_enabled()
     page.locator("#ct-oms-run").click()
+    expect(page.locator("#ct-oms-summary")).not_to_contain_text("Setup check", timeout=15000)
     expect(page.locator("#ct-oms-summary")).to_contain_text("1 pass · 0 fail", timeout=15000)
+    for part in ["|1=ACC-ALL|", "|54=2|", "|9001=FILE|"]:
+        expect(page.locator("#ct-oms-results pre")).to_contain_text(part)
     expect(page.locator("#ct-oms-results")).to_contain_text(case.text_content())
     expect(page.locator("#ct-oms-results pre")).to_contain_text("35=D")
+    expect(page.locator("#ct-overview")).to_contain_text("OmsSuite · FIX.4.4")
+    page.locator("#ct-oms-together").fill("3")
+    page.locator("#ct-oms-seed").fill("7")
+    page.locator("#ct-oms-run").click()
+    expect(page.locator("#ct-oms-summary")).to_contain_text(
+        "3 orders at a time, seed 7 · 3 pass · 0 fail", timeout=15000)
+    page.locator("#ct-oms-together").fill("")
+    page.locator("#ct-oms-run").click()
+    expect(page.locator(".toast")).to_contain_text("A seed needs 2 or more orders")
+    page.locator("#ct-oms-seed").fill("")
+    # An outage test needs an OMS, and this server has no token. Both refusals reach the person.
+    page.locator("#ct-oms-outage").select_option("restart_command")
+    page.locator("#ct-oms summary", has_text="System under test").click()
+    page.locator("#ct-oms-system-restart_command").fill("restart-oms")
+    expect(page.locator("#ct-oms-command")).to_have_text("Runs on the FIXTester computer: restart-oms")
+    page.locator("#ct-oms-run").click()
+    expect(page.locator(".toast")).to_contain_text("a web server with an access token")
+    page.locator("#ct-oms-outage").select_option("client")
+    page.locator("#ct-oms-run").click()
+    expect(page.locator(".toast")).to_contain_text("An outage test has its own orders")
+    page.locator("#ct-oms-outage").select_option("")
+    expect(page.locator("#ct-oms-command")).to_have_text("")
+    page.locator("#nav-workstation").click()
+    page.locator("#f-more").click()
+    page.locator("#tests-dma-history").click()
+    expect(page.locator("#ct-overview")).to_contain_text("DmaHistory · FIX.4.4")
+    expect(page.locator("#ct-status")).to_have_text("Saved DMA history · offline")
     for pid in pair.values():
         post_retry(page, f"/api/sessions/{pid}/stop", {})
+
+
+@journey
+def check_session_faults(page):
+    """Preview, then run, against a Workstation acceptor of the same server."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        address = f"127.0.0.1:{probe.getsockname()[1]}"
+    ids = []
+    for name, role, sender, target in [
+        ("Fault peer", "acceptor", "VENUE", "FAULTS"), ("Fault client", "initiator", "FAULTS", "VENUE"),
+    ]:
+        ids.append(page.request.post(url + "/api/profiles", data={
+            "name": name, "version": "FIX.4.4", "sender": sender, "target": target,
+            "role": role, "heartbeat": 30, "address": address,
+        }).json()["id"])
+    peer, client = ids
+    post_retry(page, f"/api/sessions/{peer}/start", {"auto_match_once": False})
+    page.get_by_role("button", name="FIX Conformance").click()
+    page.locator("#ct-profile").select_option(str(peer))
+    if page.locator("#ct-faults").get_attribute("open") is None:
+        page.locator("#ct-faults summary").first.click()
+    # An acceptor profile plays the venue. It has no credentials to send.
+    refuse = page.locator('#ct-faults-case option[value="logon_refused"]')
+    expect(refuse).to_have_count(1)
+    expect(page.locator("#ct-faults-login")).to_be_hidden()
+    page.locator("#ct-profile").select_option(str(client))
+    expect(refuse).to_have_count(0)
+    expect(page.locator("#ct-faults-login")).to_be_visible()
+    page.locator("#ct-faults-preview").click()
+    expect(page.locator("#ct-faults-plan")).to_contain_text("All safe scenarios (3)")
+    page.locator("#ct-faults-case").select_option("unknown_tag")
+    expect(page.locator("#ct-faults-run")).to_be_hidden()
+    page.locator("#ct-faults-preview").click()
+    expect(page.locator("#ct-faults-plan")).to_contain_text("DISRUPTIVE · dedicated test session only")
+    page.locator("#ct-faults-run").click()
+    expect(page.locator("#ct-faults-summary")).to_contain_text("0 pass · 1 fail", timeout=15000)
+    page.locator("#ct-faults-results summary").first.click()
+    expect(page.locator("#ct-faults-results pre")).to_contain_text("35=1")
+    expect(page.locator("#ct-overview")).to_contain_text("SessionFaults · FIX.4.4")
+    page.locator("#ct-tabs [data-tab=findings]").click()
+    expect(page.locator(".problem-head").filter(has_text="Session fault · Tag that FIX does not define · failed")).to_have_count(1)
+    post_retry(page, f"/api/sessions/{peer}/stop", {})
+    page.locator("#ct-clear").click()
+    expect(page.locator("#ct-faults-results")).to_be_empty()
 
 
 @journey
@@ -1807,12 +1971,14 @@ def check_web(directory):
             check_load_studio(page)
             check_counterparty(page)
             check_conformance_tools(page)
+            check_session_faults(page)
             check_basic_trading_journey(page)
             check_main_flow_clicks(page)
             check_session_controls(page)
             check_blotter_bulk(page)
             check_timeline_filters(page)
             check_ticket_codes(page)
+            check_venue_dictionary(page)
             check_theme(page)
             check_layout(page)
             assert not errors, errors

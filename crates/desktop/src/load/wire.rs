@@ -10,7 +10,8 @@ use fix_session::{Config, Disposition, Event, Session, SessionTime, State};
 use mio::net::TcpStream;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
-use crate::model::{FIELDS_MAX, MESSAGE_MAX, Profile, now};
+use crate::dialect::Dialect;
+use crate::model::{MESSAGE_MAX, Profile, now};
 use crate::store::SEQ_MAX;
 use crate::transport::sync::{TAG_NEXT_EXPECTED_MSG_SEQ_NUM, parse_expected_seq};
 use crate::{Result, invalid};
@@ -409,9 +410,9 @@ pub(super) struct Receiver {
 }
 
 impl Receiver {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(dialect: impl Into<Dialect>) -> Self {
         Self {
-            decoder: Decoder::new(FIELDS_MAX),
+            decoder: dialect.into().decoder(),
             buffer: vec![0; READ_CHUNK + MESSAGE_MAX].into_boxed_slice(),
             filled: 0,
         }
@@ -520,4 +521,22 @@ pub fn connect_nonblocking(addr: std::net::SocketAddr, timeout: Duration) -> Res
     let std_stream = std::net::TcpStream::connect_timeout(&addr, timeout)?;
     std_stream.set_nonblocking(true)?;
     Ok(TcpStream::from_std(std_stream))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// The decoder skips a message that it cannot read. So it must know the length fields of the
+    /// session, or a load test loses each such report.
+    #[test]
+    fn a_load_session_reads_with_the_length_fields_of_its_dictionary() {
+        let raw = crate::dialect::tests::frame("35=8|49=A|56=B|34=2|95=T01|96=Taipei");
+        let mut standard = Receiver::new(Version::Fix44);
+        assert!(standard.decoder.decode(&raw).is_err());
+        let mut own = Receiver::new(crate::dialect::tests::venue().dialect());
+        assert!(own.decoder.decode(&raw).is_ok());
+    }
 }

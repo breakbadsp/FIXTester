@@ -277,6 +277,7 @@ fn load_sessions_are_chosen_by_order_direction() {
         version: Version::Fix44,
         address: "127.0.0.1:9500".parse().unwrap(),
         heartbeat: 30,
+        dictionary: None,
     };
     let broker = Profile {
         name: "Venue".into(),
@@ -326,6 +327,7 @@ fn load_global_groups_prefill_new_tests_and_save_without_touching_other_groups()
         customer: "C1".into(),
         account: "ACC-9".into(),
         additional_tags: "100=XNYS".into(),
+        suite: None,
     };
     globals::save_group(&store, uat.clone(), false).unwrap();
     drop(store);
@@ -521,6 +523,7 @@ fn saved_initiator(path: &Path, version: Version) -> (Driver, TcpListener, Profi
         target: "VENUE".into(),
         address: addr.local_addr().unwrap(),
         heartbeat: 30,
+        dictionary: None,
     };
     let mut ui = Driver::new(path);
     ui.click("Add profile");
@@ -1278,6 +1281,7 @@ fn acceptor_automation_from_workspace_handles_guided_order_chain() {
         target: "TRADER".into(),
         address,
         heartbeat: 30,
+        dictionary: None,
     };
     let initiator = Profile {
         name: "Test trader".into(),
@@ -1897,6 +1901,7 @@ fn acceptor_one_click_queue_acknowledges_incoming_order() {
         target: "TRADER".into(),
         address,
         heartbeat: 30,
+        dictionary: None,
     };
     let mut ui = workspace_with_profile(&dir.path().join("queue.db"), &acceptor);
     ui.key(Key::F5, Modifiers::NONE);
@@ -1966,6 +1971,7 @@ fn acceptor_queue_offers_every_execution_action() {
         target: "TRADER".into(),
         address,
         heartbeat: 30,
+        dictionary: None,
     };
     let mut ui = workspace_with_profile(&dir.path().join("queue-more.db"), &acceptor);
     ui.key(Key::F5, Modifiers::NONE);
@@ -2019,6 +2025,7 @@ fn acceptor_quick_actions_populate_calculate_and_persist_across_sessions() {
         target: "TRADER".into(),
         address,
         heartbeat: 30,
+        dictionary: None,
     };
     let mut ui = workspace_with_profile(&db, &acceptor);
     ui.key(Key::F5, Modifiers::NONE);
@@ -2387,11 +2394,11 @@ fn top_bar_controls_do_not_overlap_at_minimum_width() {
     let mut ui = Driver::new(&db);
     ui.workspace.set_theme(ThemeId::MeadowJade);
     ui.workspace.apply_layout(builtin_layouts()[1].clone());
+    // The bar places the pickers by their width in the last frame, so draw the new layout once.
+    ui.frame(Vec::new(), Modifiers::NONE);
 
-    let min_width = 960.0_f64;
     let badge = format!("0/{}", fixtester_desktop::model::SESSIONS_MAX);
     let wanted = [
-        fixtester_desktop::VERSION,
         "Workstation",
         "Load & Benchmark",
         "FIX Conformance",
@@ -2399,13 +2406,20 @@ fn top_bar_controls_do_not_overlap_at_minimum_width() {
         "Light",
         "Meadow Jade",
         "Layout",
+        "Help",
         badge.as_str(),
     ];
-    for frame in 0..3 {
+    for (width, version, frame) in [
+        (960.0_f32, fixtester_desktop::RELEASE),
+        (1280.0, fixtester_desktop::VERSION),
+    ]
+    .into_iter()
+    .flat_map(|(width, version)| (0..3).map(move |frame| (width, version, frame)))
+    {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(960.0, 600.0),
+                egui::vec2(width, 600.0),
             )),
             ..Default::default()
         };
@@ -2414,7 +2428,7 @@ fn top_bar_controls_do_not_overlap_at_minimum_width() {
         ui.nodes = result.platform_output.accesskit_update.unwrap().nodes;
 
         let mut rects: Vec<(&str, accesskit::Rect)> = Vec::new();
-        for text in wanted {
+        for text in wanted.into_iter().chain([version]) {
             let rect = ui
                 .nodes
                 .iter()
@@ -2426,10 +2440,10 @@ fn top_bar_controls_do_not_overlap_at_minimum_width() {
                         .flatten()
                 })
                 .unwrap_or_else(|| {
-                    panic!("top-bar item {text:?} missing at 960 px (frame {frame})")
+                    panic!("top-bar item {text:?} missing at {width} px (frame {frame})")
                 });
             assert!(
-                rect.x0 >= 0.0 && rect.x1 <= min_width,
+                rect.x0 >= 0.0 && rect.x1 <= f64::from(width),
                 "top-bar item {text:?} out of bounds on frame {frame}: {rect:?}"
             );
             rects.push((text, rect));
@@ -2440,10 +2454,53 @@ fn top_bar_controls_do_not_overlap_at_minimum_width() {
             let (right_name, right) = pair[1];
             assert!(
                 left.x1 <= right.x0 + 0.5,
-                "top-bar overlap at 960 px (frame {frame}): {left_name:?} ({left:?}) overlaps {right_name:?} ({right:?})"
+                "top-bar overlap at {width} px (frame {frame}): {left_name:?} ({left:?}) overlaps {right_name:?} ({right:?})"
             );
         }
     }
+}
+
+#[test]
+fn help_opens_in_every_view_and_closes_before_the_dialog_under_it() {
+    use accesskit::Role::{Button, Label, Window};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut ui = Driver::new(&dir.path().join("help.db"));
+    for view in [
+        super::WorkspaceView::Workstation,
+        super::WorkspaceView::Load,
+        super::WorkspaceView::Tests,
+    ] {
+        ui.workspace.view = view;
+        ui.click("Help");
+        for text in [
+            fixtester_desktop::VERSION,
+            fixtester_desktop::ABOUT,
+            "Main actions",
+            "Shift+F5",
+        ] {
+            ui.wait_for(Label, text);
+        }
+        ui.key(Key::Escape, Modifiers::NONE);
+        assert!(!ui.workspace.help_open);
+    }
+
+    // The Help button takes the focus, and Enter activates it.
+    let button = ui.wait_for(Button, "Help");
+    ui.action(button, accesskit::Action::Focus);
+    ui.key(Key::Enter, Modifiers::NONE);
+    assert!(ui.workspace.help_open);
+    ui.key(Key::Escape, Modifiers::NONE);
+
+    ui.workspace.view = super::WorkspaceView::Workstation;
+    ui.click("Add profile");
+    ui.key(Key::F1, Modifiers::NONE);
+    ui.wait_for(Window, "FIXTester Help");
+    ui.key(Key::Escape, Modifiers::NONE);
+    assert!(!ui.workspace.help_open);
+    assert!(ui.workspace.dialog.is_some());
+    ui.key(Key::Escape, Modifiers::NONE);
+    assert!(ui.workspace.dialog.is_none());
 }
 
 #[test]
@@ -2537,7 +2594,7 @@ fn workstation_abort_and_confirmed_deletion_survive_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("workstation.db");
     let (mut ui, _peer) = connected_workspace(&path);
-    ui.wait_for(accesskit::Role::Label, fixtester_desktop::VERSION);
+    ui.wait_for(accesskit::Role::Label, fixtester_desktop::RELEASE);
     ui.click("Abort session");
     ui.wait_for_stopped();
     ui.click("Delete session");
@@ -2679,6 +2736,7 @@ fn oms_regression_runs_from_the_conformance_tab_and_shows_each_verdict() {
         target: "OMSIN".into(),
         address: inbound.local_addr().unwrap(),
         heartbeat: 30,
+        dictionary: None,
     };
     let venue = Profile {
         name: "OMS venue".into(),
@@ -2688,6 +2746,7 @@ fn oms_regression_runs_from_the_conformance_tab_and_shows_each_verdict() {
         target: "OMSOUT".into(),
         address: venue_address,
         heartbeat: 30,
+        dictionary: None,
     };
     let mut saved = Vec::new();
     for profile in [&client, &venue] {
@@ -2739,8 +2798,51 @@ fn oms_regression_runs_from_the_conformance_tab_and_shows_each_verdict() {
     let id = ui.wait_for(accesskit::Role::ComboBox, "All scenarios");
     ui.action(id, accesskit::Action::Click);
     ui.click("Acknowledged order fills in one execution");
+    // One profile keeps the settings of the system, of a group, and of one scenario.
+    ui.enter("Account", "ACC-ALL");
+    let settings = |ui: &mut Driver, level: &str| {
+        let id = ui.wait_for(accesskit::Role::ComboBox, "Settings for");
+        ui.action(id, accesskit::Action::Click);
+        ui.click(level);
+    };
+    settings(&mut ui, "    Acknowledged order fills in one execution");
+    ui.enter("Client tags", "9001=ONE");
+    let account = ui.wait_for(accesskit::Role::TextInput, "Account");
+    assert_eq!(ui.node(account).placeholder(), Some("ACC-ALL"));
+    ui.enter("Label", "UAT");
+    ui.click("Save profile");
+    ui.wait_for(accesskit::Role::Label, "Test profile saved.");
+    let files = ui.wait_for(accesskit::Role::DisclosureTriangle, "Import or export");
+    ui.action(files, accesskit::Action::Click);
+    let path = dir.path().join("profile.json");
+    ui.enter("Profile file", path.to_str().unwrap());
+    ui.click("Export profile");
+    ui.wait_for(accesskit::Role::Label, "Test profile exported.");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("ACC-ALL") && text.contains("9001=ONE"),
+        "{text}"
+    );
+    std::fs::write(&path, text.replace("9001=ONE", "9001=TWO")).unwrap();
+    ui.click("Import profile");
+    ui.wait_for(
+        accesskit::Role::Label,
+        "Test profile imported, not saved yet.",
+    );
+
+    ui.click("Check setup");
+    ui.wait_for(accesskit::Role::Label, "Setup check · ready.");
+    ui.wait_until("the setup check to finish", |workspace| {
+        !workspace.store.lab.status().busy
+    });
     ui.click("Run OMS regression");
     ui.wait_for(accesskit::Role::Label, "1 passed · 0 failed");
+    let report = ui.workspace.store.lab.suite().unwrap();
+    let order = &report.results[0].transcript[0].raw;
+    assert!(
+        order.contains("|1=ACC-ALL|") && order.contains("|9001=TWO|"),
+        "{order}"
+    );
     let case = ui.wait_for(
         accesskit::Role::DisclosureTriangle,
         "Pass · Acknowledged order fills in one execution",
@@ -2750,8 +2852,141 @@ fn oms_regression_runs_from_the_conformance_tab_and_shows_each_verdict() {
         accesskit::Role::Label,
         "Each request and reply was relayed once.",
     );
+    ui.enter("Seed", "7");
+    ui.click("Run OMS regression");
+    ui.wait_for(accesskit::Role::Label, "A seed needs 2 or more orders");
+    ui.enter("Orders at the same time", "3");
+    ui.click("Run OMS regression");
+    ui.wait_for(
+        accesskit::Role::Label,
+        "3 orders at a time, seed 7 · 3 passed · 0 failed",
+    );
+    // The form takes no text while a run is busy, also when its result is already there.
+    ui.wait_until("the mix to finish", |workspace| {
+        !workspace.store.lab.status().busy
+    });
+
+    ui.enter("Orders at the same time", "");
+    ui.enter("Seed", "");
+    let outage = ui.wait_for(accesskit::Role::ComboBox, "Outage test");
+    ui.action(outage, accesskit::Action::Click);
+    ui.click("The restart command of the profile restarts the OMS");
+    ui.wait_for(accesskit::Role::Label, "Enter the restart command under");
+    let system = ui.wait_for(accesskit::Role::DisclosureTriangle, "System under test");
+    ui.action(system, accesskit::Action::Click);
+    ui.enter("Restart command", "restart-oms");
+    ui.wait_for(accesskit::Role::Label, "Runs on this computer: restart-oms");
+    // A click by AccessKit leaves the list open, and a second one would close it.
+    if ui
+        .find(accesskit::Role::Button, "Drop the client leg")
+        .is_none()
+    {
+        ui.action(outage, accesskit::Action::Click);
+    }
+    ui.click("Drop the client leg");
+    ui.click("Run OMS regression");
+    ui.wait_for(accesskit::Role::Label, "An outage test has its own orders.");
+    let id = ui.wait_for(
+        accesskit::Role::ComboBox,
+        "Acknowledged order fills in one execution",
+    );
+    if ui.find(accesskit::Role::Button, "All scenarios").is_none() {
+        ui.action(id, accesskit::Action::Click);
+    }
+    ui.click("All scenarios");
+    // This relay does not log on a second time.
+    ui.enter("Reconnect (ms)", "500");
+    ui.click("Run OMS regression");
+    ui.wait_for(
+        accesskit::Role::Label,
+        "OMS outage test · 0 passed · 0 failed · 1 inconclusive",
+    );
+    let report = ui.workspace.store.lab.suite().unwrap();
+    let reason = &report.results[0].reason;
+    assert!(
+        reason.contains("did not log on again on the client leg within 500 ms"),
+        "{reason}"
+    );
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    relay.join().unwrap();
+    // The relay ended with its client leg.
+    let _ = relay.join();
+}
+
+#[test]
+fn session_faults_run_from_the_conformance_tab_and_show_each_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ui = Driver::new(&dir.path().join("faults.db"));
+    let address = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    // The peer is a Workstation acceptor in another FIXTester.
+    let peer = fixtester_desktop::engine::Engine::open(&dir.path().join("peer.db")).unwrap();
+    let peer_id = peer
+        .save_profile(&fixtester_desktop::engine::ProfileInput {
+            id: None,
+            name: "Peer".into(),
+            version: "FIX.4.4".into(),
+            sender: "VENUE".into(),
+            target: "CLIENT".into(),
+            role: "acceptor".into(),
+            address: address.to_string(),
+            heartbeat: 30,
+            dictionary: fixtester_desktop::engine::DictionaryInput::Keep,
+        })
+        .unwrap();
+    peer.start_session(peer_id, false).unwrap();
+    let profile = Profile {
+        name: "Fault client".into(),
+        version: Version::Fix44,
+        role: Role::Initiator,
+        sender: "CLIENT".into(),
+        target: "VENUE".into(),
+        address,
+        heartbeat: 30,
+        dictionary: None,
+    };
+    let id = ui.workspace.store.save_profile(None, &profile).unwrap();
+    ui.workspace.profiles = ui.workspace.store.profiles().unwrap();
+    ui.workspace.selected = Some(id);
+
+    ui.click("FIX Conformance");
+    ui.click("Session faults · sends FIX");
+    let choice = ui.wait_for(accesskit::Role::ComboBox, "All safe scenarios");
+    ui.click("Preview session faults");
+    ui.wait_for(accesskit::Role::Label, "All safe scenarios (3)");
+    assert!(ui.find(accesskit::Role::Label, "Disruptive · ").is_none());
+    // Another choice needs another preview.
+    ui.action(choice, accesskit::Action::Click);
+    ui.click("Disruptive · Tag that FIX does not define");
+    ui.wait_for(
+        accesskit::Role::ComboBox,
+        "Disruptive · Tag that FIX does not define",
+    );
+    assert!(
+        ui.find(accesskit::Role::Button, "Run session faults")
+            .is_none()
+    );
+    ui.click("Preview session faults");
+    ui.wait_for(
+        accesskit::Role::Label,
+        "Disruptive · dedicated test session only",
+    );
+    ui.click("Run session faults");
+    ui.wait_for(
+        accesskit::Role::Label,
+        "0 passed · 1 failed · 0 inconclusive",
+    );
+    let case = ui.wait_for(
+        accesskit::Role::DisclosureTriangle,
+        "Fail · Tag that FIX does not define",
+    );
+    ui.action(case, accesskit::Action::Click);
+    ui.wait_for(
+        accesskit::Role::Label,
+        "The peer handled the faulty message as valid.",
+    );
+    peer.force_stop_session(peer_id);
 }
 
 #[test]
@@ -3355,6 +3590,58 @@ fn profile_edit_saves_changes_and_delete_removes_the_session() {
     ui.click("Delete permanently");
     ui.wait_for(accesskit::Role::Label, "Set up a FIX session");
     assert!(ui.workspace.store.profiles().unwrap().is_empty());
+}
+
+/// A session with a venue dictionary sends Raw FIX with the names of the venue. Its order buttons
+/// stay off, and a venue message that looks like an order does not enter the blotter.
+#[test]
+fn a_session_with_a_venue_dictionary_offers_only_raw_fix() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("venue.xml");
+    std::fs::write(&file, include_str!("../../tests/support/venue.xml")).unwrap();
+    let (mut ui, listener, profile) = saved_initiator(&dir.path().join("venue.db"), Version::Fix44);
+    ui.click("Edit profile");
+    ui.click("QuickFIX XML");
+    ui.click("Save profile");
+    ui.wait_for(accesskit::Role::Label, "Enter the path of the QuickFIX XML");
+    ui.enter("Dictionary file", file.to_str().unwrap());
+    ui.click("Save profile");
+    ui.wait_for_workspace();
+    ui.wait_for(accesskit::Role::Label, "FIX.4.4 (venue.xml)");
+    // Another edit keeps the dictionary without its path.
+    ui.click("Edit profile");
+    ui.enter("Heartbeat (s)", "45");
+    ui.click("Save profile");
+    ui.wait_for_workspace();
+    let saved = ui.workspace.store.profiles().unwrap().remove(0).profile;
+    assert_eq!(saved.dictionary.unwrap().name(), "venue.xml");
+    assert_eq!(saved.heartbeat, 45);
+
+    ui.click("Connect");
+    let mut peer = Wire::new(accept_pumping(&mut ui, &listener), &profile);
+    peer.receive(b"A", 1);
+    peer.logon(1, false);
+    ui.wait_until("an active session", Workspace::active);
+    ui.key(Key::N, Modifiers::CTRL);
+    ui.wait_for(accesskit::Role::Label, "Use Raw FIX to send its messages.");
+    ui.click("Raw FIX");
+    assert!(ui.find(accesskit::Role::Button, "Sample D").is_none());
+    let editor = ui.wait_for(accesskit::Role::MultilineTextInput, "Raw FIX message");
+    ui.action(editor, accesskit::Action::Focus);
+    ui.frame(
+        vec![Event::Paste("35=D|11=B7|54=2|55=2330|38=1000".into())],
+        Modifiers::NONE,
+    );
+    ui.wait_for(accesskit::Role::Label, "35=D · SettlementInstruction");
+    ui.click("Send");
+    let wire = peer.receive(b"D", 2);
+    assert_eq!(field(&wire, 11), b"B7");
+    assert_eq!(field(&wire, 54), b"2");
+    ui.wait_for_workspace();
+    ui.wait_until("the sent message", |workspace| {
+        workspace.entries.iter().any(|row| row.kind == "D")
+    });
+    assert!(ui.workspace.blotter.is_empty());
 }
 
 /// Each ticket Side, OrdType, and TimeInForce choice puts its own FIX code on the wire.

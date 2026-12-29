@@ -790,11 +790,24 @@ pub struct SaveLoadGlobals {
     make_default: bool,
 }
 
+/// Any local program can send a request to a server without a token, so it must not be able to
+/// run a command of its choice.
+const NO_COMMAND: &str = "Only the desktop, the command line, or a web server with an access token can change or run the restart command.";
+
 pub async fn load_globals_save(
     State(state): State<WebState>,
     Json(req): Json<SaveLoadGlobals>,
 ) -> std::result::Result<Json<OkResponse>, ApiError> {
+    let trusted = state.has_token();
     run_blocking(&state.engine, move |e| {
+        let command = req.group.restart_command();
+        if !trusted && !command.is_empty() {
+            let book = e.load_globals()?;
+            let saved = book.group(&req.group.label);
+            if saved.is_none_or(|saved| saved.restart_command() != command) {
+                return Err(invalid(NO_COMMAND));
+            }
+        }
         e.save_load_globals(req.group, req.make_default)
     })
     .await?;
@@ -813,6 +826,12 @@ pub async fn tests_command(
     State(s): State<WebState>,
     Json(command): Json<crate::counterparty::Command>,
 ) -> Result<Json<OkResponse>, ApiError> {
+    if !s.has_token()
+        && let crate::counterparty::Command::Suite(config) = &command
+        && config.outage == Some(crate::counterparty::oms::Outage::RestartCommand)
+    {
+        return Err(invalid(NO_COMMAND).into());
+    }
     run_blocking(&s.engine, move |e| e.counterparty(command)).await?;
     Ok(ok_msg("Accepted"))
 }
@@ -829,12 +848,64 @@ pub async fn tests_results(State(s): State<WebState>) -> Result<Json<serde_json:
     }).await
 }
 
-pub async fn tests_oms(State(s): State<WebState>) -> Json<serde_json::Value> {
-    let report = s.engine.counterparty_lab().suite();
+pub async fn tests_oms(State(s): State<WebState>) -> Result<Json<serde_json::Value>, ApiError> {
+    use crate::counterparty::oms;
+    run_blocking(&s.engine, |e| {
+        let report = e.counterparty_lab().suite();
+        let groups: Vec<_> = oms::ScenarioGroup::ALL
+            .iter()
+            .map(|group| serde_json::json!({ "group": group, "title": group.title() }))
+            .collect();
+        let outages: Vec<_> = oms::Outage::ALL
+            .iter()
+            .map(|outage| serde_json::json!({ "outage": outage, "title": outage.title() }))
+            .collect();
+        // An unreadable book must not hide the report.
+        let (book, notice) = match e.load_globals() {
+            Ok(book) => (book, String::new()),
+            Err(err) => (LoadGlobalsBook::default(), err.to_string()),
+        };
+        let profiles: Vec<_> = book
+            .groups
+            .into_iter()
+            .map(LoadGlobals::for_suite)
+            .collect();
+        Ok(Json(serde_json::json!({
+            "catalogue": oms::Scenario::catalogue(),
+            "groups": groups,
+            "outages": outages,
+            "inputs": { "system": oms::System::INPUTS, "layer": oms::Layer::INPUTS },
+            "profiles": profiles,
+            "default_label": book.default_label,
+            "new_profile": LoadGlobals::default().for_suite(),
+            "notice": notice,
+            "report": report.as_deref(),
+            "summary": report.as_deref().map(oms::SuiteReport::summary),
+        })))
+    })
+    .await
+}
+
+/// Checks an exported test profile and returns it as a form edits it. It saves nothing.
+pub async fn tests_oms_profile(text: String) -> Result<Json<LoadGlobals>, ApiError> {
+    Ok(Json(LoadGlobals::from_json(&text)?.for_suite()))
+}
+
+pub async fn tests_faults(State(s): State<WebState>) -> Json<serde_json::Value> {
+    use crate::counterparty::session_faults::Scenario;
+    let report = s.engine.counterparty_lab().faults();
     Json(serde_json::json!({
-        "catalogue": crate::counterparty::oms::Scenario::catalogue(),
+        "catalogue": Scenario::catalogue().collect::<Vec<_>>(),
         "report": report.as_deref(),
     }))
+}
+
+/// A POST, because the settings hold the Logon password.
+pub async fn tests_faults_preview(
+    State(s): State<WebState>,
+    Json(config): Json<crate::counterparty::session_faults::Config>,
+) -> Result<Json<crate::counterparty::session_faults::Preview>, ApiError> {
+    run_blocking(&s.engine, move |e| e.preview_faults(&config).map(Json)).await
 }
 
 #[derive(Deserialize)]
@@ -861,7 +932,7 @@ pub async fn tests_detail(
 #[derive(Deserialize)]
 pub struct PreviewQuery {
     profile: i64,
-    scenario: fixreagent::Scenario,
+    scenario: String,
     reply_ms: u64,
 }
 
@@ -869,8 +940,15 @@ pub async fn tests_preview(
     State(s): State<WebState>,
     Query(q): Query<PreviewQuery>,
 ) -> Result<Json<crate::counterparty::Preview>, ApiError> {
-    run_blocking(&s.engine, move |e| {
-        e.preview_test(q.profile, q.scenario, q.reply_ms).map(Json)
+    run_blocking(&s.engine, move |e| match q.scenario.as_str() {
+        "all_safe" => e.preview_all(q.profile, false, q.reply_ms).map(Json),
+        "all" => e.preview_all(q.profile, true, q.reply_ms).map(Json),
+        other => {
+            let scenario: fixreagent::Scenario =
+                serde_json::from_value(serde_json::Value::String(other.to_owned()))
+                    .map_err(|_| invalid("Unknown test scenario."))?;
+            e.preview_test(q.profile, scenario, q.reply_ms).map(Json)
+        }
     })
     .await
 }

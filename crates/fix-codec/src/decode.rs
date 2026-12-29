@@ -31,14 +31,22 @@ pub struct Field {
 pub struct Decoder {
     fields: Vec<Field>,
     fields_max: usize,
+    data_fields: &'static [(u32, u32)],
 }
 
 impl Decoder {
     pub fn new(fields_max: usize) -> Self {
+        Self::with_data_fields(fields_max, &tag::DATA_FIELDS)
+    }
+
+    /// A decoder for a dictionary that has its own length and data tags.
+    /// `data_fields` replaces [`tag::DATA_FIELDS`].
+    pub fn with_data_fields(fields_max: usize, data_fields: &'static [(u32, u32)]) -> Self {
         assert!(fields_max >= 4, "a message has at least four fields");
         Self {
             fields: Vec::with_capacity(fields_max),
             fields_max,
+            data_fields,
         }
     }
 
@@ -56,7 +64,7 @@ impl Decoder {
                 return Err(DecodeError::TooManyFields);
             }
             let field = read_field(bytes, position, data_len.take())?;
-            if let Some(data_tag) = tag::data_tag_for(field.tag) {
+            if let Some(data_tag) = tag::data_tag_for(self.data_fields, field.tag) {
                 let length = parse_u64(value_of(bytes, &field))
                     .and_then(|value| usize::try_from(value).ok())
                     .ok_or(DecodeError::BadDataLength { tag: field.tag })?;

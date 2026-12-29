@@ -23,7 +23,7 @@ cargo test --locked -p fixtester-desktop --lib
   - [`peer.rs`](../../../crates/desktop/src/transport/peer.rs): `Peer::commit_transition` commits before `write_outgoing`; dropping `PendingWrites` maps to `ReleaseBatch`; `peer::connect` reopens from the saved checkpoint.
   - [`store.rs`](../../../crates/desktop/src/store.rs): `Store::commit`, `Store::protect` (publishes pins under the write lock), `purge_before`, `trim_batch`.
   - [`session.rs`](../../../crates/fix-session/src/session.rs): `Session::write_message`.
-- Assumptions and exclusions (bounds live in `SendDurability.cfg`): one row per batch; assumes SQLite transaction atomicity and committed recovery; excludes manual resets, resend gap fills, exact quota accounting, peer receipt, and progress guarantees.
+- Assumptions and exclusions (bounds live in `SendDurability.cfg`): one row per batch; assumes SQLite transaction atomicity and committed recovery; excludes manual resets, resend gap fills and the messages that an OMS outage test sends again, exact quota accounting, peer receipt, and progress guarantees.
 - Sensitivity (scratch copies): let `AttemptWrite` emit before commit or write to TCP before `Store::commit`; commit before `PublishPins` or move `Store::protect` after `tx.commit()`. Both TLC and Rust checks must fail.
 
 ## Receive recovery
@@ -38,5 +38,5 @@ Keep [`SessionRecovery.tla`](../../../verification/session-recovery/SessionRecov
 - Covered code (invariants and bounds live in `SessionRecovery.tla` and `SessionRecovery.cfg`):
   - [`session.rs`](../../../crates/fix-session/src/session.rs): `Session::on_message_at`, `Session::on_sequence_reset`, `sequence_is_next`, `advance_target`, `answers_test_request`.
   - Rust replays: `receive_recovery_rejects_jumps_across_disconnect_and_reconnect`, `matching_heartbeat_above_a_gap_answers_the_test_request_without_skipping`.
-- Exclusions: Reset-on-Logon, `LogoutSent`, header validation, outgoing resends, timer values, and peer restarts that reuse sequence numbers.
+- Exclusions: Reset-on-Logon, `LogoutSent`, header validation, outgoing resends (tests in `transport/line.rs`, `oms_outage.rs` and `session.rs` cover them), timer values, and peer restarts that reuse sequence numbers.
 - Sensitivity (scratch model): let `ReceiveAhead` deliver an application message, keep a TestRequest open after a matching Heartbeat, let any high message end it, or let a rejected reset rewind `expected`; each must break its invariant.

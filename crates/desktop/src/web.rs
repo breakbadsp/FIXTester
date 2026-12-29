@@ -108,6 +108,10 @@ impl WebState {
             loopback_only,
         }
     }
+
+    pub(crate) fn has_token(&self) -> bool {
+        self.auth_token.is_some()
+    }
 }
 
 /// Runs the embedded Web UI server until Ctrl-C / SIGTERM.
@@ -259,8 +263,11 @@ pub(crate) fn build_router(state: WebState) -> Router {
         )
         .route("/api/tests/results", get(api::tests_results))
         .route("/api/tests/oms", get(api::tests_oms))
+        .route("/api/tests/oms/profile", post(api::tests_oms_profile))
         .route("/api/tests/detail", get(api::tests_detail))
         .route("/api/tests/preview", get(api::tests_preview))
+        .route("/api/tests/faults", get(api::tests_faults))
+        .route("/api/tests/faults/preview", post(api::tests_faults_preview))
         .route(
             "/api/tests/import/{version}",
             post(api::tests_import).layer(axum::extract::DefaultBodyLimit::max(
@@ -269,7 +276,13 @@ pub(crate) fn build_router(state: WebState) -> Router {
         )
         .route("/api/tests/recording", get(api::tests_save))
         .route("/api/snapshot", get(api::get_snapshot))
-        .route("/api/profiles", post(api::save_profile))
+        .route(
+            "/api/profiles",
+            post(api::save_profile).layer(axum::extract::DefaultBodyLimit::max(
+                // The XML is in a JSON string, which escapes its quotes and line ends.
+                2 * crate::dialect::XML_MAX + 64 * 1024,
+            )),
+        )
         .route("/api/profiles/{id}", delete(api::delete_profile))
         .route("/api/sessions/{id}/start", post(api::start_session))
         .route("/api/sessions/{id}/stop", post(api::stop_session))
@@ -507,6 +520,7 @@ async fn index_handler(State(state): State<WebState>, Query(query): Query<IndexQ
             .replace("<!--TESTS-->", include_str!("web/tests.html"))
             .replace("/*BENCHMARK_CHARTS*/", crate::load::charts::SCRIPT)
             .replace("/*TESTS*/", include_str!("web/tests.js"))
+            .replace("/*FAULTS*/", include_str!("web/faults.js"))
             .replace("/*DOCK*/", include_str!("web/dock.js")),
     )
     .into_response()
@@ -1231,6 +1245,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // One request after another, as the form sends them.
     async fn web_api_lists_oms_scenarios_and_accepts_the_suite_command_shape() {
         use axum::body::to_bytes;
 
@@ -1269,7 +1284,10 @@ mod tests {
         let (status, text) = call(&app, "GET", "/api/tests/oms", String::new()).await;
         assert_eq!(status, StatusCode::OK);
         let oms: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(oms["catalogue"].as_array().unwrap().len(), 19);
+        assert_eq!(
+            oms["catalogue"].as_array().unwrap().len(),
+            crate::counterparty::oms::Scenario::ALL.len()
+        );
         assert_eq!(oms["catalogue"][0]["scenario"], "new_ack");
         assert!(oms["report"].is_null());
 
@@ -1287,6 +1305,220 @@ mod tests {
             text.contains("Start the session in Workstation first."),
             "{text}"
         );
+
+        // The form saves its working copy and gets it back, blank levels removed.
+        assert_eq!(oms["new_profile"]["suite"]["system"]["normal"], "AAPL");
+        assert_eq!(oms["inputs"]["layer"][0]["key"], "instrument");
+        let mut profile = oms["new_profile"].clone();
+        profile["label"] = "UAT".into();
+        profile["suite"]["groups"] =
+            serde_json::json!({"cancel": {"account": "ACC-2"}, "race": {"qty": ""}});
+        profile["suite"]["scenarios"] = serde_json::json!({"new_ack": {"side": "2"}});
+        let (status, text) = call(&app, "POST", "/api/load/globals", profile.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let (_, text) = call(&app, "GET", "/api/tests/oms", String::new()).await;
+        let oms: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(oms["default_label"], "UAT");
+        let saved = &oms["profiles"][0];
+        assert_eq!(saved["symbols"], "AAPL");
+        assert_eq!(
+            saved["suite"]["groups"],
+            serde_json::json!({"cancel": {"account": "ACC-2"}})
+        );
+        let check = "/api/tests/oms/profile";
+        let (status, text) = call(&app, "POST", check, saved.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(
+            &serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+            saved
+        );
+        let wrong = saved.to_string().replace("\"qty\"", "\"quantity\"");
+        let (status, text) = call(&app, "POST", check, wrong).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(text.contains("quantity"), "{text}");
+
+        // A run takes a saved label or the whole working copy.
+        for (profile, error) in [
+            (serde_json::json!("UAT"), "Start the session"),
+            (saved.clone(), "Start the session"),
+            (serde_json::json!("Other"), "There is no test profile"),
+        ] {
+            let body = serde_json::json!({
+                "op": "suite", "client": ids[0], "venue": ids[1], "profile": profile,
+                "preflight": true, "only": null,
+            });
+            let (status, text) = call(&app, "POST", "/api/tests", body.to_string()).await;
+            assert!(status.is_client_error() && text.contains(error), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_web_server_with_a_token_changes_or_runs_the_restart_command() {
+        const TOKEN: &str = "secret-qa-token";
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("restart.sqlite3")).unwrap();
+        let pair = engine.create_loopback_pair().unwrap();
+        let open = build_router(WebState::new(engine.clone(), None, false, true));
+        let locked = build_router(WebState::new(
+            engine.clone(),
+            Some(TOKEN.into()),
+            false,
+            true,
+        ));
+        let post = async |app: &Router, uri: &str, body: &serde_json::Value| {
+            let request = HttpRequest::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::HOST, "127.0.0.1:8080")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let resp = app.clone().oneshot(request).await.unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await;
+            let text = String::from_utf8_lossy(&bytes.unwrap()).into_owned();
+            (status, text)
+        };
+        let group = |label: &str, command: &str, qty: &str| {
+            serde_json::json!({"label": label, "symbols": "ACME", "suite": {
+                "system": {"restart_command": command}, "all": {"qty": qty, "price": "10.25"}}})
+        };
+        let refused = |(status, text): (StatusCode, String)| {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+            assert!(text.contains("a web server with an access token"), "{text}");
+        };
+        let save = "/api/load/globals";
+        refused(post(&open, save, &group("UAT", "restart-oms", "100")).await);
+        let (status, text) = post(&open, save, &group("UAT", " ", "100")).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        refused(post(&open, save, &group("UAT", "restart-oms", "100")).await);
+
+        let (status, text) = post(&locked, save, &group("UAT", "restart-oms", "100")).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        // Without a token, the other settings still change and the command stays.
+        let (status, text) = post(&open, save, &group("UAT", "restart-oms", "200")).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        refused(post(&open, save, &group("UAT", "restart-oms; id", "200")).await);
+        refused(post(&open, save, &group("Copy", "restart-oms", "200")).await);
+        let book = engine.load_globals().unwrap();
+        assert_eq!(book.groups.len(), 1);
+        assert_eq!(book.groups[0].restart_command(), "restart-oms");
+
+        // The sessions do not run, so the accepted request stops at the next check.
+        for profile in [serde_json::json!("UAT"), group("Mine", "id", "100")] {
+            let run = serde_json::json!({"op": "suite", "client": pair.initiator_id,
+                "venue": pair.acceptor_id, "profile": profile, "outage": "restart_command"});
+            refused(post(&open, "/api/tests", &run).await);
+            let (_, text) = post(&locked, "/api/tests", &run).await;
+            assert!(text.contains("Start the session"), "{text}");
+            let mut own = run.clone();
+            own["outage"] = "restart".into();
+            let (_, text) = post(&open, "/api/tests", &own).await;
+            assert!(text.contains("Start the session"), "{text}");
+        }
+    }
+
+    async fn json_call(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        body: &serde_json::Value,
+    ) -> (StatusCode, String) {
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[tokio::test]
+    async fn web_api_previews_session_faults_and_runs_only_the_approved_plan() {
+        use json_call as call;
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("web_faults.sqlite3")).unwrap();
+        let app = build_router(WebState::new(engine.clone(), None, false, false));
+        let id = engine
+            .save_profile(&crate::engine::ProfileInput {
+                id: None,
+                name: "Fault client".into(),
+                version: "FIX.4.4".into(),
+                sender: "CLIENT".into(),
+                target: "VENUE".into(),
+                role: "initiator".into(),
+                address: "127.0.0.1:1".into(),
+                heartbeat: 30,
+                dictionary: crate::engine::DictionaryInput::Keep,
+            })
+            .unwrap();
+        let none = serde_json::Value::Null;
+        let (status, text) = call(&app, "GET", "/api/tests/faults", &none).await;
+        assert_eq!(status, StatusCode::OK);
+        let faults: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let catalogue = faults["catalogue"].as_array().unwrap();
+        assert_eq!(
+            catalogue.len(),
+            crate::counterparty::session_faults::Scenario::ALL.len()
+        );
+        // The fields that faults.js reads.
+        for key in [
+            "scenario",
+            "title",
+            "group",
+            "client",
+            "venue",
+            "disruptive",
+        ] {
+            assert!(!catalogue[0][key].is_null(), "{key}");
+        }
+        assert!(faults["report"].is_null());
+
+        // The same JSON shape that faults.js posts.
+        let mut plan = serde_json::json!({
+            "profile": id, "only": "bad_checksum", "disruptive": false, "reply_ms": 200,
+            "connect_ms": 1000, "first_seq": 1, "username": "desk", "password": "OPEN-SESAME",
+        });
+        let (status, text) = call(&app, "POST", "/api/tests/faults/preview", &plan).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(!text.contains("OPEN-SESAME"));
+        let preview: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(preview["isolated"], true);
+        plan["op"] = "session_faults".into();
+        plan["target"] = preview["target"].clone();
+        plan["only"] = "sequence_gap".into();
+        let (status, text) = call(&app, "POST", "/api/tests", &plan).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(text.contains("Preview the test again"), "{text}");
+        plan["only"] = "bad_checksum".into();
+        let (status, text) = call(&app, "POST", "/api/tests", &plan).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        for _ in 0..200 {
+            if !engine.counterparty_lab().status().busy {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let (_, text) = call(&app, "GET", "/api/tests/faults", &none).await;
+        assert!(!text.contains("OPEN-SESAME"));
+        let faults: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let result = &faults["report"]["results"][0];
+        assert_eq!(faults["report"]["side"], "client");
+        assert_eq!(result["outcome"], "Inconclusive", "{text}");
+        assert!(result["transcript"].is_array() && result["notes"].is_array());
+        engine.shutdown();
     }
 
     #[tokio::test]
@@ -2200,6 +2432,47 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or_else(|_| text()),
         )
+    }
+
+    #[tokio::test]
+    async fn web_api_saves_a_dictionary_larger_than_the_usual_request_and_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("dictionary.sqlite3")).unwrap();
+        let app = build_router(WebState::new(engine.clone(), None, true, false));
+        // The dictionary of a venue can be larger than the 2 MiB that the server takes by default.
+        let xml = format!(
+            "{}<!--{}-->",
+            crate::dialect::tests::VENUE,
+            "\"\n".repeat(1_500_000)
+        );
+        let input = |id: Option<i64>, dictionary: serde_json::Value| {
+            serde_json::json!({
+                "id": id, "name": "Venue", "version": "FIX.4.4", "sender": "A", "target": "B",
+                "role": "initiator", "address": "127.0.0.1:9876", "heartbeat": 30,
+                "dictionary": dictionary,
+            })
+        };
+        let file = serde_json::json!({"kind": "quickfix", "name": "venue.xml", "xml": xml});
+        let (status, reply) = call(&app, "POST", "/api/profiles", Some(input(None, file))).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let id = reply["id"].as_i64().unwrap();
+        assert_eq!(profile(&app, id).await["dictionary"], "venue.xml");
+        assert_eq!(profile(&app, id).await["standard_orders"], false);
+
+        let keep = serde_json::json!({"kind": "keep"});
+        post_ok(&app, "/api/profiles", Some(input(Some(id), keep))).await;
+        assert_eq!(profile(&app, id).await["dictionary"], "venue.xml");
+
+        let bad = serde_json::json!({"kind": "quickfix", "name": "venue.xml", "xml": "<fix>"});
+        let (status, reply) = call(&app, "POST", "/api/profiles", Some(input(Some(id), bad))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+        assert_eq!(profile(&app, id).await["dictionary"], "venue.xml");
+
+        let standard = serde_json::json!({"kind": "standard"});
+        post_ok(&app, "/api/profiles", Some(input(Some(id), standard))).await;
+        assert!(profile(&app, id).await["dictionary"].is_null());
+        assert_eq!(profile(&app, id).await["standard_orders"], true);
+        engine.shutdown();
     }
 
     async fn post_ok(app: &Router, uri: &str, body: Option<serde_json::Value>) {

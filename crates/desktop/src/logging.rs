@@ -13,8 +13,8 @@
 //! input, so do not log the text of one for a message or a recording.
 
 use std::fs::{File, OpenOptions};
-use std::io::ErrorKind;
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::str::FromStr;
 use std::thread;
@@ -40,9 +40,11 @@ const PREFIX: &str = "fixtester";
 const AREAS: [&str; 6] = [APP, SESSION, LOAD, CONFORMANCE, STORAGE, WEB];
 
 /// `--set-log-level` writes this file in the data directory. The running FIXTester renames it to
-/// `TAKEN`, applies it, and removes it as the answer.
+/// `TAKEN`, applies it, then renames the same file to `APPLIED`. Removing stale files at
+/// startup cannot acknowledge a change.
 const REQUEST: &str = "log-level";
 const TAKEN: &str = "log-level.taken";
+const APPLIED: &str = "log-level.applied";
 const POLL: Duration = Duration::from_millis(250);
 const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 
@@ -126,17 +128,33 @@ fn usage(problem: &str) -> Error {
     ))
 }
 
+fn private_log(directory: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
+                .bits()
+                .cast_signed(),
+        )
+        .open(directory.join("fixtester.log"))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(invalid(
+            "The log must be a regular file without hard links.",
+        ));
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    Ok(file)
+}
+
 /// Starts the log and applies each later [`request`] for `directory`.
 ///
 /// The log goes to stderr, or to `fixtester.log` in `directory` when `to_file` is set.
 pub fn start(levels: &Levels, directory: &Path, to_file: bool) -> Result<()> {
     let writer = if to_file {
-        let file = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .open(directory.join("fixtester.log"))?;
-        BoxMakeWriter::new(file)
+        BoxMakeWriter::new(private_log(directory)?)
     } else {
         BoxMakeWriter::new(std::io::stderr)
     };
@@ -174,30 +192,36 @@ fn watch(directory: &Path, handle: &reload::Handle<Targets, Registry>) {
             }
             Ok(()) => {}
         }
-        match std::fs::read_to_string(&taken)
+        let result = std::fs::read_to_string(&taken)
             .map_err(Error::from)
             .and_then(|text| text.parse::<Levels>())
-        {
-            Ok(levels) => apply(&levels, handle),
-            Err(error) => tracing::warn!(target: APP, "Log level not changed: {error}"),
-        }
-        if let Err(error) = std::fs::remove_file(&taken) {
+            .and_then(|levels| apply(&levels, handle));
+        let answer = match result {
+            Ok(()) => std::fs::rename(&taken, directory.join(APPLIED)),
+            Err(error) => {
+                tracing::warn!(target: APP, "Log level not changed: {error}");
+                std::fs::remove_file(&taken)
+            }
+        };
+        if let Err(error) = answer {
             tracing::warn!(target: APP, "Cannot confirm the log level: {error}");
         }
     }
 }
 
-fn apply(levels: &Levels, handle: &reload::Handle<Targets, Registry>) {
+fn apply(levels: &Levels, handle: &reload::Handle<Targets, Registry>) -> Result<()> {
     // One line says why the log becomes quiet or busy, at whichever side shows `info`.
     let before = tracing::enabled!(target: APP, tracing::Level::INFO);
     if before {
         tracing::info!(target: APP, "Log level changes to {levels}");
     }
-    if let Err(error) = handle.reload(levels.targets.clone()) {
-        tracing::error!(target: APP, "Log level not changed: {error}");
-    } else if !before {
+    handle
+        .reload(levels.targets.clone())
+        .map_err(|error| invalid(error.to_string()))?;
+    if !before {
         tracing::info!(target: APP, "Log level changed to {levels}");
     }
+    Ok(())
 }
 
 /// Asks the FIXTester that uses `directory` to change its log level, and waits until it did.
@@ -213,9 +237,9 @@ pub fn request(directory: &Path, levels: &Levels) -> Result<()> {
     turn.lock()?;
     let (request, taken) = (directory.join(REQUEST), directory.join(TAKEN));
     // A rename shows the reader a complete file.
-    let partial = directory.join("log-level.new");
-    std::fs::write(&partial, &levels.text)?;
-    std::fs::rename(&partial, &request)?;
+    let mut partial = tempfile::NamedTempFile::new_in(directory)?;
+    partial.write_all(levels.text.as_bytes())?;
+    let sent = partial.persist(&request).map_err(|e| e.error)?;
     let deadline = Instant::now() + ANSWER_LIMIT;
     // The order matters: a request that is gone is already `taken`.
     while request.try_exists()? || taken.try_exists()? {
@@ -228,6 +252,13 @@ pub fn request(directory: &Path, levels: &Levels) -> Result<()> {
         }
         thread::sleep(Duration::from_millis(50));
     }
+    // A previous command that timed out may also have left an answer.
+    let applied = directory.join(APPLIED);
+    let inode = sent.metadata()?.ino();
+    if !std::fs::symlink_metadata(&applied).is_ok_and(|answer| answer.ino() == inode) {
+        return Err(invalid("FIXTester did not confirm the log level change."));
+    }
+    std::fs::remove_file(applied)?;
     Ok(())
 }
 
@@ -252,6 +283,24 @@ mod tests {
 
     use super::*;
     use tracing::Level;
+
+    #[test]
+    fn an_existing_log_becomes_private_and_links_are_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        let path = dir.join("fixtester.log");
+        let file = File::create(&path).unwrap();
+        file.set_permissions(std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        private_log(dir).unwrap();
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        let other = dir.join("other");
+        std::fs::hard_link(&path, &other).unwrap();
+        assert!(private_log(dir).is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(other, &path).unwrap();
+        assert!(private_log(dir).is_err());
+    }
 
     fn shows(levels: &str, target: &str, level: Level) -> bool {
         let levels: Levels = levels.parse().unwrap();

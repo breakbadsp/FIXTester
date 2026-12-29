@@ -206,6 +206,9 @@ td .seg-btn{padding:var(--space-xs) var(--space-sm)}
 .lt-chk input{width:auto}
 details.lt-collapse{border:var(--stroke-thin) solid var(--border);border-radius:var(--radius-md);padding:var(--space-md) var(--space-md);margin-top:var(--space-sm);background:var(--surface)}
 details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weight:600;color:var(--accent-bright);user-select:none}
+#ct-oms select{max-width:100%}
+.oms-inputs{display:grid;grid-template-columns:repeat(auto-fit,minmax(var(--field-md),1fr));gap:var(--space-md);margin:var(--space-md) 0}
+.oms-inputs label{display:flex;flex-direction:column;gap:var(--space-xs)}
 .kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(var(--field-md),1fr));gap:var(--space-md)}
 .kpi-card{background:var(--surface);border:var(--stroke-thin) solid var(--border);border-radius:var(--radius-lg);padding:var(--space-md) var(--space-lg)}
 .kpi-card.kpi-primary{border-left:var(--stroke-thick) solid var(--accent)}
@@ -327,6 +330,7 @@ details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weigh
             <button class="sm" id="f-more" aria-expanded="false">More</button>
             <div class="col-menu-body" id="f-more-body" hidden>
               <button class="sm" id="tests-history" title="Analyze in FIX Conformance">Analyze history</button>
+              <button class="sm" id="tests-dma-history" title="Analyze client and venue legs together in FIX Conformance">Analyze DMA history</button>
               <button class="sm" id="f-export">Export…</button>
             </div>
           </div>
@@ -999,7 +1003,7 @@ function renderProfiles() {
         <strong><span class="dot ${sessionStatus(p).cls}"></span> ${esc(p.name)}</strong>
         <span class="pill ${p.role === 'acceptor' ? 'rx' : 'buy'}">${p.role === 'acceptor' ? 'ACC' : 'INIT'}</span>
       </div>
-      <div class="muted mono" style="font-size:var(--font-caption);margin-top:var(--space-xs);overflow-wrap:anywhere">${esc(p.version)} · ${esc(p.sender)}→${esc(p.target)}</div>
+      <div class="muted mono" style="font-size:var(--font-caption);margin-top:var(--space-xs);overflow-wrap:anywhere">${esc(protocol(p))} · ${esc(p.sender)}→${esc(p.target)}</div>
       <div class="profile-row mono" style="font-size:var(--font-caption);margin-top:var(--space-xs)">
         <span class="muted">${esc(p.phase)}</span>
         <span>TX ${p.next_sender} / RX ${p.next_target}</span>
@@ -1075,7 +1079,7 @@ function renderSessionBar(p) {
         <span class="dot ${sessionStatus(p).cls}"></span>
         <strong style="font-size:var(--font-title)">${esc(p.name)}</strong>
         <span class="pill ${sessionStatus(p).cls}">${esc(sessionStatus(p).text)}</span>
-        <span class="mono muted" style="font-size:var(--font-mono)">${esc(p.version)} · ${esc(p.sender)} → ${esc(p.target)} · ${esc(p.address)}</span>
+        <span class="mono muted" style="font-size:var(--font-mono)">${esc(protocol(p))} · ${esc(p.sender)} → ${esc(p.target)} · ${esc(p.address)}</span>
       </div>
       <div class="row">
         <span class="pill">TX ${p.next_sender} / RX ${p.next_target}</span>
@@ -1084,10 +1088,10 @@ function renderSessionBar(p) {
     </div>
     <div class="row">
       <button class="${startCls} sm" onclick="toggleSession(${p.id}, ${p.running})">${startLabel}</button>
-      <button id="sb-new-order" class="sm primary" ${p.active ? '' : 'disabled'} onclick="openOrderModal()">+ New Order</button>
-      <button class="sm" ${p.active ? '' : 'disabled'} onclick="openManualReplaceModal()">Replace (35=G)</button>
-      <button class="sm" ${p.active && p.version !== 'FIX.4.2' ? '' : 'disabled'} onclick="openMultilegModal('options', 'new')" title="${p.version === 'FIX.4.2' ? 'Multileg orders require FIX 4.3 or 4.4' : 'Send Options Multileg order (35=AB / 35=AC / 35=F)'}">MLEG Options</button>
-      <button class="sm" ${p.active && p.version !== 'FIX.4.2' ? '' : 'disabled'} onclick="openMultilegModal('futures', 'new')" title="${p.version === 'FIX.4.2' ? 'Multileg orders require FIX 4.3 or 4.4' : 'Send Futures Multileg spread (35=AB / 35=AC / 35=F)'}">MLEG Futures</button>
+      <button id="sb-new-order" class="sm primary" ${p.active && p.standard_orders ? '' : 'disabled'} title="${ordersOff(p)}" onclick="openOrderModal()">+ New Order</button>
+      <button class="sm" ${p.active && p.standard_orders ? '' : 'disabled'} title="${ordersOff(p)}" onclick="openManualReplaceModal()">Replace (35=G)</button>
+      <button class="sm" ${p.active && p.standard_orders && p.version !== 'FIX.4.2' ? '' : 'disabled'} onclick="openMultilegModal('options', 'new')" title="${!p.standard_orders ? ordersOff(p) : p.version === 'FIX.4.2' ? 'Multileg orders require FIX 4.3 or 4.4' : 'Send Options Multileg order (35=AB / 35=AC / 35=F)'}">MLEG Options</button>
+      <button class="sm" ${p.active && p.standard_orders && p.version !== 'FIX.4.2' ? '' : 'disabled'} onclick="openMultilegModal('futures', 'new')" title="${!p.standard_orders ? ordersOff(p) : p.version === 'FIX.4.2' ? 'Multileg orders require FIX 4.3 or 4.4' : 'Send Futures Multileg spread (35=AB / 35=AC / 35=F)'}">MLEG Futures</button>
       <button id="sb-raw" class="sm" ${p.active ? '' : 'disabled'} onclick="openTagsModal()" title="Send raw delimited FIX message (Ctrl+T)">Raw FIX</button>
       <button class="sm primary" onclick="sessionPost(${p.id}, 'clean-start')">Clean Start</button>
       <button class="sm" ${p.running ? 'disabled' : ''} onclick="sessionPost(${p.id}, 'start', {auto_match_once:true})">Match Peer</button>
@@ -1106,7 +1110,7 @@ function renderSessionBar(p) {
 
 function renderAutomation(p) {
   const el = $('auto-strip');
-  if (!p || p.role !== 'acceptor') { el.style.display = 'none'; return; }
+  if (!p || p.role !== 'acceptor' || !p.standard_orders) { el.style.display = 'none'; return; }
   el.style.display = 'block';
   const a = p.automation;
   const presets = (S.snap.automation_presets || []).map((pr, idx) =>
@@ -1907,6 +1911,14 @@ async function orderAction(id, entryId, kind) {
   await sessionPost(id, 'order-action', { entry_id: entryId, kind });
 }
 
+/** The FIX version and the name of the loaded dictionary. */
+function protocol(p) { return p.dictionary ? `${p.version} (${p.dictionary})` : p.version; }
+
+/** The reason why the order actions are off, for a title attribute. */
+function ordersOff(p) {
+  return p.standard_orders ? '' : 'The dictionary of this session gives the order messages or fields another meaning. Use Raw FIX.';
+}
+
 function openProfileModal(edit = false) {
   const p = edit ? currentProfile() : null;
   openModal(edit ? 'Edit FIX Profile' : 'Add FIX Profile', `
@@ -1927,15 +1939,47 @@ function openProfileModal(edit = false) {
       </select>
       <label>TCP Address</label><input id="p-addr" value="${esc(p ? p.address : '127.0.0.1:9876')}">
       <label>Heartbeat (s)</label><input id="p-hb" type="number" value="${p ? p.heartbeat : 30}">
+      <label title="A QuickFIX XML file replaces the standard dictionary for this session. The session messages and header tags stay standard.">Dictionary</label>
+      <select id="p-dict" data-seg onchange="showDictionaryFile()">
+        <option value="standard" ${p && p.dictionary ? '' : 'selected'}>Standard</option>
+        <option value="quickfix" ${p && p.dictionary ? 'selected' : ''}>QuickFIX XML</option>
+      </select>
+      <label for="p-dict-file" data-dict-file>Dictionary file</label>
+      <div data-dict-file>
+        <input id="p-dict-file" type="file" accept=".xml,text/xml,application/xml">
+        ${p && p.dictionary ? `<div class="muted" style="font-size:var(--font-caption)">Without a new file, ${esc(p.dictionary)} stays.</div>` : ''}
+      </div>
     </div>
     <div class="modal-foot">
       <button onclick="closeModal()">Cancel</button>
       <button class="primary" onclick="submitProfile(${p ? p.id : 'null'})">Save Profile</button>
     </div>
   `);
+  showDictionaryFile();
 }
+
+function showDictionaryFile() {
+  const show = $('p-dict').value === 'quickfix';
+  document.querySelectorAll('[data-dict-file]').forEach((el) => { el.style.display = show ? '' : 'none'; });
+}
+
+async function readDictionary(id) {
+  if ($('p-dict').value === 'standard') return { kind: 'standard' };
+  const file = $('p-dict-file').files[0];
+  if (!file) {
+    if (S.snap.profiles.find((p) => p.id === id)?.dictionary) return { kind: 'keep' };
+    throw new Error('Select the QuickFIX XML file, or select Standard.');
+  }
+  let xml;
+  try {
+    xml = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
+  } catch { throw new Error(`Dictionary ${file.name}: save the file as UTF-8.`); }
+  return { kind: 'quickfix', name: file.name, xml };
+}
+
 async function submitProfile(id) {
   try {
+    const dictionary = await readDictionary(id);
     const res = await api('/api/profiles', {
       method: 'POST',
       body: JSON.stringify({
@@ -1947,6 +1991,7 @@ async function submitProfile(id) {
         role: $('p-role').value,
         address: $('p-addr').value,
         heartbeat: Number($('p-hb').value) || 30,
+        dictionary,
       }),
     });
     S.selectedProfile = res.id;
@@ -2660,15 +2705,13 @@ function openTagsModal() {
   openModal('Send Raw FIX Message', `
     <div class="ot-split">
       <div class="ot-inline">
-        <span class="pill">${esc(p.version)}</span>
+        <span class="pill">${esc(protocol(p))}</span>
         <span id="raw-msg-pill" class="pill">35=? · Missing</span>
         <span id="raw-status-pill" class="pill">Enter FIX message</span>
       </div>
       <div class="ot-inline">
-        <button type="button" class="sm" onclick="loadRawSample('D')">Sample D</button>
-        <button type="button" class="sm" onclick="loadRawSample('G')">Sample G</button>
-        <button type="button" class="sm" onclick="loadRawSample('F')">Sample F</button>
-        <button type="button" class="sm" onclick="loadRawSample('8')">Sample 8</button>
+        ${!p.standard_orders ? '' : ['D', 'G', 'F', '8'].map((kind) =>
+    `<button type="button" class="sm" onclick="loadRawSample('${kind}')">Sample ${kind}</button>`).join('')}
         <button type="button" class="sm" id="raw-from-sel" ${hasSelected ? '' : 'disabled'} onclick="loadRawFromSelected()" title="Load selected timeline message into raw editor">From Selected</button>
       </div>
     </div>
@@ -2698,7 +2741,7 @@ function openTagsModal() {
 
     <div class="ot-field">
       <label id="raw-input-lbl" for="raw-input">Raw FIX message (delimiter: | · session auto-fills 8, 9, 49, 56, 34, 52, 10)</label>
-      <textarea id="raw-input" rows="5" class="mono" placeholder="35=D|11=RAW-ORD-1|21=1|55=AAPL|54=1|38=100|40=2|44=195.50|59=0" oninput="scheduleRawValidate()"></textarea>
+      <textarea id="raw-input" rows="5" class="mono" placeholder="${p.standard_orders ? '35=D|11=RAW-ORD-1|21=1|55=AAPL|54=1|38=100|40=2|44=195.50|59=0' : '35=…|tag=value|…'}" oninput="scheduleRawValidate()"></textarea>
     </div>
 
     <div id="raw-issues"></div>
@@ -3659,6 +3702,7 @@ async function showCharts(host, current, base) {
 }
 
 /*TESTS*/
+/*FAULTS*/
 /*DOCK*/
 function setView(v) {
   if (v !== 'load') {

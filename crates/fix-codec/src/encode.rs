@@ -70,7 +70,7 @@ impl<'e> Body<'e> {
 
     /// Adds a data field and its length field. The data can contain SOH.
     pub fn data_field(&mut self, length_tag: u32, data: &[u8]) -> &mut Self {
-        let data_tag = tag::data_tag_for(length_tag);
+        let data_tag = tag::data_tag_for(&tag::DATA_FIELDS, length_tag);
         assert!(data_tag.is_some(), "tag {length_tag} is not a length field");
         assert!(
             !data.is_empty(),

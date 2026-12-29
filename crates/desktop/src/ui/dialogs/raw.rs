@@ -1,6 +1,6 @@
 use egui::{self, RichText};
-use fix_dict::Version;
 use fixtester_desktop::design::{field, panel, space};
+use fixtester_desktop::dialect::Dialect;
 use fixtester_desktop::model::raw::{
     RawDelimiter, RawFieldStatus, RawFixAnalysis, RawFixOptions, RawValidationSeverity,
     analyze_raw_fix, build_raw_application, format_wire_with_delimiter, sample_raw_fix,
@@ -14,7 +14,7 @@ use crate::ui::theme::{self, Palette};
 
 pub(in crate::ui) struct RawDraft {
     pub(super) id: i64,
-    pub(super) version: Version,
+    pub(super) dialect: Dialect,
     pub(super) sender: String,
     pub(super) target: String,
     pub(super) text: String,
@@ -28,7 +28,7 @@ impl Workspace {
     pub(super) fn raw_dialog(&mut self, ui: &mut egui::Ui, draft: &mut RawDraft) -> bool {
         let p = self.palette();
         let analysis = analyze_raw_fix(
-            draft.version,
+            draft.dialect,
             &draft.sender,
             &draft.target,
             &draft.text,
@@ -60,7 +60,7 @@ impl Workspace {
         p: &Palette,
     ) {
         ui.horizontal_wrapped(|ui| {
-            kit::badge(ui, p, Tone::Accent, draft.version.begin_string());
+            kit::badge(ui, p, Tone::Accent, draft.dialect.begin_string());
             let msg_badge = match (&analysis.msg_type, &analysis.msg_name) {
                 (Some(kind), Some(name)) => format!("35={kind} · {name}"),
                 (Some(kind), None) => format!("35={kind} · Custom"),
@@ -74,15 +74,18 @@ impl Workspace {
             kit::badge(ui, p, msg_tone, &msg_badge);
             validation_status_pill(ui, analysis, p);
             ui.separator();
-            for (label, kind) in [
+            // The samples have the standard meaning of their tags.
+            let samples = [
                 ("Sample D", "D"),
                 ("Sample G", "G"),
                 ("Sample F", "F"),
                 ("Sample 8", "8"),
-            ] {
+            ];
+            let samples = draft.dialect.standard_orders().then_some(samples);
+            for (label, kind) in samples.into_iter().flatten() {
                 if ui.small_button(label).clicked() {
                     draft.options.delimiter = RawDelimiter::Pipe;
-                    draft.text = sample_raw_fix(draft.version, kind);
+                    draft.text = sample_raw_fix(draft.dialect.version(), kind);
                     self.notice.clear();
                 }
             }
@@ -136,7 +139,7 @@ impl Workspace {
                 .on_disabled_hover_text(first_err);
             if resp.clicked() {
                 let result = build_raw_application(
-                    draft.version,
+                    draft.dialect,
                     &draft.sender,
                     &draft.target,
                     &draft.text,
@@ -239,8 +242,10 @@ fn raw_controls_bar(
         });
         ui.add_space(space::XS);
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut draft.options.auto_cl_ord_id, "Fresh 11 (ClOrdID)")
-                .on_hover_text("Generate a unique ClOrdID (tag 11) on every send");
+            if draft.dialect.keeps_field(11) {
+                ui.checkbox(&mut draft.options.auto_cl_ord_id, "Fresh 11 (ClOrdID)")
+                    .on_hover_text("Generate a unique ClOrdID (tag 11) on every send");
+            }
             ui.checkbox(&mut draft.options.auto_transact_time, "Auto 60 (TransactTime)")
                 .on_hover_text("Stamp tag 60 with current UTC time when required or present");
             ui.checkbox(&mut draft.options.skip_dict_validation, "Skip FIX validation")
@@ -270,7 +275,11 @@ fn raw_input_editor(ui: &mut egui::Ui, draft: &mut RawDraft, p: &Palette) {
                 .desired_width(f32::INFINITY)
                 .desired_rows(6)
                 .char_limit(MESSAGE_MAX)
-                .hint_text("35=D|11=RAW-ORD-1|21=1|55=AAPL|54=1|38=100|40=2|44=195.50|59=0"),
+                .hint_text(if draft.dialect.standard_orders() {
+                    "35=D|11=RAW-ORD-1|21=1|55=AAPL|54=1|38=100|40=2|44=195.50|59=0"
+                } else {
+                    "35=…|tag=value|…"
+                }),
         )
         .labelled_by(label.id);
     if draft.focus {

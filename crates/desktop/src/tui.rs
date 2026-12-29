@@ -19,8 +19,8 @@ use ratatui::backend::CrosstermBackend;
 
 use crate::Result;
 use crate::engine::{
-    Engine, EngineSnapshot, EntryInspection, OrderRequest, ProfileInput, ProfileSnapshot,
-    QuickExecutionRequest, RawFixRequest,
+    DictionaryInput, Engine, EngineSnapshot, EntryInspection, OrderRequest, ProfileInput,
+    ProfileSnapshot, QuickExecutionRequest, RawFixRequest,
 };
 use crate::load::{BenchmarkReport, LoadConfig, LoadGlobals, LoadStatus, ScheduleKind};
 use crate::model::OrderKind;
@@ -518,6 +518,12 @@ impl TuiApp {
     }
 
     fn open_new_order_modal(&mut self) {
+        if self.current_profile().is_some_and(|p| !p.standard_orders) {
+            self.set_err(
+                "The dictionary of this session changes the order fields. Press 't' for Raw FIX.",
+            );
+            return;
+        }
         let draft = self.snap.last_order_draft.clone();
         let symbol = draft
             .as_ref()
@@ -589,21 +595,24 @@ impl TuiApp {
                 ("Role (initiator/acceptor)", "initiator".into()),
                 ("Address (IP:port)", "127.0.0.1:9876".into()),
                 ("Heartbeat (s)", "30".into()),
+                ("QuickFIX XML (optional)", String::new()),
             ],
             active: 0,
         });
     }
 
     fn open_raw_tags_modal(&mut self) {
+        let sample = if self.current_profile().is_none_or(|p| p.standard_orders) {
+            "35=D|11=RAW-1|21=1|55=AAPL|54=1|38=100|40=2|44=195.50|59=0"
+        } else {
+            "35="
+        };
         self.modal = Some(FormModal {
             kind: ModalKind::RawTags,
             title: "Send Raw FIX Message (| delimited) — Tab next, Enter send, Esc cancel".into(),
             fields: vec![
                 ("Delimiter (|, soh, ;, tab)", "|".into()),
-                (
-                    "Raw FIX Message",
-                    "35=D|11=RAW-1|21=1|55=AAPL|54=1|38=100|40=2|44=195.50|59=0".into(),
-                ),
+                ("Raw FIX Message", sample.into()),
                 ("Fresh 11 ClOrdID (yes/no)", "no".into()),
                 ("Auto 60 TransactTime (yes/no)", "yes".into()),
             ],
@@ -978,6 +987,16 @@ impl TuiApp {
     }
 
     fn submit_profile_modal(&mut self, modal: &FormModal) {
+        let path = modal_field(modal, 7);
+        let dictionary = if path.trim().is_empty() {
+            Ok(DictionaryInput::Standard)
+        } else {
+            DictionaryInput::read(&path)
+        };
+        let dictionary = match dictionary {
+            Ok(dictionary) => dictionary,
+            Err(err) => return self.set_err(err.to_string()),
+        };
         let input = ProfileInput {
             id: None,
             name: modal_field(modal, 0),
@@ -987,6 +1006,7 @@ impl TuiApp {
             role: modal_field(modal, 4),
             address: modal_field(modal, 5),
             heartbeat: modal_field(modal, 6).trim().parse().unwrap_or(30),
+            dictionary,
         };
         match self.engine.save_profile(&input) {
             Ok(id) => {
@@ -1211,6 +1231,7 @@ mod tests {
                 role: "initiator".into(),
                 address: "127.0.0.1:9876".into(),
                 heartbeat: 30,
+                dictionary: crate::engine::DictionaryInput::Keep,
             })
             .unwrap();
 
@@ -1236,7 +1257,9 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
         terminal.draw(|f| render::draw(f, &app)).unwrap();
         let help_text = buffer_to_string(terminal.backend().buffer());
-        assert!(help_text.contains("Shortcuts"));
+        for text in ["Shortcuts", crate::VERSION, crate::ABOUT, "Quit cleanly"] {
+            assert!(help_text.contains(text), "{text}");
+        }
 
         let mut short_term = Terminal::new(TestBackend::new(60, 10)).unwrap();
         short_term.draw(|f| render::draw(f, &app)).unwrap();
@@ -1271,6 +1294,7 @@ mod tests {
             customer: format!("{label}-CUST"),
             account: String::new(),
             additional_tags: String::new(),
+            suite: None,
         };
         engine
             .save_load_globals(group("Perf", "SPY"), false)
@@ -1296,6 +1320,38 @@ mod tests {
         assert_eq!(book.group("Desk").unwrap().symbols, "TSLA");
         assert_eq!(book.group("UAT").unwrap().symbols, "IBM");
         assert_eq!(book.default_label, "UAT");
+        engine.shutdown();
+    }
+
+    #[test]
+    fn tui_adds_a_profile_with_its_own_dictionary_and_offers_only_raw_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("venue.xml");
+        std::fs::write(&file, crate::dialect::tests::VENUE).unwrap();
+        let engine = Engine::open(&dir.path().join("venue.sqlite3")).unwrap();
+        let mut app = TuiApp::new(engine.clone()).unwrap();
+
+        press(&mut app, KeyCode::Char('p'));
+        to_field(&mut app, 7);
+        type_text(&mut app, "/missing/venue.xml");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.notice_error, "{}", app.notice);
+        assert!(engine.profiles().unwrap().is_empty());
+
+        press(&mut app, KeyCode::Char('p'));
+        to_field(&mut app, 7);
+        type_text(&mut app, file.to_str().unwrap());
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.notice_error, "{}", app.notice);
+        let mut terminal = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        terminal.draw(|f| render::draw(f, &app)).unwrap();
+        let screen = buffer_to_string(terminal.backend().buffer());
+        assert!(screen.contains("FIX.4.4 (venue.xml)"), "{screen}");
+
+        press(&mut app, KeyCode::Char('n'));
+        assert!(app.modal.is_none() && app.notice_error);
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(app.modal.as_ref().unwrap().fields[1].1, "35=");
         engine.shutdown();
     }
 

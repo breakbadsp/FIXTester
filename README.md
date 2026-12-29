@@ -37,6 +37,9 @@ binary**:
 
 # 6. Headless Load & Benchmark runner (CI/CD & automated QA)
 ./fixtester --load-config ./load-config.json --load-report-out ./report.html
+
+# 7. Headless OMS regression suite, compared with an earlier run
+./fixtester --suite-config ./suite.json --suite-baseline ./last.json --suite-report-out ./now.json
 ```
 
 The headless runner exits 0 only when the run status is Passed or Completed
@@ -142,6 +145,9 @@ In the extracted Linux package, run `./start.sh` to launch FIXTester in
 the background. The launcher prints the process ID and log path. Each
 launch writes stdout and stderr to `logs/fixtester-<UTC timestamp>-<PID>.log`
 beside the executable. Use `./fixtester --version` to check the version.
+The version ends with the git commit of the build, for example
+`FIXTester 0.23.0 (4b8ecbf)`. `-dirty` marks uncommitted changes, and the
+commit is `unknown` for a build without git. Each UI shows the same text.
 Run `./fixtester` to keep it in the foreground. To stop a packaged Linux
 instance, run `./kill.sh PID` with the process ID from the launcher.
 The script checks the executable and sends SIGTERM. After five seconds,
@@ -162,7 +168,9 @@ and saved session settings. Saved reports remain available.
    sequence numbers. It allows up to eight running sessions.
 
 FIXTester manages Logon, Heartbeat, TestRequest, Logout, and resend
-requests. It replies with gap fills and does not replay orders.
+requests. It replies with gap fills and does not replay orders. Only the
+[outage test](#lost-connections-and-restarts-with-open-orders) sends its own
+messages again, because the OMS must get them after a disconnect.
 A frame with a known boundary and a bad checksum stays in history.
 Recovery can continue on the same connection. An unknown frame boundary
 closes the connection. Session deadlines use elapsed time. FIX timestamps
@@ -201,6 +209,38 @@ keeps the old message history.
 
 Use a test peer on a trusted network. The application does not require
 a FIXSim process, a database server, or an Internet connection.
+
+### Use the dictionary of a venue
+
+Some venues use standard tags and message types for other purposes. Give such a
+session its own dictionary: in **Add profile** or **Edit profile**, set
+**Dictionary** to **QuickFIX XML** and select the file (desktop and TUI: enter
+its path). In a [suite file](#run-it-from-the-command-line), add
+`"dictionary": "/path/to/venue.xml"` to a session.
+
+The file replaces the standard dictionary for that session. So it must be
+complete: list each message, field, group and enum value that the venue uses,
+not only the changes, and the session messages (Logon, Heartbeat and so on). FIXTester keeps a copy with the profile. Select the file
+again after you change it.
+
+- The timeline, the inspector, Raw FIX and the conformance checks use the names,
+  types, groups and required fields of the file.
+- If the file gives an order message, or a field or code of one, another meaning,
+  the order forms, the blotter, automation, load tests, DMA history analysis and
+  the OMS suite are off for the session. They would show or send wrong data. Use
+  **Raw FIX** to send.
+- FIXTester compares the names of the fields and the descriptions of the codes
+  with the standard ones. If a code keeps its standard meaning, give it the
+  description of the public QuickFIX files, for example `GOOD_TILL_CANCEL`, or no
+  description. Another wording counts as another meaning.
+- Raw FIX puts the header fields of the file first. It cannot send a repeating
+  group in the header.
+- The session layer stays standard: Logon, sequence numbers, resends, and the
+  tags that they use. Logon carries no extra fields of the venue.
+- The BeginString must be `FIX.4.2`, `FIX.4.3` or `FIX.4.4`, and equal to the FIX
+  version of the profile. The file must be UTF-8, at most 4 MiB.
+- A FIX log that you import for a conformance check is read with the standard
+  dictionary.
 
 ## Automate acceptor responses
 
@@ -255,7 +295,8 @@ this occurs.
 | Ctrl+K | Open Cancel order. |
 | Ctrl+T | Open the application tag editor. |
 | Ctrl+F | Focus timeline search. |
-| Escape | Close the current dialog. |
+| F1 | Open the help. The **Help** button in the top bar does the same. |
+| Escape | Close the help or the current dialog. |
 
 The desktop and the web both have **Dark**, **Light**, and **Meadow Jade** themes.
 
@@ -450,28 +491,92 @@ Review the endpoint and templates in **Preview test**. Isolated scenarios
 can send invalid frames and change peer sequences. The runner closes its
 connection at the end. It does not reset the peer or update Workstation
 sequence numbers. Coordinate a fresh peer session before repeating a test.
+**All safe scenarios** and **All scenarios** run the list in one go, with a new
+connection at sequence 1 for each scenario. Use them only with a peer that
+resets its sequence numbers on each connection; any other peer refuses every
+Logon after the first. The summary counts a scenario as completed only when it
+passed or failed.
 
 A new analysis replaces the current in-memory recording. Web clients on the
 same host share it. **Save recording** includes original bytes, even in
 Private mode. Protect the file as you would a FIX session log.
 
+### Session faults
+
+**Session faults** plays a counterparty that breaks the FIX session rules in
+one way at a time, and checks how your engine reacts. The role of the selected
+profile decides the side:
+
+- An initiator profile connects to your acceptor as the client.
+- An acceptor profile listens on its address and waits for your engine's
+  outbound session, so it tests the client side of your engine as the venue.
+
+The faults cover transport and framing, Logon, sequence and recovery, and bad
+messages. The panel lists each one with its expected reaction, which follows
+the FIX session-level test cases, not the behaviour of FIXTester's own engine.
+Where FIX allows more than one reaction, the result says which one occurred.
+**Run test** is separate: it starts each connection at sequence 1.
+
+1. Save a dedicated test profile with the CompIDs and address that your engine
+   expects. Keep it stopped in Workstation, with both sequence numbers at 1.
+2. Use a short HeartBtInt. The silent-peer scenario waits for more than two
+   heartbeat intervals. An initiator profile sets the interval itself. For an
+   acceptor profile, your engine sets it in its Logon.
+3. Set **First MsgSeqNum** to the number that your engine expects next, or reset
+   its session. FIXTester continues the numbers from one scenario to the next,
+   and accepts any number that your engine starts at.
+4. For an acceptor profile, set **Wait for the peer** above the reconnect interval
+   of your engine. Each scenario needs one or two new connections.
+5. Select **Preview session faults**, check the target, then run.
+
+Three scenarios are safe: a clean Logout, a split message and two joined
+messages. All others are marked **Disruptive**, because the peer can drop the
+session or change its sequence numbers. The suite sends no orders.
+
+Each scenario first proves a clean session with a TestRequest. A peer that
+does not get that far is **Inconclusive**, never Pass. A pass needs evidence
+that the peer is still in step after the fault, or that it ended the session
+where FIX allows that. A missing reaction at the deadline fails.
+
+Constraints:
+
+- Connections are plain TCP.
+- The wrong and missing password scenarios need an initiator profile, FIX 4.3
+  or 4.4, and the credentials that the peer accepts. FIXTester keeps them in memory
+  only and hides them in the preview and the transcript. **Save recording** and
+  **Show original bytes** include them.
+- **Wrong repeating group count** uses News (35=B). It is inconclusive when the
+  peer does not support that message.
+- For an engine that resets its numbers on each Logon (141=Y), the two Logon
+  scenarios with a wrong MsgSeqNum are inconclusive on the venue side.
+- A stopped run closes the connection without a Logout.
+- The suite does not test NextExpectedMsgSeqNum (789), 141=Y inside a live
+  session, a second connection with the same CompIDs, or encryption and signatures.
+
 ### OMS regression (DMA)
 
 **OMS regression (DMA)** checks the order state machine of a DMA OMS from
 both sides. FIXTester is the client on the OMS inbound leg and the venue on
-its outbound leg. It runs 19 scenarios, one order each: acknowledgement,
-fills, venue reject, cancel and replace with their pending states and
-rejects, fills while a cancel or replace is pending, unsolicited cancel,
-done for day, expiry, restatement, trade bust, and trade correction.
+its outbound leg. It runs 84 scenarios, one or two orders each: acknowledgement,
+fills, venue and business rejects, order types (market, stop, stop limit),
+TimeInForce (IOC, FOK, GTC, GTD), cancel and replace with their pending states
+and rejects, fills while a cancel or replace is pending, unsolicited venue
+changes, trade bust and correction, order status, mass cancel, and multileg
+orders. In 35 of them FIXTester is a faulty client or a faulty venue. Mass cancel and multileg need FIX 4.3 or 4.4 on both legs and are
+skipped otherwise.
+
+The list covers each order state change once, not every combination of order
+type, TimeInForce and event. It leaves out quotes, market data, allocations,
+lists and crosses.
 
 1. Save an initiator profile that connects to the OMS inbound port and an
    acceptor profile for the OMS outbound session.
 2. Start both in Workstation. Start the venue without execution automation.
    The suite sends every venue reply.
-3. Open the panel, select both sessions, and enter the symbol, side,
-   quantity, limit price and any tags the OMS needs for routing, for example
-   `1=ACCOUNT;100=XNAS`. A standard tag goes only on requests whose FIX
-   dictionary defines it. A custom tag goes on every request.
+3. Open the panel, select both sessions, and enter what the OMS needs to
+   accept an order in the **test profile** below.
+4. **Check setup** sends one order and closes it. If the OMS refuses it, the
+   refusal text shows what the profile still needs. Then run the regression.
 
 A scenario passes when the OMS forwards each request to the venue with the
 same terms and a linked ClOrdID/OrigClOrdID chain, and relays each venue
@@ -479,7 +584,180 @@ reply to the client exactly once with the same ExecType, OrdStatus,
 quantities, AvgPx and last fill, the client's ClOrdID chain, and an
 ExecRefID that names the client's ExecID. The two legs can use different FIX
 versions. The suite compares meaning, for example FIX 4.4 `150=F` against
-FIX 4.2 `150=1`/`2` with `20=0`.
+FIX 4.2 `150=1`/`2` with `20=0`. The run also fills **Problems**: failed
+scenarios next to the dictionary and session checks of both legs.
+
+#### Faulty client requests and faulty venue reports
+
+In these two groups FIXTester sends a wrong message on purpose, and then goes on
+with the order. The next correct step shows whether the order state survived.
+
+- **Client faults** must get a refusal: a used ClOrdID, a missing or undefined
+  value, a price or quantity off the tick or the lot, an instrument that the
+  OMS must refuse, a cancel or replace of an unknown or closed order, one while
+  another request is open, and a replace below CumQty. Any refusal message is
+  right: an order reject (`35=8`), `35=9`, `35=j` or `35=3`. A PossResend
+  order (`97=Y`) must go to the venue once.
+- **Venue faults** must not change the order: a repeated ExecID, a late
+  acknowledgement, a bust or correction of a fill that is unknown or already busted,
+  and a report for an unknown order. A real trade that does not fit (an overfill, a fill
+  after a cancel, reject or expiry, a fill with wrong totals) can go to the client
+  with the right totals, or stay with the OMS. The latter is a note.
+
+FIX often allows more than one reaction. The suite accepts each of them, and the
+reason of a pass says which one happened.
+
+An OMS can leave the tick, the lot and the state of an order to the venue. FIXTester
+then rejects the request as the venue, and the client must get that reject. The
+other faulty orders must stop at the OMS. **Who refuses a faulty request** in the
+test profile changes this for a group or a scenario: `oms` means that nothing may
+reach the venue, `venue` means that it may.
+
+If a correct step fails before the fault, the scenario is inconclusive, because another
+scenario judges that step. FIXTester closes the orders of a failed faulty scenario. The
+faulty messages are not listed in **Problems**, but **Analyze DMA history** does not know
+that they were sent on purpose.
+
+To keep these messages away from a shared test system, set **Reason to skip** for
+the two groups. The restricted and the unknown instrument scenarios run only if the
+profile names those instruments. PossDup (`43=Y`) needs an old sequence number, so
+**Session faults** covers it.
+
+#### Several orders at the same time
+
+**Orders at the same time** (2 to 10) runs that many scenarios together on the
+same two sessions, with the same symbol, side and price. It finds state that
+leaks from one order to another: a report with the ClOrdID of another order, a
+CumQty that counts two orders, or an ID that two orders share. The failure names
+both orders.
+
+- The seed fixes the order of FIXTester's messages on each leg. The result shows
+  it. Enter it to run the same mix again.
+- Each order of a round has its own quantity: the first keeps yours, and each
+  other one adds 10 lots. The quantity pairs a venue order with its client order,
+  so the profile cannot expect another OrderQty (38) on a new order.
+- One scenario runs as that many copies. Mass cancel runs alone, because it applies
+  to every order in the symbol. The faulty scenarios, and the cancel or
+  replace of a filled order, also run alone: a faulty message can lack the field that
+  names its order.
+- The venue cancels each order that a script leaves open. If the OMS does not
+  relay that cancel, the scenario still passes and has a note.
+- An OMS that refuses similar orders in a short time makes a scenario inconclusive.
+
+On the command line, add `"together": 4` and `"seed": 7` to `oms`. A baseline
+from a run with one order at a time is valid: a scenario that is worse only in
+the mix points at shared state.
+
+#### Lost connections and restarts with open orders
+
+**Outage test** replaces the scenarios. It opens eight orders: acknowledged,
+partly filled, pending cancel, and orders with a request or a new order that
+is still on its way. Then it drops the client leg, the venue leg or both, or
+waits while the OMS restarts. The venue fills, cancels, rejects and acknowledges
+while a leg is down. After the logon and the resend:
+
+- Each venue report reaches the client once, in order, with the right state.
+- A message that the OMS sends again has PossDupFlag (43=Y) and OrigSendingTime (122).
+- Each open order still accepts a cancel or a replace, and the venue closes all
+  of them.
+
+| Outage test | What drops |
+|---|---|
+| Drop the client leg, the venue leg, both legs | FIXTester closes its connection for half a second. With both, each leg returns first once. |
+| Drop each leg, then both | All four of these |
+| I restart the OMS | FIXTester waits up to 5 minutes for you to stop it, and 5 minutes to start it. |
+| The restart command | FIXTester runs the **Restart command** of the test profile |
+
+- The restart command runs in `/bin/sh` (`cmd` on Windows) as your user, on the
+  computer that runs FIXTester. It is blank by default. It can go on running as
+  the OMS: FIXTester does not wait for its end or stop it. An exit code other than 0
+  before the OMS is back makes the test inconclusive.
+- A web server without an access token does not run the command or change it, so
+  another program on the computer cannot use it. Start the web server with a token,
+  or use the desktop or the command line.
+- The OMS must log on again within **Reconnect** (60 s, up to 1 hour) and keep its sequence
+  numbers. FIXTester refuses a Logon with `141=Y`, and the test is then
+  inconclusive, because a reset hides what was lost. A Logon with a lower MsgSeqNum
+  and no reset is a failure.
+- After the reconnect, the client sends new requests when the OMS has sent nothing
+  for half a second, or after 5 seconds. An OMS can refuse a request while it
+  still catches up, so an earlier one would prove nothing.
+- These reactions pass with a note: PossResend (97=Y) on a request or a report that was
+  already sent, a status report with the right state, a status request to the
+  venue, and the OMS's own pending report in place of the venue's. The scenarios
+  above still want the venue's.
+- Some systems cancel all orders of a client that disconnects. The test is then
+  inconclusive, and the reason names it.
+- A request that was on its way when the leg dropped can be refused with a note. A
+  cancel that the OMS refuses after the reconnect is a failure.
+- An OMS that drops a leg more than 5 times after it came back stops the test, and
+  the result is inconclusive.
+- A stopped test can leave its orders open in the OMS. The reason says so.
+
+On the command line, add `"outage"` to `oms`: `"client"`, `"venue"`, `"both"`,
+`"all"`, `"restart"` or `"restart_command"`, and `"reconnect_ms"` for a slower OMS. The
+report has its own suite name, so a baseline comes from an earlier outage test.
+
+#### Test profile
+
+A profile holds the values of one system under test, so you enter them once.
+It is saved under the same label as a load test's global group. Both use the
+same symbol, account and customer. Import and export move it as JSON.
+
+**Settings for** chooses the level: every scenario, one group of scenarios, or
+one scenario. A blank field shows the value of the level above. Tag lists add
+up, and the last entry for a tag wins.
+
+| Field | Entry |
+|---|---|
+| Instruments, multileg legs | `AAPL`, or tags such as `55=AAPL;167=OPT;200=202612;201=1;202=150` |
+| Client and venue tags | `100=XNAS;D,G:9001=DESK`. `D,G:` limits a tag to those message types. `9001=` removes the tag of a higher level. |
+| Order types, TimeInForce | The codes that the OMS supports. Scenarios that need another code are skipped. |
+| Restricted and unknown instrument | One that the OMS must refuse, and one that it does not know. Blank skips the scenario. |
+| Who refuses a faulty request | Blank as described above, the OMS, or the OMS or the venue |
+| Person's deadline | Set it if a person answers cancels and replaces. A request that nobody answers is then inconclusive, not failed. |
+| Restart command | Only the [outage test](#lost-connections-and-restarts-with-open-orders) uses it. |
+| Expected at venue, at client | What the OMS does to a field: `1=ACC01`, `(same)`, `(present)`, `(dropped)` or `(any)`, for example `account=STREET;customer=(same);9001=(dropped)` |
+| Allowed tags and values | More custom tags and values for the dictionary check |
+
+A tag or an expected value without message types applies to each message whose
+FIX version defines the field, and a custom tag to every message. A tag inside a
+repeating group also needs the count tag, for example `78=1;79=ACC01;80=100`. To
+expect a route only on new orders, write `D:100=XLON`. The suite
+sets the order terms itself (for example TimeInForce and StopPx), so it refuses
+those tags.
+
+An OMS can lawfully map an account or drop a custom tag, and the suite cannot
+know which is right. Without an expected value, these changes do not fail a
+scenario. **Problems** lists them as notes:
+
+- account, customer, trader, ExDestination and the added tags
+- a lost reject text or CxlRejReason, and a changed TransactTime
+- a new OrderID to the client after a replace
+- a lost security identifier or exchange (for example 48, 22 and 207)
+- an option field that the venue's FIX version writes in another field, when that
+  field is missing too: the maturity day in 205 or 541, the security type in 167
+  or CFICode (461), and call or put in 201 or CFICode (461)
+
+An expected value turns such a note into a pass or a failure. If the OMS writes
+an option field in another tag, name the tag that the venue receives, for example
+`541=20261219`. Quantities,
+prices, order type, TimeInForce, instrument and leg fields always fail when they
+change, unless the profile expects it. So do missing leg fields and the fields that
+name an option. The ID chain and the order state
+(for example OrdStatus, CumQty and LeavesQty) are always checked. The profile
+cannot switch them off.
+
+**Analyze DMA history** gives the same relay check for orders that you trade by
+hand. Trade through the OMS with both sessions in Workstation, then select it
+in the Timeline or in this panel. It sends no messages. Saved history does not
+say which venue order belongs to which client order, so FIXTester pairs them by
+ID, then by order terms and arrival order. An OMS that rejects or answers a
+request itself passes. Two orders with the same terms sent close together can
+be paired the wrong way round when the OMS drops one of them. When a session
+reaches the storage limit, both legs start at the same time. For 60 seconds after
+that time, a venue request or client report without a partner is **Could not
+check**, because its partner can be older.
 
 Constraints:
 
@@ -491,10 +769,89 @@ Constraints:
   cannot count as its relay. If the OMS's own ack arrives after that reply,
   the two copies look the same, so a missing relay of a pending report can
   go unseen in that case.
-- The quantity must be a multiple of 10, so each expected AvgPx is an exact
-  decimal.
+- When the OMS refuses a request itself, for example an order type that it does
+  not support, the scenario is inconclusive and shows the refusal text. A valid
+  service of the OMS's own is a note: New before an immediate fill, a status
+  answer with the right state, an order reject in place of a business reject,
+  or a status query to the venue.
+- A program that answers cancels and replaces in the OMS must act within the
+  reply deadline.
+- Late messages about the order of an earlier scenario are ignored and counted
+  in a note.
+- Mass cancel opens one order and uses `530=1` for the chosen symbol, so it can
+  cancel other open orders in that symbol. An OMS that cancels each order itself
+  instead of forwarding the request is inconclusive.
+- The quantity must be a multiple of 10 lots, and the price a multiple of the
+  tick, so each expected AvgPx is an exact decimal.
 - Session sequence numbers stay with the Workstation sessions. A failed
-  scenario can leave its order open in the OMS.
+  scenario of the other groups can leave its order open in the OMS.
+
+#### Run it from the command line
+
+`--suite-config` runs the same suite without a user interface, for example
+once for each OMS build. Start the OMS first, because the client session
+connects once. FIXTester waits until both sessions are active, runs the suite,
+prints the result, writes the reports and logs out.
+
+```json
+{
+  "client": {"version": "FIX.4.4", "sender": "CLIENT", "target": "OMS", "address": "127.0.0.1:9876"},
+  "venue": {"version": "FIX.4.4", "sender": "VENUE", "target": "OMS", "address": "127.0.0.1:9877"},
+  "restart_sequences": true,
+  "connect_timeout_ms": 30000,
+  "oms": {"symbol": "ACME", "side": "1", "qty": 100, "price": "10.25",
+          "extra": "1=ACCOUNT;100=XNAS", "reply_ms": 5000}
+}
+```
+
+- `client` and `venue` each hold a session or the name of a saved profile.
+  `name` and `heartbeat` (30) are optional. FIXTester saves the session in the
+  data directory, where it replaces the name, address, role and heartbeat of a
+  profile with the same version and CompIDs. Use a separate `--data-dir` to
+  leave your Workstation profiles alone and to run while Workstation is open.
+- `oms` takes the settings of the form. Add `"only": "full_fill"` for one
+  scenario. In place of the order settings, `"profile"` takes an exported test
+  profile, or the label of one in the data directory. `"preflight": true` is
+  **Check setup**.
+- `restart_sequences` starts both sessions at 1, for an OMS that starts without
+  saved sequence numbers. The default (`false`) continues from the last run.
+
+```bash
+# The first run makes the baseline.
+./fixtester --data-dir ./suite-data --suite-config suite.json --suite-report-out build-41.json
+# The next build is compared with it.
+./fixtester --data-dir ./suite-data --suite-config suite.json --suite-baseline build-41.json \
+    --suite-report-out build-42.json --suite-junit-out build-42.xml
+```
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | As expected. Each scenario passed, or none is worse than the baseline. |
+| 1 | A scenario did not pass and the baseline does not explain it. |
+| 2 | No verdict: a wrong option or file, no session, no scenario ran, or the run was cut short. This wins over a failure before the cut. |
+
+A signal ends the run without a Logout or a report, with the shell's code for
+that signal.
+
+- Without a baseline, only a pass is expected. An inconclusive or skipped
+  scenario also gives 1. On FIX 4.2, or with a test profile that skips scenarios or
+  names no restricted or unknown instrument, the skipped ones need a baseline.
+- With a baseline, a known result does not fail the run. From best to worst the
+  order is pass, skipped, inconclusive, fail. A worse result, and a scenario that
+  the baseline does not have and that does not pass, gives 1.
+- `--suite-strict` still prints the comparison, but every scenario must pass.
+- The comparison lists scenarios that are worse, newly fixed, changed otherwise,
+  new, or only in the baseline. A known failure with a different reason or note
+  counts as changed. IDs, times and dates in the text do not.
+- A run that was cut short cannot be a baseline.
+- In the JUnit file a known failure is a skipped test, so it has a failure or an
+  error only when the exit code is not 0.
+
+After exit code 2 from a run that did not start, the files of an earlier run stay
+as they were. **The JSON report holds order data**: accounts, prices and each
+message of a scenario. Only its owner can read it, and FIXTester masks credential
+tags, but protect it as you would a FIX session log. The baseline comparison is
+only for the command line. **Set comparison baseline** does not cover this suite.
 
 ## History and storage
 

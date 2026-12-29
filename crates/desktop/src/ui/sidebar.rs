@@ -15,6 +15,10 @@ use super::kit::{self, ButtonKind, Tone};
 use super::theme::{self, Palette};
 use super::{Workspace, WorkspaceView, paint_left_accent};
 
+/// The top bar shows the commit of the build from this width up, where even a `-dirty` commit
+/// leaves room for the full layout name. Help always shows it.
+const WIDE_BAR: f32 = 1220.0;
+
 impl Workspace {
     /// The Sessions panel. `docked` is false where it cannot move: outside Workstation.
     pub(super) fn sidebar(&mut self, ui: &mut egui::Ui, docked: bool) {
@@ -55,15 +59,21 @@ impl Workspace {
     pub(super) fn workspace_tabs(&mut self, ui: &mut egui::Ui) {
         let p = self.palette();
         let active_count = self.sessions.count();
+        let version = if ui.available_width() < WIDE_BAR {
+            fixtester_desktop::RELEASE
+        } else {
+            fixtester_desktop::VERSION
+        };
         ui.horizontal(|ui| {
             theme::brand_mark(ui, font::DISPLAY);
             theme::status_beacon(ui, p.accent, active_count > 0, radius::MD);
             ui.heading(
-                RichText::new(fixtester_desktop::VERSION)
+                RichText::new(version)
                     .size(font::TITLE)
                     .strong()
                     .color(p.text),
-            );
+            )
+            .on_hover_text(fixtester_desktop::VERSION);
             ui.separator();
             ui.selectable_value(&mut self.view, WorkspaceView::Workstation, "Workstation");
             let load = if self.load_panel.coordinator.is_running() {
@@ -87,6 +97,9 @@ impl Workspace {
                 };
                 kit::badge(ui, &p, tone, &format!("{active_count}/{SESSIONS_MAX}"))
                     .on_hover_text("Running sessions");
+                if ui.button("Help").on_hover_text("F1").clicked() {
+                    self.help_open = true;
+                }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     // Pushes the pickers to the right edge, in reading order, and uses a compact
                     // Layout label when narrow so the pickers never overlap the session badge.
@@ -417,7 +430,7 @@ fn session_card(
     let label = format!(
         "   {}{badges}\n   {} · {role} · {}",
         saved.profile.name,
-        saved.profile.version.begin_string(),
+        saved.profile.protocol(),
         phase_label
     );
     let text_color = if selected || pulsing { p.text } else { p.muted };

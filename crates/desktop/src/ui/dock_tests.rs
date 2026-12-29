@@ -73,6 +73,7 @@ fn idle_workspace(path: &Path) -> Driver {
         target: "BROKER".into(),
         address: "127.0.0.1:9500".parse().unwrap(),
         heartbeat: 30,
+        dictionary: None,
     };
     let mut ui = workspace_with_profile(path, &profile);
     ui.settle();

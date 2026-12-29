@@ -68,7 +68,8 @@ async function refreshTests() {
     ct('comparison').textContent = status.comparison;
     ct('stop').hidden = !status.busy;
     await refreshOms(status);
-    for (const id of ['history', 'live', 'import', 'preview', 'run', 'clear', 'replay'])
+    await refreshFaults(status);
+    for (const id of ['history', 'dma-history', 'oms-analyze', 'live', 'import', 'preview', 'run', 'clear', 'replay'])
       ct(id).disabled = status.busy;
     if (status.generation !== tests.generation) {
       const data = await api('/api/tests/results');
@@ -88,13 +89,16 @@ async function refreshTests() {
       tests.detailRequest = (tests.detailRequest || 0) + 1;
       for (const id of ['explain', 'links', 'inspect']) ct(id).replaceChildren();
       if (!ct('case').options.length)
-        ct('case').innerHTML = data.catalogue
-          .filter((s) => s.mode !== 'Observe')
-          .map(
-            (s) =>
-              `<option value="${s.scenario}">${s.mode === 'Isolated' ? 'Isolated · ' : ''}${testLabel(s.scenario)}</option>`,
-          )
-          .join('');
+        ct('case').innerHTML =
+          '<option value="all_safe">All safe scenarios</option>' +
+          '<option value="all">Isolated · All scenarios (incl. disruptive)</option>' +
+          data.catalogue
+            .filter((s) => s.mode !== 'Observe')
+            .map(
+              (s) =>
+                `<option value="${s.scenario}">${s.mode === 'Isolated' ? 'Isolated · ' : ''}${testLabel(s.scenario)}</option>`,
+            )
+            .join('');
       const r = tests.result;
       ct('overview').innerHTML = r
         ? `${verdictHtml(r)}<strong>${r.source} · ${r.version}</strong> · ${r.rows.length} events · ${r.end_ms} ms<br>
@@ -214,14 +218,15 @@ function renderProblems(list, q) {
 }
 function problemCard(p, i) {
   const open = tests.open === i;
-  const first = testRow(p.hits[0].id),
-    last = testRow(p.hits.at(-1).id);
+  const first = p.hits.length ? testRow(p.hits[0].id) : null,
+    last = p.hits.length ? testRow(p.hits.at(-1).id) : null;
   const limit = tests.all[i] ? p.hits.length : 5;
   const hidden = tests.private && !p.public;
   const rows = p.hits
     .slice(0, limit)
     .map((h) => {
       const row = testRow(h.id);
+      if (!row) return '';
       const more = (tests.byMessage.get(h.id) || []).length - 1;
       return `<tr class="pick ${tests.selected === h.id && tests.focusProblem === i ? 'chosen' : ''}" data-msg="${h.id}" data-problem="${i}">
         <td class="mono">#${h.id}</td><td class="mono">${row.time}</td><td>${dirLabel(row.direction)}</td><td class="mono">${row.kind ? '35=' + esc(row.kind) : esc(row.flow)}</td><td class="mono">${esc(row.seq)}</td>
@@ -232,7 +237,7 @@ function problemCard(p, i) {
     <button class="problem-head" data-open="${i}">
       <div class="row">${sevPill(p.severity)}${p.fix_first ? '<span class="pill sell">Fix first</span>' : ''}<span class="muted">${p.area} · ${dirLabel(p.direction)}</span><span class="count">${plural(p.hits.length, 'message')}</span></div>
       <div class="title">${esc(p.title)}</div>
-      <div class="muted">First #${first.id} at ${first.time}${p.hits.length > 1 ? ` · last #${last.id} at ${last.time}` : ''}</div>
+      ${first ? `<div class="muted">First #${first.id} at ${first.time}${p.hits.length > 1 && last ? ` · last #${last.id} at ${last.time}` : ''}</div>` : ''}
     </button>
     ${
       open
@@ -387,13 +392,39 @@ async function testsCommand(op, extra = {}) {
   await refreshTests();
 }
 const testProfile = () => Number(ct('profile').value);
+function pickDmaPair() {
+  omsProfiles();
+  const list = S.snap?.profiles || [];
+  let client = Number(ct('oms-client').value) || null;
+  let venue = Number(ct('oms-venue').value) || null;
+  const sel = list.find((p) => p.id === S.selectedProfile);
+  if (!client) client = (sel?.role === 'initiator' ? sel.id : list.find((p) => p.role === 'initiator')?.id) || null;
+  if (!venue) venue = (sel?.role === 'acceptor' ? sel.id : list.find((p) => p.role === 'acceptor')?.id) || null;
+  if (client) ct('oms-client').value = String(client);
+  if (venue) ct('oms-venue').value = String(venue);
+  return { client, venue };
+}
+async function runDmaHistory() {
+  const { client, venue } = pickDmaPair();
+  if (!client || !venue) {
+    ct('oms').open = true;
+    throw new Error('Select a client initiator and a venue acceptor session for DMA history.');
+  }
+  await testsCommand('dma_history', { client, venue });
+}
 ct('history').onclick = testAction(() => testsCommand('history', { profile: testProfile() }));
+ct('dma-history').onclick = testAction(runDmaHistory);
+ct('oms-analyze').onclick = testAction(runDmaHistory);
 ct('live').onclick = testAction(() => testsCommand('observe', { profile: testProfile() }));
 $('tests-history').onclick = testAction(async () => {
   setView('tests');
   ct('profile').value = S.selectedProfile;
   tests.focus = S.selectedEntry;
   await testsCommand('history', { profile: S.selectedProfile, focus: S.selectedEntry });
+});
+$('tests-dma-history').onclick = testAction(async () => {
+  setView('tests');
+  await runDmaHistory();
 });
 ct('replay').onclick = testAction(() =>
   testsCommand('replay', { generation: tests.generation, custom_tags: ct('custom-tags').value }),
@@ -439,7 +470,17 @@ ct('preview').onclick = testAction(async () => {
 ct('run').onclick = testAction(async () => {
   const plan = tests.plan;
   forgetPlan();
-  if (plan) await testsCommand('run', plan);
+  if (!plan) return;
+  if (plan.scenario === 'all_safe' || plan.scenario === 'all') {
+    await testsCommand('run_all', {
+      profile: plan.profile,
+      include_isolated: plan.scenario === 'all',
+      target: plan.target,
+      reply_ms: plan.reply_ms,
+    });
+  } else {
+    await testsCommand('run', plan);
+  }
 });
 function omsProfiles() {
   const list = S.snap?.profiles || [];
@@ -460,9 +501,11 @@ function omsProfiles() {
     if (prior && [...ct(id).options].some((o) => o.value === prior)) ct(id).value = prior;
   }
 }
-function renderOms(report) {
+function renderOms(report, summary) {
   ct('oms-summary').textContent = report
     ? `${report.client} (${report.client_version}) → OMS → ${report.venue} (${report.venue_version}) · ` +
+      (report.preflight ? `${summary} · ` : '') +
+      (report.mixed ? `${report.mixed.together} orders at a time, seed ${report.mixed.seed} · ` : '') +
       ['Pass', 'Fail', 'Inconclusive', 'Skipped']
         .map((o) => `${report.results.filter((r) => r.outcome === o).length} ${testLabel(o).toLowerCase()}`)
         .join(' · ')
@@ -472,15 +515,135 @@ function renderOms(report) {
       (r) => `<details class="oms-case"><summary>${testPill(r.outcome)} <strong>${esc(r.title)}</strong>
       <span class="muted">${esc(r.reason)}</span></summary>
       ${r.notes.map((n) => `<div class="warn-box">${esc(n)}</div>`).join('')}
+      ${r.differences.map((d) => `<div>${esc(`${d.leg} leg: ${d.field} is ${d.received ?? 'missing'}, sent ${d.sent}`)}</div>`).join('')}
       <pre class="mono wrap">${r.transcript
         .map((l) => `${String(l.ms).padStart(5)} ms ${l.leg.padEnd(6)} ${l.sent ? '→' : '←'} ${esc(l.raw)}`)
         .join('\n')}</pre></details>`,
     )
     .join('');
 }
+const oms = { data: null, group: null, level: '' };
+/** The settings of the chosen level. A scenario key has no colon, a group key starts with one. */
+function omsLayer(level = oms.level) {
+  const suite = oms.group.suite;
+  if (!level) return suite.all;
+  const [map, key] = level[0] === ':' ? ['groups', level.slice(1)] : ['scenarios', level];
+  suite[map] ??= {};
+  return (suite[map][key] ??= {});
+}
+const omsHas = (level) => Object.values(omsLayer(level)).some((v) => v.trim());
+/** What a blank value becomes: the nearest level above that has one. Tag lists add up. */
+function omsAbove(input) {
+  const suite = oms.group.suite;
+  const shared = {
+    instrument: 'normal',
+    side: '1',
+    reply_ms: '5000',
+    account: oms.group.account,
+    customer: oms.group.customer,
+    client_tags: oms.group.additional_tags,
+  };
+  const layers = [shared];
+  if (oms.level) layers.push(suite.all);
+  if (oms.level && oms.level[0] !== ':') {
+    const group = oms.data.catalogue.find((s) => s.scenario === oms.level).group;
+    layers.push(suite.groups?.[group] || {});
+  }
+  const values = layers.map((layer) => (layer[input.key] || '').trim()).filter(Boolean);
+  return /_tags$|_expect$/.test(input.key) ? values.join(';') : values.pop() || '';
+}
+function omsInputs(id, inputs, values, above) {
+  const field = (i) => {
+    const value = values[i.key] || '';
+    const blank = above(i);
+    const attrs = `id="ct-oms-${id}-${i.key}" data-key="${i.key}" title="${esc(i.hint)}"`;
+    if (i.choices.length) {
+      const name = i.choices.find(([code]) => code === blank)?.[1] || '';
+      const list = [['', `Default: ${name}`], ...i.choices];
+      const option = ([code, text]) =>
+        `<option value="${code}" ${code === value ? 'selected' : ''}>${esc(text)}</option>`;
+      return `<select ${attrs}>${list.map(option).join('')}</select>`;
+    }
+    const hint = `placeholder="${esc(blank || i.hint)}"`;
+    return i.key === 'legs'
+      ? `<textarea ${attrs} ${hint} rows="2">${esc(value)}</textarea>`
+      : `<input ${attrs} ${hint} value="${esc(value)}" />`;
+  };
+  const node = ct(`oms-${id}`);
+  node.innerHTML = inputs.map((i) => `<label>${esc(i.label)} ${field(i)}</label>`).join('');
+  node.oninput = (e) => {
+    values[e.target.dataset.key] = e.target.value;
+    omsCommand();
+  };
+}
+function omsLevels() {
+  const name = (level, title) => esc(title) + (omsHas(level) ? ' · has settings' : '');
+  const option = (level, title) => `<option value="${level}">${name(level, title)}</option>`;
+  ct('oms-level').innerHTML =
+    '<option value="">Every scenario</option>' +
+    oms.data.groups
+      .map(({ group, title }) => {
+        const own = oms.data.catalogue.filter((s) => s.group === group);
+        return `<optgroup label="${esc(title)}">${option(`:${group}`, `All: ${title}`)}${own
+          .map((s) => option(s.scenario, s.title))
+          .join('')}</optgroup>`;
+      })
+      .join('');
+  ct('oms-level').value = oms.level;
+}
+function drawOmsForm() {
+  const labels = oms.data.profiles.map((p) => p.label);
+  ct('oms-profile').innerHTML =
+    '<option value="">New</option>' + labels.map((l) => `<option value="${esc(l)}">${esc(l)}</option>`).join('');
+  ct('oms-profile').value = labels.includes(oms.group.label) ? oms.group.label : '';
+  ct('oms-label').value = oms.group.label;
+  omsLevels();
+  omsInputs('system', oms.data.inputs.system, oms.group.suite.system, () => '');
+  omsInputs('layer', oms.data.inputs.layer, omsLayer(), omsAbove);
+}
+function loadOms(group, level = '') {
+  oms.group = structuredClone(group);
+  omsCommand();
+  oms.level = level;
+  drawOmsForm();
+}
+const omsSaved = (label) => oms.data.profiles.find((p) => p.label === label);
+ct('oms-profile').onchange = () => loadOms(omsSaved(ct('oms-profile').value) || oms.data.new_profile);
+ct('oms-label').oninput = () => (oms.group.label = ct('oms-label').value);
+ct('oms-level').onchange = () => {
+  oms.level = ct('oms-level').value;
+  drawOmsForm();
+};
+ct('oms-save').onclick = testAction(async () => {
+  const label = oms.group.label.trim();
+  await api('/api/load/globals', { method: 'POST', body: JSON.stringify(oms.group) });
+  oms.data = await api('/api/tests/oms');
+  loadOms(omsSaved(label), oms.level);
+  toast('Test profile saved.');
+});
+const omsChecked = (text) => api('/api/tests/oms/profile', { method: 'POST', body: text });
+ct('oms-import').onclick = () => ct('oms-file').click();
+ct('oms-file').onchange = testAction(async () => {
+  const file = ct('oms-file').files[0];
+  if (!file) return;
+  try {
+    loadOms(await omsChecked(await file.text()));
+    toast('Test profile imported, not saved yet.');
+  } finally {
+    ct('oms-file').value = '';
+  }
+});
+ct('oms-export').onclick = testAction(async () => {
+  const group = await omsChecked(JSON.stringify(oms.group));
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([JSON.stringify(group, null, 2)], { type: 'application/json' }));
+  link.download = `${group.label.replace(/[^\w-]+/g, '-')}.json`;
+  link.click();
+  URL.revokeObjectURL(link.href);
+});
 async function refreshOms(status) {
   omsProfiles();
-  ct('oms-run').disabled = status.busy;
+  ct('oms-run').disabled = ct('oms-check').disabled = status.busy;
   if (tests.omsMessage === status.message && tests.omsBusy === status.busy) return;
   tests.omsMessage = status.message;
   tests.omsBusy = status.busy;
@@ -489,22 +652,40 @@ async function refreshOms(status) {
     ct('oms-case').innerHTML =
       '<option value="">All scenarios</option>' +
       data.catalogue.map((s) => `<option value="${s.scenario}">${esc(s.title)}</option>`).join('');
-  renderOms(data.report);
+  if (!ct('oms-outage').options.length)
+    ct('oms-outage').innerHTML =
+      '<option value="">None</option>' +
+      data.outages.map((o) => `<option value="${o.outage}">${esc(o.title)}</option>`).join('');
+  oms.data = data;
+  if (!oms.group) {
+    loadOms(omsSaved(data.default_label) || data.new_profile);
+    if (data.notice) toast(data.notice, true);
+  }
+  renderOms(data.report, data.summary);
 }
-ct('oms-run').onclick = testAction(async () => {
-  const only = ct('oms-case').value || null;
-  await testsCommand('suite', {
-    client: Number(ct('oms-client').value),
-    venue: Number(ct('oms-venue').value),
-    symbol: ct('oms-symbol').value,
-    side: ct('oms-side').value,
-    qty: Number(ct('oms-qty').value),
-    price: ct('oms-price').value,
-    extra: ct('oms-extra').value,
-    reply_ms: Number(ct('oms-ms').value),
-    only,
-  });
-});
+const omsCommand = () =>
+  (ct('oms-command').textContent =
+    ct('oms-outage').value === 'restart_command'
+      ? `Runs on the FIXTester computer: ${oms.group.suite.system.restart_command || '(no command)'}`
+      : '');
+ct('oms-outage').onchange = omsCommand;
+const omsNumber = (id) => (ct(id).value.trim() === '' ? null : Number(ct(id).value));
+const runOms = (preflight) =>
+  testAction(() =>
+    testsCommand('suite', {
+      client: Number(ct('oms-client').value),
+      venue: Number(ct('oms-venue').value),
+      profile: oms.group,
+      only: ct('oms-case').value || null,
+      preflight,
+      together: omsNumber('oms-together'),
+      seed: omsNumber('oms-seed'),
+      outage: ct('oms-outage').value || null,
+      reconnect_ms: omsNumber('oms-reconnect') ?? 0,
+    }),
+  );
+ct('oms-run').onclick = runOms(false);
+ct('oms-check').onclick = runOms(true);
 setInterval(() => {
   if (S.view === 'tests') refreshTests();
 }, 600);

@@ -1,7 +1,21 @@
-pub const VERSION: &str = concat!("FIXTester ", env!("CARGO_PKG_VERSION"));
+/// The release alone, for a place that is too narrow for [`VERSION`].
+pub const RELEASE: &str = concat!("FIXTester ", env!("CARGO_PKG_VERSION"));
+
+/// The release and the git commit of this build. `build.rs` finds the commit.
+pub const VERSION: &str = concat!(
+    "FIXTester ",
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("FIXTESTER_COMMIT"),
+    ")"
+);
+
+/// What the app is for, in the Help of each UI.
+pub const ABOUT: &str = "Tests an OMS or a counterparty over FIX 4.2, 4.3 and 4.4.";
 
 pub mod counterparty;
 pub mod design;
+pub mod dialect;
 pub mod engine;
 pub mod load;
 pub mod logging;

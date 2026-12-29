@@ -1,22 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fix_codec::{Decoder, Encoder, Fields, UtcMillis, tag, write_utc_timestamp};
+use fix_codec::{Encoder, Fields, UtcMillis, tag, write_utc_timestamp};
 use fix_dict::{
     MessageView, Strictness, ValidationError, ValidationErrors, VenueDictionary, Version,
-    schema::Dictionary, validate,
+    schema::{Dictionary, FieldType},
+    validate,
 };
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Application, FIELDS_MAX, MESSAGE_MAX, TEXT_MAX, positive_decimal, reserved, wire_text,
+    Application, FIELDS_MAX, MESSAGE_MAX, SESSION_ENVELOPE_TAGS, TEXT_MAX, positive_decimal,
+    reserved, wire_text,
 };
+use crate::dialect::Dialect;
 use crate::{Result, invalid};
-
-/// Session framing and replay header/trailer tags that `fix_session` manages
-/// automatically. Pasting a full FIX message from logs strips these instead of
-/// failing validation.
-const SESSION_ENVELOPE_TAGS: &[u32] = &[8, 9, 34, 49, 52, 56, 10, 43, 97, 122, 369];
 
 static RAW_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -255,22 +253,23 @@ pub fn detect_delimiter(input: &str, current: RawDelimiter) -> Option<RawDelimit
 
 /// Analyzes and validates a raw delimited FIX message for live UI feedback and send gating.
 pub fn analyze_raw_fix(
-    version: Version,
+    dialect: impl Into<Dialect>,
     sender: &str,
     target: &str,
     input: &str,
     options: &RawFixOptions,
 ) -> RawFixAnalysis {
-    let dict = version.dictionary();
+    let dialect = dialect.into();
+    let dict = dialect.dictionary();
     let mut state = ParseState::default();
-    parse_raw_tokens(version, sender, target, input, options, &mut state);
+    parse_raw_tokens(dialect, sender, target, input, options, &mut state);
 
     let msg_name = state
         .msg_type
         .as_deref()
         .and_then(|kind| dict.message(kind).map(|m| m.name.to_owned()));
 
-    let effective = apply_auto_fields(dict, state.msg_type.as_deref(), &state.body, options);
+    let effective = apply_auto_fields(dialect, state.msg_type.as_deref(), &state.body, options);
     let mut tag_status = BTreeMap::<u32, RawFieldStatus>::new();
 
     if let Some(kind) = state.msg_type.as_deref()
@@ -278,7 +277,7 @@ pub fn analyze_raw_fix(
         && effective.len() <= FIELDS_MAX - 8
     {
         validate_dictionary_and_semantics(
-            version,
+            dialect,
             sender,
             target,
             kind,
@@ -291,7 +290,7 @@ pub fn analyze_raw_fix(
 
     let fields = build_parsed_fields(dict, &effective, &tag_status);
     let wire_preview = build_wire_preview(
-        version,
+        dialect,
         sender,
         target,
         state.msg_type.as_deref(),
@@ -325,14 +324,15 @@ pub fn analyze_raw_fix(
 
 /// Parses, validates, and converts a raw delimited FIX message into a sendable `Application`.
 pub fn build_raw_application(
-    version: Version,
+    dialect: impl Into<Dialect>,
     sender: &str,
     target: &str,
     input: &str,
     options: &RawFixOptions,
     time: UtcMillis,
 ) -> Result<Application> {
-    let analysis = analyze_raw_fix(version, sender, target, input, options);
+    let dialect = dialect.into();
+    let analysis = analyze_raw_fix(dialect, sender, target, input, options);
     if !analysis.can_send {
         let first = analysis
             .issues
@@ -348,8 +348,8 @@ pub fn build_raw_application(
         return Err(invalid("Missing MsgType (tag 35)."));
     };
     let mut state = ParseState::default();
-    parse_raw_tokens(version, sender, target, input, options, &mut state);
-    let effective = apply_auto_fields(version.dictionary(), Some(&msg_type), &state.body, options);
+    parse_raw_tokens(dialect, sender, target, input, options, &mut state);
+    let effective = apply_auto_fields(dialect, Some(&msg_type), &state.body, options);
     let mut timestamp = [0u8; 21];
     let utc_now = String::from_utf8_lossy(write_utc_timestamp(time, &mut timestamp)).into_owned();
     let mut final_fields = Vec::with_capacity(effective.len());
@@ -361,7 +361,7 @@ pub fn build_raw_application(
         };
         final_fields.push((entry.tag, value));
     }
-    Application::new(version, &msg_type, final_fields)
+    Application::new(dialect, &msg_type, final_fields)
 }
 
 #[derive(Default)]
@@ -389,7 +389,7 @@ struct EffectiveField {
 }
 
 fn parse_raw_tokens(
-    version: Version,
+    dialect: Dialect,
     sender: &str,
     target: &str,
     input: &str,
@@ -420,13 +420,13 @@ fn parse_raw_tokens(
         return;
     }
     state.token_count = tokens.len();
-    let dict = version.dictionary();
+    let dict = dialect.dictionary();
     let mut pasted_sender: Option<String> = None;
     let mut pasted_target: Option<String> = None;
     for (idx, token) in tokens.iter().enumerate() {
         process_token(
             dict,
-            version,
+            dialect,
             options,
             idx + 1,
             token,
@@ -443,6 +443,7 @@ fn parse_raw_tokens(
         state,
     );
     check_msg_type_and_limits(state);
+    check_header_groups(dialect, state);
 }
 
 fn split_tokens(
@@ -510,7 +511,7 @@ fn split_tokens(
 #[allow(clippy::too_many_arguments)]
 fn process_token(
     dict: &Dictionary,
-    version: Version,
+    dialect: Dialect,
     options: &RawFixOptions,
     position: usize,
     token: &str,
@@ -560,8 +561,7 @@ fn process_token(
         return;
     }
     classify_parsed_tag(
-        dict,
-        version,
+        dialect,
         tag_num,
         field_name,
         val,
@@ -630,8 +630,7 @@ fn validate_token_value(
 
 #[allow(clippy::too_many_arguments)]
 fn classify_parsed_tag(
-    dict: &Dictionary,
-    version: Version,
+    dialect: Dialect,
     tag_num: u32,
     field_name: Option<String>,
     val: &str,
@@ -658,7 +657,7 @@ fn classify_parsed_tag(
         if !state.stripped_tags.contains(&tag_num) {
             state.stripped_tags.push(tag_num);
         }
-        if tag_num == tag::BEGIN_STRING && val != version.begin_string() {
+        if tag_num == tag::BEGIN_STRING && val != dialect.begin_string() {
             push_issue(
                 &mut state.issues,
                 RawValidationSeverity::Warning,
@@ -666,8 +665,8 @@ fn classify_parsed_tag(
                 field_name,
                 format!(
                     "BeginString 8={val} differs from session {} (session will send 8={}).",
-                    version.begin_string(),
-                    version.begin_string()
+                    dialect.begin_string(),
+                    dialect.begin_string()
                 ),
             );
         } else if tag_num == tag::SENDER_COMP_ID {
@@ -677,7 +676,7 @@ fn classify_parsed_tag(
         }
         return;
     }
-    if reserved(dict, tag_num) {
+    if reserved(dialect, tag_num) {
         let label = field_name.as_deref().map_or_else(
             || format!("Tag {tag_num}"),
             |n| format!("Tag {tag_num} ({n})"),
@@ -785,12 +784,33 @@ fn check_msg_type_and_limits(state: &mut ParseState) {
     }
 }
 
+fn check_header_groups(dialect: Dialect, state: &mut ParseState) {
+    let Some(kind) = state.msg_type.as_deref() else {
+        return;
+    };
+    for (number, _) in &state.body {
+        if super::header_group(dialect, kind, *number) {
+            push_issue(
+                &mut state.issues,
+                RawValidationSeverity::Error,
+                Some(*number),
+                dialect
+                    .dictionary()
+                    .field(*number)
+                    .map(|f| f.name.to_owned()),
+                format!("Tag {number} is in a header group. Raw FIX cannot send a header group."),
+            );
+        }
+    }
+}
+
 fn apply_auto_fields(
-    dict: &Dictionary,
+    dialect: Dialect,
     msg_type: Option<&str>,
     body: &[(u32, String)],
     options: &RawFixOptions,
 ) -> Vec<EffectiveField> {
+    let dict = dialect.dictionary();
     let mut out: Vec<EffectiveField> = body
         .iter()
         .map(|(t, v)| EffectiveField {
@@ -799,7 +819,8 @@ fn apply_auto_fields(
             auto: AutoKind::None,
         })
         .collect();
-    if options.auto_cl_ord_id {
+    // A venue can use tag 11 or tag 60 for something else. Its value then stays as typed.
+    if options.auto_cl_ord_id && dialect.keeps_field(11) {
         if let Some(existing) = out.iter_mut().find(|f| f.tag == 11) {
             existing.value = "<auto>".into();
             existing.auto = AutoKind::ClOrdId;
@@ -814,7 +835,11 @@ fn apply_auto_fields(
             );
         }
     }
-    if options.auto_transact_time {
+    let timestamp = dialect.keeps_field(60)
+        && dict
+            .field(60)
+            .is_some_and(|field| field.ty == FieldType::UtcTimestamp);
+    if options.auto_transact_time && timestamp {
         let requires_60 = msg_type
             .and_then(|kind| dict.message(kind))
             .is_some_and(|def| def.body.required.contains(&60));
@@ -836,12 +861,16 @@ fn apply_auto_fields(
             );
         }
     }
+    if let Some(kind) = msg_type {
+        // The checks and the preview read the order that goes on the wire.
+        super::header_first(dialect, kind, &mut out, |field| field.tag);
+    }
     out
 }
 
 #[allow(clippy::too_many_arguments)]
 fn validate_dictionary_and_semantics(
-    version: Version,
+    dialect: Dialect,
     sender: &str,
     target: &str,
     kind: &str,
@@ -866,7 +895,7 @@ fn validate_dictionary_and_semantics(
         };
         body.field(field.tag, synth);
     }
-    let Ok(wire) = body.finish(version.begin_string().as_bytes()) else {
+    let Ok(wire) = body.finish(dialect.begin_string().as_bytes()) else {
         push_issue(
             issues,
             RawValidationSeverity::Error,
@@ -876,12 +905,12 @@ fn validate_dictionary_and_semantics(
         );
         return;
     };
-    let mut decoder = Decoder::new(FIELDS_MAX);
+    let mut decoder = dialect.decoder();
     let Ok(message) = decoder.decode(wire) else {
         return;
     };
-    let venue = VenueDictionary::standard(version);
-    let dict = version.dictionary();
+    let venue = dialect.validator();
+    let dict = dialect.dictionary();
     let dict_sev = if options.skip_dict_validation {
         RawValidationSeverity::Warning
     } else {
@@ -891,7 +920,7 @@ fn validate_dictionary_and_semantics(
     let _ = validate(&venue, &message, Strictness::STRICT, &mut errors);
     for &err in errors.as_slice() {
         record_validation_error(
-            dict, version, kind, effective, err, dict_sev, issues, tag_status,
+            dict, dialect, kind, effective, err, dict_sev, issues, tag_status,
         );
     }
     check_top_level_duplicates(
@@ -903,7 +932,7 @@ fn validate_dictionary_and_semantics(
         issues,
         tag_status,
     );
-    if matches!(kind, "D" | "G") {
+    if matches!(kind, "D" | "G") && dialect.standard_orders() {
         check_order_semantics(effective, dict_sev, issues, tag_status);
     }
 }
@@ -911,7 +940,7 @@ fn validate_dictionary_and_semantics(
 #[allow(clippy::too_many_arguments)]
 fn record_validation_error(
     dict: &Dictionary,
-    version: Version,
+    dialect: Dialect,
     kind: &str,
     effective: &[EffectiveField],
     err: ValidationError,
@@ -920,7 +949,7 @@ fn record_validation_error(
     tag_status: &mut BTreeMap<u32, RawFieldStatus>,
 ) {
     let (sev, tag_opt, mark, msg) =
-        describe_validation_error(dict, version, kind, effective, err, dict_sev);
+        describe_validation_error(dict, dialect, kind, effective, err, dict_sev);
     let field_name = tag_opt.and_then(|t| dict.field(t).map(|f| f.name.to_owned()));
     if let Some(tag) = tag_opt
         && mark
@@ -932,14 +961,18 @@ fn record_validation_error(
 
 fn describe_validation_error(
     dict: &Dictionary,
-    version: Version,
+    dialect: Dialect,
     kind: &str,
     effective: &[EffectiveField],
     err: ValidationError,
     dict_sev: RawValidationSeverity,
 ) -> (RawValidationSeverity, Option<u32>, bool, String) {
     use RawValidationSeverity::Warning as Warn;
-    let ver = version.begin_string();
+    let source = if dialect.is_custom() {
+        "the dictionary of this session".to_owned()
+    } else {
+        format!("the standard {} dictionary", dialect.begin_string())
+    };
     let sample = |t: u32| {
         effective
             .iter()
@@ -952,9 +985,7 @@ fn describe_validation_error(
             Warn,
             Some(35),
             false,
-            format!(
-                "MsgType '35={kind}' is not in the standard {ver} dictionary (custom message)."
-            ),
+            format!("MsgType '35={kind}' is not in {source} (custom message)."),
         ),
         ValidationError::MissingRequired { tag } => (
             dict_sev,
@@ -966,13 +997,13 @@ fn describe_validation_error(
             Warn,
             Some(tag),
             true,
-            format!("Tag {tag} is not in standard {ver} (custom/broker tag)."),
+            format!("Tag {tag} is not in {source} (custom/broker tag)."),
         ),
         ValidationError::FieldNotAllowed { tag } => (
             Warn,
             Some(tag),
             true,
-            format!("{} is not listed on standard 35={kind}.", label(tag)),
+            format!("{} is not listed on 35={kind}.", label(tag)),
         ),
         ValidationError::ForbiddenField { tag } => (
             dict_sev,
@@ -1175,14 +1206,14 @@ fn build_parsed_fields(
 }
 
 fn build_wire_preview(
-    version: Version,
+    dialect: Dialect,
     sender: &str,
     target: &str,
     msg_type: Option<&str>,
     effective: &[EffectiveField],
 ) -> String {
     let mut parts = vec![
-        format!("8={}", version.begin_string()),
+        format!("8={}", dialect.begin_string()),
         "9=<len>".into(),
         format!("35={}", msg_type.unwrap_or("?")),
         format!(
