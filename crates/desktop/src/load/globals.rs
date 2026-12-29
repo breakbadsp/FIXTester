@@ -29,6 +29,13 @@ pub struct LoadGlobals {
     pub suite: Option<SuiteProfile>,
 }
 
+pub(crate) fn first(list: &str) -> &str {
+    list.split(',')
+        .map(str::trim)
+        .find(|v| !v.is_empty())
+        .unwrap_or_default()
+}
+
 impl LoadGlobals {
     /// Reads an exported group.
     pub fn from_json(text: &str) -> Result<Self> {
@@ -82,7 +89,7 @@ impl LoadGlobals {
         if self.symbols.trim().is_empty() {
             self.symbols = suite.system.symbol().unwrap_or_default();
         }
-        let first = self.symbols.split(',').next().unwrap_or_default().trim();
+        let first = first(&self.symbols);
         if suite.system.normal.trim() == first {
             suite.system.normal.clear();
         }
@@ -101,7 +108,7 @@ impl LoadGlobals {
     /// see and change.
     #[must_use]
     pub fn for_suite(mut self) -> Self {
-        let first = self.symbols.split(',').next().unwrap_or_default().trim();
+        let first = first(&self.symbols);
         let suite = self.suite.get_or_insert_default();
         for (value, start) in [
             (

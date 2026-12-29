@@ -22,7 +22,7 @@ pub(super) struct Form {
     /// The working copy. A run uses it as it is, saved or not.
     group: LoadGlobals,
     book: LoadGlobalsBook,
-    ready: bool,
+    advanced: bool,
     listed: bool,
     level: Level,
     only: Option<Scenario>,
@@ -32,6 +32,10 @@ pub(super) struct Form {
     outage: Option<Outage>,
     reconnect: String,
     path: String,
+}
+
+fn shown(text: &str) -> &str {
+    if text.is_empty() { "—" } else { text }
 }
 
 fn title(level: Level) -> &'static str {
@@ -106,19 +110,9 @@ impl Form {
     }
 
     /// Starts from the default profile, which load tests use as well.
-    fn prepare(&mut self, store: &Store) -> Result<()> {
-        if self.ready {
-            return Ok(());
-        }
-        self.ready = true;
-        let book = globals::load_book(store);
-        self.load(
-            book.as_ref()
-                .ok()
-                .and_then(|book| book.default_group().cloned())
-                .unwrap_or_default(),
-        );
-        self.book = book?;
+    fn load_default(&mut self, store: &Store) -> Result<()> {
+        self.book = globals::load_book(store)?;
+        self.load(self.book.default_group().cloned().unwrap_or_default());
         Ok(())
     }
 
@@ -152,7 +146,7 @@ impl Form {
         let mut done = None;
         ui.horizontal(|ui| {
             let mut chosen = None;
-            let combo = ComboBox::from_label("Test profile")
+            let combo = ComboBox::from_label("Global profile")
                 .selected_text(if self.group.label.is_empty() {
                     "New"
                 } else {
@@ -176,10 +170,48 @@ impl Form {
                     }
                 });
             self.listed = combo.inner.is_some();
+            if ui
+                .button("Use default")
+                .on_hover_text("Reload the default group from Load & Benchmark")
+                .clicked()
+            {
+                done = Some(
+                    self.load_default(store)
+                        .map(|()| "Loaded default settings."),
+                );
+            }
             if let Some(group) = chosen {
                 self.load(group);
             }
         });
+        let suite = self.group.suite.get_or_insert_default();
+        ui.label(format!(
+            "Symbols {} · Customers {} · Account {}",
+            shown(&self.group.symbols),
+            shown(&suite.all.customer),
+            shown(&suite.all.account)
+        ));
+        if !self.group.additional_tags.is_empty() {
+            ui.label(format!("Global tags {}", self.group.additional_tags));
+        }
+        ui.toggle_value(&mut self.advanced, "Advanced settings");
+        if self.advanced {
+            done = self.edit_profile(ui, store).or(done);
+            self.settings(ui);
+        }
+        if self.advanced
+            || self.outage.is_some()
+            || !self.together.is_empty()
+            || !self.seed.is_empty()
+        {
+            self.mix(ui);
+            self.outage(ui);
+        }
+        done
+    }
+
+    fn edit_profile(&mut self, ui: &mut Ui, store: &Store) -> Option<Result<&'static str>> {
+        let mut done = None;
         ui.horizontal(|ui| {
             let label = ui.label("Label");
             ui.add(TextEdit::singleline(&mut self.group.label).desired_width(field::MD))
@@ -327,6 +359,17 @@ impl Form {
         })
     }
 
+    fn preview(&self, ui: &mut Ui, profiles: &[fixtester_desktop::store::SavedProfile]) {
+        let session = |id| profiles.iter().find(|p| Some(p.id) == id);
+        if let (Some(client), Some(venue)) = (session(self.client), session(self.venue)) {
+            let order = self
+                .config(true)
+                .and_then(|cfg| cfg.setup_preview(client, venue));
+            ui.label("Check setup order");
+            ui.monospace(order.unwrap_or_else(|e| e.to_string()));
+        }
+    }
+
     fn sessions(&self) -> Result<(i64, i64)> {
         self.client
             .zip(self.venue)
@@ -358,12 +401,15 @@ impl Workspace {
                     }
                 });
         }
-        let prepared = form.prepare(&self.store).err().map(Err);
-        if let Some(done) = prepared.or_else(|| form.profile(ui, &self.store)) {
+        if form.group.suite.is_none()
+            && let Err(e) = form.load_default(&self.store)
+        {
+            self.tests.notice = e.to_string();
+            return;
+        }
+        if let Some(done) = form.profile(ui, &self.store) {
             self.tests.notice = done.map_or_else(|e| e.to_string(), str::to_owned);
         }
-        let form = &mut self.tests.oms;
-        form.settings(ui);
         ComboBox::from_id_salt("oms_case")
             .selected_text(form.only.map_or("All scenarios", Scenario::title))
             .show_ui(ui, |ui| {
@@ -372,8 +418,7 @@ impl Workspace {
                     ui.selectable_value(&mut form.only, Some(scenario), scenario.title());
                 }
             });
-        form.mix(ui);
-        form.outage(ui);
+        form.preview(ui, &self.profiles);
         let mut command = None;
         ui.horizontal_wrapped(|ui| {
             for (label, hint, preflight) in [

@@ -549,10 +549,12 @@ lists and crosses.
    acceptor profile for the OMS outbound session.
 2. Start both in Workstation. Start the venue without execution automation.
    The suite sends every venue reply.
-3. Open the panel, select both sessions, and enter what the OMS needs to
-   accept an order in the **test profile** below.
-4. **Check setup** sends one order and closes it. If the OMS refuses it, the
-   refusal text shows what the profile still needs. Then run the regression.
+3. Select both sessions and the **Global profile** shared with Load & Benchmark.
+   The saved default is selected initially. **Use default** reloads it and
+   discards unsaved profile edits. Check the preview before sending.
+4. **Check setup** sends the previewed order with a fresh ID and timestamp,
+   then closes it. If the OMS refuses it, inspect the refusal text. Choose
+   **All scenarios** or a single scenario and click **Run OMS regression**.
 
 A scenario passes when the OMS forwards each request to the venue with the
 same terms and a linked ClOrdID/OrigClOrdID chain, and relays each venue
@@ -676,9 +678,16 @@ report has its own suite name, so a baseline comes from an earlier outage test.
 
 #### Test profile
 
-A profile holds the values of one system under test, so you enter them once.
-It is saved under the same label as a load test's global group. Both use the
-same symbol, account and customer. Import and export move it as JSON.
+The suite starts with the first symbol and customer from the saved global
+group, its account and additional FIX tags. It keeps the same identity across
+a scenario. An explicit ClientID (109) overrides Customer. An explicit Parties
+group (453) replaces generated parties. Supply the whole group in order,
+for example `453=1;448=DESK;447=N;452=3`. The preview shows the setup order,
+before any deliberate faults or changes for concurrent orders.
+
+Open **Advanced settings** for profile editing, import and export, scenario
+overrides, concurrent orders and outage tests. Saving under the same label
+also updates the shared values in Load & Benchmark.
 
 **Settings for** chooses the level: every scenario, one group of scenarios, or
 one scenario. A blank field shows the value of the level above. Tag lists add

@@ -2785,6 +2785,18 @@ fn oms_regression_runs_from_the_conformance_tab_and_shows_each_verdict() {
     let flag = std::sync::Arc::clone(&stop);
     let relay = thread::spawn(move || wire::relay(client_wire, venue_wire, false, &flag));
 
+    fixtester_desktop::load::globals::save_group(
+        &ui.workspace.store,
+        fixtester_desktop::load::LoadGlobals {
+            label: "Shared".into(),
+            symbols: "ACME,IBM".into(),
+            customer: "DEFAULT,SECOND".into(),
+            additional_tags: "453=1;448=DESK;447=D;452=3".into(),
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap();
     ui.click("FIX Conformance");
     ui.click("OMS regression (DMA) · sends FIX");
     for (combo, name) in [
@@ -2798,6 +2810,10 @@ fn oms_regression_runs_from_the_conformance_tab_and_shows_each_verdict() {
     let id = ui.wait_for(accesskit::Role::ComboBox, "All scenarios");
     ui.action(id, accesskit::Action::Click);
     ui.click("Acknowledged order fills in one execution");
+    ui.wait_for(accesskit::Role::Label, "55=ACME|");
+    ui.wait_for(accesskit::Role::Label, "453=1|448=DESK|447=D|452=3|");
+    assert!(ui.find(accesskit::Role::TextInput, "Client tags").is_none());
+    ui.click("Advanced settings");
     // One profile keeps the settings of the system, of a group, and of one scenario.
     ui.enter("Account", "ACC-ALL");
     let settings = |ui: &mut Driver, level: &str| {
@@ -2839,6 +2855,10 @@ fn oms_regression_runs_from_the_conformance_tab_and_shows_each_verdict() {
     ui.wait_for(accesskit::Role::Label, "1 passed · 0 failed");
     let report = ui.workspace.store.lab.suite().unwrap();
     let order = &report.results[0].transcript[0].raw;
+    assert!(
+        order.contains("|55=ACME|") && order.contains("|448=DESK|") && !order.contains("DEFAULT"),
+        "{order}"
+    );
     assert!(
         order.contains("|1=ACC-ALL|") && order.contains("|9001=TWO|"),
         "{order}"

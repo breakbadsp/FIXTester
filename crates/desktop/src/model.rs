@@ -464,18 +464,16 @@ impl Order {
                 }
             }
         }
-        let carried_customer = self
-            .carried
-            .iter()
-            .any(|(tag, _)| matches!(*tag, 109 | 453));
-        if self.kind != OrderKind::Cancel && !carried_customer && !values.customer.trim().is_empty()
-        {
-            let customer = values.customer.trim();
-            if version == Version::Fix42 {
-                parts.push(format!("109={customer}"));
-            } else {
-                parts.push(format!("453=1|448={customer}|447=D|452=3"));
-            }
+        if self.kind != OrderKind::Cancel {
+            order_parties(
+                version,
+                values.customer.trim(),
+                "",
+                &self.carried,
+                |tag, value| {
+                    parts.push(format!("{tag}={value}"));
+                },
+            );
         }
     }
 
@@ -682,18 +680,50 @@ fn append_optional_and_customer(
             fields.push((tag, trimmed.to_owned()));
         }
     }
-    let carried_customer = carried.iter().any(|(tag, _)| matches!(*tag, 109 | 453));
-    if !carried_customer && !values.customer.is_empty() {
-        let customer = values.customer.trim().to_owned();
-        if version == Version::Fix42 {
-            fields.push((109, customer));
-        } else {
-            fields.extend([
-                (453, "1".into()),
-                (448, customer),
-                (447, "D".into()),
-                (452, "3".into()),
-            ]);
+    order_parties(
+        version,
+        values.customer.trim(),
+        "",
+        carried,
+        |tag, value| {
+            fields.push((tag, value.to_owned()));
+        },
+    );
+}
+
+/// An explicit identity on this message takes precedence over the profile's defaults.
+pub(crate) fn order_parties(
+    version: Version,
+    customer: &str,
+    trader: &str,
+    extra: &[(u32, String)],
+    mut emit: impl FnMut(u32, &str),
+) {
+    if (customer.is_empty() && trader.is_empty()) || extra.iter().any(|(tag, _)| *tag == 453) {
+        return;
+    }
+    let client = !customer.is_empty() && !extra.iter().any(|(tag, _)| *tag == 109);
+    if version == Version::Fix42 {
+        if client {
+            emit(109, customer);
+        }
+        return;
+    }
+    if client || !trader.is_empty() {
+        emit(
+            453,
+            if client && !trader.is_empty() {
+                "2"
+            } else {
+                "1"
+            },
+        );
+        for (used, id, role) in [(client, customer, "3"), (!trader.is_empty(), trader, "11")] {
+            if used {
+                emit(448, id);
+                emit(447, "D");
+                emit(452, role);
+            }
         }
     }
 }

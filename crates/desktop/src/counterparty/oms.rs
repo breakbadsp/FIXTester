@@ -774,40 +774,30 @@ impl<'a> Run<'a> {
     fn append_extra(&self, kind: &'static str, fields: &mut Vec<(u32, String)>) {
         let options = self.options;
         let version = options.client;
-        for tags in [&options.instrument, &options.extra] {
-            for (tag, value) in profile::tags_for(tags, version, kind) {
+        for (tag, value) in profile::tags_for(&options.instrument, version, kind) {
+            set(fields, tag, value);
+        }
+        let extra = profile::client_tags(&options.extra, version, kind);
+        for (tag, value) in extra {
+            if profile::party_tag(tag) {
+                fields.push((tag, value));
+            } else {
                 set(fields, tag, value);
             }
         }
-        let mut parties = Vec::new();
-        if version == Version::Fix42 {
-            parties.extend(profile::tags_for(
-                &[TagValue::new(109, &options.customer)],
+        if profile::carries(version, kind, Key::Customer) {
+            let mut parties = Vec::new();
+            crate::model::order_parties(
                 version,
-                kind,
-            ));
-        } else if version
-            .dictionary()
-            .message(kind)
-            .is_some_and(|message| message.body.group(453).is_some())
-        {
-            let roles = [
-                (&options.customer, CUSTOMER_ROLE),
-                (&options.trader, TRADER_ROLE),
-            ];
-            let used = roles.iter().filter(|(id, _)| !id.is_empty());
-            parties.extend(used.clone().flat_map(|(id, role)| {
-                [
-                    (448, (*id).clone()),
-                    (447, "D".into()),
-                    (452, (*role).into()),
-                ]
-            }));
-            if !parties.is_empty() {
-                parties.insert(0, (453, used.count().to_string()));
-            }
+                &options.customer,
+                &options.trader,
+                fields,
+                |tag, value| {
+                    parties.push((tag, value.to_owned()));
+                },
+            );
+            fields.extend(parties);
         }
-        fields.extend(parties);
     }
 
     /// Adds the instrument as the venue received it, and the venue tags of the profile.

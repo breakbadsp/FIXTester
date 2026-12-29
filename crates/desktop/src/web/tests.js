@@ -489,7 +489,7 @@ function omsProfiles() {
       .filter((p) => p.role === role)
       .map((p) => `<option value="${p.id}">${esc(p.name)} · ${esc(p.phase)}</option>`)
       .join('') || `<option value="">No ${role} sessions</option>`;
-  const key = list.map((p) => `${p.id}${p.role}${p.name}${p.phase}`).join();
+  const key = list.map((p) => `${p.id}${p.role}${p.name}${p.phase}${p.version}`).join();
   if (tests.omsProfiles === key) return;
   tests.omsProfiles = key;
   for (const [id, role] of [
@@ -500,6 +500,7 @@ function omsProfiles() {
     ct(id).innerHTML = options(role);
     if (prior && [...ct(id).options].some((o) => o.value === prior)) ct(id).value = prior;
   }
+  previewOms();
 }
 function renderOms(report, summary) {
   ct('oms-summary').textContent = report
@@ -573,7 +574,6 @@ function omsInputs(id, inputs, values, above) {
   node.innerHTML = inputs.map((i) => `<label>${esc(i.label)} ${field(i)}</label>`).join('');
   node.oninput = (e) => {
     values[e.target.dataset.key] = e.target.value;
-    omsCommand();
   };
 }
 function omsLevels() {
@@ -600,15 +600,20 @@ function drawOmsForm() {
   omsLevels();
   omsInputs('system', oms.data.inputs.system, oms.group.suite.system, () => '');
   omsInputs('layer', oms.data.inputs.layer, omsLayer(), omsAbove);
+  previewOms();
 }
 function loadOms(group, level = '') {
   oms.group = structuredClone(group);
-  omsCommand();
   oms.level = level;
   drawOmsForm();
 }
 const omsSaved = (label) => oms.data.profiles.find((p) => p.label === label);
 ct('oms-profile').onchange = () => loadOms(omsSaved(ct('oms-profile').value) || oms.data.new_profile);
+ct('oms-default').onclick = testAction(async () => {
+  oms.data = await api('/api/tests/oms');
+  if (oms.data.notice) throw new Error(oms.data.notice);
+  loadOms(omsSaved(oms.data.default_label) || oms.data.new_profile);
+});
 ct('oms-label').oninput = () => (oms.group.label = ct('oms-label').value);
 ct('oms-level').onchange = () => {
   oms.level = ct('oms-level').value;
@@ -663,27 +668,58 @@ async function refreshOms(status) {
   }
   renderOms(data.report, data.summary);
 }
-const omsCommand = () =>
-  (ct('oms-command').textContent =
-    ct('oms-outage').value === 'restart_command'
-      ? `Runs on the FIXTester computer: ${oms.group.suite.system.restart_command || '(no command)'}`
-      : '');
-ct('oms-outage').onchange = omsCommand;
+function omsCommand() {
+  const outage = ct('oms-outage');
+  const mode = [];
+  if (outage.value && outage.value !== 'restart_command') mode.push(outage.selectedOptions[0].textContent);
+  if (outage.value === 'restart_command')
+    mode.push(`Runs on the FIXTester computer: ${oms.group.suite.system.restart_command || '(no command)'}`);
+  if (omsNumber('oms-together') > 1) mode.push(`${omsNumber('oms-together')} orders at a time`);
+  if (omsNumber('oms-seed') !== null) mode.push(`Seed ${omsNumber('oms-seed')}`);
+  ct('oms-command').textContent = mode.join(' · ');
+}
 const omsNumber = (id) => (ct(id).value.trim() === '' ? null : Number(ct(id).value));
-const runOms = (preflight) =>
-  testAction(() =>
-    testsCommand('suite', {
-      client: Number(ct('oms-client').value),
-      venue: Number(ct('oms-venue').value),
-      profile: oms.group,
-      only: ct('oms-case').value || null,
-      preflight,
-      together: omsNumber('oms-together'),
-      seed: omsNumber('oms-seed'),
-      outage: ct('oms-outage').value || null,
-      reconnect_ms: omsNumber('oms-reconnect') ?? 0,
-    }),
-  );
+function omsConfig(preflight) {
+  return {
+    client: Number(ct('oms-client').value),
+    venue: Number(ct('oms-venue').value),
+    profile: oms.group,
+    only: ct('oms-case').value || null,
+    preflight,
+    together: omsNumber('oms-together'),
+    seed: omsNumber('oms-seed'),
+    outage: ct('oms-outage').value || null,
+    reconnect_ms: omsNumber('oms-reconnect') ?? 0,
+  };
+}
+let previewTimer;
+function previewOms() {
+  if (!oms.group) return;
+  const group = oms.group, all = group.suite.all;
+  ct('oms-values').textContent = [
+    `Symbols ${group.symbols || '—'}`, `Customers ${all.customer || group.customer || '—'}`,
+    `Account ${all.account || group.account || '—'}`, group.additional_tags && `Global tags ${group.additional_tags}`,
+  ].filter(Boolean).join(' · ');
+  omsCommand();
+  const config = omsConfig(true);
+  const node = ct('oms-preview');
+  clearTimeout(previewTimer);
+  previewTimer = null;
+  node.textContent = '';
+  if (!ct('oms').open || !config.client || !config.venue) return;
+  node.textContent = 'Resolving order…';
+  const timer = previewTimer = setTimeout(async () => {
+    try {
+      const text = await api('/api/tests/oms/preview', { method: 'POST', body: JSON.stringify(config) });
+      if (timer === previewTimer) node.textContent = text;
+    } catch (e) {
+      if (timer === previewTimer) node.textContent = e.message;
+    }
+  }, 120);
+}
+ct('oms').ontoggle = previewOms;
+ct('oms').oninput = previewOms;
+const runOms = (preflight) => testAction(() => testsCommand('suite', omsConfig(preflight)));
 ct('oms-run').onclick = runOms(false);
 ct('oms-check').onclick = runOms(true);
 setInterval(() => {
