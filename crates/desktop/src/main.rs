@@ -197,22 +197,7 @@ fn apply_flag(
     } else if arg == "--tui" {
         set_mode(cli, requested_mode, AppMode::Tui)?;
     } else if arg == "--listen" {
-        let raw = next_arg(iter, "--listen")?;
-        let text = raw
-            .to_str()
-            .ok_or_else(|| invalid("--listen must be valid UTF-8."))?;
-        let local;
-        let address = if let Some(port) = text.strip_prefix("localhost:") {
-            local = format!("127.0.0.1:{port}");
-            &local
-        } else if text == "localhost" {
-            LOCAL_WEB
-        } else {
-            text
-        };
-        cli.listen = address
-            .parse()
-            .map_err(|_| invalid("Invalid --listen address (use IP:PORT, e.g. 0.0.0.0:8080)."))?;
+        cli.listen = next_listen_address(iter)?;
         set_mode(cli, requested_mode, AppMode::Web)?;
     } else if arg == "--token" {
         let raw = next_arg(iter, "--token")?;
@@ -275,6 +260,25 @@ fn set_mode(cli: &mut CliArgs, requested: &mut Option<AppMode>, mode: AppMode) -
 fn next_arg(iter: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<OsString> {
     iter.next()
         .ok_or_else(|| invalid(format!("{flag} requires a value.")))
+}
+
+fn next_listen_address(iter: &mut impl Iterator<Item = OsString>) -> Result<SocketAddr> {
+    let raw = next_arg(iter, "--listen")?;
+    let text = raw
+        .to_str()
+        .ok_or_else(|| invalid("--listen must be valid UTF-8."))?;
+    let local;
+    let address = if let Some(port) = text.strip_prefix("localhost:") {
+        local = format!("127.0.0.1:{port}");
+        &local
+    } else if text == "localhost" {
+        LOCAL_WEB
+    } else {
+        text
+    };
+    address
+        .parse()
+        .map_err(|_| invalid("Invalid --listen address (use IP:PORT, e.g. 0.0.0.0:8080)."))
 }
 
 fn next_levels(iter: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<Levels> {
