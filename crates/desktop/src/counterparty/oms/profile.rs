@@ -493,6 +493,10 @@ fn parties<'a>(tags: &'a [TagValue], kind: &str, identity: bool) -> Vec<&'a TagV
     block
 }
 
+fn group_count(value: &str, actual: usize) -> bool {
+    actual > 0 && value.bytes().all(|b| b.is_ascii_digit()) && value.parse::<usize>() == Ok(actual)
+}
+
 fn valid_parties(mut fields: &[&TagValue], version: Version) -> bool {
     let Some((count, body)) = fields.split_first() else {
         return true;
@@ -521,7 +525,7 @@ fn valid_parties(mut fields: &[&TagValue], version: Version) -> bool {
                         subs += 1;
                         fields = remaining;
                     }
-                    if subs == 0 || sub.value.parse::<usize>() != Ok(subs) {
+                    if !group_count(&sub.value, subs) {
                         return false;
                     }
                 }
@@ -529,7 +533,7 @@ fn valid_parties(mut fields: &[&TagValue], version: Version) -> bool {
             }
         }
     }
-    fields.is_empty() && entries > 0 && count.value.parse::<usize>() == Ok(entries)
+    fields.is_empty() && group_count(&count.value, entries)
 }
 
 fn check_parties(tags: &[TagValue], version: Version) -> Result<()> {
@@ -636,6 +640,14 @@ fn instrument(text: &str) -> Result<(String, Vec<TagValue>)> {
         return Ok((text.trim().to_owned(), Vec::new()));
     }
     let mut tags = parse_tags(text)?;
+    if tags
+        .iter()
+        .any(|entry| party_tag(entry.tag) || entry.tag == 109)
+    {
+        return Err(invalid(
+            "Enter client identity in Customer or Client tags, outside the instrument.",
+        ));
+    }
     let at = tags
         .iter()
         .position(|entry| entry.tag == 55)

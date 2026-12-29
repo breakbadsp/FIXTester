@@ -591,6 +591,8 @@ fn validate_explicit_parties_before_sending() {
     let mut form = group(serde_json::json!({})).for_suite();
     for tags in [
         "448=DESK;447=D;452=3",
+        "453=+1;448=DESK;447=D;452=3",
+        "453=1;448=DESK;447=D;452=3;802=+1;523=ONE;803=1",
         "D:453=1;448=DESK;447=D;452=3;F:448=OTHER",
         "453=1;448=DESK;447=D;452=3;802=2;523=ONE;803=1",
         "453=1;448=DESK;447=D;452=3;802=1;803=1;523=ONE",
@@ -1189,6 +1191,14 @@ fn a_wrong_setting_is_refused_before_anything_is_sent() {
         (
             serde_json::json!({"system": {"legs": "623=1\n600=B"}}),
             "needs its symbol",
+        ),
+        (
+            serde_json::json!({"system": {"normal": "55=ACME;D:453=1"}}),
+            "Customer or Client tags",
+        ),
+        (
+            serde_json::json!({"system": {"restricted": "55=TEST;448=DESK"}}),
+            "Customer or Client tags",
         ),
         (
             serde_json::json!({"system": {"normal": "48=X"}}),
