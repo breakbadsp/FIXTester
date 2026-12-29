@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use crate::dialect::{Dialect, SessionDictionary};
 use crate::model::templates::{decode_optional_tags, encode_optional_tags};
 use crate::model::{OrderValues, Profile, now};
-use crate::{Result, invalid};
+use crate::{Result, invalid, logging};
 
 const RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub const PAGE_ROWS: u32 = 200;
@@ -378,14 +378,17 @@ impl Store {
             limits,
             pins,
         };
+        tracing::debug!(target: logging::STORAGE, "Opened {}", store.database.display());
         store.migrate()?;
         if history_bytes(&store.connection)? > limits.hard {
+            tracing::debug!(target: logging::STORAGE, "The history is above its limit; removing the oldest messages");
             store.trim_to(limits.soft)?;
         }
         Ok(store)
     }
 
     fn migrate(&self) -> Result<()> {
+        let found = schema_version(&self.connection)?;
         while schema_version(&self.connection)? != SCHEMA_VERSION {
             let tx = self.write_transaction()?;
             match schema_version(&tx)? {
@@ -422,6 +425,9 @@ impl Store {
                 SCHEMA_VERSION => return Ok(()),
                 _ => return Err(invalid("This FIXTester database uses a newer schema.")),
             }
+        }
+        if (1..SCHEMA_VERSION).contains(&found) {
+            tracing::info!(target: logging::STORAGE, "Database updated from schema {found} to {SCHEMA_VERSION}");
         }
         Ok(())
     }
@@ -536,6 +542,7 @@ impl Store {
         let tx = self.write_transaction()?;
         let id = Self::save_profile_in(&tx, id, profile)?;
         tx.commit()?;
+        tracing::info!(target: logging::SESSION, "Session {id} saved ({:?}, {})", profile.role, profile.address);
         Ok(id)
     }
 
@@ -571,6 +578,7 @@ impl Store {
                 acceptor_id: Self::save_profile_in(&tx, None, &broker)?,
             };
             tx.commit()?;
+            tracing::info!(target: logging::SESSION, "Loopback sessions {} and {} saved ({address})", pair.initiator_id, pair.acceptor_id);
             return Ok(pair);
         }
         Err(invalid(

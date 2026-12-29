@@ -68,7 +68,7 @@ rustls = { version = "0.23", optional = true, default-features = false, features
   "tls12",
 ] }
 rustls-pemfile = { version = "2", optional = true }
-rustix = { version = "1", features = ["event", "thread"] }
+rustix = { version = "1", features = ["event", "fs", "thread"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 softbuffer = { version = "0.4.8", optional = true, default-features = false, features = [
@@ -91,6 +91,10 @@ tokio-rustls = { version = "0.26", optional = true, default-features = false, fe
   "ring",
   "tls12",
 ] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+  "fmt",
+] }
 winit = { version = "0.30.13", optional = true, default-features = false, features = [
   "rwh_06",
   "wayland",
@@ -101,6 +105,8 @@ winit = { version = "0.30.13", optional = true, default-features = false, featur
 proptest = "1"
 # The pin publication test runs a purge from the SQLite WAL hook.
 rusqlite = { version = "0.37.0", features = ["bundled", "hooks"] }
+# A log test gives the terminal UI a terminal.
+rustix = { version = "1", features = ["pty", "termios"] }
 tower = { version = "0.5", features = ["util"] }
 
 [[bin]]

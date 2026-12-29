@@ -3,7 +3,9 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use fix_codec::{Decoder, Message, UtcMillis, frame, frame_with_checksum, tag};
-use fix_session::{Config, Disposition, Event, Role, Session, SessionTime, State};
+use fix_session::{
+    Config, DisconnectReason, Disposition, Event, Role, Session, SessionTime, State,
+};
 
 use super::line::{Line, Outbox, Resend, keep};
 use super::sync::{TAG_NEXT_EXPECTED_MSG_SEQ_NUM, parse_expected_seq};
@@ -16,7 +18,7 @@ use crate::model::{
 use crate::store::{
     Checkpoint, Direction, Packet, Reset, SEQ_MAX, SavedProfile, Store, Transition,
 };
-use crate::{Error, Result, invalid};
+use crate::{Error, Result, invalid, logging};
 
 const CHUNK: usize = 8192;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
@@ -302,6 +304,7 @@ impl Peer<'_> {
             &message,
             &mut self.sync,
         );
+        log_reject(self.saved.id, &message);
         let reset_mode_target = (message.msg_type() == tag::msg_type::SEQUENCE_RESET
             && message.fields().get_bool(tag::GAP_FILL_FLAG) == Some(false))
         .then(|| self.session.sequence_numbers().next_target);
@@ -600,7 +603,11 @@ impl Peer<'_> {
                     values,
                 },
             )?;
+            if let Some((raw, note)) = received {
+                log_received(self.saved.id, raw, note);
+            }
             let result = write_outgoing(
+                self.saved.id,
                 &mut self.stream,
                 self.store,
                 outgoing.into_iter().zip(pending.ids().iter().copied()),
@@ -615,6 +622,7 @@ impl Peer<'_> {
         }
         let mut note = None;
         for event in self.session.take_events() {
+            log_event(self.saved.id, event);
             if let Event::SequenceReset { new_seq } = event
                 && reset_mode_target.is_some_and(|previous| new_seq > previous)
                 && let Some(automation) = &mut self.automation
@@ -777,6 +785,7 @@ fn check_receive(
 }
 
 fn write_outgoing<'a>(
+    session: i64,
     stream: &mut impl Write,
     store: &Store,
     frames: impl IntoIterator<Item = (&'a [u8], i64)>,
@@ -786,6 +795,14 @@ fn write_outgoing<'a>(
         let (count, result) = write_frame(stream, raw);
         if let Some(c) = capture {
             c.write(raw, count);
+        }
+        if tracing::enabled!(target: logging::SESSION, tracing::Level::TRACE) {
+            let (kind, seq) = envelope(raw);
+            if result.is_ok() {
+                tracing::trace!(target: logging::SESSION, "Session {session} TX 35={kind} 34={seq} ({count} bytes)");
+            } else {
+                tracing::trace!(target: logging::SESSION, "Session {session} TX failed 35={kind} 34={seq} ({count}/{} bytes)", raw.len());
+            }
         }
         store.finish_write(id, count, result.is_ok())?;
         result?;
@@ -809,6 +826,85 @@ fn write_frame(stream: &mut impl Write, raw: &[u8]) -> (usize, std::io::Result<(
         }
     }
     (count, Ok(()))
+}
+
+fn log_received(id: i64, raw: &[u8], note: &str) {
+    if note.starts_with(SKIPPED) {
+        tracing::warn!(target: logging::SESSION, "Session {id}: a request got no automatic reply; the timeline has the reason");
+    } else if note != "Received" {
+        tracing::warn!(target: logging::SESSION, "Session {id}: {note} ({} bytes received)", raw.len());
+    }
+    if tracing::enabled!(target: logging::SESSION, tracing::Level::TRACE) {
+        let (kind, seq) = envelope(raw);
+        tracing::trace!(target: logging::SESSION, "Session {id} RX 35={kind} 34={seq} ({} bytes)", raw.len());
+    }
+}
+
+/// `MsgType (35)` and `MsgSeqNum (34)`. A peer controls both, so any other form gives `?` or 0.
+fn envelope(raw: &[u8]) -> (&str, u64) {
+    let value = |tag: &[u8]| {
+        raw.split(|&byte| byte == 1)
+            .find_map(|field| field.strip_prefix(tag))
+            .and_then(|value| std::str::from_utf8(value).ok())
+    };
+    let kind = value(b"35=")
+        .filter(|kind| kind.len() <= 3 && kind.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+        .unwrap_or("?");
+    let seq = value(b"34=").and_then(|seq| seq.parse().ok()).unwrap_or(0);
+    (kind, seq)
+}
+
+/// A received reject, as its numeric codes. The peer writes the Text (58), so it stays out.
+fn log_reject(id: i64, message: &Message<'_>) {
+    let fields = message.fields();
+    let code = |tag| fields.get_u64(tag).unwrap_or(0);
+    match message.msg_type() {
+        b"3" => {
+            tracing::warn!(target: logging::SESSION, "Session {id}: the peer rejected message {} (reason {}, tag {})", code(45), code(373), code(371));
+        }
+        b"j" => {
+            tracing::warn!(target: logging::SESSION, "Session {id}: the peer rejected business message {} (reason {})", code(45), code(380));
+        }
+        // The level check comes first: most messages are execution reports.
+        b"8" if tracing::enabled!(target: logging::SESSION, tracing::Level::DEBUG)
+            && fields.get(39) == Some(b"8") =>
+        {
+            tracing::debug!(target: logging::SESSION, "Session {id}: order rejected (message {}, reason {})", code(34), code(103));
+        }
+        b"9" => {
+            tracing::debug!(target: logging::SESSION, "Session {id}: cancel or replace rejected (message {}, reason {})", code(34), code(102));
+        }
+        _ => {}
+    }
+}
+
+fn log_event(id: i64, event: Event) {
+    match event {
+        Event::LoggedOn => {
+            tracing::info!(target: logging::SESSION, "Session {id} logged on");
+        }
+        Event::GapDetected { begin, received } => {
+            tracing::warn!(target: logging::SESSION, "Session {id} sequence gap: expected {begin}, received {received}; asked for a resend");
+        }
+        Event::GapClosed => {
+            tracing::info!(target: logging::SESSION, "Session {id} sequence gap closed");
+        }
+        Event::ResendRequested { begin, end, .. } => {
+            tracing::warn!(target: logging::SESSION, "Session {id}: the peer asked for a resend of {begin} to {end}");
+        }
+        Event::SequenceReset { new_seq } => {
+            tracing::debug!(target: logging::SESSION, "Session {id}: the peer set its next sequence number to {new_seq}");
+        }
+        Event::RejectSent { ref_seq, reason } => {
+            tracing::warn!(target: logging::SESSION, "Session {id} rejected message {ref_seq} (reason {reason})");
+        }
+        Event::DisconnectRequested(DisconnectReason::LoggedOut) => {
+            tracing::info!(target: logging::SESSION, "Session {id} logged out");
+        }
+        Event::DisconnectRequested(reason) => {
+            tracing::warn!(target: logging::SESSION, "Session {id} disconnects: {reason:?}");
+        }
+    }
 }
 
 fn event_note(
@@ -975,8 +1071,20 @@ mod tests {
         let mut wire = BrokenWire {
             written: Vec::new(),
         };
+        let trace = dir.path().join("trace");
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(std::fs::File::create(&trace).unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let frames = [(raw.as_slice(), rows.ids()[0]); 2];
+            assert!(write_outgoing(id, &mut wire, &store, frames, None).is_err());
+        });
+        let logged = std::fs::read_to_string(trace).unwrap();
+        assert_eq!(logged.matches(" TX ").count(), 1, "{logged}");
         assert!(
-            write_outgoing(&mut wire, &store, [(raw.as_slice(), rows.ids()[0])], None).is_err()
+            logged.contains(&format!("TX failed 35=D 34=0 (6/{} bytes)", raw.len())),
+            "{logged}"
         );
         drop(rows);
         drop(store);

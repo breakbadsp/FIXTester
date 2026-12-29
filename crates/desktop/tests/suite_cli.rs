@@ -163,9 +163,24 @@ fn a_passing_run_saves_a_private_report_and_logs_out() {
     let config = bench.config(Some("full_fill"));
 
     let oms = bench.oms(false);
-    bench
+    let run = bench
         .run(&config, &["--suite-report-out", "good.json"])
         .expect(0, "1 passed · 0 failed");
+    assert!(run.stderr.contains("starting Suite"), "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("INFO fixtester::conformance: OMS regression starting"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(
+        run.stderr
+            .matches("INFO fixtester::app: FIXTester stopped")
+            .count(),
+        1,
+        "{}",
+        run.stderr
+    );
     drop(oms);
     let good = bench.json("good.json");
     assert_eq!(good["format_version"], 1);
