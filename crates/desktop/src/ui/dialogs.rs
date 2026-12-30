@@ -369,14 +369,18 @@ impl Workspace {
     }
 
     pub(super) fn open_raw(&mut self) {
+        self.open_raw_with(String::new(), RawFixOptions::default());
+    }
+
+    pub(super) fn open_raw_with(&mut self, text: String, options: RawFixOptions) {
         if let Some(saved) = self.selected() {
             self.open_dialog(Dialog::Raw(Box::new(raw::RawDraft {
                 id: saved.id,
                 dialect: saved.profile.dialect(),
                 sender: saved.profile.sender.clone(),
                 target: saved.profile.target.clone(),
-                text: String::new(),
-                options: RawFixOptions::default(),
+                text,
+                options,
                 keep_open: false,
                 focus: true,
                 waiting: None,
@@ -444,7 +448,9 @@ impl Workspace {
             } else if let Dialog::Order(draft) = &dialog {
                 self.persist_order_draft(draft);
             }
-            self.notice.clear();
+            if self.dialog.is_none() {
+                self.notice.clear();
+            }
         }
     }
 

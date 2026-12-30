@@ -69,6 +69,7 @@ async function refreshTests() {
     ct('stop').hidden = !status.busy;
     await refreshOms(status);
     await refreshFaults(status);
+    await refreshFuzz(status);
     for (const id of ['history', 'dma-history', 'oms-analyze', 'live', 'import', 'preview', 'run', 'clear', 'replay'])
       ct(id).disabled = status.busy;
     if (status.generation !== tests.generation) {

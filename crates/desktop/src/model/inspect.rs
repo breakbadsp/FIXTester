@@ -2,10 +2,12 @@ use std::collections::BTreeMap;
 
 use fix_codec::{Fields, GroupDef, UtcMillis};
 
+use super::execution::Action;
 use super::extract_customer;
 use crate::dialect::Dialect;
 use crate::status::{self, OrdStatus, Tone, Unreported};
 use crate::store::{Direction, Entry, escape};
+use fix_dict::Version;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
@@ -71,6 +73,16 @@ pub struct BlotterOrder {
     pub root_cl_ord_id: String,
     pub latest_cl_ord_id: String,
     pub latest_order_entry_id: i64,
+    /// Latest accepted working order entry (`D`/`AB`, or accepted `G`/`AC`).
+    pub working_order_entry_id: i64,
+    /// Latest Replace request (`G`/`AC`) entry in this chain, if any.
+    pub latest_replace_entry_id: Option<i64>,
+    /// Latest Cancel request (`F`) entry in this chain, if any.
+    pub latest_cancel_entry_id: Option<i64>,
+    /// Latest sent fill/correction (`8`) entry in this chain, if any.
+    pub latest_trade_entry_id: Option<i64>,
+    /// MsgType (`G`, `AC`, or `F`) of an unanswered incoming request, for UI hints.
+    pub pending_incoming_kind: Option<String>,
     pub latest_entry_id: i64,
     pub symbol: String,
     pub customer: String,
@@ -110,6 +122,23 @@ impl BlotterOrder {
     /// Label and tone of the Status column.
     pub fn status(&self) -> (&str, Tone) {
         status::order_status(&self.ord_status, self.unreported)
+    }
+
+    /// Best history entry to draft a receiver execution response for `action`,
+    /// falling back cleanly so negative/unsolicited tests always work.
+    pub fn target_entry_for(&self, action: Action) -> i64 {
+        match action {
+            Action::Replace | Action::RejectReplace | Action::PendingReplace => self
+                .latest_replace_entry_id
+                .unwrap_or(self.latest_order_entry_id),
+            Action::Cancel | Action::RejectCancel | Action::PendingCancel => self
+                .latest_cancel_entry_id
+                .unwrap_or(self.working_order_entry_id),
+            Action::Correct | Action::Bust => self
+                .latest_trade_entry_id
+                .unwrap_or(self.working_order_entry_id),
+            _ => self.working_order_entry_id,
+        }
     }
 }
 
@@ -501,12 +530,14 @@ fn build_diff_rows(dialect: Dialect, left: Fields<'_>, right: Fields<'_>) -> Vec
 
 /// The orders of the session. It is empty when the dictionary gives the order messages another
 /// meaning.
+#[allow(clippy::too_many_lines)]
 pub fn build_blotter(dialect: impl Into<Dialect>, entries: &[Entry]) -> Vec<BlotterOrder> {
     let dialect = dialect.into();
     if !dialect.standard_orders() {
         return Vec::new();
     }
     let mut chains: Vec<BlotterOrder> = Vec::new();
+    let mut working: Vec<WorkingOrderState> = Vec::new();
     let mut id_to_chain: BTreeMap<String, usize> = BTreeMap::new();
     // (sent, MsgSeqNum) of the newest order message with that number, for rejects.
     let mut seq_to_chain: BTreeMap<(bool, &str), usize> = BTreeMap::new();
@@ -556,13 +587,24 @@ pub fn build_blotter(dialect: impl Into<Dialect>, entries: &[Entry]) -> Vec<Blot
 
         if matches!(row.kind.as_str(), "D" | "AB") && existing.is_none() {
             let idx = chains.len();
-            chains.push(new_blotter_order(dialect, row, msg, &cl_id, str_val));
+            let order = new_blotter_order(dialect, row, msg, &cl_id, str_val);
+            working.push(WorkingOrderState {
+                entry_id: order.working_order_entry_id,
+                cl_ord_id: order.latest_cl_ord_id.clone(),
+                quantity: order.quantity.clone(),
+                price: order.price.clone(),
+                pending_replace_cl_ord_id: None,
+                pending_cancel_cl_ord_id: None,
+            });
+            chains.push(order);
             id_to_chain.insert(cl_id, idx);
             seq_to_chain.insert((row.direction == Direction::Sent, &row.seq), idx);
         } else if let Some(idx) = existing {
             seq_to_chain.insert((row.direction == Direction::Sent, &row.seq), idx);
             apply_chain_update(
+                dialect,
                 &mut chains[idx],
+                &mut working[idx],
                 &mut id_to_chain,
                 idx,
                 row,
@@ -573,6 +615,15 @@ pub fn build_blotter(dialect: impl Into<Dialect>, entries: &[Entry]) -> Vec<Blot
     }
     chains.reverse();
     chains
+}
+
+struct WorkingOrderState {
+    entry_id: i64,
+    cl_ord_id: String,
+    quantity: String,
+    price: String,
+    pending_replace_cl_ord_id: Option<String>,
+    pending_cancel_cl_ord_id: Option<String>,
 }
 
 fn new_blotter_order(
@@ -609,6 +660,11 @@ fn new_blotter_order(
         root_cl_ord_id: cl_id.to_owned(),
         latest_cl_ord_id: cl_id.to_owned(),
         latest_order_entry_id: row.id,
+        working_order_entry_id: row.id,
+        latest_replace_entry_id: None,
+        latest_cancel_entry_id: None,
+        latest_trade_entry_id: None,
+        pending_incoming_kind: None,
         latest_entry_id: row.id,
         symbol: str_val(55),
         customer: extract_customer(dialect.version(), msg),
@@ -638,8 +694,11 @@ fn new_blotter_order(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_chain_update(
+    dialect: Dialect,
     order: &mut BlotterOrder,
+    working: &mut WorkingOrderState,
     id_to_chain: &mut BTreeMap<String, usize>,
     idx: usize,
     row: &Entry,
@@ -656,6 +715,9 @@ fn apply_chain_update(
         && order.pending_request.as_deref() == Some(cl_id)
     {
         order.pending_request = None;
+    }
+    if request && row.direction == Direction::Received {
+        order.pending_incoming_kind = Some(row.kind.clone());
     }
     let mut latest: Vec<(u32, &mut String)> = vec![
         (37, &mut order.order_id),
@@ -683,9 +745,13 @@ fn apply_chain_update(
         if matches!(row.kind.as_str(), "G" | "AC") {
             cl_id.clone_into(&mut order.latest_cl_ord_id);
             order.latest_order_entry_id = row.id;
+            working.pending_replace_cl_ord_id = Some(cl_id.to_owned());
+        } else if row.kind == "F" {
+            working.pending_cancel_cl_ord_id = Some(cl_id.to_owned());
         }
     }
     if matches!(row.kind.as_str(), "G" | "AC") {
+        order.latest_replace_entry_id = Some(row.id);
         let qty = str_val(38);
         if !qty.is_empty() {
             order.quantity = qty;
@@ -694,17 +760,93 @@ fn apply_chain_update(
         if !px.is_empty() {
             order.price = px;
         }
+    } else if row.kind == "F" {
+        order.latest_cancel_entry_id = Some(row.id);
+    } else if row.kind == "8" {
+        apply_report_update(dialect, order, working, row, cl_id, &str_val);
+    } else if row.kind == "9" {
+        apply_cancel_reject_update(order, working, cl_id, &str_val);
     }
-    if row.kind == "8" {
-        for (tag, target) in [
-            (14, &mut order.cum_qty),
-            (151, &mut order.leaves_qty),
-            (38, &mut order.quantity),
-        ] {
-            let val = str_val(tag);
-            if !val.is_empty() {
-                *target = val;
-            }
+}
+
+fn apply_report_update(
+    dialect: Dialect,
+    order: &mut BlotterOrder,
+    working: &mut WorkingOrderState,
+    row: &Entry,
+    cl_id: &str,
+    str_val: &impl Fn(u32) -> String,
+) {
+    for (tag, target) in [
+        (14, &mut order.cum_qty),
+        (151, &mut order.leaves_qty),
+        (38, &mut order.quantity),
+    ] {
+        let val = str_val(tag);
+        if !val.is_empty() {
+            *target = val;
+        }
+    }
+    let exec_type = str_val(150);
+    let trans_type = str_val(20);
+    let exec_id = str_val(17);
+    let is_trade = if dialect.version() == Version::Fix42 {
+        matches!(exec_type.as_str(), "1" | "2") && matches!(trans_type.as_str(), "0" | "2")
+    } else {
+        matches!(exec_type.as_str(), "F" | "G")
+    };
+    if is_trade && row.direction == Direction::Sent && row.status == "Sent" && !exec_id.is_empty() {
+        order.latest_trade_entry_id = Some(row.id);
+    }
+    if exec_type == "5" {
+        if let Some(rpl_id) = order.latest_replace_entry_id {
+            order.working_order_entry_id = rpl_id;
+            working.entry_id = rpl_id;
+        }
+        if !cl_id.is_empty() {
+            cl_id.clone_into(&mut working.cl_ord_id);
+            cl_id.clone_into(&mut order.latest_cl_ord_id);
+        }
+        let px = str_val(44);
+        if !px.is_empty() {
+            order.price.clone_from(&px);
+        }
+        working.quantity.clone_from(&order.quantity);
+        working.price.clone_from(&order.price);
+        working.pending_replace_cl_ord_id = None;
+        if matches!(order.pending_incoming_kind.as_deref(), Some("G" | "AC")) {
+            order.pending_incoming_kind = None;
+        }
+    } else if exec_type == "4" {
+        working.pending_cancel_cl_ord_id = None;
+        if order.pending_incoming_kind.as_deref() == Some("F") {
+            order.pending_incoming_kind = None;
+        }
+    }
+}
+
+fn apply_cancel_reject_update(
+    order: &mut BlotterOrder,
+    working: &mut WorkingOrderState,
+    cl_id: &str,
+    str_val: &impl Fn(u32) -> String,
+) {
+    let rej_to = str_val(434);
+    let rejected_replace = rej_to == "2"
+        || (!cl_id.is_empty() && working.pending_replace_cl_ord_id.as_deref() == Some(cl_id));
+    if rejected_replace {
+        order.latest_cl_ord_id.clone_from(&working.cl_ord_id);
+        order.latest_order_entry_id = working.entry_id;
+        order.quantity.clone_from(&working.quantity);
+        order.price.clone_from(&working.price);
+        working.pending_replace_cl_ord_id = None;
+        if matches!(order.pending_incoming_kind.as_deref(), Some("G" | "AC")) {
+            order.pending_incoming_kind = None;
+        }
+    } else {
+        working.pending_cancel_cl_ord_id = None;
+        if order.pending_incoming_kind.as_deref() == Some("F") {
+            order.pending_incoming_kind = None;
         }
     }
 }
@@ -983,5 +1125,136 @@ pub(crate) mod tests {
         let orders = blotter(vec![new, ack, cancel, fill, reject]);
         assert_eq!(orders[0].pending_request, None);
         assert_eq!(orders[0].ord_status, "1");
+    }
+
+    #[test]
+    fn blotter_tracks_replace_cancel_trade_targets_and_reverts_rejected_replace() {
+        let (tx, rx) = (Direction::Sent, Direction::Received);
+        let new = entry(
+            1,
+            1,
+            rx,
+            "D",
+            &[
+                (11, "C1"),
+                (55, "AAPL"),
+                (54, "1"),
+                (38, "100"),
+                (40, "2"),
+                (44, "150.00"),
+            ],
+        );
+        let ack = entry(
+            2,
+            2,
+            tx,
+            "8",
+            &[(37, "O1"), (17, "E1"), (11, "C1"), (150, "0"), (39, "0")],
+        );
+        let rpl_bad = entry(
+            3,
+            3,
+            rx,
+            "G",
+            &[
+                (11, "C2"),
+                (41, "C1"),
+                (55, "AAPL"),
+                (54, "1"),
+                (38, "200"),
+                (40, "2"),
+                (44, "199.00"),
+            ],
+        );
+        let pending = blotter(vec![new.clone(), ack.clone(), rpl_bad.clone()]);
+        assert_eq!(pending[0].working_order_entry_id, 1);
+        assert_eq!(pending[0].latest_replace_entry_id, Some(3));
+        assert_eq!(pending[0].pending_incoming_kind.as_deref(), Some("G"));
+        assert_eq!(pending[0].target_entry_for(Action::Replace), 3);
+        assert_eq!(pending[0].target_entry_for(Action::FullFill), 1);
+
+        let rej_rpl = entry(
+            4,
+            4,
+            tx,
+            "9",
+            &[(37, "O1"), (11, "C2"), (41, "C1"), (39, "0"), (434, "2")],
+        );
+        let reverted = blotter(vec![
+            new.clone(),
+            ack.clone(),
+            rpl_bad.clone(),
+            rej_rpl.clone(),
+        ]);
+        assert_eq!(reverted[0].latest_cl_ord_id, "C1");
+        assert_eq!(reverted[0].price, "150.00");
+        assert_eq!(reverted[0].quantity, "100");
+        assert_eq!(reverted[0].working_order_entry_id, 1);
+        assert_eq!(reverted[0].pending_incoming_kind, None);
+
+        let rpl_ok = entry(
+            5,
+            5,
+            rx,
+            "G",
+            &[
+                (11, "C3"),
+                (41, "C1"),
+                (55, "AAPL"),
+                (54, "1"),
+                (38, "120"),
+                (40, "2"),
+                (44, "155.00"),
+            ],
+        );
+        let rpld = entry(
+            6,
+            6,
+            tx,
+            "8",
+            &[
+                (37, "O1"),
+                (17, "E2"),
+                (11, "C3"),
+                (41, "C1"),
+                (150, "5"),
+                (39, "0"),
+                (38, "120"),
+                (44, "155.00"),
+            ],
+        );
+        let fill = entry(
+            7,
+            7,
+            tx,
+            "8",
+            &[
+                (37, "O1"),
+                (17, "E3"),
+                (11, "C3"),
+                (150, "F"),
+                (39, "1"),
+                (32, "40"),
+                (31, "155.00"),
+                (14, "40"),
+                (151, "80"),
+            ],
+        );
+        let cxl = entry(
+            8,
+            8,
+            rx,
+            "F",
+            &[(11, "C4"), (41, "C3"), (55, "AAPL"), (54, "1"), (38, "120")],
+        );
+        let full_chain = blotter(vec![new, ack, rpl_bad, rej_rpl, rpl_ok, rpld, fill, cxl]);
+        assert_eq!(full_chain[0].working_order_entry_id, 5);
+        assert_eq!(full_chain[0].latest_cancel_entry_id, Some(8));
+        assert_eq!(full_chain[0].latest_trade_entry_id, Some(7));
+        assert_eq!(full_chain[0].pending_incoming_kind.as_deref(), Some("F"));
+        assert_eq!(full_chain[0].target_entry_for(Action::Cancel), 8);
+        assert_eq!(full_chain[0].target_entry_for(Action::RejectCancel), 8);
+        assert_eq!(full_chain[0].target_entry_for(Action::FullFill), 5);
+        assert_eq!(full_chain[0].target_entry_for(Action::Bust), 7);
     }
 }

@@ -303,6 +303,63 @@
         <div id="ct-faults-results"></div>
       </div>
     </details>
+    <details id="ct-fuzz">
+      <summary class="danger-text">Negative &amp; fuzz (OMS) · sends FIX</summary>
+      <div class="stack">
+        <p>
+          Sends wire garbage, invalid tag values, missing/duplicate tags, repeating-group corruption,
+          state-machine chaos, and seeded random FIX messages. Verifies nothing breaks the OMS via
+          automatic reconnect + TestRequest liveness probes. Use a dedicated stopped profile.
+        </p>
+        <label>Preset <select id="ct-fuzz-preset" aria-label="Negative and fuzz preset"></select></label>
+        <label title="Allows raw non-FIX bytes, bad BodyLength/CheckSum, truncations, and bad session headers that may drop TCP.">
+          <input type="checkbox" id="ct-fuzz-disruptive" checked /> Allow disruptive wire/session garbage
+        </label>
+        <details>
+          <summary>Categories &amp; random fuzzer</summary>
+          <div class="stack">
+            <div id="ct-fuzz-cats" class="stack"></div>
+            <div class="row" style="flex-wrap: wrap">
+              <label>Random cases <input id="ct-fuzz-random-count" type="number" value="25" min="0" max="1000" style="width: var(--field-sm)" /></label>
+              <label title="Blank generates a fresh seed; copy a seed from any report to replay identically.">Seed <input id="ct-fuzz-seed" type="number" min="0" placeholder="Auto" style="width: var(--field-sm)" /></label>
+              <label title="Replay a single case #1..N from the previewed plan.">Replay # <input id="ct-fuzz-replay" type="number" min="1" placeholder="All" style="width: var(--field-sm)" /></label>
+            </div>
+            <small class="muted">Random mutation strategies</small>
+            <div id="ct-fuzz-strategies" class="stack"></div>
+          </div>
+        </details>
+        <details>
+          <summary>Custom tags, values &amp; timing</summary>
+          <div class="stack">
+            <label>MsgTypes filter <input id="ct-fuzz-msg-types" placeholder="D,G,F (blank = all)" /></label>
+            <label>Custom tags to fuzz <input id="ct-fuzz-custom-tags" placeholder="9001, 5002" /></label>
+            <label>Custom hostile values <input id="ct-fuzz-custom-values" placeholder="BAD_ACCT, ???" /></label>
+            <div class="row" style="flex-wrap: wrap">
+              <label>Symbol <input id="ct-fuzz-symbol" value="AAPL" style="width: var(--field-sm)" /></label>
+              <label>Account <input id="ct-fuzz-account" placeholder="Optional tag 1" style="width: var(--field-sm)" /></label>
+            </div>
+            <div class="row" style="flex-wrap: wrap">
+              <label title="Send TestRequest/Heartbeat liveness probe every N cases (1 = pinpoint exact crasher).">Probe every <input id="ct-fuzz-probe-every" type="number" value="10" min="1" max="500" style="width: var(--field-sm)" /></label>
+              <label>Pace (ms) <input id="ct-fuzz-pace-ms" type="number" value="20" min="0" max="5000" style="width: var(--field-sm)" /></label>
+              <label>Deadline (ms) <input id="ct-fuzz-reply-ms" type="number" value="3000" min="100" max="60000" style="width: var(--field-sm)" /></label>
+              <label id="ct-fuzz-wait-wrap">Reconnect wait (ms) <input id="ct-fuzz-connect-ms" type="number" value="30000" min="1000" max="600000" style="width: var(--field-sm)" /></label>
+              <label>First MsgSeqNum <input id="ct-fuzz-first-seq" type="number" value="1" min="1" style="width: var(--field-sm)" /></label>
+            </div>
+            <label id="ct-fuzz-canary-wrap"><input type="checkbox" id="ct-fuzz-canary" checked /> Final Canary valid order</label>
+            <label><input type="checkbox" id="ct-fuzz-stop-fail" checked /> Stop on first OMS failure</label>
+            <div id="ct-fuzz-login" class="row" style="flex-wrap: wrap">
+              <label>Username (553) <input id="ct-fuzz-user" autocomplete="off" /></label>
+              <label>Password (554) <input id="ct-fuzz-password" type="password" autocomplete="new-password" /></label>
+            </div>
+          </div>
+        </details>
+        <button id="ct-fuzz-preview">Preview negative &amp; fuzz</button>
+        <div id="ct-fuzz-plan" class="mono wrap"></div>
+        <button id="ct-fuzz-run" class="danger" hidden>Run negative &amp; fuzz</button>
+        <div id="ct-fuzz-summary" class="wrap"></div>
+        <div id="ct-fuzz-results"></div>
+      </div>
+    </details>
     <details id="ct-oms">
       <summary class="danger-text">OMS regression (DMA) · sends FIX</summary>
       <div class="stack">

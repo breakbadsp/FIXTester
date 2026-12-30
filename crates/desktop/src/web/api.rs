@@ -335,6 +335,12 @@ pub struct OrderActionBody {
     pub entry_id: i64,
     pub kind: String,
     #[serde(default)]
+    pub original: Option<String>,
+    #[serde(default)]
+    pub symbol: Option<String>,
+    #[serde(default)]
+    pub side: Option<String>,
+    #[serde(default)]
     pub order_type: Option<String>,
     #[serde(default)]
     pub quantity: Option<String>,
@@ -381,6 +387,9 @@ pub async fn send_order_action(
     };
     if kind == OrderKind::Replace {
         let overrides = ReplaceOverrides {
+            original: body.original,
+            symbol: body.symbol,
+            side: body.side,
             order_type: body.order_type,
             quantity: body.quantity,
             price: body.price,
@@ -918,6 +927,32 @@ pub async fn tests_faults_preview(
     Json(config): Json<crate::counterparty::session_faults::Config>,
 ) -> Result<Json<crate::counterparty::session_faults::Preview>, ApiError> {
     run_blocking(&s.engine, move |e| e.preview_faults(&config).map(Json)).await
+}
+
+pub async fn tests_fuzz(State(s): State<WebState>) -> Json<serde_json::Value> {
+    use crate::counterparty::fuzz::{Category, FuzzStrategy, Preset};
+    let report = s.engine.counterparty_lab().fuzz();
+    let presets: Vec<_> = Preset::ALL
+        .iter()
+        .map(|p| serde_json::json!({ "preset": p, "title": p.title() }))
+        .collect();
+    let strategies: Vec<_> = FuzzStrategy::ALL
+        .iter()
+        .map(|st| serde_json::json!({ "strategy": st, "title": st.title() }))
+        .collect();
+    Json(serde_json::json!({
+        "categories": Category::catalogue(),
+        "presets": presets,
+        "strategies": strategies,
+        "report": report.as_deref(),
+    }))
+}
+
+pub async fn tests_fuzz_preview(
+    State(s): State<WebState>,
+    Json(config): Json<crate::counterparty::fuzz::Config>,
+) -> Result<Json<crate::counterparty::fuzz::Preview>, ApiError> {
+    run_blocking(&s.engine, move |e| e.preview_fuzz(&config).map(Json)).await
 }
 
 #[derive(Deserialize)]

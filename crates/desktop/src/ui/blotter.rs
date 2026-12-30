@@ -12,17 +12,14 @@ use fixtester_desktop::model::blotter::{BlotterColumn, ClickKind};
 use fixtester_desktop::model::bulk::{self, BulkAction, BulkJob, BulkReport, ReplaceTicket};
 use fixtester_desktop::model::dock::DockPanel;
 use fixtester_desktop::model::execution::automation::REQUESTS;
-use fixtester_desktop::model::execution::{Action, Source};
+use fixtester_desktop::model::execution::{ALL_ACTIONS, Action, ActionGroup};
 use fixtester_desktop::model::inspect::{BlotterOrder, Severity};
 use fixtester_desktop::model::templates::builtin_automation_presets;
 use fixtester_desktop::status;
 use fixtester_desktop::store::SavedProfile;
 
 use super::Workspace;
-use super::dialogs::{
-    BulkReplaceDraft, CancelAllDraft, Dialog,
-    execution::{self, ExecutionSelection},
-};
+use super::dialogs::{BulkReplaceDraft, CancelAllDraft, Dialog, execution::ExecutionSelection};
 use super::dock::rows_height;
 use super::kit::{self, ButtonKind, Tone};
 use super::table::{self, Table};
@@ -68,9 +65,22 @@ impl Workspace {
             ui.separator();
             if let Some(order) = selected {
                 ui.monospace(&order.latest_cl_ord_id);
+                if acceptor && let Some(kind) = order.pending_incoming_kind.as_deref() {
+                    let label = match kind {
+                        "F" => "Pending 35=F",
+                        "AC" => "Pending 35=AC",
+                        _ => "Pending 35=G",
+                    };
+                    kit::badge(ui, &p, Tone::Warning, label);
+                }
             }
             self.blotter_actions(ui, saved, selected);
         });
+        if acceptor && !orders.is_empty() && self.layout.show_all_receiver_actions {
+            ui.horizontal_wrapped(|ui| {
+                self.receiver_secondary_actions(ui, saved, selected);
+            });
+        }
         if orders.is_empty() {
             ui.label(
                 RichText::new(if acceptor {
@@ -368,6 +378,7 @@ impl Workspace {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn blotter_actions(
         &mut self,
         ui: &mut egui::Ui,
@@ -376,14 +387,12 @@ impl Workspace {
     ) {
         let p = self.palette();
         let menu = egui::containers::menu::is_in_menu(ui);
-        let entry = order
-            .filter(|_| self.active())
-            .and_then(|o| self.history_row(o.latest_order_entry_id));
-        let eligible = order.is_some_and(bulk::is_eligible);
+        let active = self.active();
         if saved.profile.role == Role::Initiator {
-            let target = entry
-                .filter(|_| eligible && self.bulk_run.is_none())
-                .map(|row| row.id);
+            let entry = order
+                .filter(|_| active && self.bulk_run.is_none())
+                .and_then(|o| self.history_row(o.latest_order_entry_id));
+            let target = entry.map(|row| row.id);
             for (label, kind, style) in [
                 ("Replace…", OrderKind::Replace, ButtonKind::Secondary),
                 ("Cancel…", OrderKind::Cancel, ButtonKind::Destructive),
@@ -401,47 +410,121 @@ impl Workspace {
         }
 
         let dialect = saved.profile.dialect();
-        let source = entry.and_then(|row| Source::identify(dialect, row));
-        let mut choice = None;
-        for (label, action, tone) in [
-            (
-                if menu { "Acknowledge" } else { "Ack" },
-                Action::Acknowledge,
-                Tone::Positive,
-            ),
-            ("Partial fill…", Action::PartialFill, Tone::Info),
-            (
-                if menu { "Full fill" } else { "Fill" },
-                Action::FullFill,
-                Tone::Accent,
-            ),
-            ("Reject", Action::Reject, Tone::Negative),
-        ] {
-            let enabled = eligible && source.is_some_and(|s| s.actions().contains(&action));
-            let button = kit::tone_button(&p, tone, label).small();
-            if ui.add_enabled(enabled, button).clicked() {
-                if menu {
+        let mut chosen_action: Option<Action> = None;
+        let can_send = active && order.is_some();
+
+        if menu {
+            for &action in ALL_ACTIONS.iter().filter(|a| a.primary()) {
+                let button = kit::tone_button(&p, action.tone(), action.label()).small();
+                if ui
+                    .add_enabled(can_send, button)
+                    .on_hover_text(action.tooltip())
+                    .clicked()
+                {
                     ui.close();
+                    chosen_action = Some(action);
                 }
-                choice = entry.map(|row| ExecutionSelection {
-                    entry: row.clone(),
-                    child: None,
-                    action,
+            }
+            ui.separator();
+            ui.add_enabled_ui(can_send, |ui| {
+                ui.menu_button("More actions", |ui| {
+                    for &action in ALL_ACTIONS.iter().filter(|a| !a.primary()) {
+                        let button = kit::tone_button(&p, action.tone(), action.label()).small();
+                        if ui.add(button).on_hover_text(action.tooltip()).clicked() {
+                            ui.close();
+                            chosen_action = Some(action);
+                        }
+                    }
                 });
+            });
+        } else {
+            let mut prev_group: Option<ActionGroup> = None;
+            for &action in ALL_ACTIONS.iter().filter(|a| a.primary()) {
+                let group = action.group();
+                if prev_group.is_some_and(|g| g != group) {
+                    ui.separator();
+                }
+                prev_group = Some(group);
+                let button = kit::tone_button(&p, action.tone(), action.short_label()).small();
+                if ui
+                    .add_enabled(can_send, button)
+                    .on_hover_text(action.tooltip())
+                    .clicked()
+                {
+                    chosen_action = Some(action);
+                }
+            }
+            ui.separator();
+            if kit::toggle_chip(
+                ui,
+                &p,
+                &mut self.layout.show_all_receiver_actions,
+                "All actions",
+            )
+            .on_hover_text("Show or hide all 20 receiver response buttons on the toolbar")
+            .changed()
+            {
+                self.persist_active_layout();
             }
         }
-        let pending_replace = source == Some(Source::Replace)
-            && order.is_some_and(|o| o.ord_status == status::OrdStatus::PendingReplace.key());
-        ui.add_enabled_ui(source.is_some() && (eligible || pending_replace), |ui| {
-            ui.menu_button("More…", |ui| {
-                if let Some(row) = entry {
-                    choice = execution::menu(ui, dialect, row);
-                }
-            });
-        });
-        if let Some(choice) = choice {
-            self.selected_row = Some(choice.entry.id);
-            self.open_execution_for(dialect, Some(choice));
+
+        if let (Some(action), Some(order)) = (chosen_action, order) {
+            self.open_receiver_action(dialect, order, action);
+        }
+    }
+
+    fn receiver_secondary_actions(
+        &mut self,
+        ui: &mut egui::Ui,
+        saved: &SavedProfile,
+        order: Option<&BlotterOrder>,
+    ) {
+        let p = self.palette();
+        let dialect = saved.profile.dialect();
+        let can_send = self.active() && order.is_some();
+        let mut chosen_action: Option<Action> = None;
+        let mut prev_group: Option<ActionGroup> = None;
+        for &action in ALL_ACTIONS.iter().filter(|a| !a.primary()) {
+            let group = action.group();
+            if prev_group.is_some_and(|g| g != group) {
+                ui.separator();
+            }
+            prev_group = Some(group);
+            let button = kit::tone_button(&p, action.tone(), action.short_label()).small();
+            if ui
+                .add_enabled(can_send, button)
+                .on_hover_text(action.tooltip())
+                .clicked()
+            {
+                chosen_action = Some(action);
+            }
+        }
+        if let (Some(action), Some(order)) = (chosen_action, order) {
+            self.open_receiver_action(dialect, order, action);
+        }
+    }
+
+    fn open_receiver_action(
+        &mut self,
+        dialect: fixtester_desktop::dialect::Dialect,
+        order: &BlotterOrder,
+        action: Action,
+    ) {
+        let target_id = order.target_entry_for(action);
+        let row = self
+            .history_row(target_id)
+            .or_else(|| self.history_row(order.latest_order_entry_id))
+            .cloned();
+        if let Some(entry) = row {
+            self.selected_row = Some(entry.id);
+            self.open_execution_for(
+                dialect,
+                Some(ExecutionSelection {
+                    entry,
+                    child: None,
+                    action,
+                }),
+            );
         }
     }
 }

@@ -397,11 +397,28 @@ impl Order {
     }
 
     pub fn wire_preview(&self, version: Version, additional: &str) -> String {
-        let mut parts = vec![
-            format!("8={}", version.begin_string()),
-            format!("35={}", self.kind.msg_type()),
-            "11=<auto>".into(),
-        ];
+        let mut parts = vec![format!("8={}", version.begin_string())];
+        self.append_body_parts(version, additional, "<auto>", &mut parts);
+        parts.join(" | ")
+    }
+
+    /// Formats the current order draft (even if incomplete or invalid) as pipe-delimited raw FIX
+    /// for one-click handoff to the Raw FIX editor.
+    pub fn to_raw_fix(&self, version: Version, additional: &str) -> String {
+        let mut parts = Vec::new();
+        self.append_body_parts(version, additional, "{{CLORD_ID}}", &mut parts);
+        parts.join("|")
+    }
+
+    fn append_body_parts(
+        &self,
+        version: Version,
+        additional: &str,
+        cl_ord_id: &str,
+        parts: &mut Vec<String>,
+    ) {
+        parts.push(format!("35={}", self.kind.msg_type()));
+        parts.push(format!("11={cl_ord_id}"));
         if self.kind != OrderKind::New && !self.original.is_empty() {
             parts.push(format!("41={}", self.original));
         }
@@ -437,8 +454,7 @@ impl Order {
         if !values.quantity.is_empty() {
             parts.push(format!("38={}", values.quantity));
         }
-        self.append_preview_extras(version, additional, &mut parts);
-        parts.join(" | ")
+        self.append_preview_extras(version, additional, parts);
     }
 
     fn append_preview_extras(&self, version: Version, additional: &str, parts: &mut Vec<String>) {

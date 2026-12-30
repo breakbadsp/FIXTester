@@ -214,6 +214,7 @@ pub(super) struct Panel {
     prepare: bool,
     oms: suite::Form,
     pub(super) faults: super::session_faults::Form,
+    pub(super) fuzz: super::fuzz::Form,
 }
 
 impl Default for Panel {
@@ -246,6 +247,7 @@ impl Default for Panel {
             prepare: false,
             oms: suite::Form::default(),
             faults: super::session_faults::Form::default(),
+            fuzz: super::fuzz::Form::default(),
         }
     }
 }
@@ -349,6 +351,8 @@ impl Workspace {
                     }
                     ui.separator();
                     self.session_faults_panel(ui);
+                    ui.separator();
+                    self.fuzz_panel(ui);
                     ui.separator();
                     ui.toggle_value(&mut self.tests.oms.open, "OMS regression (DMA) · sends FIX");
                     if self.tests.oms.open {
@@ -622,6 +626,7 @@ impl Panel {
         });
         Self::oms_results(ui, lab);
         super::session_faults::results(ui, lab, &pal);
+        super::fuzz::results(ui, lab, &mut self.fuzz, &pal);
         let Ok(r) = lab.report_at(self.generation) else {
             ui.label("Analyze history, import a recording or observe a running session. These actions send no FIX messages.");
             ui.label("Results stay in memory until replaced or cleared.");

@@ -273,16 +273,24 @@ pub struct QuickExecutionRequest {
     pub price: Option<String>,
     #[serde(default)]
     pub text: Option<String>,
+    #[serde(default)]
+    pub skip_validation: bool,
 }
 
 impl QuickExecutionRequest {
     pub fn parse_action(&self) -> Result<Action> {
         match self.action.trim().to_ascii_lowercase().as_str() {
             "ack" | "acknowledge" => Ok(Action::Acknowledge),
-            "partial" | "partial_fill" => Ok(Action::PartialFill),
+            "part" | "partial" | "partial_fill" => Ok(Action::PartialFill),
             "fill" | "full_fill" => Ok(Action::FullFill),
             "reject" => Ok(Action::Reject),
-            "cancel" => Ok(Action::Cancel),
+            "rpld" | "replace" => Ok(Action::Replace),
+            "rej_rpl" | "reject_replace" => Ok(Action::RejectReplace),
+            "pend_rpl" | "pending_replace" => Ok(Action::PendingReplace),
+            "cxld" | "cancel" => Ok(Action::Cancel),
+            "rej_cxl" | "reject_cancel" => Ok(Action::RejectCancel),
+            "pend_cxl" | "pending_cancel" => Ok(Action::PendingCancel),
+            "pend_new" | "pending_new" => Ok(Action::PendingNew),
             other => Action::from_key(other)
                 .ok_or_else(|| invalid(format!("Unknown execution action: {other}."))),
         }
@@ -299,6 +307,8 @@ pub struct ExecutionRequest {
     pub fields: BTreeMap<u32, String>,
     #[serde(default)]
     pub additional: String,
+    #[serde(default)]
+    pub skip_validation: bool,
 }
 
 impl ExecutionRequest {
@@ -316,16 +326,34 @@ pub fn parse_action_key(key: &str) -> Result<Action> {
 pub struct ExecutionActionDto {
     pub key: &'static str,
     pub label: &'static str,
+    pub short_label: &'static str,
+    pub tone: &'static str,
+    pub group: &'static str,
+    pub tooltip: &'static str,
+    pub primary: bool,
     pub less_common: bool,
+    pub recommended: bool,
+}
+
+impl ExecutionActionDto {
+    pub fn new(action: Action, recommended: bool) -> Self {
+        Self {
+            key: action.key(),
+            label: action.label(),
+            short_label: action.short_label(),
+            tone: action.tone().key(),
+            group: action.group().key(),
+            tooltip: action.tooltip(),
+            primary: action.primary(),
+            less_common: action.less_common(),
+            recommended,
+        }
+    }
 }
 
 impl From<Action> for ExecutionActionDto {
     fn from(action: Action) -> Self {
-        Self {
-            key: action.key(),
-            label: action.label(),
-            less_common: action.less_common(),
-        }
+        Self::new(action, true)
     }
 }
 
@@ -364,10 +392,14 @@ pub struct ExecutionDraftDto {
     pub action: &'static str,
     pub label: &'static str,
     pub msg_type: &'static str,
+    pub computed_exec_type: String,
     pub summary_hint: Option<String>,
+    pub prior_cum_qty: String,
+    pub prior_avg_px: Option<String>,
     pub fields: Vec<ExecutionFieldDto>,
     pub carried: Vec<(u32, String)>,
     pub additional: String,
+    pub raw_fix: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -459,6 +491,11 @@ pub struct BlotterOrderDto {
     pub root_cl_ord_id: String,
     pub latest_cl_ord_id: String,
     pub latest_order_entry_id: i64,
+    pub working_order_entry_id: i64,
+    pub latest_replace_entry_id: Option<i64>,
+    pub latest_cancel_entry_id: Option<i64>,
+    pub latest_trade_entry_id: Option<i64>,
+    pub pending_incoming_kind: Option<String>,
     pub latest_entry_id: i64,
     pub symbol: String,
     pub customer: String,
@@ -494,6 +531,11 @@ impl From<BlotterOrder> for BlotterOrderDto {
             root_cl_ord_id: o.root_cl_ord_id,
             latest_cl_ord_id: o.latest_cl_ord_id,
             latest_order_entry_id: o.latest_order_entry_id,
+            working_order_entry_id: o.working_order_entry_id,
+            latest_replace_entry_id: o.latest_replace_entry_id,
+            latest_cancel_entry_id: o.latest_cancel_entry_id,
+            latest_trade_entry_id: o.latest_trade_entry_id,
+            pending_incoming_kind: o.pending_incoming_kind,
             latest_entry_id: o.latest_entry_id,
             symbol: o.symbol,
             customer: o.customer,
@@ -718,6 +760,7 @@ impl From<DiffRow> for DiffRowDto {
 pub struct EntryInspection {
     pub entry: TimelineEntryDto,
     pub pipe_text: String,
+    pub reply_pipe_text: String,
     pub raw_escaped: String,
     pub diagnosis: Option<DiagnosisDto>,
     pub fields: Vec<FieldNodeDto>,
@@ -747,6 +790,9 @@ pub struct ReplaceOrderDraftDto {
 
 #[derive(Debug, Clone, Default)]
 pub struct ReplaceOverrides {
+    pub original: Option<String>,
+    pub symbol: Option<String>,
+    pub side: Option<String>,
     pub order_type: Option<String>,
     pub quantity: Option<String>,
     pub price: Option<String>,
@@ -759,6 +805,7 @@ pub struct ReplaceOverrides {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)] // Independent raw FIX generator flags.
 pub struct RawFixRequest {
     #[serde(default)]
     pub raw: String,
@@ -768,8 +815,14 @@ pub struct RawFixRequest {
     pub custom_delimiter: String,
     #[serde(default)]
     pub auto_cl_ord_id: bool,
+    #[serde(default)]
+    pub auto_exec_id: bool,
+    #[serde(default)]
+    pub auto_order_id: bool,
     #[serde(default = "default_raw_true")]
     pub auto_transact_time: bool,
+    #[serde(default)]
+    pub auto_tags: String,
     #[serde(default)]
     pub skip_dict_validation: bool,
 }
@@ -785,7 +838,10 @@ impl Default for RawFixRequest {
             delimiter: "pipe".into(),
             custom_delimiter: String::new(),
             auto_cl_ord_id: false,
+            auto_exec_id: false,
+            auto_order_id: false,
             auto_transact_time: true,
+            auto_tags: String::new(),
             skip_dict_validation: false,
         }
     }
@@ -806,7 +862,10 @@ impl RawFixRequest {
             delimiter,
             custom_delimiter,
             auto_cl_ord_id: self.auto_cl_ord_id,
+            auto_exec_id: self.auto_exec_id,
+            auto_order_id: self.auto_order_id,
             auto_transact_time: self.auto_transact_time,
+            auto_tags: self.auto_tags.clone(),
             skip_dict_validation: self.skip_dict_validation,
         }
     }

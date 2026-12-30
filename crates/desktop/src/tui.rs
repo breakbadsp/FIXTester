@@ -474,11 +474,12 @@ impl TuiApp {
         };
         let px = (order.price != "MKT").then_some(order.price);
         let req = QuickExecutionRequest {
-            entry_id: order.latest_order_entry_id,
+            entry_id: order.working_order_entry_id,
             action: action.to_owned(),
             quantity: None,
             price: px,
             text: None,
+            skip_validation: false,
         };
         match self.engine.send_quick_execution(p.id, &req) {
             Ok(()) => self.set_ok(format!("Sent {action} for {}.", order.symbol)),

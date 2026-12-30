@@ -371,7 +371,7 @@ def check_basic_trading_journey(page):
     expect(page.locator("#blotter-title")).to_contain_text("Incoming Orders Queue")
     with page.expect_response(lambda r: r.url.endswith("/execute") and r.status == 200):
         page.locator("#blotter-table tr").filter(has_text="AAPL").first.click(button="right")
-        page.locator('#blotter-menu [data-blotter-act="ack"]').click()
+        page.locator('#blotter-menu [data-blotter-act="acknowledge"]').click()
     page.locator(f'#profile-list .profile-card[data-pid="{pair["initiator_id"]}"]').click()
     aapl = page.locator("#blotter-table tr").filter(has_text="AAPL").first
     expect(aapl.locator(".pill").last).to_have_text("New")
@@ -416,7 +416,8 @@ def check_basic_trading_journey(page):
             "entry_id": replacements()[0]["latest_order_entry_id"], "action": "replace",
         })
 
-    expect(page.locator('#blotter-actions [data-blotter-act="cancel"]')).to_be_disabled()
+    # Single-order Cancel stays enabled even while a Replace is pending (flexible QA testing).
+    expect(page.locator('#blotter-actions [data-blotter-act="cancel"]')).to_be_enabled()
     acknowledge_replace("192.25")
     page.locator("#f-chain button").click()
     expect(page.locator("#f-chain")).to_be_hidden()
@@ -488,14 +489,17 @@ def check_basic_trading_journey(page):
     pipe = page.request.get(f"{url}/api/sessions/{init}/entries/{cancel}").json()
     assert "|55=AAPL|" in pipe["pipe_text"], pipe
 
-    # Acceptor: every execution action is offered from the incoming queue, not only Ack/Fill/Reject.
+    # Acceptor: every execution action is offered directly on the horizontal toolbar.
     page.locator(f'#profile-list .profile-card[data-pid="{pair["acceptor_id"]}"]').click()
     expect(page.locator("#blotter-title")).to_contain_text("Incoming Orders Queue")
     order = page.locator("#blotter-table tr").filter(has_text="MLEG-FUT").first
     order.click()
-    page.locator('#blotter-actions [data-blotter-act="more"]').click()
-    expect(page.locator("#modal-title")).to_have_text("Execution actions")
-    page.locator("#modal-content [data-exec-more]").select_option("suspended")
+    expect(page.locator('#blotter-actions [data-blotter-act="replace"]')).to_be_enabled()
+    expect(page.locator('#blotter-actions [data-blotter-act="cancel"]')).to_be_enabled()
+    page.locator("#btn-receiver-all").click()
+    if page.locator("#btn-receiver-quick").get_attribute("aria-pressed") == "true":
+        page.locator("#btn-receiver-quick").click()
+    page.locator('#blotter-actions-more [data-blotter-act="suspended"]').click()
     expect(page.locator("#modal-title")).to_have_text("Suspended")
     expect(page.locator("#ex-f-39")).to_have_value("9")
     with page.expect_response(lambda r: r.url.endswith("/execution") and r.status == 200):

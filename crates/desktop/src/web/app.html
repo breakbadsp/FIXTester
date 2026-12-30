@@ -16,6 +16,14 @@ button:hover:not(:disabled){border-color:var(--accent);background:var(--accent-f
 button:disabled{opacity:.45;cursor:not-allowed}
 button.primary{background:var(--accent-fill);border-color:var(--accent);color:var(--accent-bright);font-weight:600}
 button.danger{background:var(--sell-fill);border-color:var(--sell);color:var(--sell-bright);font-weight:600}
+button.tone-positive{background:var(--buy-fill);border-color:var(--buy);color:var(--buy);font-weight:600}
+button.tone-accent{background:var(--accent-fill);border-color:var(--accent);color:var(--accent-bright);font-weight:600}
+button.tone-info{background:var(--rx-fill);border-color:var(--rx);color:var(--rx);font-weight:600}
+button.tone-warning{background:var(--warn-fill);border-color:var(--warn);color:var(--warn);font-weight:600}
+button.tone-negative{background:var(--sell-fill);border-color:var(--sell);color:var(--sell-bright);font-weight:600}
+button.tone-neutral{background:var(--surface-recessed);border-color:var(--border-strong);color:var(--muted)}
+.act-sep{display:inline-block;width:var(--stroke-thin);height:var(--space-xl);background:var(--border-strong);margin:0 var(--space-xs)}
+.act-row-2{margin-bottom:var(--space-sm)}
 body.locked .main{visibility:hidden}
 button.sm{padding:var(--space-xs) var(--space-md);font-size:var(--font-mono)}
 input:focus,select:focus,textarea:focus{outline:var(--stroke-thin) solid var(--accent);border-color:var(--accent)}
@@ -298,6 +306,7 @@ details.lt-collapse summary{cursor:pointer;font-size:var(--font-mono);font-weigh
             <div class="col-menu-body" id="blotter-cols" hidden></div>
           </div>
         </div>
+        <div class="row act-row-2" id="blotter-actions-more" role="group" aria-label="More receiver actions" hidden></div>
         <div class="row bulk-bar" id="blotter-bulk"></div>
         <div class="muted" id="blotter-empty" hidden></div>
         <div class="blotter-box"><table class="data-grid" id="blotter-table"><thead></thead><tbody></tbody></table></div>
@@ -711,6 +720,8 @@ const S = {
   blotterSel: new Set(),
   blotterAnchor: null,
   blotterProfile: null,
+  showAllReceiverActions: localStorage.getItem('ft_receiver_all') === '1',
+  receiverQuickSend: localStorage.getItem('ft_receiver_quick') !== '0',
   bulkNotice: '',
   modalEnter: null,
   snap: null,
@@ -1090,6 +1101,7 @@ function renderSessionBar(p) {
       <button class="${startCls} sm" onclick="toggleSession(${p.id}, ${p.running})">${startLabel}</button>
       <button id="sb-new-order" class="sm primary" ${p.active && p.standard_orders ? '' : 'disabled'} title="${ordersOff(p)}" onclick="openOrderModal()">+ New Order</button>
       <button class="sm" ${p.active && p.standard_orders ? '' : 'disabled'} title="${ordersOff(p)}" onclick="openManualReplaceModal()">Replace (35=G)</button>
+      <button class="sm danger" ${p.active && p.standard_orders ? '' : 'disabled'} title="${ordersOff(p)}" onclick="openManualCancelModal()">Cancel (35=F)</button>
       <button class="sm" ${p.active && p.standard_orders && p.version !== 'FIX.4.2' ? '' : 'disabled'} onclick="openMultilegModal('options', 'new')" title="${!p.standard_orders ? ordersOff(p) : p.version === 'FIX.4.2' ? 'Multileg orders require FIX 4.3 or 4.4' : 'Send Options Multileg order (35=AB / 35=AC / 35=F)'}">MLEG Options</button>
       <button class="sm" ${p.active && p.standard_orders && p.version !== 'FIX.4.2' ? '' : 'disabled'} onclick="openMultilegModal('futures', 'new')" title="${!p.standard_orders ? ordersOff(p) : p.version === 'FIX.4.2' ? 'Multileg orders require FIX 4.3 or 4.4' : 'Send Futures Multileg spread (35=AB / 35=AC / 35=F)'}">MLEG Futures</button>
       <button id="sb-raw" class="sm" ${p.active ? '' : 'disabled'} onclick="openTagsModal()" title="Send raw delimited FIX message (Ctrl+T)">Raw FIX</button>
@@ -1137,6 +1149,7 @@ function renderAutomation(p) {
 // The column catalog comes from the server (model/blotter.rs); this page keeps no second list.
 const BLOTTER_COLUMNS = /*BLOTTER_COLUMNS*/[];
 const STATUS = /*STATUS*/{};
+const EXECUTION_ACTIONS = /*EXECUTION_ACTIONS*/[];
 const MESSAGE_COLUMNS = /*MESSAGE_COLUMNS*/[];
 
 function columnTable(name, catalog, render) {
@@ -1298,51 +1311,131 @@ function blotterCell(key, o) {
   }
 }
 
-function renderOrderActions(container, p, o) {
-  const menu = container.id === 'blotter-menu';
-  const receiver = p.role === 'acceptor';
-  const replacement = receiver && o && o.latest_cl_ord_id !== o.root_cl_ord_id;
-  const actions = receiver ? [
-    ['ack', menu ? 'Acknowledge' : 'Ack', 'primary'],
-    ['part', 'Partial fill…', ''],
-    ['fill', menu ? 'Full fill' : 'Fill', 'primary'],
-    ['reject', 'Reject', 'danger'],
-    ['more', 'More…', ''],
-  ] : [['replace', 'Replace…', ''], ['cancel', 'Cancel', 'danger']];
-  container.innerHTML = (o && !menu ? `<span class="mono">${esc(o.latest_cl_ord_id)}</span>` : '') +
-    actions.map(([act, label, style]) => {
-      const enabled = p.active && o && (replacement
-        ? act === 'more' && (o.eligible || o.ord_status === 'E')
-        : o.eligible);
-      return `<button class="sm ${style}" ${enabled ? '' : 'disabled'} data-blotter-act="${act}">${label}</button>`;
-    }).join('');
-  container.querySelectorAll('button').forEach((button) => {
+function targetEntryForAction(o, key) {
+  if (key === 'replace' || key === 'reject_replace' || key === 'pending_replace') {
+    return o.latest_replace_entry_id ?? o.latest_order_entry_id;
+  }
+  if (key === 'cancel' || key === 'reject_cancel' || key === 'pending_cancel') {
+    return o.latest_cancel_entry_id ?? o.working_order_entry_id ?? o.latest_order_entry_id;
+  }
+  if (key === 'correct' || key === 'bust') {
+    return o.latest_trade_entry_id ?? o.working_order_entry_id ?? o.latest_order_entry_id;
+  }
+  return o.working_order_entry_id ?? o.latest_order_entry_id;
+}
+
+function renderReceiverButtonsHtml(actions, enabled, menu) {
+  let prevGroup = null;
+  return actions.map((a) => {
+    const sep = !menu && prevGroup && prevGroup !== a.group ? '<span class="act-sep"></span>' : '';
+    prevGroup = a.group;
+    const label = menu ? a.label : a.short_label;
+    return `${sep}<button class="sm tone-${esc(a.tone)}" ${enabled ? '' : 'disabled'} data-blotter-act="${esc(a.key)}" title="${esc(a.tooltip)}">${esc(label)}</button>`;
+  }).join('');
+}
+
+function bindReceiverButtons(root, p, o, menu, menuEl) {
+  root.querySelectorAll('[data-blotter-act]').forEach((button) => {
     button.onclick = () => {
       if (!o || S.selectedProfile !== p.id || o.root_cl_ord_id !== S.chain) return;
-      if (menu) container.hidePopover();
-      const act = button.dataset.blotterAct;
+      if (menu && menuEl) menuEl.hidePopover();
+      const key = button.dataset.blotterAct;
+      const meta = EXECUTION_ACTIONS.find((a) => a.key === key);
+      const targetId = targetEntryForAction(o, key);
       const px = o.price === 'MKT' ? '' : o.price;
-      if (act === 'ack' || act === 'reject') quickExec(p.id, o.latest_order_entry_id, act, '', '', o.symbol);
-      else if (act === 'fill') quickExec(p.id, o.latest_order_entry_id, 'fill', '', px, o.symbol);
-      else if (act === 'more') openExecutionPicker(p.id, o.latest_order_entry_id);
-      else if (act === 'part') openPartModal(p.id, o.latest_order_entry_id, o.leaves_qty, o.price, o.symbol, o.cum_qty, o.quantity);
-      else if (act === 'replace') {
-        if (o.multileg) openMultilegFromEntry(p.id, o.latest_order_entry_id, 'replace');
-        else openReplaceFromEntry(p.id, o.latest_order_entry_id);
-      }
-      else if (act === 'cancel') {
-        if (o.multileg) openMultilegFromEntry(p.id, o.latest_order_entry_id, 'cancel');
-        else orderAction(p.id, o.latest_order_entry_id, 'cancel');
+      if (S.receiverQuickSend && meta && meta.quick_sendable) {
+        quickExec(p.id, targetId, key, '', key === 'full_fill' ? px : '', o.symbol, true);
+      } else {
+        openExecutionDialog(p.id, targetId, key);
       }
     };
   });
+}
+
+function renderOrderActions(container, p, o) {
+  const menu = container.id === 'blotter-menu';
+  const receiver = p.role === 'acceptor';
+  const moreBar = $('blotter-actions-more');
+  if (!receiver) {
+    if (!menu && moreBar) { moreBar.hidden = true; moreBar.innerHTML = ''; }
+    const actions = [['replace', 'Replace…', ''], ['cancel', 'Cancel', 'danger']];
+    const enabled = p.active && !!o;
+    container.innerHTML = (o && !menu ? `<span class="mono">${esc(o.latest_cl_ord_id)}</span>` : '') +
+      actions.map(([act, label, style]) =>
+        `<button class="sm ${style}" ${enabled ? '' : 'disabled'} data-blotter-act="${act}">${label}</button>`
+      ).join('');
+    container.querySelectorAll('button').forEach((button) => {
+      button.onclick = () => {
+        if (!o || S.selectedProfile !== p.id || o.root_cl_ord_id !== S.chain) return;
+        if (menu) container.hidePopover();
+        const act = button.dataset.blotterAct;
+        if (act === 'replace') {
+          if (o.multileg) openMultilegFromEntry(p.id, o.latest_order_entry_id, 'replace');
+          else openReplaceFromEntry(p.id, o.latest_order_entry_id);
+        } else if (act === 'cancel') {
+          if (o.multileg) openMultilegFromEntry(p.id, o.latest_order_entry_id, 'cancel');
+          else orderAction(p.id, o.latest_order_entry_id, 'cancel');
+        }
+      };
+    });
+    return;
+  }
+
+  const enabled = p.active && !!o;
+  const primary = EXECUTION_ACTIONS.filter((a) => a.primary);
+  const secondary = EXECUTION_ACTIONS.filter((a) => !a.primary);
+  const pendingBadge = o && o.pending_incoming_kind
+    ? `<span class="pill warn">Pending 35=${esc(o.pending_incoming_kind)}</span>`
+    : '';
+
+  if (menu) {
+    container.innerHTML = renderReceiverButtonsHtml(EXECUTION_ACTIONS, enabled, true);
+    bindReceiverButtons(container, p, o, true, container);
+    return;
+  }
+
+  container.innerHTML = (o ? `<span class="mono">${esc(o.latest_cl_ord_id)}</span>${pendingBadge}` : '') +
+    renderReceiverButtonsHtml(primary, enabled, false) +
+    '<span class="act-sep"></span>' +
+    `<button type="button" class="chip" id="btn-receiver-all" aria-pressed="${S.showAllReceiverActions ? 'true' : 'false'}" title="Show or hide all 20 receiver response buttons on the toolbar">All actions</button>` +
+    `<button type="button" class="chip" id="btn-receiver-quick" aria-pressed="${S.receiverQuickSend ? 'true' : 'false'}" title="When ON, single-click sends standard responses immediately (opens editor if incomplete/invalid). When OFF, always opens the editable Execution form.">Quick</button>`;
+
+  bindReceiverButtons(container, p, o, false, null);
+  const allBtn = $('btn-receiver-all');
+  if (allBtn) {
+    allBtn.onclick = () => {
+      S.showAllReceiverActions = !S.showAllReceiverActions;
+      try { localStorage.setItem('ft_receiver_all', S.showAllReceiverActions ? '1' : '0'); } catch {}
+      renderOrderActions(container, p, o);
+    };
+  }
+  const quickBtn = $('btn-receiver-quick');
+  if (quickBtn) {
+    quickBtn.onclick = () => {
+      S.receiverQuickSend = !S.receiverQuickSend;
+      try { localStorage.setItem('ft_receiver_quick', S.receiverQuickSend ? '1' : '0'); } catch {}
+      renderOrderActions(container, p, o);
+    };
+  }
+
+  if (moreBar) {
+    if (S.showAllReceiverActions) {
+      moreBar.hidden = false;
+      moreBar.innerHTML = renderReceiverButtonsHtml(secondary, enabled, false);
+      bindReceiverButtons(moreBar, p, o, false, null);
+    } else {
+      moreBar.hidden = true;
+      moreBar.innerHTML = '';
+    }
+  }
 }
 
 function renderBlotter(p) {
   const menu = $('blotter-menu');
   const tbl = $('blotter-table');
   const clear = () => {
-    for (const id of ['blotter-actions', 'blotter-bulk']) $(id).innerHTML = '';
+    for (const id of ['blotter-actions', 'blotter-actions-more', 'blotter-bulk']) $(id).innerHTML = '';
+    $('blotter-actions-more').hidden = true;
     tbl.hidden = true;
   };
   if (!p || S.snap.selected_profile !== p.id) {
@@ -1585,9 +1678,21 @@ function renderInspector() {
     </div>`;
   }
   const p = currentProfile();
+  let inspActs = '';
+  if (p && p.active) {
+    const e = ins.entry;
+    const isSentOrder = e.direction === 'TX' && ['D', 'G', 'AB', 'AC'].includes(e.kind);
+    const isRxOrder = e.direction === 'RX' && ['D', 'G', 'F', 'AB', 'AC', 'H'].includes(e.kind);
+    inspActs = `<div class="row" style="margin-bottom:var(--space-sm)">
+      <button type="button" class="sm" id="insp-edit-raw" title="Load this message into the Raw FIX editor">Edit in Raw FIX</button>
+      ${isRxOrder ? '<button type="button" class="sm primary" id="insp-reply-raw" title="Build a starter raw FIX reply to this message">Reply in Raw FIX</button>' : ''}
+      ${isSentOrder && p.standard_orders ? '<button type="button" class="sm" id="insp-use-rpl">Use for replace</button><button type="button" class="sm danger" id="insp-use-cxl">Use for cancel</button>' : ''}
+    </div>`;
+  }
   if (p && p.active && ins.execution && ins.execution.actions.length) {
     diag = executionPickerHtml(ins.execution) + diag;
   }
+  diag = inspActs + diag;
   if (S.inspTab === 'fields') {
     el.innerHTML = diag + `<table><thead><tr><th>Tag</th><th>Field</th><th>Value</th></tr></thead><tbody>${renderFieldNodes(ins.fields)}</tbody></table>`;
   } else if (S.inspTab === 'diff') {
@@ -1606,18 +1711,32 @@ function renderInspector() {
   } else {
     el.innerHTML = diag + `<div class="codebox">${esc(ins.raw_escaped)}</div>`;
   }
-  if (p) bindExecutionPicker(el, p.id, ins.entry.id);
+  if (p) {
+    bindExecutionPicker(el, p.id, ins.entry.id);
+    if ($('insp-edit-raw')) $('insp-edit-raw').onclick = () => openTagsModal(ins.pipe_text);
+    if ($('insp-reply-raw')) $('insp-reply-raw').onclick = () => openTagsModal(ins.reply_pipe_text || ins.pipe_text);
+    if ($('insp-use-rpl')) $('insp-use-rpl').onclick = () => {
+      if (ins.entry.kind === 'AB' || ins.entry.kind === 'AC') openMultilegFromEntry(p.id, ins.entry.id, 'replace');
+      else openReplaceFromEntry(p.id, ins.entry.id);
+    };
+    if ($('insp-use-cxl')) $('insp-use-cxl').onclick = () => {
+      if (ins.entry.kind === 'AB' || ins.entry.kind === 'AC') openMultilegFromEntry(p.id, ins.entry.id, 'cancel');
+      else orderAction(p.id, ins.entry.id, 'cancel');
+    };
+  }
 }
 
 function executionPickerHtml(menu) {
-  const common = menu.actions.filter((a) => !a.less_common);
-  const rare = menu.actions.filter((a) => a.less_common);
-  const buttons = (common.length ? common : rare).map((a) =>
-    `<button class="sm" data-exec-action="${esc(a.key)}">${esc(a.label)}</button>`).join('');
-  const more = common.length && rare.length ? `
+  const rec = menu.actions.filter((a) => a.recommended && !a.less_common);
+  const shown = rec.length ? rec : menu.actions.filter((a) => a.recommended);
+  const shownKeys = new Set(shown.map((a) => a.key));
+  const rest = menu.actions.filter((a) => !shownKeys.has(a.key));
+  const buttons = shown.map((a) =>
+    `<button class="sm tone-${esc(a.tone || 'neutral')}" data-exec-action="${esc(a.key)}" title="${esc(a.tooltip || a.label)}">${esc(a.label)}</button>`).join('');
+  const more = rest.length ? `
     <select data-exec-more aria-label="More execution actions">
-      <option value="">More execution actions…</option>
-      ${rare.map((a) => `<option value="${esc(a.key)}">${esc(a.label)}</option>`).join('')}
+      <option value="">All other actions…</option>
+      ${rest.map((a) => `<option value="${esc(a.key)}">${esc(a.label)}</option>`).join('')}
     </select>` : '';
   const children = menu.children.length ? `
     <select data-exec-child aria-label="List order">
@@ -1656,19 +1775,55 @@ async function openExecutionPicker(profileId, entryId) {
   }
 }
 
-function executionFieldHtml(f) {
+function executionFieldHtml(f, computedExecType = '') {
   const id = `ex-f-${f.tag}`;
   const label = `<label for="${id}">${esc(f.label)} (${f.tag})${f.required ? ' *' : ''}</label>`;
   if (f.values.length) {
     const known = f.values.some((v) => v.value === f.value);
-    return `${label}<select id="${id}" data-exec-tag="${f.tag}">
-      ${f.required ? '' : `<option value="" ${f.value ? '' : 'selected'}>None</option>`}
-      ${!known && f.value ? `<option value="${esc(f.value)}" selected>${esc(f.value)}</option>` : ''}
-      ${f.required && !f.value ? '<option value="" selected>Select a value</option>' : ''}
-      ${f.values.map((v) => `<option value="${esc(v.value)}" ${v.value === f.value ? 'selected' : ''}>${esc(v.value)} · ${esc(v.name)}</option>`).join('')}
-    </select>`;
+    return `${label}<div class="row" style="flex-wrap:nowrap">
+      <select id="${id}" data-exec-tag="${f.tag}" style="flex:1;min-width:0">
+        ${f.required ? '' : `<option value="" ${f.value ? '' : 'selected'}>None</option>`}
+        ${!known && f.value ? `<option value="${esc(f.value)}" selected>${esc(f.value)}</option>` : ''}
+        ${f.required && !f.value ? '<option value="" selected>Select a value</option>' : ''}
+        ${f.values.map((v) => `<option value="${esc(v.value)}" ${v.value === f.value ? 'selected' : ''}>${esc(v.value)} · ${esc(v.name)}</option>`).join('')}
+      </select>
+      <input id="${id}-raw" data-exec-raw="${f.tag}" value="${esc(f.value)}" placeholder="Raw" style="width:var(--field-sm);display:none">
+    </div>`;
   }
-  return `${label}<input id="${id}" data-exec-tag="${f.tag}" value="${esc(f.value)}">`;
+  const ph = f.tag === 17
+    ? 'Auto on Send (or enter custom)'
+    : (f.tag === 150 ? `Auto (${computedExecType}) or override` : '');
+  return `${label}<input id="${id}" data-exec-tag="${f.tag}" value="${esc(f.value)}" placeholder="${esc(ph)}">`;
+}
+
+function buildExecRawFromDom(draft) {
+  const parts = [`35=${draft.msg_type}`];
+  let has17 = false, has150 = false, has434 = false;
+  document.querySelectorAll('#modal-content [data-exec-tag]').forEach((el) => {
+    const tag = Number(el.dataset.execTag);
+    const rawEl = $(`ex-f-${tag}-raw`);
+    const v = ((rawEl && rawEl.style.display !== 'none' ? rawEl.value : el.value) || '').trim();
+    if (!v) return;
+    if (tag === 17) has17 = true;
+    else if (tag === 150) has150 = true;
+    else if (tag === 434) has434 = true;
+    parts.push(`${tag}=${v}`);
+  });
+  if (draft.msg_type === '9') {
+    if (!has434) parts.push(`434=${draft.action === 'reject_replace' ? '2' : '1'}`);
+  } else {
+    if (!has17) parts.push(`17=${draft.action === 'status' ? '0' : '{{EXEC_ID}}'}`);
+    if (!has150 && draft.computed_exec_type) parts.push(`150=${draft.computed_exec_type}`);
+    for (const [t, v] of (draft.carried || [])) parts.push(`${t}=${v}`);
+  }
+  const extra = ($('ex-additional')?.value || '').trim().replace(/;$/, '');
+  if (extra) {
+    for (const pair of extra.split(';')) {
+      const t = pair.trim();
+      if (t) parts.push(t);
+    }
+  }
+  return parts.join('|');
 }
 
 async function openExecutionDialog(profileId, entryId, action, child = null) {
@@ -1685,33 +1840,104 @@ async function openExecutionDialog(profileId, entryId, action, child = null) {
   const detail = draft.fields.filter((f) => f.detail);
   const kind = draft.msg_type === '9'
     ? 'OrderCancelReject (35=9)'
-    : (draft.action === 'status' ? 'ExecutionReport (35=8) · ExecID: 0' : 'ExecutionReport (35=8) · ExecID assigned on Send');
+    : (draft.action === 'status'
+      ? `ExecutionReport (35=8) · ExecType ${draft.computed_exec_type} · ExecID: 0`
+      : `ExecutionReport (35=8) · ExecType ${draft.computed_exec_type} · ExecID assigned on Send`);
   const carried = draft.carried.length
     ? `<div class="muted" style="margin-top:var(--space-sm)">Instrument groups from the selected message</div>
        <div class="codebox">${esc(draft.carried.map(([t, v]) => `${t}=${v}`).join('\n'))}</div>`
     : '';
   openModal(draft.label, `
-    <div class="muted mono" style="font-size:var(--font-mono);margin-bottom:var(--space-sm)">${esc(kind)}</div>
-    ${draft.summary_hint ? `<div class="muted mono" style="font-size:var(--font-mono);margin-bottom:var(--space-md)">${esc(draft.summary_hint)}</div>` : ''}
-    <div class="form-grid">${main.map(executionFieldHtml).join('')}</div>
+    <div class="ot-split">
+      <div class="muted mono" style="font-size:var(--font-mono)">${esc(kind)}</div>
+      <label class="lt-chk" title="Allow overfills, invalid quantities, custom enum codes, and out-of-sequence reports for negative OMS testing">
+        <input type="checkbox" id="ex-skip-val"> Skip FIX validation (negative test)
+      </label>
+    </div>
+    ${draft.summary_hint ? `<div class="muted mono" style="font-size:var(--font-mono)">${esc(draft.summary_hint)}</div>` : ''}
+    <div class="form-grid">${main.map((f) => executionFieldHtml(f, draft.computed_exec_type)).join('')}</div>
     <div class="form-grid" style="margin-top:var(--space-md)">
       <label for="ex-additional">Additional tags</label>
       <input id="ex-additional" value="${esc(draft.additional)}" placeholder="Tag=Value pairs separated by semicolons">
     </div>
     ${detail.length || carried ? `<details class="lt-collapse">
-      <summary>Additional FIX fields</summary>
-      <div class="form-grid" style="margin-top:var(--space-sm)">${detail.map(executionFieldHtml).join('')}</div>
+      <summary>Additional FIX fields &amp; overrides (17, 150, …)</summary>
+      <div class="form-grid" style="margin-top:var(--space-sm)">${detail.map((f) => executionFieldHtml(f, draft.computed_exec_type)).join('')}</div>
       ${carried}
     </details>` : ''}
-    <div class="modal-foot">
+    <div class="modal-foot" style="align-items:center">
+      <button type="button" id="ex-open-raw" style="margin-right:auto" title="Copy this draft (even if incomplete or invalid) into the Raw FIX editor">Open in Raw FIX</button>
       <button onclick="closeModal()">Cancel</button>
       <button class="primary" id="ex-submit">Send</button>
     </div>
   `, true);
+
+  const edited = new Set();
+  const priorCum = parseFloat(draft.prior_cum_qty) || 0;
+  const priorAvg = parseFloat(draft.prior_avg_px) || 0;
+  const priorNotional = priorCum * priorAvg;
+  const isTradeAction = ['partial_fill', 'full_fill', 'correct'].includes(draft.action);
+  const fmtDec = (n) => Number(n.toFixed(6)).toString();
+  const recalc = () => {
+    const oqEl = $('ex-f-38'), cumEl = $('ex-f-14'), lvEl = $('ex-f-151'), avgEl = $('ex-f-6');
+    const oq = oqEl ? parseFloat(oqEl.value) : NaN;
+    if (isTradeAction) {
+      const lq = parseFloat($('ex-f-32')?.value);
+      const lp = parseFloat($('ex-f-31')?.value);
+      if (!Number.isFinite(lq)) return;
+      const nextCum = priorCum + lq;
+      if (cumEl && !edited.has(14)) cumEl.value = fmtDec(nextCum);
+      if (lvEl && !edited.has(151)) {
+        if (draft.action === 'full_fill') lvEl.value = '0';
+        else if (Number.isFinite(oq)) lvEl.value = fmtDec(Math.max(0, oq - nextCum));
+      }
+      if (avgEl && !edited.has(6) && Number.isFinite(lp) && nextCum > 0) {
+        avgEl.value = fmtDec((priorNotional + lq * lp) / nextCum);
+      }
+    } else {
+      const cum = cumEl && Number.isFinite(parseFloat(cumEl.value)) ? parseFloat(cumEl.value) : priorCum;
+      const zeroLeaves = ['reject', 'cancel', 'expire', 'done_for_day', 'calculated', 'reject_cancel', 'reject_replace'].includes(draft.action);
+      if (lvEl && !edited.has(151) && !zeroLeaves && Number.isFinite(oq)) {
+        lvEl.value = fmtDec(Math.max(0, oq - cum));
+      }
+    }
+  };
+  document.querySelectorAll('#modal-content [data-exec-tag]').forEach((el) => {
+    const tag = Number(el.dataset.execTag);
+    const rawEl = $(`ex-f-${tag}-raw`);
+    const onEdit = () => {
+      edited.add(tag);
+      if (rawEl && el !== rawEl) rawEl.value = el.value;
+      if ([14, 31, 32, 38].includes(tag)) recalc();
+    };
+    el.addEventListener('input', onEdit);
+    el.addEventListener('change', onEdit);
+    if (rawEl) {
+      rawEl.addEventListener('input', () => { edited.add(tag); });
+    }
+  });
+  $('ex-skip-val').onchange = () => {
+    const on = $('ex-skip-val').checked;
+    document.querySelectorAll('#modal-content [data-exec-raw]').forEach((rawEl) => {
+      rawEl.style.display = on ? '' : 'none';
+      if (on) {
+        const sel = $(`ex-f-${rawEl.dataset.execRaw}`);
+        if (sel) rawEl.value = sel.value;
+      }
+    });
+  };
+  $('ex-open-raw').onclick = () => {
+    const rawText = buildExecRawFromDom(draft);
+    const skip = $('ex-skip-val').checked;
+    openTagsModal(rawText, { skip_dict_validation: skip });
+  };
   $('ex-submit').onclick = async () => {
     const fields = {};
+    const skip = $('ex-skip-val').checked;
     document.querySelectorAll('#modal-content [data-exec-tag]').forEach((el) => {
-      fields[el.dataset.execTag] = el.value;
+      const tag = el.dataset.execTag;
+      const rawEl = $(`ex-f-${tag}-raw`);
+      fields[tag] = (skip && rawEl && rawEl.style.display !== 'none') ? rawEl.value : el.value;
     });
     try {
       const res = await api(`/api/sessions/${profileId}/execution`, {
@@ -1722,6 +1948,7 @@ async function openExecutionDialog(profileId, entryId, action, child = null) {
           action: draft.action,
           fields,
           additional: $('ex-additional').value,
+          skip_validation: skip,
         }),
       });
       closeModal();
@@ -1765,7 +1992,11 @@ async function sessionPost(id, action, body = undefined) {
     });
     if (res && res.message) toast(res.message);
     await refresh();
-  } catch (e) { toast(e.message, true); }
+    return true;
+  } catch (e) {
+    toast(e.message, true);
+    return false;
+  }
 }
 
 async function deleteSession(id) {
@@ -1833,22 +2064,42 @@ function defaultFillPrice(profileId, orderPx, symbol) {
   return (symbol && loadQuickPref(profileId, `px_${symbol}`)) || loadQuickPref(profileId, 'last_px') || '';
 }
 
-async function quickExec(id, entryId, action, qty = '', px = '', symbol = '') {
-  if (action === 'fill' && !px) {
+async function quickExec(id, entryId, action, qty = '', px = '', symbol = '', fallbackToEditor = false) {
+  const isFill = action === 'fill' || action === 'full_fill';
+  const isPart = action === 'partial' || action === 'partial_fill';
+  if (isFill && !px) {
+    if (fallbackToEditor) {
+      openExecutionDialog(id, entryId, 'full_fill');
+      return false;
+    }
     const savedPx = defaultFillPrice(id, '', symbol);
     px = prompt('Fill price (required for Market orders):', savedPx) || '';
-    if (!px) return;
+    if (!px) return false;
   }
-  await sessionPost(id, 'execute', {
-    entry_id: entryId,
-    action,
-    quantity: qty || null,
-    price: px || null,
-  });
-  if (action === 'partial' && qty) saveQuickPref(id, 'partial_qty', qty);
-  if ((action === 'partial' || action === 'fill') && px) {
-    saveQuickPref(id, 'last_px', px);
-    if (symbol) saveQuickPref(id, `px_${symbol}`, px);
+  try {
+    const res = await api(`/api/sessions/${id}/execute`, {
+      method: 'POST',
+      body: JSON.stringify({
+        entry_id: entryId,
+        action,
+        quantity: qty || null,
+        price: px || null,
+      }),
+    });
+    if (res && res.message) toast(res.message);
+    if (isPart && qty) saveQuickPref(id, 'partial_qty', qty);
+    if ((isPart || isFill) && px) {
+      saveQuickPref(id, 'last_px', px);
+      if (symbol) saveQuickPref(id, `px_${symbol}`, px);
+    }
+    await refresh();
+    return true;
+  } catch (e) {
+    toast(e.message, true);
+    if (fallbackToEditor) {
+      openExecutionDialog(id, entryId, action);
+    }
+    return false;
   }
 }
 
@@ -1884,8 +2135,8 @@ function openPartModal(id, entryId, leaves, px, symbol = '', cum = '0', total = 
   updateCalc();
 }
 async function submitPart(id, entryId, symbol = '') {
-  await quickExec(id, entryId, 'partial', $('pf-qty').value, $('pf-px').value, symbol);
-  closeModal();
+  const ok = await quickExec(id, entryId, 'partial', $('pf-qty').value, $('pf-px').value, symbol);
+  if (ok) closeModal();
 }
 
 async function openReplaceFromEntry(id, entryId) {
@@ -1906,6 +2157,57 @@ function openManualReplaceModal() {
     ...saved,
     carried: [],
   });
+}
+function openManualCancelModal() {
+  const p = currentProfile();
+  if (!p) return;
+  const saved = loadOrderDraft(p.id);
+  openModal('Cancel Order (35=F)', `
+    <div class="form-grid">
+      <label for="cxl-orig">OrigClOrdID (41) *</label><input id="cxl-orig" value="" placeholder="Original ClOrdID">
+      <label for="cxl-sym">Symbol (55) *</label><input id="cxl-sym" value="${esc(saved.symbol || 'AAPL')}">
+      <label for="cxl-side">Side (54) *</label>
+      <select id="cxl-side" data-seg>
+        <option value="1" ${(saved.side || '1') === '1' ? 'selected' : ''}>1 · Buy</option>
+        <option value="2" ${saved.side === '2' ? 'selected' : ''}>2 · Sell</option>
+        <option value="5" ${saved.side === '5' ? 'selected' : ''}>5 · Sell Short</option>
+        <option value="6" ${saved.side === '6' ? 'selected' : ''}>6 · Sell Short Exempt</option>
+      </select>
+      <label for="cxl-qty">Quantity (38) *</label><input id="cxl-qty" value="${esc(saved.quantity || '100')}">
+      <label for="cxl-add">Additional tags</label><input id="cxl-add" placeholder="Tag=Value pairs separated by semicolons">
+    </div>
+    <div class="modal-foot" style="align-items:center">
+      <button type="button" id="cxl-open-raw" style="margin-right:auto">Open in Raw FIX</button>
+      <button onclick="closeModal()">Cancel</button>
+      <button class="danger" id="cxl-submit">Send Cancel</button>
+    </div>
+  `);
+  $('cxl-open-raw').onclick = () => {
+    const parts = ['35=F', '11={{CLORD_ID}}'];
+    const orig = $('cxl-orig').value.trim();
+    const sym = $('cxl-sym').value.trim();
+    const side = $('cxl-side').value;
+    const qty = $('cxl-qty').value.trim();
+    if (orig) parts.push(`41=${orig}`);
+    if (sym) parts.push(`55=${sym}`);
+    if (side) parts.push(`54=${side}`);
+    if (qty) parts.push(`38=${qty}`);
+    const extra = $('cxl-add').value.trim().replace(/;$/, '');
+    if (extra) for (const pair of extra.split(';')) if (pair.trim()) parts.push(pair.trim());
+    openTagsModal(parts.join('|'));
+  };
+  $('cxl-submit').onclick = async () => {
+    const ok = await sessionPost(p.id, 'order', {
+      kind: 'cancel',
+      original: $('cxl-orig').value.trim(),
+      symbol: $('cxl-sym').value.trim(),
+      side: $('cxl-side').value,
+      quantity: $('cxl-qty').value.trim(),
+      additional: $('cxl-add').value.trim(),
+    });
+    if (ok) closeModal();
+  };
+  setTimeout(() => { if ($('cxl-orig')) $('cxl-orig').focus(); }, 20);
 }
 async function orderAction(id, entryId, kind) {
   await sessionPost(id, 'order-action', { entry_id: entryId, kind });
@@ -2278,7 +2580,7 @@ function openOrderModal(tpl = null, replaceCtx = null) {
         <span class="pill rx">${isReplace ? '35=G' : '35=D'}</span>
         ${isReplace
           ? (isRefReplace
-            ? `<span class="muted" style="font-size:var(--font-mono)">OrigClOrdID (41):</span> <strong class="mono">${esc(src.original)}</strong> <button type="button" class="sm" id="o-manual-ref">Manual</button><input type="hidden" id="o-orig" value="${esc(src.original)}">`
+            ? `<span class="muted" style="font-size:var(--font-mono)">OrigClOrdID (41):</span> <input id="o-orig" value="${esc(src.original)}" readonly style="width:var(--field-lg)"> <button type="button" class="sm" id="o-unlock-ref" title="Unlock OrigClOrdID, Symbol, and Side in place for negative testing">Unlock</button> <button type="button" class="sm" id="o-manual-ref">Manual</button>`
             : `<label for="o-orig" class="muted" style="font-size:var(--font-mono)">OrigClOrdID (41)</label><input id="o-orig" value="${esc(src.original || '')}" placeholder="Original ClOrdID" style="width:var(--field-lg)">`)
           : `<select id="o-tpl-sel" aria-label="Saved Template" style="min-width:var(--field-lg)"></select>`}
       </div>
@@ -2500,6 +2802,7 @@ function openOrderModal(tpl = null, replaceCtx = null) {
       <label class="lt-chk" style="margin-right:auto" title="Keep this dialog open after sending for rapid order entry">
         <input type="checkbox" id="o-keep-open" ${src.keep_open ? 'checked' : ''}> Keep open
       </label>
+      <button type="button" onclick="openOrderInRawFix()" title="Open this draft in the Raw FIX editor">Open in Raw FIX</button>
       ${isReplace ? '' : '<button type="button" onclick="saveOrderTpl()">Save Template</button>'}
       <button type="button" onclick="closeModal()">Close</button>
       <button type="button" id="o-send-btn" class="primary" onclick="submitOrder(${p.id})">${isReplace ? 'Send Replace' : 'Send Order'}</button>
@@ -2508,6 +2811,7 @@ function openOrderModal(tpl = null, replaceCtx = null) {
 
   S.orderModalProfileId = p.id;
   S.orderModalMode = isReplace ? 'replace' : 'new';
+  S.orderRefUnlocked = false;
   // Enter sends from a typed field of the ticket, except the template name.
   S.modalEnter = () => { if (document.activeElement.id !== 'o-tpl') submitOrder(p.id); };
   S.orderReplaceEntryId = isRefReplace ? replaceCtx.entry_id : null;
@@ -2533,6 +2837,23 @@ function openOrderModal(tpl = null, replaceCtx = null) {
   const manualBtn = $('o-manual-ref');
   if (manualBtn) {
     manualBtn.onclick = () => openManualReplaceModal();
+  }
+  const unlockBtn = $('o-unlock-ref');
+  if (unlockBtn) {
+    unlockBtn.onclick = () => {
+      S.orderRefUnlocked = true;
+      if ($('o-orig')) $('o-orig').readOnly = false;
+      if ($('o-sym')) $('o-sym').readOnly = false;
+      const sideGrp = $('o-side-grp');
+      if (sideGrp) {
+        sideGrp.querySelectorAll('[data-val]').forEach((btn) => {
+          btn.disabled = false;
+          btn.onclick = () => { setSegValue('o-side-grp', 'o-side', btn.dataset.val); syncOrderFormUI(); };
+        });
+      }
+      unlockBtn.style.display = 'none';
+      if ($('o-orig')) $('o-orig').focus();
+    };
   }
   const wireSeg = (groupId, inputId, allowWhenRef = true) => {
     const grp = $(groupId);
@@ -2611,6 +2932,13 @@ function readOrderForm() {
     keep_open: $('o-keep-open') ? $('o-keep-open').checked : false,
   };
 }
+function openOrderInRawFix() {
+  const raw = ($('o-preview')?.textContent || '')
+    .replace(/^8=[^|]+\|\s*/, '')
+    .replace(/\s*\|\s*/g, '|')
+    .replace('11=<auto>', '11={{CLORD_ID}}');
+  openTagsModal(raw);
+}
 async function submitOrder(id) {
   const req = readOrderForm();
   if (S.orderModalMode === 'new') persistOrderDraft(id, false);
@@ -2622,6 +2950,9 @@ async function submitOrder(id) {
         body: JSON.stringify({
           entry_id: S.orderReplaceEntryId,
           kind: 'replace',
+          original: S.orderRefUnlocked ? req.original : null,
+          symbol: S.orderRefUnlocked ? req.symbol : null,
+          side: S.orderRefUnlocked ? req.side : null,
           order_type: req.order_type,
           quantity: req.quantity,
           price: req.price,
@@ -2674,14 +3005,29 @@ async function delTemplate(name) {
 }
 
 function rawSampleFor(version, kind) {
+  const is42 = version === 'FIX.4.2';
   if (kind === 'G') return '35=G|11=RAW-RPL-1|41=ORIG-CLORD-1|21=1|55=AAPL|54=1|38=100|40=2|44=196.00|59=0';
   if (kind === 'F') return '35=F|11=RAW-CXL-1|41=ORIG-CLORD-1|55=AAPL|54=1|38=100';
   if (kind === '8') {
-    if (version === 'FIX.4.2') {
+    if (is42) {
       return '35=8|37=ORD-1|17=EX-1|20=0|11=RAW-ORD-1|150=0|39=0|55=AAPL|54=1|38=100|40=2|44=195.50|151=100|14=0|6=0|32=0|31=0';
     }
     return '35=8|37=ORD-1|17=EX-1|11=RAW-ORD-1|150=0|39=0|55=AAPL|54=1|38=100|40=2|44=195.50|151=100|14=0|6=0';
   }
+  if (kind === '8_fill') {
+    if (is42) return '35=8|37=ORD-1|17={{EXEC_ID}}|20=0|11=RAW-ORD-1|150=2|39=2|55=AAPL|54=1|38=100|40=2|44=195.50|32=100|31=195.50|151=0|14=100|6=195.50';
+    return '35=8|37=ORD-1|17={{EXEC_ID}}|11=RAW-ORD-1|150=F|39=2|55=AAPL|54=1|38=100|40=2|44=195.50|32=100|31=195.50|151=0|14=100|6=195.50';
+  }
+  if (kind === '8_rpld') {
+    const st = version === 'FIX.4.4' ? '0' : '5';
+    if (is42) return '35=8|37=ORD-1|17={{EXEC_ID}}|20=0|11=RAW-RPL-1|41=ORIG-CLORD-1|150=5|39=5|55=AAPL|54=1|38=100|40=2|44=196.00|151=100|14=0|6=0|32=0|31=0';
+    return `35=8|37=ORD-1|17={{EXEC_ID}}|11=RAW-RPL-1|41=ORIG-CLORD-1|150=5|39=${st}|55=AAPL|54=1|38=100|40=2|44=196.00|151=100|14=0|6=0`;
+  }
+  if (kind === '8_cxld') {
+    if (is42) return '35=8|37=ORD-1|17={{EXEC_ID}}|20=0|11=RAW-CXL-1|41=ORIG-CLORD-1|150=4|39=4|55=AAPL|54=1|38=100|151=0|14=0|6=0|32=0|31=0';
+    return '35=8|37=ORD-1|17={{EXEC_ID}}|11=RAW-CXL-1|41=ORIG-CLORD-1|150=4|39=4|55=AAPL|54=1|38=100|151=0|14=0|6=0';
+  }
+  if (kind === '9') return '35=9|37=ORD-1|11=RAW-CXL-1|41=ORIG-CLORD-1|39=0|434=1|102=0|58=Too late to cancel';
   return '35=D|11=RAW-ORD-1|21=1|55=AAPL|54=1|38=100|40=2|44=195.50|59=0';
 }
 
@@ -2698,10 +3044,11 @@ function rawDelimiterToken(key, custom) {
   return custom || '(custom)';
 }
 
-function openTagsModal() {
+function openTagsModal(initialText = '', initialOpts = null) {
   const p = currentProfile();
   if (!p) return;
   const hasSelected = S.selectedEntry != null;
+  const opts = initialOpts || {};
   openModal('Send Raw FIX Message', `
     <div class="ot-split">
       <div class="ot-inline">
@@ -2710,9 +3057,20 @@ function openTagsModal() {
         <span id="raw-status-pill" class="pill">Enter FIX message</span>
       </div>
       <div class="ot-inline">
-        ${!p.standard_orders ? '' : ['D', 'G', 'F', '8'].map((kind) =>
-    `<button type="button" class="sm" onclick="loadRawSample('${kind}')">Sample ${kind}</button>`).join('')}
-        <button type="button" class="sm" id="raw-from-sel" ${hasSelected ? '' : 'disabled'} onclick="loadRawFromSelected()" title="Load selected timeline message into raw editor">From Selected</button>
+        ${!p.standard_orders ? '' : `
+          <select id="raw-sample-sel" aria-label="Load sample" onchange="if(this.value){loadRawSample(this.value);this.value='';}">
+            <option value="">Samples…</option>
+            <option value="D">New Order (35=D)</option>
+            <option value="G">Replace Request (35=G)</option>
+            <option value="F">Cancel Request (35=F)</option>
+            <option value="8">Exec Report · Ack (35=8)</option>
+            <option value="8_fill">Exec Report · Fill (35=8)</option>
+            <option value="8_rpld">Exec Report · RPLD (35=8)</option>
+            <option value="8_cxld">Exec Report · CXLD (35=8)</option>
+            <option value="9">Cancel Reject (35=9)</option>
+          </select>`}
+        <button type="button" class="sm" id="raw-from-sel" ${hasSelected ? '' : 'disabled'} onclick="loadRawFromSelected(false)" title="Load selected timeline message into raw editor">From Selected</button>
+        <button type="button" class="sm" id="raw-reply-sel" ${hasSelected ? '' : 'disabled'} onclick="loadRawFromSelected(true)" title="Build a starter ExecutionReport (Ack/RPLD/CXLD/Status) replying to the selected timeline message">Reply to Selected</button>
       </div>
     </div>
 
@@ -2732,16 +3090,36 @@ function openTagsModal() {
           <span id="raw-suggest-wrap"></span>
         </div>
         <div class="ot-inline" style="font-size:var(--font-mono)">
-          <label title="Generate a fresh unique ClOrdID (tag 11) on every send"><input type="checkbox" id="raw-auto-11" onchange="validateRawNow()"> Fresh 11 (ClOrdID)</label>
-          <label title="Stamp tag 60 (TransactTime) with current UTC time when required or present"><input type="checkbox" id="raw-auto-60" checked onchange="validateRawNow()"> Auto 60 (UTC)</label>
-          <label title="Downgrade dictionary &amp; order validation errors to warnings for negative OMS testing"><input type="checkbox" id="raw-skip-dict" onchange="validateRawNow()"> Skip FIX validation</label>
+          <label title="Generate a fresh unique ClOrdID (tag 11) on every send"><input type="checkbox" id="raw-auto-11" ${opts.auto_cl_ord_id ? 'checked' : ''} onchange="validateRawNow()"> Fresh 11</label>
+          <label title="Generate a fresh unique ExecID (tag 17) on every send"><input type="checkbox" id="raw-auto-17" ${opts.auto_exec_id ? 'checked' : ''} onchange="validateRawNow()"> Fresh 17</label>
+          <label title="Generate a fresh unique OrderID (tag 37) on every send (disable when replying to an existing order)"><input type="checkbox" id="raw-auto-37" ${opts.auto_order_id ? 'checked' : ''} onchange="validateRawNow()"> Fresh 37</label>
+          <label title="Stamp tag 60 (TransactTime) with current UTC time when required or present"><input type="checkbox" id="raw-auto-60" ${opts.auto_transact_time === false ? '' : 'checked'} onchange="validateRawNow()"> Auto 60</label>
+          <label title="Downgrade dictionary &amp; order validation errors to warnings for negative OMS testing"><input type="checkbox" id="raw-skip-dict" ${opts.skip_dict_validation ? 'checked' : ''} onchange="validateRawNow()"> Skip validation</label>
+        </div>
+      </div>
+      <div class="ot-split">
+        <div class="ot-inline">
+          <label for="raw-auto-tags" class="muted" style="font-size:var(--font-mono)">Auto-fresh tags</label>
+          <input id="raw-auto-tags" value="${esc(opts.auto_tags || '')}" placeholder="e.g. 66, 131, 9001" style="width:var(--field-md)" oninput="scheduleRawValidate()" title="Comma-separated FIX tag numbers to auto-generate unique IDs for on every send">
+        </div>
+        <div class="ot-inline">
+          <select id="raw-token-sel" aria-label="Insert dynamic token" onchange="if(this.value){insertRawToken(this.value);this.value='';}">
+            <option value="">Insert token…</option>
+            <option value="{{EXEC_ID}}">{{EXEC_ID}} · Fresh ExecID</option>
+            <option value="{{CLORD_ID}}">{{CLORD_ID}} · Fresh ClOrdID</option>
+            <option value="{{ORDER_ID}}">{{ORDER_ID}} · Fresh OrderID</option>
+            <option value="{{ID}}">{{ID}} · Fresh ID (or {{ID:PREFIX-}})</option>
+            <option value="{{NOW}}">{{NOW}} · UTC Timestamp</option>
+            <option value="{{TODAY}}">{{TODAY}} · UTC Date (YYYYMMDD)</option>
+            <option value="{{SEQ}}">{{SEQ}} · Monotonic Counter</option>
+          </select>
         </div>
       </div>
     </div>
 
     <div class="ot-field">
       <label id="raw-input-lbl" for="raw-input">Raw FIX message (delimiter: | · session auto-fills 8, 9, 49, 56, 34, 52, 10)</label>
-      <textarea id="raw-input" rows="5" class="mono" placeholder="${p.standard_orders ? '35=D|11=RAW-ORD-1|21=1|55=AAPL|54=1|38=100|40=2|44=195.50|59=0' : '35=…|tag=value|…'}" oninput="scheduleRawValidate()"></textarea>
+      <textarea id="raw-input" rows="5" class="mono" placeholder="${p.standard_orders ? '35=D|11=RAW-ORD-1|21=1|55=AAPL|54=1|38=100|40=2|44=195.50|59=0' : '35=…|tag=value|…'}" oninput="scheduleRawValidate()">${esc(initialText || '')}</textarea>
     </div>
 
     <div id="raw-issues"></div>
@@ -2773,13 +3151,27 @@ function openTagsModal() {
   validateRawNow();
 }
 
+function insertRawToken(token) {
+  const ta = $('raw-input');
+  if (!ta) return;
+  const start = ta.selectionStart ?? ta.value.length;
+  const end = ta.selectionEnd ?? ta.value.length;
+  ta.value = ta.value.slice(0, start) + token + ta.value.slice(end);
+  ta.selectionStart = ta.selectionEnd = start + token.length;
+  ta.focus();
+  validateRawNow();
+}
+
 function readRawRequest() {
   return {
     raw: $('raw-input') ? $('raw-input').value : '',
     delimiter: $('raw-delim') ? $('raw-delim').value : 'pipe',
     custom_delimiter: $('raw-custom-delim') ? $('raw-custom-delim').value : '',
     auto_cl_ord_id: $('raw-auto-11') ? $('raw-auto-11').checked : false,
+    auto_exec_id: $('raw-auto-17') ? $('raw-auto-17').checked : false,
+    auto_order_id: $('raw-auto-37') ? $('raw-auto-37').checked : false,
     auto_transact_time: $('raw-auto-60') ? $('raw-auto-60').checked : true,
+    auto_tags: $('raw-auto-tags') ? $('raw-auto-tags').value : '',
     skip_dict_validation: $('raw-skip-dict') ? $('raw-skip-dict').checked : false,
   };
 }
@@ -2814,7 +3206,7 @@ function loadRawSample(kind) {
   validateRawNow();
 }
 
-async function loadRawFromSelected() {
+async function loadRawFromSelected(reply = false) {
   const p = currentProfile();
   if (!p || S.selectedEntry == null || !$('raw-input')) return;
   try {
@@ -2824,7 +3216,8 @@ async function loadRawFromSelected() {
     const delim = $('raw-delim')?.value || 'pipe';
     const custom = $('raw-custom-delim')?.value || '';
     const sep = delim === 'pipe' ? '|' : delim === 'soh' ? '^A' : delim === 'semicolon' ? ';' : delim === 'newline' ? '\n' : delim === 'tab' ? '\t' : (custom || '|');
-    let text = (ins.pipe_text || '').replace(/\|/g, sep);
+    const src = reply ? (ins.reply_pipe_text || ins.pipe_text || '') : (ins.pipe_text || '');
+    let text = src.replace(/\|/g, sep);
     if (delim === 'newline') text = text.replace(/\n+$/, '');
     $('raw-input').value = text;
     validateRawNow();
@@ -3703,6 +4096,7 @@ async function showCharts(host, current, base) {
 
 /*TESTS*/
 /*FAULTS*/
+/*FUZZ*/
 /*DOCK*/
 function setView(v) {
   if (v !== 'load') {

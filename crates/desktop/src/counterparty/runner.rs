@@ -1,4 +1,4 @@
-use super::{Results, Source, Tap, active, analyze, input, live, oms, session_faults};
+use super::{Results, Source, Tap, active, analyze, fuzz, input, live, oms, session_faults};
 use crate::{
     Error, Result,
     dialect::recorded_rules,
@@ -51,6 +51,7 @@ pub enum Command {
     },
     Suite(oms::Config),
     SessionFaults(session_faults::Config),
+    Fuzz(fuzz::Config),
     Stop,
     Clear,
 }
@@ -72,6 +73,7 @@ struct State {
     baseline: Option<fixreagent::Coverage>,
     suite: Option<Arc<oms::SuiteReport>>,
     faults: Option<Arc<session_faults::Report>>,
+    fuzz: Option<Arc<fuzz::Report>>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -105,6 +107,9 @@ impl Lab {
     }
     pub fn faults(&self) -> Option<Arc<session_faults::Report>> {
         self.state().faults.clone()
+    }
+    pub fn fuzz(&self) -> Option<Arc<fuzz::Report>> {
+        self.state().fuzz.clone()
     }
     pub fn stop(&self) {
         self.state().stop = true;
@@ -357,6 +362,49 @@ impl Lab {
         )
     }
 
+    fn start_fuzz(
+        &self,
+        saved: SavedProfile,
+        options: fuzz::Options,
+        cases: Vec<fuzz::TestCase>,
+    ) -> Result<()> {
+        let reset = |s: &mut State| {
+            s.fuzz = None;
+            s.report = None;
+            s.status.generation += 1;
+            s.status.comparison.clear();
+        };
+        let id = saved.id;
+        self.spawn(
+            Some(id),
+            "Negative & fuzz suite starting".into(),
+            reset,
+            move |lab| {
+                let output = fuzz::drive::run_all(lab, &saved, &options, &cases)?;
+                let message = output.report.summary();
+                lab.state().fuzz = Some(Arc::new(output.report));
+                if output.recording.events.is_empty() {
+                    return Ok(message);
+                }
+                let profile = recorded_rules(&output.recording.header);
+                let problems = output.problems;
+                match super::analyze_faults(
+                    output.recording,
+                    Source::Fuzz,
+                    profile,
+                    String::new(),
+                    problems,
+                ) {
+                    Ok(results) => {
+                        lab.publish(results);
+                        Ok(message)
+                    }
+                    Err(e) => Ok(format!("{message} · Messages not analyzed · {e}")),
+                }
+            },
+        )
+    }
+
     /// Runs one task on a background thread. `reset` runs under the state lock before the task
     /// can publish. The task returns the final status message.
     fn spawn(
@@ -496,6 +544,28 @@ impl Store {
         config: &session_faults::Config,
     ) -> Result<session_faults::Preview> {
         session_faults::preview(self, &profile(self, config.profile)?, config)
+    }
+    pub fn preview_fuzz(&self, config: &fuzz::Config) -> Result<fuzz::Preview> {
+        fuzz::preview(self, &profile(self, config.profile)?, config)
+    }
+    fn fuzz(
+        &self,
+        sessions: &Sessions,
+        load: &LoadCoordinator,
+        config: &fuzz::Config,
+    ) -> Result<()> {
+        let saved = profile(self, config.profile)?;
+        sessions.require_stopped(saved.id)?;
+        if load.uses_profile(saved.id) {
+            return Err(invalid("Stop the load test first."));
+        }
+        if !config.target.is_empty() && fuzz::preview(self, &saved, config)?.target != config.target
+        {
+            return Err(invalid("Profile changed. Preview the test again."));
+        }
+        let options = config.options(&saved)?;
+        let cases = fuzz::build_plan(&options)?;
+        self.lab.start_fuzz(saved, options, cases)
     }
     fn session_faults(
         &self,
@@ -648,6 +718,7 @@ impl Store {
             Command::Baseline { generation } => lab.baseline(generation),
             Command::Suite(config) => self.suite(sessions, &config),
             Command::SessionFaults(config) => self.session_faults(sessions, load, config),
+            Command::Fuzz(config) => self.fuzz(sessions, load, &config),
             Command::Stop => {
                 lab.stop();
                 Ok(())
@@ -659,6 +730,7 @@ impl Store {
                 }
                 s.report = None;
                 s.faults = None;
+                s.fuzz = None;
                 s.status.generation += 1;
                 s.status.message.clear();
                 s.baseline = None;

@@ -2,8 +2,9 @@ use egui::{self, RichText};
 use fixtester_desktop::design::{field, panel, space};
 use fixtester_desktop::dialect::Dialect;
 use fixtester_desktop::model::raw::{
-    RawDelimiter, RawFieldStatus, RawFixAnalysis, RawFixOptions, RawValidationSeverity,
-    analyze_raw_fix, build_raw_application, format_wire_with_delimiter, sample_raw_fix,
+    RAW_PLACEHOLDERS, RAW_SAMPLES, RawDelimiter, RawFieldStatus, RawFixAnalysis, RawFixOptions,
+    RawValidationSeverity, analyze_raw_fix, build_raw_application, format_wire_with_delimiter,
+    raw_reply_from_wire, sample_raw_fix,
 };
 use fixtester_desktop::model::{MESSAGE_MAX, now};
 use fixtester_desktop::transport::Send;
@@ -52,6 +53,7 @@ impl Workspace {
         self.raw_submit_row(ui, draft, &analysis, &p)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn raw_header_bar(
         &mut self,
         ui: &mut egui::Ui,
@@ -75,19 +77,24 @@ impl Workspace {
             validation_status_pill(ui, analysis, p);
             ui.separator();
             // The samples have the standard meaning of their tags.
-            let samples = [
-                ("Sample D", "D"),
-                ("Sample G", "G"),
-                ("Sample F", "F"),
-                ("Sample 8", "8"),
-            ];
-            let samples = draft.dialect.standard_orders().then_some(samples);
-            for (label, kind) in samples.into_iter().flatten() {
-                if ui.small_button(label).clicked() {
-                    draft.options.delimiter = RawDelimiter::Pipe;
-                    draft.text = sample_raw_fix(draft.dialect.version(), kind);
-                    self.notice.clear();
+            if draft.dialect.standard_orders() {
+                for (label, kind) in [("Sample D", "D"), ("Sample 8", "8")] {
+                    if ui.small_button(label).clicked() {
+                        draft.options.delimiter = RawDelimiter::Pipe;
+                        draft.text = sample_raw_fix(draft.dialect.version(), kind);
+                        self.notice.clear();
+                    }
                 }
+                ui.menu_button("Samples", |ui| {
+                    for &(kind, label) in RAW_SAMPLES {
+                        if ui.button(label).clicked() {
+                            draft.options.delimiter = RawDelimiter::Pipe;
+                            draft.text = sample_raw_fix(draft.dialect.version(), kind);
+                            self.notice.clear();
+                            ui.close();
+                        }
+                    }
+                });
             }
             let selected_raw = self
                 .selected_row
@@ -100,10 +107,29 @@ impl Workspace {
                 )
                 .on_hover_text("Load the currently selected timeline message into the raw editor")
                 .clicked()
-                && let Some(raw) = selected_raw
+                && let Some(raw) = &selected_raw
             {
                 draft.text = format_wire_with_delimiter(
-                    &raw,
+                    raw,
+                    draft.options.delimiter,
+                    &draft.options.custom_delimiter,
+                );
+                self.notice.clear();
+            }
+            if ui
+                .add_enabled(
+                    selected_raw.is_some(),
+                    egui::Button::new("Reply to selected").small(),
+                )
+                .on_hover_text(
+                    "Build a starter ExecutionReport (Ack / RPLD / CXLD / Status) replying to the selected timeline message",
+                )
+                .clicked()
+                && let Some(raw) = &selected_raw
+            {
+                draft.text = raw_reply_from_wire(
+                    draft.dialect,
+                    raw,
                     draft.options.delimiter,
                     &draft.options.custom_delimiter,
                 );
@@ -200,6 +226,7 @@ fn validation_status_pill(ui: &mut egui::Ui, analysis: &RawFixAnalysis, p: &Pale
     kit::badge(ui, p, tone, &text);
 }
 
+#[allow(clippy::too_many_lines)]
 fn raw_controls_bar(
     ui: &mut egui::Ui,
     draft: &mut RawDraft,
@@ -246,12 +273,44 @@ fn raw_controls_bar(
                 ui.checkbox(&mut draft.options.auto_cl_ord_id, "Fresh 11 (ClOrdID)")
                     .on_hover_text("Generate a unique ClOrdID (tag 11) on every send");
             }
+            if draft.dialect.keeps_field(17) {
+                ui.checkbox(&mut draft.options.auto_exec_id, "Fresh 17 (ExecID)")
+                    .on_hover_text("Generate a unique ExecID (tag 17) on every send");
+            }
+            if draft.dialect.keeps_field(37) {
+                ui.checkbox(&mut draft.options.auto_order_id, "Fresh 37 (OrderID)")
+                    .on_hover_text(
+                        "Generate a unique OrderID (tag 37) on every send (disable when replying to an existing order)",
+                    );
+            }
             ui.checkbox(&mut draft.options.auto_transact_time, "Auto 60 (TransactTime)")
                 .on_hover_text("Stamp tag 60 with current UTC time when required or present");
             ui.checkbox(&mut draft.options.skip_dict_validation, "Skip FIX validation")
                 .on_hover_text(
                     "Downgrade dictionary/order errors to warnings for negative OMS testing (syntax checks remain enforced)",
                 );
+        });
+        ui.add_space(space::XS);
+        ui.horizontal_wrapped(|ui| {
+            let lbl = ui.label(RichText::new("Auto-fresh tags").small().color(p.muted));
+            ui.add(
+                egui::TextEdit::singleline(&mut draft.options.auto_tags)
+                    .desired_width(field::MD)
+                    .char_limit(128)
+                    .hint_text("e.g. 66, 131, 9001"),
+            )
+            .labelled_by(lbl.id)
+            .on_hover_text(
+                "Comma-separated FIX tag numbers to auto-generate unique IDs for on every send",
+            );
+            ui.menu_button("Insert token", |ui| {
+                for &(token, desc) in RAW_PLACEHOLDERS {
+                    if ui.button(format!("{token}  ·  {desc}")).clicked() {
+                        draft.text.push_str(token);
+                        ui.close();
+                    }
+                }
+            });
         });
     });
 }

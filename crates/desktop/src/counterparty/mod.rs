@@ -2,6 +2,7 @@
 mod active;
 mod baseline;
 mod dma;
+pub mod fuzz;
 pub mod headless;
 pub(crate) mod live;
 pub mod oms;
@@ -38,6 +39,7 @@ pub enum Source {
     DmaHistory,
     OmsSuite,
     SessionFaults,
+    Fuzz,
     Import,
     Live,
     Active,

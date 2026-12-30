@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fix_codec::{Encoder, Fields, UtcMillis, tag, write_utc_timestamp};
@@ -17,10 +18,40 @@ use crate::dialect::Dialect;
 use crate::{Result, invalid};
 
 static RAW_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+static RAW_EXEC_SEQ: AtomicU64 = AtomicU64::new(1);
+static RAW_ORDER_SEQ: AtomicU64 = AtomicU64::new(1);
+static RAW_TAG_SEQ: AtomicU64 = AtomicU64::new(1);
+static RAW_GEN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 const fn default_true() -> bool {
     true
 }
+
+/// Built-in Raw FIX samples shared by Desktop and Web UIs.
+pub const RAW_SAMPLES: &[(&str, &str)] = &[
+    ("D", "New Order (35=D)"),
+    ("G", "Replace Request (35=G)"),
+    ("F", "Cancel Request (35=F)"),
+    ("8", "Exec Report · Ack (35=8)"),
+    ("8_fill", "Exec Report · Fill (35=8)"),
+    ("8_rpld", "Exec Report · RPLD (35=8)"),
+    ("8_cxld", "Exec Report · CXLD (35=8)"),
+    ("9", "Cancel Reject (35=9)"),
+];
+
+/// Inline dynamic placeholder tokens supported in any Raw FIX tag value.
+pub const RAW_PLACEHOLDERS: &[(&str, &str)] = &[
+    ("{{EXEC_ID}}", "Fresh ExecID (17) on every send"),
+    ("{{CLORD_ID}}", "Fresh ClOrdID (11) on every send"),
+    ("{{ORDER_ID}}", "Fresh OrderID (37) on every send"),
+    (
+        "{{ID}}",
+        "Fresh unique ID on every send (or {{ID:PREFIX-}})",
+    ),
+    ("{{NOW}}", "Current UTC timestamp (YYYYMMDD-HH:MM:SS.sss)"),
+    ("{{TODAY}}", "Current UTC date (YYYYMMDD)"),
+    ("{{SEQ}}", "Independent monotonic counter (1, 2, 3, …)"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -96,6 +127,7 @@ impl RawDelimiter {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)] // Independent raw FIX generator flags.
 pub struct RawFixOptions {
     #[serde(default)]
     pub delimiter: RawDelimiter,
@@ -103,8 +135,15 @@ pub struct RawFixOptions {
     pub custom_delimiter: String,
     #[serde(default)]
     pub auto_cl_ord_id: bool,
+    #[serde(default)]
+    pub auto_exec_id: bool,
+    #[serde(default)]
+    pub auto_order_id: bool,
     #[serde(default = "default_true")]
     pub auto_transact_time: bool,
+    /// Optional comma/semicolon-separated custom tag numbers to auto-generate fresh IDs for.
+    #[serde(default)]
+    pub auto_tags: String,
     #[serde(default)]
     pub skip_dict_validation: bool,
 }
@@ -115,7 +154,10 @@ impl Default for RawFixOptions {
             delimiter: RawDelimiter::Pipe,
             custom_delimiter: String::new(),
             auto_cl_ord_id: false,
+            auto_exec_id: false,
+            auto_order_id: false,
             auto_transact_time: true,
+            auto_tags: String::new(),
             skip_dict_validation: false,
         }
     }
@@ -174,15 +216,40 @@ pub fn fresh_cl_ord_id(time: UtcMillis) -> String {
     format!("RAW-{}-{seq}", time.0)
 }
 
-/// Returns a valid starter pipe-delimited raw FIX message for the given version and MsgType.
+pub fn fresh_exec_id(time: UtcMillis) -> String {
+    let seq = RAW_EXEC_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("RAW-EX-{}-{seq}", time.0)
+}
+
+pub fn fresh_order_id(time: UtcMillis) -> String {
+    let seq = RAW_ORDER_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("RAW-ORD-{}-{seq}", time.0)
+}
+
+pub fn fresh_tag_id(tag_num: u32, time: UtcMillis) -> String {
+    let seq = RAW_TAG_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("RAW-T{tag_num}-{}-{seq}", time.0)
+}
+
+fn fresh_prefixed_id(prefix: &str, time: UtcMillis) -> String {
+    let seq = RAW_TAG_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}{}-{seq}", time.0)
+}
+
+fn next_gen_seq() -> u64 {
+    RAW_GEN_COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Returns a valid starter pipe-delimited raw FIX message for the given version and sample key.
 pub fn sample_raw_fix(version: Version, kind: &str) -> String {
+    let is_42 = version == Version::Fix42;
     match kind {
         "G" => {
             "35=G|11=RAW-RPL-1|41=ORIG-CLORD-1|21=1|55=AAPL|54=1|38=100|40=2|44=196.00|59=0".into()
         }
         "F" => "35=F|11=RAW-CXL-1|41=ORIG-CLORD-1|55=AAPL|54=1|38=100".into(),
         "8" => {
-            if version == Version::Fix42 {
+            if is_42 {
                 "35=8|37=ORD-1|17=EX-1|20=0|11=RAW-ORD-1|150=0|39=0|55=AAPL|54=1|38=100|40=2|44=195.50|151=100|14=0|6=0|32=0|31=0"
                     .into()
             } else {
@@ -190,8 +257,182 @@ pub fn sample_raw_fix(version: Version, kind: &str) -> String {
                     .into()
             }
         }
+        "8_fill" => {
+            if is_42 {
+                "35=8|37=ORD-1|17={{EXEC_ID}}|20=0|11=RAW-ORD-1|150=2|39=2|55=AAPL|54=1|38=100|40=2|44=195.50|32=100|31=195.50|151=0|14=100|6=195.50"
+                    .into()
+            } else {
+                "35=8|37=ORD-1|17={{EXEC_ID}}|11=RAW-ORD-1|150=F|39=2|55=AAPL|54=1|38=100|40=2|44=195.50|32=100|31=195.50|151=0|14=100|6=195.50"
+                    .into()
+            }
+        }
+        "8_rpld" => {
+            if is_42 {
+                "35=8|37=ORD-1|17={{EXEC_ID}}|20=0|11=RAW-RPL-1|41=ORIG-CLORD-1|150=5|39=5|55=AAPL|54=1|38=100|40=2|44=196.00|151=100|14=0|6=0|32=0|31=0"
+                    .into()
+            } else {
+                let status = if version == Version::Fix44 { "0" } else { "5" };
+                format!(
+                    "35=8|37=ORD-1|17={{{{EXEC_ID}}}}|11=RAW-RPL-1|41=ORIG-CLORD-1|150=5|39={status}|55=AAPL|54=1|38=100|40=2|44=196.00|151=100|14=0|6=0"
+                )
+            }
+        }
+        "8_cxld" => {
+            if is_42 {
+                "35=8|37=ORD-1|17={{EXEC_ID}}|20=0|11=RAW-CXL-1|41=ORIG-CLORD-1|150=4|39=4|55=AAPL|54=1|38=100|151=0|14=0|6=0|32=0|31=0"
+                    .into()
+            } else {
+                "35=8|37=ORD-1|17={{EXEC_ID}}|11=RAW-CXL-1|41=ORIG-CLORD-1|150=4|39=4|55=AAPL|54=1|38=100|151=0|14=0|6=0"
+                    .into()
+            }
+        }
+        "9" => "35=9|37=ORD-1|11=RAW-CXL-1|41=ORIG-CLORD-1|39=0|434=1|102=0|58=Too late to cancel"
+            .into(),
         _ => "35=D|11=RAW-ORD-1|21=1|55=AAPL|54=1|38=100|40=2|44=195.50|59=0".into(),
     }
+}
+
+/// Builds a starter raw FIX reply (e.g. `35=8` Ack/RPLD/CXLD/Status) from a selected timeline
+/// message so QA can immediately edit and send responses in Raw FIX.
+#[allow(clippy::too_many_lines)]
+pub fn raw_reply_from_wire(
+    dialect: impl Into<Dialect>,
+    raw: &[u8],
+    delimiter: RawDelimiter,
+    custom: &str,
+) -> String {
+    let dialect = dialect.into();
+    let mut decoder = dialect.decoder();
+    let Ok(msg) = decoder.decode(raw) else {
+        return format_wire_with_delimiter(raw, delimiter, custom);
+    };
+    let kind = std::str::from_utf8(msg.msg_type()).unwrap_or_default();
+    let fields = msg.fields();
+    let val = |t: u32| -> String {
+        fields
+            .get(t)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let is_42 = dialect.version() == Version::Fix42;
+    let sep = match delimiter {
+        RawDelimiter::Soh => "^A",
+        RawDelimiter::Semicolon => ";",
+        RawDelimiter::Newline => "\n",
+        RawDelimiter::Tab => "\t",
+        RawDelimiter::Custom if !custom.is_empty() && !custom.contains('=') => custom,
+        RawDelimiter::Pipe | RawDelimiter::Custom => "|",
+    };
+    let order_id = {
+        let existing = val(37);
+        if existing.is_empty() {
+            "ORD-1".to_owned()
+        } else {
+            existing
+        }
+    };
+    let qty = val(38);
+    let mut pairs: Vec<String> = match kind {
+        "D" | "AB" => {
+            let mut p = vec![
+                "35=8".into(),
+                format!("37={order_id}"),
+                "17={{EXEC_ID}}".into(),
+            ];
+            if is_42 {
+                p.push("20=0".into());
+            }
+            if !val(11).is_empty() {
+                p.push(format!("11={}", val(11)));
+            }
+            p.push("150=0".into());
+            p.push("39=0".into());
+            p
+        }
+        "G" | "AC" => {
+            let status = if dialect.version() == Version::Fix44 {
+                "0"
+            } else {
+                "5"
+            };
+            let mut p = vec![
+                "35=8".into(),
+                format!("37={order_id}"),
+                "17={{EXEC_ID}}".into(),
+            ];
+            if is_42 {
+                p.push("20=0".into());
+            }
+            if !val(11).is_empty() {
+                p.push(format!("11={}", val(11)));
+            }
+            if !val(41).is_empty() {
+                p.push(format!("41={}", val(41)));
+            }
+            p.push("150=5".into());
+            p.push(format!("39={status}"));
+            p
+        }
+        "F" => {
+            let mut p = vec![
+                "35=8".into(),
+                format!("37={order_id}"),
+                "17={{EXEC_ID}}".into(),
+            ];
+            if is_42 {
+                p.push("20=0".into());
+            }
+            if !val(11).is_empty() {
+                p.push(format!("11={}", val(11)));
+            }
+            if !val(41).is_empty() {
+                p.push(format!("41={}", val(41)));
+            }
+            p.push("150=4".into());
+            p.push("39=4".into());
+            p
+        }
+        "H" => {
+            let mut p = vec!["35=8".into(), format!("37={order_id}"), "17=0".into()];
+            if is_42 {
+                p.push("20=3".into());
+                p.push("150=0".into());
+            } else {
+                p.push("150=I".into());
+            }
+            if !val(11).is_empty() {
+                p.push(format!("11={}", val(11)));
+            }
+            if !val(790).is_empty() {
+                p.push(format!("790={}", val(790)));
+            }
+            p.push("39=0".into());
+            p
+        }
+        _ => return format_wire_with_delimiter(raw, delimiter, custom),
+    };
+    for tag_num in [55, 54, 38, 40, 44] {
+        let v = val(tag_num);
+        if !v.is_empty() {
+            pairs.push(format!("{tag_num}={v}"));
+        }
+    }
+    let leaves = if kind == "F" {
+        "0".to_owned()
+    } else if !qty.is_empty() {
+        qty
+    } else {
+        "0".to_owned()
+    };
+    pairs.push(format!("151={leaves}"));
+    pairs.push("14=0".into());
+    pairs.push("6=0".into());
+    if is_42 && kind != "H" {
+        pairs.push("32=0".into());
+        pairs.push("31=0".into());
+    }
+    pairs.join(sep)
 }
 
 /// Converts raw SOH-delimited FIX bytes (e.g. from timeline history) into delimited text.
@@ -252,6 +493,7 @@ pub fn detect_delimiter(input: &str, current: RawDelimiter) -> Option<RawDelimit
 }
 
 /// Analyzes and validates a raw delimited FIX message for live UI feedback and send gating.
+#[allow(clippy::too_many_lines)]
 pub fn analyze_raw_fix(
     dialect: impl Into<Dialect>,
     sender: &str,
@@ -269,8 +511,39 @@ pub fn analyze_raw_fix(
         .as_deref()
         .and_then(|kind| dict.message(kind).map(|m| m.name.to_owned()));
 
-    let effective = apply_auto_fields(dialect, state.msg_type.as_deref(), &state.body, options);
+    let effective = apply_auto_fields(
+        dialect,
+        state.msg_type.as_deref(),
+        &state.body,
+        options,
+        &mut state.issues,
+    );
     let mut tag_status = BTreeMap::<u32, RawFieldStatus>::new();
+    for entry in &effective {
+        if let Some(err) = &entry.placeholder_error {
+            mark_status(&mut tag_status, entry.tag, RawFieldStatus::Error);
+            push_issue(
+                &mut state.issues,
+                RawValidationSeverity::Error,
+                Some(entry.tag),
+                dict.field(entry.tag).map(|f| f.name.to_owned()),
+                err.clone(),
+            );
+        }
+    }
+    if effective.len() > FIELDS_MAX - 8 {
+        push_issue(
+            &mut state.issues,
+            RawValidationSeverity::Error,
+            None,
+            None,
+            format!(
+                "Message has {} body fields after auto-generation (maximum {}).",
+                effective.len(),
+                FIELDS_MAX - 8
+            ),
+        );
+    }
 
     if let Some(kind) = state.msg_type.as_deref()
         && !state.msg_type_invalid
@@ -349,15 +622,29 @@ pub fn build_raw_application(
     };
     let mut state = ParseState::default();
     parse_raw_tokens(dialect, sender, target, input, options, &mut state);
-    let effective = apply_auto_fields(dialect, Some(&msg_type), &state.body, options);
+    let effective = apply_auto_fields(
+        dialect,
+        Some(&msg_type),
+        &state.body,
+        options,
+        &mut state.issues,
+    );
     let mut timestamp = [0u8; 21];
     let utc_now = String::from_utf8_lossy(write_utc_timestamp(time, &mut timestamp)).into_owned();
+    let utc_today = utc_now.get(..8).unwrap_or("20260101").to_owned();
     let mut final_fields = Vec::with_capacity(effective.len());
     for entry in effective {
         let value = match entry.auto {
             AutoKind::None => entry.value,
             AutoKind::ClOrdId => fresh_cl_ord_id(time),
+            AutoKind::ExecId => fresh_exec_id(time),
+            AutoKind::OrderId => fresh_order_id(time),
+            AutoKind::CustomTag(tag_num) => fresh_tag_id(tag_num, time),
             AutoKind::TransactTime => utc_now.clone(),
+            AutoKind::Placeholder => {
+                expand_placeholders_for_send(&entry.raw_value, time, &utc_now, &utc_today)
+                    .map_err(invalid)?
+            }
         };
         final_fields.push((entry.tag, value));
     }
@@ -379,13 +666,23 @@ struct ParseState {
 enum AutoKind {
     None,
     ClOrdId,
+    ExecId,
+    OrderId,
+    CustomTag(u32),
     TransactTime,
+    Placeholder,
 }
 
 struct EffectiveField {
     tag: u32,
+    /// Display value for parsed table & wire preview.
     value: String,
+    /// Original unexpanded value (for placeholder resolution on Send).
+    raw_value: String,
+    /// Synthetic FIX-valid value used during dictionary validation.
+    synth_value: Option<String>,
     auto: AutoKind,
+    placeholder_error: Option<String>,
 }
 
 fn parse_raw_tokens(
@@ -804,37 +1101,142 @@ fn check_header_groups(dialect: Dialect, state: &mut ParseState) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn apply_auto_fields(
     dialect: Dialect,
     msg_type: Option<&str>,
     body: &[(u32, String)],
     options: &RawFixOptions,
+    issues: &mut Vec<RawValidationIssue>,
 ) -> Vec<EffectiveField> {
     let dict = dialect.dictionary();
     let mut out: Vec<EffectiveField> = body
         .iter()
-        .map(|(t, v)| EffectiveField {
-            tag: *t,
-            value: v.clone(),
-            auto: AutoKind::None,
+        .map(|(t, v)| {
+            if v.contains("{{") {
+                match preview_placeholders(v) {
+                    Ok((display, synth)) => EffectiveField {
+                        tag: *t,
+                        value: display,
+                        raw_value: v.clone(),
+                        synth_value: Some(synth),
+                        auto: AutoKind::Placeholder,
+                        placeholder_error: None,
+                    },
+                    Err(err) => EffectiveField {
+                        tag: *t,
+                        value: v.clone(),
+                        raw_value: v.clone(),
+                        synth_value: None,
+                        auto: AutoKind::None,
+                        placeholder_error: Some(err),
+                    },
+                }
+            } else {
+                EffectiveField {
+                    tag: *t,
+                    value: v.clone(),
+                    raw_value: v.clone(),
+                    synth_value: None,
+                    auto: AutoKind::None,
+                    placeholder_error: None,
+                }
+            }
         })
         .collect();
-    // A venue can use tag 11 or tag 60 for something else. Its value then stays as typed.
-    if options.auto_cl_ord_id && dialect.keeps_field(11) {
-        if let Some(existing) = out.iter_mut().find(|f| f.tag == 11) {
-            existing.value = "<auto>".into();
-            existing.auto = AutoKind::ClOrdId;
+
+    let insert_pos = |list: &[EffectiveField]| -> usize {
+        msg_type
+            .and_then(|kind| dict.message(kind))
+            .and_then(|def| list.iter().position(|f| def.body.group(f.tag).is_some()))
+            .unwrap_or(list.len())
+    };
+
+    let apply_id_tag = |list: &mut Vec<EffectiveField>,
+                        tag_num: u32,
+                        kind: AutoKind,
+                        placeholder: &str,
+                        synth: &str,
+                        at_front: bool| {
+        if let Some(existing) = list.iter_mut().find(|f| f.tag == tag_num) {
+            existing.value = placeholder.into();
+            existing.synth_value = Some(synth.into());
+            existing.auto = kind;
+            existing.placeholder_error = None;
         } else {
-            out.insert(
-                0,
+            let pos = if at_front { 0 } else { insert_pos(list) };
+            list.insert(
+                pos,
                 EffectiveField {
-                    tag: 11,
-                    value: "<auto>".into(),
-                    auto: AutoKind::ClOrdId,
+                    tag: tag_num,
+                    value: placeholder.into(),
+                    raw_value: String::new(),
+                    synth_value: Some(synth.into()),
+                    auto: kind,
+                    placeholder_error: None,
                 },
             );
         }
+    };
+
+    // A venue can use standard tags for something else. Its value then stays as typed.
+    if options.auto_cl_ord_id && dialect.keeps_field(11) {
+        apply_id_tag(
+            &mut out,
+            11,
+            AutoKind::ClOrdId,
+            "<auto 11>",
+            "RAW-AUTO-1",
+            true,
+        );
     }
+    if options.auto_exec_id && dialect.keeps_field(17) {
+        apply_id_tag(
+            &mut out,
+            17,
+            AutoKind::ExecId,
+            "<auto 17>",
+            "RAW-EX-AUTO-1",
+            false,
+        );
+    }
+    if options.auto_order_id && dialect.keeps_field(37) {
+        apply_id_tag(
+            &mut out,
+            37,
+            AutoKind::OrderId,
+            "<auto 37>",
+            "RAW-ORD-AUTO-1",
+            false,
+        );
+        push_issue(
+            issues,
+            RawValidationSeverity::Info,
+            Some(37),
+            Some("OrderID".into()),
+            "Fresh 37 (OrderID) generates a new OrderID on every send; disable it when replying to an existing order.",
+        );
+    }
+
+    for custom_tag in parse_custom_auto_tags(dialect, &options.auto_tags, issues) {
+        if (custom_tag == 11 && options.auto_cl_ord_id)
+            || (custom_tag == 17 && options.auto_exec_id)
+            || (custom_tag == 37 && options.auto_order_id)
+        {
+            continue;
+        }
+        let label = format!("<auto {custom_tag}>");
+        let synth = format!("RAW-T{custom_tag}-AUTO-1");
+        apply_id_tag(
+            &mut out,
+            custom_tag,
+            AutoKind::CustomTag(custom_tag),
+            &label,
+            &synth,
+            false,
+        );
+    }
+
     let timestamp = dialect.keeps_field(60)
         && dict
             .field(60)
@@ -845,18 +1247,20 @@ fn apply_auto_fields(
             .is_some_and(|def| def.body.required.contains(&60));
         if let Some(existing) = out.iter_mut().find(|f| f.tag == 60) {
             existing.value = "<auto UTC>".into();
+            existing.synth_value = Some("20260101-00:00:00.000".into());
             existing.auto = AutoKind::TransactTime;
+            existing.placeholder_error = None;
         } else if requires_60 {
-            let insert_at = msg_type
-                .and_then(|kind| dict.message(kind))
-                .and_then(|def| out.iter().position(|f| def.body.group(f.tag).is_some()))
-                .unwrap_or(out.len());
+            let pos = insert_pos(&out);
             out.insert(
-                insert_at,
+                pos,
                 EffectiveField {
                     tag: 60,
                     value: "<auto UTC>".into(),
+                    raw_value: String::new(),
+                    synth_value: Some("20260101-00:00:00.000".into()),
                     auto: AutoKind::TransactTime,
+                    placeholder_error: None,
                 },
             );
         }
@@ -866,6 +1270,181 @@ fn apply_auto_fields(
         super::header_first(dialect, kind, &mut out, |field| field.tag);
     }
     out
+}
+
+fn parse_custom_auto_tags(
+    dialect: Dialect,
+    raw: &str,
+    issues: &mut Vec<RawValidationIssue>,
+) -> Vec<u32> {
+    let mut tags = Vec::new();
+    for token in raw.split([',', ';', ' ', '\t', '\n', '\r']) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let Ok(num) = token.parse::<u32>() else {
+            push_issue(
+                issues,
+                RawValidationSeverity::Error,
+                None,
+                None,
+                format!("Custom auto-fresh tag '{token}' is not a valid positive tag number."),
+            );
+            continue;
+        };
+        if num == 0 || !token.bytes().all(|b| b.is_ascii_digit()) {
+            push_issue(
+                issues,
+                RawValidationSeverity::Error,
+                Some(num),
+                None,
+                format!("Custom auto-fresh tag '{token}' must be a positive integer."),
+            );
+            continue;
+        }
+        if num == tag::MSG_TYPE || SESSION_ENVELOPE_TAGS.contains(&num) || reserved(dialect, num) {
+            push_issue(
+                issues,
+                RawValidationSeverity::Error,
+                Some(num),
+                dialect.dictionary().field(num).map(|f| f.name.to_owned()),
+                format!("Custom auto-fresh tag {num} is a reserved header/session tag."),
+            );
+            continue;
+        }
+        if !tags.contains(&num) {
+            tags.push(num);
+        }
+    }
+    tags
+}
+
+enum Placeholder {
+    Id(Option<String>),
+    ClOrdId,
+    ExecId,
+    OrderId,
+    Now,
+    Today,
+    Seq,
+}
+
+fn parse_placeholder(token: &str) -> std::result::Result<Placeholder, String> {
+    let trimmed = token.trim();
+    if let Some(prefix) = trimmed
+        .strip_prefix("ID:")
+        .or_else(|| trimmed.strip_prefix("id:"))
+    {
+        if !prefix.is_empty() && !wire_text(prefix, 64) {
+            return Err(format!(
+                "Placeholder '{{{{ID:{prefix}}}}}' prefix must be printable ASCII (up to 64 chars)."
+            ));
+        }
+        return Ok(Placeholder::Id(
+            (!prefix.is_empty()).then(|| prefix.to_owned()),
+        ));
+    }
+    match trimmed.to_ascii_uppercase().as_str() {
+        "ID" => Ok(Placeholder::Id(None)),
+        "CLORD_ID" | "CLORDID" => Ok(Placeholder::ClOrdId),
+        "EXEC_ID" | "EXECID" => Ok(Placeholder::ExecId),
+        "ORDER_ID" | "ORDERID" => Ok(Placeholder::OrderId),
+        "NOW" | "UTC" => Ok(Placeholder::Now),
+        "TODAY" | "DATE" => Ok(Placeholder::Today),
+        "SEQ" => Ok(Placeholder::Seq),
+        _ => Err(format!(
+            "Unknown placeholder '{{{{{trimmed}}}}}'. Supported: {{{{ID}}}}, {{{{ID:PREFIX-}}}}, {{{{CLORD_ID}}}}, {{{{EXEC_ID}}}}, {{{{ORDER_ID}}}}, {{{{NOW}}}}, {{{{TODAY}}}}, {{{{SEQ}}}}."
+        )),
+    }
+}
+
+fn preview_placeholders(input: &str) -> std::result::Result<(String, String), String> {
+    let mut display = String::with_capacity(input.len());
+    let mut synth = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("{{") {
+        display.push_str(&rest[..start]);
+        synth.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            return Err("Unclosed '{{' placeholder (expected '}}').".into());
+        };
+        let placeholder = parse_placeholder(&after[..end])?;
+        match placeholder {
+            Placeholder::Id(Some(prefix)) => {
+                let _ = write!(display, "<{prefix}auto>");
+                let _ = write!(synth, "{prefix}AUTO-1");
+            }
+            Placeholder::Id(None) => {
+                display.push_str("<auto ID>");
+                synth.push_str("RAW-AUTO-1");
+            }
+            Placeholder::ClOrdId => {
+                display.push_str("<auto 11>");
+                synth.push_str("RAW-AUTO-1");
+            }
+            Placeholder::ExecId => {
+                display.push_str("<auto 17>");
+                synth.push_str("RAW-EX-AUTO-1");
+            }
+            Placeholder::OrderId => {
+                display.push_str("<auto 37>");
+                synth.push_str("RAW-ORD-AUTO-1");
+            }
+            Placeholder::Now => {
+                display.push_str("<auto UTC>");
+                synth.push_str("20260101-00:00:00.000");
+            }
+            Placeholder::Today => {
+                display.push_str("<today>");
+                synth.push_str("20260101");
+            }
+            Placeholder::Seq => {
+                display.push_str("<seq>");
+                synth.push('1');
+            }
+        }
+        rest = &after[end + 2..];
+    }
+    display.push_str(rest);
+    synth.push_str(rest);
+    Ok((display, synth))
+}
+
+fn expand_placeholders_for_send(
+    input: &str,
+    time: UtcMillis,
+    utc_now: &str,
+    utc_today: &str,
+) -> std::result::Result<String, String> {
+    let mut out = String::with_capacity(input.len() + 24);
+    let mut rest = input;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            return Err("Unclosed '{{' placeholder (expected '}}').".into());
+        };
+        let placeholder = parse_placeholder(&after[..end])?;
+        match placeholder {
+            Placeholder::Id(Some(prefix)) => out.push_str(&fresh_prefixed_id(&prefix, time)),
+            Placeholder::Id(None) | Placeholder::ClOrdId => out.push_str(&fresh_cl_ord_id(time)),
+            Placeholder::ExecId => out.push_str(&fresh_exec_id(time)),
+            Placeholder::OrderId => out.push_str(&fresh_order_id(time)),
+            Placeholder::Now => out.push_str(utc_now),
+            Placeholder::Today => out.push_str(utc_today),
+            Placeholder::Seq => out.push_str(&next_gen_seq().to_string()),
+        }
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    if !wire_text(&out, TEXT_MAX) {
+        return Err(format!(
+            "Expanded value exceeds 1..={TEXT_MAX} printable ASCII characters."
+        ));
+    }
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -888,10 +1467,9 @@ fn validate_dictionary_and_semantics(
     body.field(tag::MSG_SEQ_NUM, b"1");
     body.field(tag::SENDING_TIME, b"20260101-00:00:00.000");
     for field in effective {
-        let synth = match field.auto {
-            AutoKind::None => field.value.as_bytes(),
-            AutoKind::ClOrdId => b"RAW-AUTO-1",
-            AutoKind::TransactTime => b"20260101-00:00:00.000",
+        let synth = match field.synth_value.as_deref() {
+            Some(s) => s.as_bytes(),
+            None => field.value.as_bytes(),
         };
         body.field(field.tag, synth);
     }
@@ -1039,6 +1617,8 @@ fn describe_validation_error(
 fn missing_required_msg(kind: &str, tag: u32, label: &str) -> String {
     let hint = match tag {
         11 => " — add 11=... or enable Fresh 11",
+        17 => " — add 17=... or enable Fresh 17",
+        37 => " — add 37=... or enable Fresh 37",
         60 => " — add 60=... or enable Auto 60",
         _ => "",
     };
@@ -1493,7 +2073,7 @@ mod tests {
     #[test]
     fn builtin_samples_validate_cleanly_across_all_fix_versions() {
         for version in Version::ALL {
-            for kind in ["D", "G", "F", "8"] {
+            for &(kind, _) in RAW_SAMPLES {
                 let sample = sample_raw_fix(version, kind);
                 let analysis =
                     analyze_raw_fix(version, "BUY", "SELL", &sample, &RawFixOptions::default());
@@ -1501,6 +2081,229 @@ mod tests {
                     analysis.can_send && analysis.warning_count == 0,
                     "sample {kind} failed in {version:?}: {:?}",
                     analysis.issues
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn auto_exec_id_and_auto_order_id_generate_unique_ids_and_warn_on_37() {
+        let input = "35=8|11=O1|150=0|39=0|55=AAPL|54=1|38=100|151=100|14=0|6=0";
+        let missing = analyze_raw_fix(
+            Version::Fix44,
+            "BROKER",
+            "CLIENT",
+            input,
+            &RawFixOptions::default(),
+        );
+        assert!(!missing.can_send);
+        assert!(
+            missing
+                .issues
+                .iter()
+                .any(|i| i.message.contains("Fresh 17"))
+        );
+        assert!(
+            missing
+                .issues
+                .iter()
+                .any(|i| i.message.contains("Fresh 37"))
+        );
+
+        let opts = RawFixOptions {
+            auto_exec_id: true,
+            auto_order_id: true,
+            ..RawFixOptions::default()
+        };
+        let analysis = analyze_raw_fix(Version::Fix44, "BROKER", "CLIENT", input, &opts);
+        assert!(analysis.can_send, "issues: {:?}", analysis.issues);
+        assert!(
+            analysis
+                .issues
+                .iter()
+                .any(|i| { i.severity == RawValidationSeverity::Info && i.tag == Some(37) })
+        );
+        let a1 = build_raw_application(
+            Version::Fix44,
+            "BROKER",
+            "CLIENT",
+            input,
+            &opts,
+            UtcMillis(1_700_000_000_000),
+        )
+        .unwrap();
+        let a2 = build_raw_application(
+            Version::Fix44,
+            "BROKER",
+            "CLIENT",
+            input,
+            &opts,
+            UtcMillis(1_700_000_000_000),
+        )
+        .unwrap();
+        let ex1 = &a1.fields.iter().find(|(t, _)| *t == 17).unwrap().1;
+        let ex2 = &a2.fields.iter().find(|(t, _)| *t == 17).unwrap().1;
+        let ord1 = &a1.fields.iter().find(|(t, _)| *t == 37).unwrap().1;
+        let ord2 = &a2.fields.iter().find(|(t, _)| *t == 37).unwrap().1;
+        assert_ne!(ex1, ex2);
+        assert_ne!(ord1, ord2);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn custom_auto_tags_and_inline_placeholders_expand_cleanly() {
+        fn val(app: &Application, tag_num: u32) -> &str {
+            app.fields
+                .iter()
+                .find(|(t, _)| *t == tag_num)
+                .map(|(_, v)| v.as_str())
+                .unwrap()
+        }
+        let input = "35=8|37=ORD-1|17={{EXEC_ID}}|11=QA-{{SEQ}}|150=0|39=0|55=AAPL|54=1|38=100|151=100|14=0|6=0|75={{TODAY}}|60={{NOW}}|9002={{ID:CUSTOM-}}";
+        let opts = RawFixOptions {
+            auto_tags: "9001".into(),
+            auto_transact_time: false,
+            ..RawFixOptions::default()
+        };
+        let preview = analyze_raw_fix(Version::Fix44, "BROKER", "CLIENT", input, &opts);
+        assert!(preview.can_send, "issues: {:?}", preview.issues);
+        assert!(
+            preview
+                .fields
+                .iter()
+                .any(|f| f.tag == 17 && f.auto_generated)
+        );
+        assert!(
+            preview
+                .fields
+                .iter()
+                .any(|f| f.tag == 9001 && f.auto_generated)
+        );
+
+        let a1 = build_raw_application(
+            Version::Fix44,
+            "BROKER",
+            "CLIENT",
+            input,
+            &opts,
+            UtcMillis(1_700_000_000_000),
+        )
+        .unwrap();
+        let a2 = build_raw_application(
+            Version::Fix44,
+            "BROKER",
+            "CLIENT",
+            input,
+            &opts,
+            UtcMillis(1_700_000_000_000),
+        )
+        .unwrap();
+        assert_ne!(val(&a1, 17), val(&a2, 17));
+        assert_ne!(val(&a1, 11), val(&a2, 11));
+        assert_ne!(val(&a1, 9001), val(&a2, 9001));
+        assert!(val(&a1, 9002).starts_with("CUSTOM-"));
+        assert_eq!(val(&a1, 75).len(), 8);
+        assert!(val(&a1, 60).contains('-'));
+
+        let bad_token = analyze_raw_fix(
+            Version::Fix44,
+            "BROKER",
+            "CLIENT",
+            "35=D|11={{BOGUS}}|55=AAPL|54=1|38=10|40=1",
+            &RawFixOptions::default(),
+        );
+        assert!(!bad_token.can_send);
+        assert!(
+            bad_token
+                .issues
+                .iter()
+                .any(|i| i.message.contains("Unknown placeholder"))
+        );
+
+        let bad_custom_tag = analyze_raw_fix(
+            Version::Fix44,
+            "BROKER",
+            "CLIENT",
+            "35=D|11=O1|55=AAPL|54=1|38=10|40=1",
+            &RawFixOptions {
+                auto_tags: "35,abc".into(),
+                ..RawFixOptions::default()
+            },
+        );
+        assert!(!bad_custom_tag.can_send);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn raw_reply_from_wire_builds_valid_replies_for_new_replace_cancel_and_status() {
+        for version in [Version::Fix42, Version::Fix44] {
+            for (kind, extra, expected_et) in [
+                (
+                    "D",
+                    &[
+                        (11, "C1"),
+                        (55, "AAPL"),
+                        (54, "1"),
+                        (38, "100"),
+                        (40, "2"),
+                        (44, "10.50"),
+                    ][..],
+                    "150=0",
+                ),
+                (
+                    "G",
+                    &[
+                        (11, "C2"),
+                        (41, "C1"),
+                        (37, "O1"),
+                        (55, "AAPL"),
+                        (54, "1"),
+                        (38, "120"),
+                        (40, "2"),
+                        (44, "11.00"),
+                    ][..],
+                    "150=5",
+                ),
+                (
+                    "F",
+                    &[
+                        (11, "C3"),
+                        (41, "C2"),
+                        (37, "O1"),
+                        (55, "AAPL"),
+                        (54, "1"),
+                        (38, "120"),
+                    ][..],
+                    "150=4",
+                ),
+                (
+                    "H",
+                    &[(11, "C2"), (37, "O1"), (55, "AAPL"), (54, "1"), (38, "120")][..],
+                    if version == Version::Fix42 {
+                        "150=0"
+                    } else {
+                        "150=I"
+                    },
+                ),
+            ] {
+                let mut enc = Encoder::new(1024);
+                let mut body = enc.start(kind.as_bytes());
+                body.field(49, b"BUY");
+                body.field(56, b"SELL");
+                body.field(34, b"1");
+                body.field(52, b"20260101-00:00:00.000");
+                for (t, v) in extra {
+                    body.field(*t, v.as_bytes());
+                }
+                let wire = body.finish(version.begin_string().as_bytes()).unwrap();
+                let reply = raw_reply_from_wire(version, wire, RawDelimiter::Pipe, "");
+                assert!(reply.contains(expected_et), "{version:?} {kind}: {reply}");
+                let check =
+                    analyze_raw_fix(version, "SELL", "BUY", &reply, &RawFixOptions::default());
+                assert!(
+                    check.can_send,
+                    "{version:?} {kind} reply invalid: {:?}",
+                    check.issues
                 );
             }
         }

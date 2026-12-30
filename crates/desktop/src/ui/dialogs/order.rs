@@ -240,6 +240,16 @@ impl Workspace {
                             .color(p.muted),
                     );
                     ui.monospace(RichText::new(&draft.order.original).strong());
+                    if ui
+                        .small_button("Edit 41")
+                        .on_hover_text(
+                            "Unlock OrigClOrdID (41) in place without clearing the copied fields",
+                        )
+                        .clicked()
+                    {
+                        draft.selected_reference = false;
+                        self.notice.clear();
+                    }
                     if ui.link("Enter original details manually").clicked() {
                         draft.order = Order::new(kind, OrderValues::default(), String::new());
                         draft.selected_reference = false;
@@ -460,6 +470,18 @@ impl Workspace {
                     .on_hover_text(
                         "Keep this floating window open after sending for rapid testing",
                     );
+            }
+            if ui
+                .button("Open in Raw FIX")
+                .on_hover_text("Open this ticket in the Raw FIX editor for custom/negative testing")
+                .clicked()
+            {
+                let raw_text = draft.order.to_raw_fix(draft.version, &draft.additional);
+                self.open_raw_with(
+                    raw_text,
+                    fixtester_desktop::model::raw::RawFixOptions::default(),
+                );
+                keep_open = false;
             }
             if ui.button("Close").clicked() {
                 keep_open = false;

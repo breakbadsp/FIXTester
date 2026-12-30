@@ -1997,9 +1997,9 @@ fn acceptor_queue_offers_every_execution_action() {
 
     ui.wait_for(accesskit::Role::Label, "Incoming Orders Queue (1)");
     ui.click("IN-202");
-    ui.click("More…");
-    ui.click("More execution actions");
-    ui.click("Suspended");
+    let all = ui.wait_for(accesskit::Role::CheckBox, "All actions");
+    ui.action(all, accesskit::Action::Click);
+    ui.click("Suspend");
     ui.click("Send");
     let raw = peer.receive(b"8", 2);
 
@@ -2062,7 +2062,7 @@ fn acceptor_quick_actions_populate_calculate_and_persist_across_sessions() {
     ui.wait_for_workspace();
 
     // 2. Partial fill opens pre-populated; changing LastQty & LastPx recalculates CumQty/LeavesQty/AvgPx.
-    ui.click("Partial fill…");
+    ui.click("Part");
     ui.enter("LastQty", "25");
     ui.enter("LastPx", "149.80");
     ui.enter_additional_tags("30=XNAS");
@@ -2079,7 +2079,7 @@ fn acceptor_quick_actions_populate_calculate_and_persist_across_sessions() {
     ui.wait_for_workspace();
 
     // 3. Reopening Partial fill… recalls LastQty=25 & 30=XNAS and calculates CumQty=50, LeavesQty=50, AvgPx=149.9.
-    ui.click("Partial fill…");
+    ui.click("Part");
     ui.click("Send");
     let p2_raw = peer.receive(b"8", 4);
     let p2 = decoder.decode(&p2_raw).unwrap().fields();
@@ -3752,6 +3752,110 @@ fn ticket_side_order_type_and_time_in_force_choices_put_their_codes_on_the_wire(
         assert_eq!(field(&raw, 40), order_type.as_bytes(), "{case}");
         assert_eq!(field(&raw, 59), tif.as_bytes(), "{case}");
     }
+}
+
+#[test]
+fn receiver_horizontal_toolbar_sends_rpld_cxld_and_allows_invalid_responses_after_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    drop(socket);
+    let acceptor = Profile {
+        name: "Flex venue".into(),
+        version: Version::Fix44,
+        role: Role::Acceptor,
+        sender: "VENUE".into(),
+        target: "TRADER".into(),
+        address,
+        heartbeat: 30,
+        dictionary: None,
+    };
+    let mut ui = workspace_with_profile(&dir.path().join("flex-toolbar.db"), &acceptor);
+    ui.key(Key::F5, Modifiers::NONE);
+    ui.wait_for(accesskit::Role::Label, "Listening");
+    let stream = std::net::TcpStream::connect(address).unwrap();
+    let mut peer = Wire::new(stream, &acceptor);
+    peer.logon(1, false);
+    peer.receive(b"A", 1);
+    ui.wait_for(accesskit::Role::Label, "Logon complete.");
+
+    peer.send(
+        b"D",
+        2,
+        &[
+            (11, b"ORD-1"),
+            (55, b"AAPL"),
+            (54, b"1"),
+            (38, b"100"),
+            (40, b"2"),
+            (44, b"150.00"),
+            (60, b"20260101-00:00:00.000"),
+        ],
+    );
+    ui.wait_for(accesskit::Role::Label, "Incoming Orders Queue (1)");
+    ui.click("ORD-1");
+    ui.click("Ack");
+    ui.click("Send");
+    let _ = peer.receive(b"8", 2);
+    ui.wait_for_workspace();
+
+    // Counterparty sends Replace (35=G); receiver clicks RPLD directly on horizontal toolbar.
+    peer.send(
+        b"G",
+        3,
+        &[
+            (11, b"ORD-2"),
+            (41, b"ORD-1"),
+            (55, b"AAPL"),
+            (54, b"1"),
+            (38, b"120"),
+            (40, b"2"),
+            (44, b"155.00"),
+            (60, b"20260101-00:00:01.000"),
+        ],
+    );
+    ui.wait_for(accesskit::Role::Label, "Pending 35=G");
+    ui.click("RPLD");
+    ui.click("Send");
+    let rpld_raw = peer.receive(b"8", 3);
+    ui.wait_for_workspace();
+    assert_eq!(field(&rpld_raw, 150), b"5");
+    assert_eq!(field(&rpld_raw, 11), b"ORD-2");
+    assert_eq!(field(&rpld_raw, 41), b"ORD-1");
+
+    // After Replace is accepted, Fill works directly from the toolbar using the replaced terms.
+    ui.click("Fill");
+    ui.click("Send");
+    let fill_raw = peer.receive(b"8", 4);
+    ui.wait_for_workspace();
+    assert_eq!(field(&fill_raw, 150), b"F");
+    assert_eq!(field(&fill_raw, 39), b"2");
+    assert_eq!(field(&fill_raw, 11), b"ORD-2");
+    assert_eq!(field(&fill_raw, 14), b"120");
+
+    // Negative QA scenario: order is already Filled, counterparty sends Cancel (35=F),
+    // and CXLD remains enabled on the toolbar so QA can test an invalid post-fill cancel.
+    peer.send(
+        b"F",
+        4,
+        &[
+            (11, b"ORD-3"),
+            (41, b"ORD-2"),
+            (55, b"AAPL"),
+            (54, b"1"),
+            (38, b"120"),
+            (60, b"20260101-00:00:02.000"),
+        ],
+    );
+    ui.wait_for(accesskit::Role::Label, "Pending 35=F");
+    ui.click("CXLD");
+    ui.click("Send");
+    let cxld_raw = peer.receive(b"8", 5);
+    ui.wait_for_workspace();
+    assert_eq!(field(&cxld_raw, 150), b"4");
+    assert_eq!(field(&cxld_raw, 39), b"4");
+    assert_eq!(field(&cxld_raw, 11), b"ORD-3");
+    assert_eq!(field(&cxld_raw, 41), b"ORD-2");
 }
 
 #[path = "dock_tests.rs"]

@@ -15,6 +15,8 @@ binary**:
 - **Terminal UI (`--tui`):** Keyboard-driven `ratatui` workstation over pure SSH
   with live order blotter, timeline, decoded FIX inspector, and session controls.
 
+See [docs/DESIGN.md](docs/DESIGN.md) for the UI-first extensibility and QA workflow design guidelines.
+
 ## Launch modes
 
 ```sh
@@ -553,6 +555,31 @@ Constraints:
 - A stopped run closes the connection without a Logout.
 - The suite does not test NextExpectedMsgSeqNum (789), 141=Y inside a live
   session, a second connection with the same CompIDs, or encryption and signatures.
+
+### Negative & fuzz (OMS)
+
+**Negative & fuzz (OMS)** sends garbage wire frames, malformed headers, hostile
+per-tag values (negatives, `NaN`, overflows, impossible dates, 4 KB strings,
+injections), missing/duplicate/unknown tags, repeating-group count mismatches
+(including `453=999999` OOM bait), order/execution state-machine contradictions,
+and a reproducible **64-bit seeded random fuzzer** (combining template mutation,
+random tag soup, repeating-group chaos, and byte-level wire corruption).
+
+- Works on both **Client** (Initiator → OMS inbound) and **Venue** (Acceptor ←
+  OMS outbound) profiles.
+- **UI-first controls:** choose a 1-click preset (`Quick smoke`, `Full negative
+  matrix`, `Aggressive garbage & fuzz`, or `Custom`), toggle categories and
+  mutation strategies, filter target `MsgType`s, inject custom OMS tags and
+  custom hostile values, and replay any exact seed or single case index (`#1..N`)
+  directly from Desktop or Web UI.
+- **Survival oracle ("nothing should break the OMS"):** verifies OMS liveness
+  via automatic reconnect recovery, periodic `TestRequest (35=1)` / `Heartbeat
+  (35=0)` probes, and an optional final valid **Canary** order. Silently accepted
+  invalid orders are surfaced as `Warning`; crashes, hangs, or garbled replies
+  are pinpointed as `Fail` with copyable wire bytes and JSON report export.
+
+See [docs/NEGATIVE_FUZZ_TESTING.md](docs/NEGATIVE_FUZZ_TESTING.md) for the full
+taxonomy, per-message/per-tag matrix, and random generator architecture.
 
 ### OMS regression (DMA)
 

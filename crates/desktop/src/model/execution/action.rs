@@ -1,5 +1,38 @@
 use fix_dict::Version;
 
+use crate::status::Tone;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionGroup {
+    Common,
+    Replace,
+    Cancel,
+    Lifecycle,
+    Adjustment,
+}
+
+impl ActionGroup {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Common => "common",
+            Self::Replace => "replace",
+            Self::Cancel => "cancel",
+            Self::Lifecycle => "lifecycle",
+            Self::Adjustment => "adjustment",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Common => "Order",
+            Self::Replace => "Replace",
+            Self::Cancel => "Cancel",
+            Self::Lifecycle => "Lifecycle",
+            Self::Adjustment => "Trade",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Acknowledge,
@@ -47,18 +80,20 @@ pub(super) const ORDER: &[Action] = &[
     Correct,
     Bust,
 ];
-const ALL: &[Action] = &[
+
+/// Every execution action in toolbar display order (primary groups first, then secondary).
+pub const ALL: &[Action] = &[
     Acknowledge,
     PartialFill,
     FullFill,
     Reject,
-    PendingNew,
-    PendingCancel,
-    Cancel,
-    PendingReplace,
     Replace,
-    RejectCancel,
     RejectReplace,
+    PendingReplace,
+    Cancel,
+    RejectCancel,
+    PendingCancel,
+    PendingNew,
     Status,
     Expire,
     DoneForDay,
@@ -96,6 +131,99 @@ impl Action {
             Restate => "Restate",
             Correct => "Trade correction",
             Bust => "Trade bust",
+        }
+    }
+
+    /// Compact button caption for the horizontal receiver toolbar.
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Acknowledge => "Ack",
+            PartialFill => "Part",
+            FullFill => "Fill",
+            Reject => "Reject",
+            Replace => "RPLD",
+            RejectReplace => "Rej Rpl",
+            PendingReplace => "Pend Rpl",
+            Cancel => "CXLD",
+            RejectCancel => "Rej Cxl",
+            PendingCancel => "Pend Cxl",
+            PendingNew => "Pend New",
+            Status => "Status",
+            Expire => "Expire",
+            DoneForDay => "Done",
+            Stopped => "Stopped",
+            Suspended => "Suspend",
+            Calculated => "Calc",
+            Restate => "Restate",
+            Correct => "Correct",
+            Bust => "Bust",
+        }
+    }
+
+    /// Semantic tone shared by Desktop and Web toolbar buttons.
+    pub const fn tone(self) -> Tone {
+        match self {
+            Acknowledge | Replace => Tone::Positive,
+            FullFill => Tone::Accent,
+            PartialFill | Status | Restate => Tone::Info,
+            Cancel | PendingNew | PendingReplace | PendingCancel | Expire | Suspended | Correct => {
+                Tone::Warning
+            }
+            Reject | RejectReplace | RejectCancel | Bust => Tone::Negative,
+            DoneForDay | Stopped | Calculated => Tone::Neutral,
+        }
+    }
+
+    pub const fn group(self) -> ActionGroup {
+        match self {
+            Acknowledge | PartialFill | FullFill | Reject => ActionGroup::Common,
+            Replace | RejectReplace | PendingReplace => ActionGroup::Replace,
+            Cancel | RejectCancel | PendingCancel => ActionGroup::Cancel,
+            PendingNew | Status | Expire | DoneForDay | Stopped | Suspended | Calculated => {
+                ActionGroup::Lifecycle
+            }
+            Restate | Correct | Bust => ActionGroup::Adjustment,
+        }
+    }
+
+    /// True for the 10 core lifecycle actions always shown on the primary horizontal toolbar row.
+    pub const fn primary(self) -> bool {
+        matches!(
+            self.group(),
+            ActionGroup::Common | ActionGroup::Replace | ActionGroup::Cancel
+        )
+    }
+
+    /// True when the action usually has complete defaults for 1-click quick send.
+    pub const fn quick_sendable(self) -> bool {
+        !matches!(
+            self,
+            PartialFill | RejectReplace | RejectCancel | Restate | Correct | Bust
+        )
+    }
+
+    pub const fn tooltip(self) -> &'static str {
+        match self {
+            Acknowledge => "Acknowledge new order (35=8 · 150=0, 39=0)",
+            PartialFill => "Send partial fill (35=8 · 150=F/1, 39=1)",
+            FullFill => "Send full fill (35=8 · 150=F/2, 39=2)",
+            Reject => "Reject order (35=8 · 150=8, 39=8)",
+            Replace => "Accept Replace / RPLD (35=8 · 150=5 Replaced)",
+            RejectReplace => "Reject Replace request (35=9 · 434=2)",
+            PendingReplace => "Pending Replace (35=8 · 150=E, 39=E)",
+            Cancel => "Accept Cancel / CXLD (35=8 · 150=4, 39=4)",
+            RejectCancel => "Reject Cancel request (35=9 · 434=1)",
+            PendingCancel => "Pending Cancel (35=8 · 150=6, 39=6)",
+            PendingNew => "Pending New (35=8 · 150=A, 39=A)",
+            Status => "Order Status report (35=8 · 150=I, 17=0)",
+            Expire => "Expire order (35=8 · 150=C, 39=C)",
+            DoneForDay => "Done for Day (35=8 · 150=3, 39=3)",
+            Stopped => "Stopped (35=8 · 150=7, 39=7)",
+            Suspended => "Suspended (35=8 · 150=9, 39=9)",
+            Calculated => "Calculated (35=8 · 150=B, 39=B)",
+            Restate => "Unsolicited Restatement (35=8 · 150=D)",
+            Correct => "Trade Correction (35=8 · 150=G)",
+            Bust => "Trade Bust / Cancel (35=8 · 150=H)",
         }
     }
 
@@ -202,4 +330,27 @@ impl Action {
     pub(crate) fn has_trade_values(self) -> bool {
         matches!(self, PartialFill | FullFill | Correct)
     }
+}
+
+/// The complete receiver action catalog as JSON for the web UI (one source of truth).
+pub fn catalog_json() -> String {
+    let items: Vec<serde_json::Value> = ALL
+        .iter()
+        .map(|&action| {
+            serde_json::json!({
+                "key": action.key(),
+                "label": action.label(),
+                "short_label": action.short_label(),
+                "group": action.group().key(),
+                "group_label": action.group().label(),
+                "tone": action.tone().key(),
+                "tooltip": action.tooltip(),
+                "primary": action.primary(),
+                "quick_sendable": action.quick_sendable(),
+                "less_common": action.less_common(),
+                "msg_type": action.msg_type(),
+            })
+        })
+        .collect();
+    serde_json::Value::Array(items).to_string()
 }

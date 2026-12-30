@@ -697,6 +697,7 @@ pub struct WorkspaceLayout {
     pub visible_optional_tags: Vec<u32>,
     pub blotter_columns: ColumnLayout,
     pub timeline_columns: TimelineLayout,
+    pub show_all_receiver_actions: bool,
 }
 
 impl Default for WorkspaceLayout {
@@ -713,6 +714,7 @@ impl Default for WorkspaceLayout {
             visible_optional_tags: default_visible_optional_tags(),
             blotter_columns: ColumnLayout::default(),
             timeline_columns: TimelineLayout::default(),
+            show_all_receiver_actions: false,
         }
     }
 }
@@ -808,7 +810,7 @@ pub fn encode_layout(layout: &WorkspaceLayout) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "panels={}\nsplits={}\nblotter={}\ntab={tab}\ncategories={}\ntags={tags}\ntheme={}\nblotter_cols={}\ntimeline_cols={}",
+        "panels={}\nsplits={}\nblotter={}\ntab={tab}\ncategories={}\ntags={tags}\ntheme={}\nblotter_cols={}\ntimeline_cols={}\nreceiver_all={}",
         layout.dock.encode(),
         layout.splits.encode(),
         u8::from(layout.show_blotter),
@@ -816,6 +818,7 @@ pub fn encode_layout(layout: &WorkspaceLayout) -> String {
         layout.theme.key(),
         layout.blotter_columns.encode(),
         layout.timeline_columns.encode(),
+        u8::from(layout.show_all_receiver_actions),
     )
 }
 
@@ -858,6 +861,7 @@ pub fn decode_layout(id: Option<i64>, name: String, raw: &str) -> WorkspaceLayou
                     .collect();
             }
             "theme" => layout.theme = ThemeId::from_key(value),
+            "receiver_all" => layout.show_all_receiver_actions = value == "1",
             "timeline_cols" => layout.timeline_columns = TimelineLayout::parse(value),
             "blotter_cols" => layout.blotter_columns = ColumnLayout::parse(value),
             "categories" => categories = Some(Categories::parse(value)),

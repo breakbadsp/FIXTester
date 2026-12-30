@@ -210,17 +210,35 @@ impl OrderChainState {
         let decoded = decode_chain_candidates(context.dialect, &sorted);
         let (cl_ids, order_ids) = collect_connected_ids(target, &decoded);
 
+        let rejected_requests: BTreeSet<String> = decoded
+            .iter()
+            .filter(|item| {
+                item.matches(&cl_ids, &order_ids)
+                    && item.direction == Direction::Sent
+                    && item.status == "Sent"
+                    && item.kind == "9"
+                    && !item.cl_ord_id.is_empty()
+            })
+            .map(|item| item.cl_ord_id.clone())
+            .collect();
+
         let mut state = Self::default();
         for item in &decoded {
             if !item.matches(&cl_ids, &order_ids) {
                 continue;
             }
-            state.apply_entry(context.version, context.row(), item);
+            state.apply_entry(context.version, context.row(), item, &rejected_requests);
         }
         state
     }
 
-    fn apply_entry(&mut self, version: Version, clicked_row: i64, item: &DecodedEntry) {
+    fn apply_entry(
+        &mut self,
+        version: Version,
+        clicked_row: i64,
+        item: &DecodedEntry,
+        rejected_requests: &BTreeSet<String>,
+    ) {
         let is_sent = item.direction == Direction::Sent && item.status == "Sent";
         let is_received = item.direction == Direction::Received
             && (item.status == "Received" || item.status.starts_with(super::automation::SKIPPED));
@@ -238,6 +256,7 @@ impl OrderChainState {
             }
         } else if is_received && matches!(item.kind.as_str(), "G" | "AC") {
             if item.id < clicked_row
+                && !rejected_requests.contains(&item.cl_ord_id)
                 && let Some(order) = &item.order
             {
                 merge_terms(&mut self.working_terms, order);

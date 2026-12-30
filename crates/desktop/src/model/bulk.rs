@@ -652,6 +652,11 @@ mod tests {
             root_cl_ord_id: root.into(),
             latest_cl_ord_id: format!("{root}-latest"),
             latest_order_entry_id: 1,
+            working_order_entry_id: 1,
+            latest_replace_entry_id: None,
+            latest_cancel_entry_id: None,
+            latest_trade_entry_id: None,
+            pending_incoming_kind: None,
             latest_entry_id: 1,
             symbol: "X".into(),
             customer: String::new(),
@@ -891,7 +896,7 @@ mod tests {
                 ..ReplaceTicket::default()
             })
         };
-        let cases = [
+        let cases = vec![
             (
                 at("10.00"),
                 ticket(P::Ticks, "2", Q::Absolute, ""),

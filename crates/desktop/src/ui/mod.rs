@@ -1,6 +1,7 @@
 mod blotter;
 mod dialogs;
 mod dock;
+mod fuzz;
 mod help;
 mod inspector;
 mod kit;

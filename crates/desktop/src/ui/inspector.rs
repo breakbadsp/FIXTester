@@ -8,6 +8,9 @@ use fixtester_desktop::model::inspect::{
     Diagnosis, DiffKind, FieldNode, Severity, decode_tree, diagnose, diff_against_chain,
     enum_label, format_pipe,
 };
+use fixtester_desktop::model::raw::{
+    RawDelimiter, RawFixOptions, format_wire_with_delimiter, raw_reply_from_wire,
+};
 use fixtester_desktop::store::{Direction, Entry, escape};
 
 use super::blotter::severity_color;
@@ -128,13 +131,33 @@ impl Workspace {
             if self.active()
                 && row.direction == Direction::Sent
                 && row.status == "Sent"
-                && matches!(row.kind.as_str(), "D" | "G")
+                && matches!(row.kind.as_str(), "D" | "G" | "AB" | "AC")
             {
                 if ui.small_button("Use for replace").clicked() {
                     self.open_order(OrderKind::Replace, true);
                 }
                 if ui.small_button("Use for cancel").clicked() {
                     self.open_order(OrderKind::Cancel, true);
+                }
+            }
+            if self.active() {
+                if ui
+                    .small_button("Edit in Raw FIX")
+                    .on_hover_text("Load this message into the Raw FIX editor")
+                    .clicked()
+                {
+                    let raw_text = format_wire_with_delimiter(&row.raw, RawDelimiter::Pipe, "");
+                    self.open_raw_with(raw_text, RawFixOptions::default());
+                }
+                if row.direction == Direction::Received
+                    && matches!(row.kind.as_str(), "D" | "G" | "F" | "AB" | "AC" | "H")
+                    && ui
+                        .small_button("Reply in Raw FIX")
+                        .on_hover_text("Build a raw FIX 35=8 reply to this received message")
+                        .clicked()
+                {
+                    let raw_text = raw_reply_from_wire(dialect, &row.raw, RawDelimiter::Pipe, "");
+                    self.open_raw_with(raw_text, RawFixOptions::default());
                 }
             }
         });

@@ -269,6 +269,8 @@ pub(crate) fn build_router(state: WebState) -> Router {
         .route("/api/tests/preview", get(api::tests_preview))
         .route("/api/tests/faults", get(api::tests_faults))
         .route("/api/tests/faults/preview", post(api::tests_faults_preview))
+        .route("/api/tests/fuzz", get(api::tests_fuzz))
+        .route("/api/tests/fuzz/preview", post(api::tests_fuzz_preview))
         .route(
             "/api/tests/import/{version}",
             post(api::tests_import).layer(axum::extract::DefaultBodyLimit::max(
@@ -515,6 +517,10 @@ async fn index_handler(State(state): State<WebState>, Query(query): Query<IndexQ
                 &crate::model::blotter::columns_json::<crate::model::blotter::MessageColumn>(),
             )
             .replace("/*STATUS*/{}", &crate::status::vocabulary_json())
+            .replace(
+                "/*EXECUTION_ACTIONS*/[]",
+                &crate::model::execution::actions_catalog_json(),
+            )
             .replace("<!--BRAND_MARK-->", &crate::design::brand_mark_svg())
             .replace("<!--VERSION-->", crate::VERSION)
             .replace("<!--LOAD_GUIDE-->", &guide)
@@ -522,6 +528,7 @@ async fn index_handler(State(state): State<WebState>, Query(query): Query<IndexQ
             .replace("/*BENCHMARK_CHARTS*/", crate::load::charts::SCRIPT)
             .replace("/*TESTS*/", include_str!("web/tests.js"))
             .replace("/*FAULTS*/", include_str!("web/faults.js"))
+            .replace("/*FUZZ*/", include_str!("web/fuzz.js"))
             .replace("/*DOCK*/", include_str!("web/dock.js")),
     )
     .into_response()
@@ -1889,7 +1896,15 @@ mod tests {
             .iter()
             .map(|a| a["key"].as_str().unwrap())
             .collect();
-        assert_eq!(keys, ["correct", "bust"]);
+        assert_eq!(keys.len(), 20);
+        let recommended: Vec<&str> = insp["execution"]["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["recommended"].as_bool() == Some(true))
+            .map(|a| a["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(recommended, ["correct", "bust"]);
 
         call_json(
             &app,
@@ -2820,6 +2835,160 @@ mod tests {
             pipe.contains("|55=MSFT|") && pipe.contains("|14=0|"),
             "{pipe}"
         );
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn web_api_raw_fix_fresh_17_placeholders_and_negative_execution_skip_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("web-qa-flex.sqlite3")).unwrap();
+        let pair = engine.create_loopback_pair().unwrap();
+        let (acc, init) = (pair.acceptor_id, pair.initiator_id);
+        let app = build_router(WebState::new(engine.clone(), None, false, false));
+        start_pair(&app, acc, init, None).await;
+
+        post_ok(
+            &app,
+            &format!("/api/sessions/{init}/order"),
+            Some(serde_json::json!({
+                "kind": "new", "symbol": "AAPL", "side": "1",
+                "order_type": "2", "quantity": "100", "price": "190.00", "time_in_force": "0"
+            })),
+        )
+        .await;
+        let (order_id, _) = wait_message(&app, acc, "D", "Received", 0, "|55=AAPL|").await;
+
+        // Inspection includes a ready-to-edit reply_pipe_text with {{EXEC_ID}}.
+        let (st, raw_insp) = json_call(
+            &app,
+            "GET",
+            &format!("/api/sessions/{acc}/entries/{order_id}"),
+            &serde_json::Value::Null,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{raw_insp}");
+        let insp: serde_json::Value = serde_json::from_str(&raw_insp).unwrap();
+        assert!(
+            insp["reply_pipe_text"]
+                .as_str()
+                .unwrap()
+                .contains("|17={{EXEC_ID}}|")
+        );
+
+        // Negative execution via /execution with skip_validation: overfill + custom 17 + custom 150.
+        post_ok(
+            &app,
+            &format!("/api/sessions/{acc}/execution"),
+            Some(serde_json::json!({
+                "entry_id": order_id,
+                "action": "full_fill",
+                "skip_validation": true,
+                "fields": {
+                    "32": "150",
+                    "31": "190.00",
+                    "14": "150",
+                    "151": "5",
+                    "6": "190.00",
+                    "17": "NEG-EX-1",
+                    "150": "0"
+                }
+            })),
+        )
+        .await;
+        let (e1, pipe1) = wait_message(&app, init, "8", "Received", 0, "|17=NEG-EX-1|").await;
+        assert!(
+            pipe1.contains("|14=150|") && pipe1.contains("|151=5|") && pipe1.contains("|150=0|")
+        );
+
+        // Raw FIX with auto_exec_id (Fresh 17) + custom auto_tags + {{SEQ}} sends unique ExecIDs.
+        let raw_body = serde_json::json!({
+            "raw": "35=8|37=ORD-1|11=RAW-O1|150=0|39=0|55=AAPL|54=1|38=100|151=100|14=0|6=0|58=RUN-{{SEQ}}",
+            "delimiter": "pipe",
+            "auto_exec_id": true,
+            "auto_tags": "9001"
+        });
+        post_ok(
+            &app,
+            &format!("/api/sessions/{acc}/raw/send"),
+            Some(raw_body.clone()),
+        )
+        .await;
+        let (e2, pipe2) = wait_message(&app, init, "8", "Received", e1, "|11=RAW-O1|").await;
+        post_ok(
+            &app,
+            &format!("/api/sessions/{acc}/raw/send"),
+            Some(raw_body),
+        )
+        .await;
+        let (_, pipe3) = wait_message(&app, init, "8", "Received", e2, "|11=RAW-O1|").await;
+
+        let tag_val = |pipe: &str, tag: &str| {
+            pipe.split('|')
+                .find_map(|p| p.strip_prefix(&format!("{tag}=")))
+                .unwrap()
+                .to_owned()
+        };
+        assert_ne!(tag_val(&pipe2, "17"), tag_val(&pipe3, "17"));
+        assert_ne!(tag_val(&pipe2, "9001"), tag_val(&pipe3, "9001"));
+        assert_ne!(tag_val(&pipe2, "58"), tag_val(&pipe3, "58"));
+
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn tests_fuzz_endpoints_expose_catalogue_preview_and_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&dir.path().join("web-fuzz.sqlite3")).unwrap();
+        let pair = engine.create_loopback_pair().unwrap();
+        let profile = pair.initiator_id;
+        let app = build_router(WebState::new(engine.clone(), None, false, true));
+
+        let (st, meta_raw) =
+            json_call(&app, "GET", "/api/tests/fuzz", &serde_json::Value::Null).await;
+        assert_eq!(st, StatusCode::OK, "{meta_raw}");
+        let meta: serde_json::Value = serde_json::from_str(&meta_raw).unwrap();
+        assert_eq!(meta["categories"].as_array().unwrap().len(), 7);
+        assert_eq!(meta["presets"].as_array().unwrap().len(), 4);
+        assert_eq!(meta["strategies"].as_array().unwrap().len(), 4);
+
+        let (st, prev_raw) = json_call(
+            &app,
+            "POST",
+            "/api/tests/fuzz/preview",
+            &serde_json::json!({
+                "profile": profile,
+                "preset": "aggressive_fuzz",
+                "random_count": 25,
+                "seed": 123_456,
+                "custom_tags": "9001",
+                "custom_values": "BAD_VAL"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{prev_raw}");
+        let prev: serde_json::Value = serde_json::from_str(&prev_raw).unwrap();
+        assert_eq!(prev["seed"].as_u64(), Some(123_456));
+        assert!(prev["total_cases"].as_u64().unwrap() >= 200);
+        assert!(prev["disruptive_cases"].as_u64().unwrap() > 0);
+        assert_ne!(prev["sample_cases"].as_array().unwrap().len(), 0);
+
+        let (st, one_raw) = json_call(
+            &app,
+            "POST",
+            "/api/tests/fuzz/preview",
+            &serde_json::json!({
+                "profile": profile,
+                "preset": "aggressive_fuzz",
+                "random_count": 25,
+                "seed": 123_456,
+                "replay_case": 5
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{one_raw}");
+        let one: serde_json::Value = serde_json::from_str(&one_raw).unwrap();
+        assert_eq!(one["total_cases"].as_u64(), Some(1));
         engine.shutdown();
     }
 }

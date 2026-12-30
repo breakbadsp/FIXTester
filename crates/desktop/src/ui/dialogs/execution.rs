@@ -1,11 +1,12 @@
 use std::collections::BTreeSet;
 
 use egui::RichText;
-use fixtester_desktop::design::{panel, space};
+use fixtester_desktop::design::{field as field_w, panel, space};
 use fixtester_desktop::dialect::Dialect;
 use fixtester_desktop::model::{
     TEXT_MAX,
-    execution::{Action, Context, OrderCalculationBase, Report, Source},
+    execution::{ALL_ACTIONS, Action, Context, OrderCalculationBase, Report, Source},
+    raw::RawFixOptions,
 };
 use fixtester_desktop::store::{Entry, Filter};
 use fixtester_desktop::transport::Send;
@@ -72,26 +73,24 @@ pub(in crate::ui) fn menu(
     choice
 }
 
-fn actions(ui: &mut egui::Ui, actions: &[Action]) -> Option<Action> {
-    let grouped = actions.iter().any(|action| !action.less_common());
+fn actions(ui: &mut egui::Ui, recommended: &[Action]) -> Option<Action> {
+    let grouped = recommended.iter().any(|action| !action.less_common());
     let mut choice = action_buttons(
         ui,
-        actions
+        recommended
             .iter()
             .copied()
             .filter(|action| !grouped || !action.less_common()),
     );
-    if grouped
-        && actions.iter().any(|action| action.less_common())
+    let rest: Vec<Action> = ALL_ACTIONS
+        .iter()
+        .copied()
+        .filter(|action| !recommended.contains(action) || (grouped && action.less_common()))
+        .collect();
+    if !rest.is_empty()
         && let Some(Some(action)) = ui
             .menu_button("More execution actions", |ui| {
-                action_buttons(
-                    ui,
-                    actions
-                        .iter()
-                        .copied()
-                        .filter(|action| action.less_common()),
-                )
+                action_buttons(ui, rest.into_iter())
             })
             .inner
     {
@@ -159,6 +158,9 @@ impl Workspace {
     }
 
     pub(super) fn persist_execution_edits(&mut self, draft: &ExecutionDraft) {
+        if draft.report.skip_validation {
+            return;
+        }
         let entry = self.execution_defaults.entry(draft.id).or_default();
         if entry.record_edits(
             &draft.report,
@@ -172,18 +174,31 @@ impl Workspace {
     }
 
     fn persist_execution_sent(&mut self, draft: &ExecutionDraft) {
+        if draft.report.skip_validation {
+            return;
+        }
         let entry = self.execution_defaults.entry(draft.id).or_default();
         entry.record_sent(&draft.report, &draft.additional, &draft.symbol);
         let _ = self.store.save_execution_defaults(draft.id, entry);
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(super) fn execution_dialog(
         &mut self,
         ui: &mut egui::Ui,
         draft: &mut ExecutionDraft,
     ) -> bool {
         let p = self.palette();
-        ui.heading(draft.report.action.label());
+        ui.horizontal_wrapped(|ui| {
+            ui.heading(draft.report.action.label());
+            ui.checkbox(
+                &mut draft.report.skip_validation,
+                "Skip FIX validation (negative test)",
+            )
+            .on_hover_text(
+                "Allow invalid quantities, overfills, custom enum codes, and out-of-sequence reports for negative OMS testing",
+            );
+        });
         let cancel_reject = matches!(
             draft.report.action,
             Action::RejectCancel | Action::RejectReplace
@@ -191,17 +206,32 @@ impl Workspace {
         if cancel_reject {
             ui.label("OrderCancelReject (35=9)");
         } else {
-            ui.label(if draft.report.action == Action::Status {
-                "ExecutionReport (35=8) · ExecID: 0"
+            let exec_id_hint = if !draft.report.value(17).trim().is_empty() {
+                format!("Custom ExecID: {}", draft.report.value(17).trim())
+            } else if draft.report.action == Action::Status {
+                "ExecID: 0".into()
             } else {
-                "ExecutionReport (35=8) · ExecID assigned on Send"
-            });
+                "ExecID assigned on Send".into()
+            };
+            ui.label(format!(
+                "ExecutionReport (35=8) · ExecType (150): {} · {exec_id_hint}",
+                draft.report.computed_exec_type()
+            ));
         }
         if let Some(hint) = &draft.summary_hint {
             ui.label(RichText::new(hint).small().monospace().color(p.muted));
         }
+        if draft.report.skip_validation
+            && let Err(warning) = draft.report.validate_strict()
+        {
+            ui.label(
+                RichText::new(format!("Negative test warning: {warning}"))
+                    .small()
+                    .color(p.warn),
+            );
+        }
         let mut changed_tags = Vec::new();
-        let height = (ui.ctx().content_rect().height() - 160.0).clamp(100.0, 540.0);
+        let height = (ui.ctx().content_rect().height() - 190.0).clamp(100.0, 540.0);
         egui::ScrollArea::vertical()
             .max_height(height)
             .show(ui, |ui| {
@@ -211,15 +241,18 @@ impl Workspace {
                 if draft.additional != prev_additional {
                     draft.additional_edited = true;
                 }
-                egui::CollapsingHeader::new("Additional FIX fields").show(ui, |ui| {
-                    changed_tags.extend(report_fields(ui, &mut draft.report, true));
-                    if !draft.report.carried_groups().is_empty() {
-                        ui.label("Instrument groups from the selected message");
-                        for (tag, value) in draft.report.carried_groups() {
-                            ui.monospace(format!("{tag}={value}"));
+                egui::CollapsingHeader::new("Additional FIX fields & overrides (17, 150, …)").show(
+                    ui,
+                    |ui| {
+                        changed_tags.extend(report_fields(ui, &mut draft.report, true));
+                        if !draft.report.carried_groups().is_empty() {
+                            ui.label("Instrument groups from the selected message");
+                            for (tag, value) in draft.report.carried_groups() {
+                                ui.monospace(format!("{tag}={value}"));
+                            }
                         }
-                    }
-                });
+                    },
+                );
             });
         if !changed_tags.is_empty() {
             let needs_recalc = changed_tags
@@ -231,6 +264,27 @@ impl Workspace {
                     .report
                     .recalculate(&draft.calc_base, &draft.manually_edited);
             }
+        }
+        let mut open_raw = false;
+        ui.horizontal(|ui| {
+            if ui
+                .button("Open in Raw FIX")
+                .on_hover_text(
+                    "Copy this draft (even if incomplete or invalid) into the Raw FIX editor",
+                )
+                .clicked()
+            {
+                open_raw = true;
+            }
+        });
+        if open_raw {
+            let raw_text = draft.report.to_raw_fix(&draft.additional);
+            let options = RawFixOptions {
+                skip_dict_validation: draft.report.skip_validation,
+                ..RawFixOptions::default()
+            };
+            self.open_raw_with(raw_text, options);
+            return false;
         }
         match submit(ui, &self.palette(), "Send") {
             Some(false) => return false,
@@ -254,8 +308,11 @@ impl Workspace {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn report_fields(ui: &mut egui::Ui, report: &mut Report, detail: bool) -> Vec<u32> {
     let dict = report.version().dictionary();
+    let free_edit = report.skip_validation;
+    let computed_et = report.computed_exec_type();
     let mut changed = Vec::new();
     egui::Grid::new(("execution-fields", detail))
         .num_columns(2)
@@ -267,33 +324,70 @@ fn report_fields(ui: &mut egui::Ui, report: &mut Report, detail: bool) -> Vec<u3
                 .filter(|item| item.detail == detail)
             {
                 let label = format!("{} ({})", item.label, item.tag);
-                if matches!(item.tag, 39 | 54 | 102 | 103 | 378)
+                if matches!(item.tag, 39 | 54 | 102 | 103 | 378 | 434)
                     && let Some(def) = dict.field(item.tag)
                     && !def.values.is_empty()
                 {
                     let before = item.value.clone();
                     let name = def.values.iter().find(|entry| entry.value == item.value);
-                    let caption = name.map_or("Select a value".to_owned(), |entry| {
-                        format!("{} · {}", entry.value, entry.name)
+                    let caption = name.map_or_else(
+                        || {
+                            if item.value.is_empty() {
+                                "Select a value".to_owned()
+                            } else {
+                                format!("{} · Custom", item.value)
+                            }
+                        },
+                        |entry| format!("{} · {}", entry.value, entry.name),
+                    );
+                    let lbl = ui.label(label);
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt(item.tag)
+                            .selected_text(caption)
+                            .show_ui(ui, |ui| {
+                                if !item.required || free_edit {
+                                    ui.selectable_value(&mut item.value, String::new(), "None");
+                                }
+                                for entry in def.values {
+                                    ui.selectable_value(
+                                        &mut item.value,
+                                        entry.value.to_owned(),
+                                        format!("{} · {}", entry.value, entry.name),
+                                    );
+                                }
+                            })
+                            .response
+                            .labelled_by(lbl.id);
+                        if free_edit {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut item.value)
+                                    .desired_width(field_w::SM)
+                                    .char_limit(32)
+                                    .hint_text("Raw"),
+                            );
+                        }
                     });
-                    let label = ui.label(label);
-                    egui::ComboBox::from_id_salt(item.tag)
-                        .selected_text(caption)
-                        .show_ui(ui, |ui| {
-                            if !item.required {
-                                ui.selectable_value(&mut item.value, String::new(), "None");
-                            }
-                            for entry in def.values {
-                                ui.selectable_value(
-                                    &mut item.value,
-                                    entry.value.to_owned(),
-                                    format!("{} · {}", entry.value, entry.name),
-                                );
-                            }
-                        })
-                        .response
-                        .labelled_by(label.id);
                     if item.value != before {
+                        changed.push(item.tag);
+                    }
+                    ui.end_row();
+                } else if matches!(item.tag, 17 | 150) {
+                    let hint = if item.tag == 17 {
+                        "Auto on Send (or enter custom)"
+                    } else {
+                        &computed_et
+                    };
+                    let lbl = ui.label(&label);
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut item.value)
+                                .desired_width(field_w::XL)
+                                .char_limit(TEXT_MAX)
+                                .hint_text(hint),
+                        )
+                        .labelled_by(lbl.id)
+                        .changed()
+                    {
                         changed.push(item.tag);
                     }
                     ui.end_row();

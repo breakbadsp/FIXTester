@@ -62,6 +62,7 @@ const WEB_FILES: &[&str] = &[
     "src/web/app.html",
     "src/web/dock.js",
     "src/web/faults.js",
+    "src/web/fuzz.js",
     "src/web/tests.html",
     "src/web/tests.js",
 ];

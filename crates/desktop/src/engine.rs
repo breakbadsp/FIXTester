@@ -651,7 +651,7 @@ impl Engine {
             (report, symbol, defaults)
         };
         session.send_confirmed(WireSend::Execution(report.clone()), Duration::from_secs(4))?;
-        {
+        if !report.skip_validation {
             let guard = self.lock();
             defaults.record_sent(&report, "", &symbol);
             let _ = guard.store.save_execution_defaults(id, &defaults);
@@ -684,7 +684,7 @@ impl Engine {
                 value: field.value.clone(),
                 required: field.required,
                 detail: field.detail,
-                values: matches!(field.tag, 39 | 54 | 102 | 103 | 378)
+                values: matches!(field.tag, 39 | 54 | 102 | 103 | 378 | 434)
                     .then(|| dict.field(field.tag))
                     .flatten()
                     .map_or_else(Vec::new, |def| {
@@ -698,16 +698,22 @@ impl Engine {
                     }),
             })
             .collect();
+        let computed_exec_type = populated.report.computed_exec_type();
+        let raw_fix = populated.report.to_raw_fix(&populated.additional);
         Ok(ExecutionDraftDto {
             entry_id,
             child,
             action: action.key(),
             label: action.label(),
             msg_type: action.msg_type(),
+            computed_exec_type,
             summary_hint: populated.summary_hint,
+            prior_cum_qty: crate::model::execution::format_qty(populated.calc_base.prior_cum),
+            prior_avg_px: populated.calc_base.prior_avg_px,
             fields,
             carried: populated.report.carried_groups().to_vec(),
             additional: populated.additional,
+            raw_fix,
         })
     }
 
@@ -716,6 +722,7 @@ impl Engine {
         let action = req.parse_action()?;
         let guard = self.lock();
         let mut populated = populate_report(&guard.store, id, req.entry_id, action, req.child)?;
+        populated.report.skip_validation = req.skip_validation;
         for (tag, value) in &req.fields {
             let field = populated
                 .report
@@ -732,9 +739,11 @@ impl Engine {
             WireSend::Execution(populated.report.clone()),
             additional,
         )?;
-        let mut defaults = guard.store.load_execution_defaults(id).unwrap_or_default();
-        defaults.record_sent(&populated.report, additional, &populated.symbol);
-        let _ = guard.store.save_execution_defaults(id, &defaults);
+        if !req.skip_validation {
+            let mut defaults = guard.store.load_execution_defaults(id).unwrap_or_default();
+            defaults.record_sent(&populated.report, additional, &populated.symbol);
+            let _ = guard.store.save_execution_defaults(id, &defaults);
+        }
         drop(guard);
         self.bump();
         Ok(())
@@ -884,6 +893,12 @@ impl Engine {
         Ok(EntryInspection {
             entry: TimelineEntryDto::from_entry(dialect, &row),
             pipe_text: format_pipe(&row.raw),
+            reply_pipe_text: crate::model::raw::raw_reply_from_wire(
+                dialect,
+                &row.raw,
+                crate::model::raw::RawDelimiter::Pipe,
+                "",
+            ),
             raw_escaped: escape(&row.raw),
             diagnosis: diagnosis.map(DiagnosisDto::from),
             fields,
@@ -1065,6 +1080,21 @@ impl Engine {
 }
 
 fn apply_replace_overrides(order: &mut Order, overrides: &ReplaceOverrides) {
+    if let Some(orig) = &overrides.original
+        && !orig.trim().is_empty()
+    {
+        orig.trim().clone_into(&mut order.original);
+    }
+    if let Some(sym) = &overrides.symbol
+        && !sym.trim().is_empty()
+    {
+        sym.trim().clone_into(&mut order.values.symbol);
+    }
+    if let Some(side) = &overrides.side
+        && !side.trim().is_empty()
+    {
+        side.trim().clone_into(&mut order.values.side);
+    }
     if let Some(ot) = &overrides.order_type
         && !ot.trim().is_empty()
     {
@@ -1199,13 +1229,12 @@ fn populate_report(
 
 fn execution_menu(dialect: Dialect, row: &Entry) -> Option<ExecutionMenuDto> {
     let context = Context::read(dialect, row).ok()?;
+    let recommended = context.source().actions();
     Some(ExecutionMenuDto {
-        actions: context
-            .source()
-            .actions()
+        actions: crate::model::execution::ALL_ACTIONS
             .iter()
             .copied()
-            .map(ExecutionActionDto::from)
+            .map(|action| ExecutionActionDto::new(action, recommended.contains(&action)))
             .collect(),
         children: context
             .children()
@@ -1285,6 +1314,7 @@ fn build_quick_report(
 ) -> Result<(Report, String)> {
     let ctx = Context::read(dialect, row)?;
     let mut populated = Report::draft_populated(&ctx, None, action, recent, defaults)?;
+    populated.report.skip_validation = req.skip_validation;
     let mut edited = BTreeSet::new();
     let mut needs_recalc = false;
 
@@ -1316,7 +1346,8 @@ fn build_quick_report(
     if let Some(text) = req.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         set_report_field(&mut populated.report, 58, text);
     }
-    if matches!(action, Action::PartialFill | Action::FullFill)
+    if !populated.report.skip_validation
+        && matches!(action, Action::PartialFill | Action::FullFill)
         && populated.report.value(31).trim().is_empty()
     {
         return Err(invalid("Enter a fill price for a Market order."));
@@ -1354,6 +1385,12 @@ impl Engine {
         config: &crate::counterparty::session_faults::Config,
     ) -> Result<crate::counterparty::session_faults::Preview> {
         self.lock().store.preview_faults(config)
+    }
+    pub fn preview_fuzz(
+        &self,
+        config: &crate::counterparty::fuzz::Config,
+    ) -> Result<crate::counterparty::fuzz::Preview> {
+        self.lock().store.preview_fuzz(config)
     }
     pub fn preview_all(
         &self,

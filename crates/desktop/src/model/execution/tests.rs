@@ -276,7 +276,8 @@ fn request_rejections_keep_chain_and_reject_the_request() {
                     (66, "LIST-7"),
                 ],
             );
-            assert!(Report::draft(&context, None, Action::Reject).is_err());
+            // Negative/out-of-sequence QA tests can also draft Reject against a cancel/replace request.
+            assert!(Report::draft(&context, None, Action::Reject).is_ok());
             let mut report = Report::draft(&context, None, action).unwrap();
             assert!(report.validate().is_err());
             fill_inputs(&mut report);
@@ -349,7 +350,8 @@ fn fills_and_status_require_explicit_context_when_the_order_has_no_state() {
     );
     let report = Report::draft(&status, None, Action::Status).unwrap();
     assert_eq!(report.value(37), "");
-    assert!(Report::draft(&status, None, Action::Cancel).is_err());
+    // Any execution action can be drafted even from a Status request for negative QA testing.
+    assert!(Report::draft(&status, None, Action::Cancel).is_ok());
 }
 
 fn set_field(report: &mut Report, tag: u32, value: &str) {
@@ -869,4 +871,122 @@ fn every_offered_action_parses_from_its_key() {
         }
     }
     assert_eq!(Action::from_key("nonsense"), None);
+    assert_eq!(ALL_ACTIONS.len(), 20);
+}
+
+#[test]
+fn negative_execution_supports_skip_validation_custom_17_150_and_raw_handoff() {
+    let ctx = received(
+        Version::Fix44,
+        "D",
+        &[
+            (11, "ORD-NEG"),
+            (55, "AAPL"),
+            (54, "1"),
+            (38, "100"),
+            (40, "2"),
+            (44, "150.00"),
+        ],
+    );
+    // Out-of-sequence: draft RejectReplace (35=9) directly on a NewOrderSingle (35=D).
+    let rej_rpl = Report::draft(&ctx, None, Action::RejectReplace).unwrap();
+    assert_eq!(rej_rpl.value(41), "ORD-NEG");
+    assert_eq!(rej_rpl.value(434), "2");
+
+    // Overfill + custom ExecID (17) + custom ExecType (150) + custom OrdStatus (39) with skip_validation.
+    let mut fill = Report::draft(&ctx, None, Action::FullFill).unwrap();
+    set_field(&mut fill, 32, "150");
+    set_field(&mut fill, 31, "150.00");
+    set_field(&mut fill, 14, "150");
+    set_field(&mut fill, 151, "5");
+    set_field(&mut fill, 6, "150.00");
+    set_field(&mut fill, 17, "DUP-EX-1");
+    set_field(&mut fill, 150, "0");
+    set_field(&mut fill, 39, "Z");
+    assert!(fill.validate().is_err());
+
+    let raw_handoff = fill.to_raw_fix("9001=NEG");
+    assert!(raw_handoff.contains("35=8"));
+    assert!(raw_handoff.contains("17=DUP-EX-1"));
+    assert!(raw_handoff.contains("150=0"));
+    assert!(raw_handoff.contains("39=Z"));
+    assert!(raw_handoff.contains("9001=NEG"));
+
+    fill.skip_validation = true;
+    assert!(fill.validate().is_ok());
+    assert_eq!(fill.exec_id(), Some("DUP-EX-1"));
+    let app = fill.application(UtcMillis(0), "UNUSED".into()).unwrap();
+    let get = |tag| {
+        app.fields
+            .iter()
+            .find(|(t, _)| *t == tag)
+            .map(|(_, v)| v.as_str())
+    };
+    assert_eq!(get(17), Some("DUP-EX-1"));
+    assert_eq!(get(150), Some("0"));
+    assert_eq!(get(39), Some("Z"));
+    assert_eq!(get(14), Some("150"));
+    assert_eq!(get(151), Some("5"));
+}
+
+#[test]
+fn rejected_replace_does_not_pollute_working_terms_in_later_drafts() {
+    let raw_d = test_frame(
+        Version::Fix44,
+        "D",
+        &[
+            (11, "C1"),
+            (55, "AAPL"),
+            (54, "1"),
+            (38, "100"),
+            (40, "2"),
+            (44, "150.00"),
+        ],
+    );
+    let raw_g = test_frame(
+        Version::Fix44,
+        "G",
+        &[
+            (11, "C2"),
+            (41, "C1"),
+            (55, "AAPL"),
+            (54, "1"),
+            (38, "500"),
+            (40, "2"),
+            (44, "999.00"),
+        ],
+    );
+    let raw_9 = test_frame(
+        Version::Fix44,
+        "9",
+        &[(37, "O1"), (11, "C2"), (41, "C1"), (39, "0"), (434, "2")],
+    );
+    let mk = |id, direction, kind: &str, raw: Vec<u8>| Entry {
+        id,
+        time: UtcMillis(0),
+        direction,
+        kind: kind.into(),
+        seq: id.to_string(),
+        summary: String::new(),
+        status: match direction {
+            Direction::Received => "Received".into(),
+            Direction::Sent => "Sent".into(),
+        },
+        transferred: raw.len(),
+        raw,
+    };
+    let e_d = mk(1, Direction::Received, "D", raw_d);
+    let e_g = mk(2, Direction::Received, "G", raw_g);
+    let e_9 = mk(3, Direction::Sent, "9", raw_9);
+    let ctx = Context::read(Version::Fix44, &e_d).unwrap();
+    let pop = Report::draft_populated(
+        &ctx,
+        None,
+        Action::FullFill,
+        &[e_d, e_g, e_9],
+        &ExecutionDefaults::default(),
+    )
+    .unwrap();
+    assert_eq!(pop.report.value(38), "100");
+    assert_eq!(pop.report.value(31), "150.00");
 }
