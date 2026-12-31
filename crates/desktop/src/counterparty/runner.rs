@@ -1,3 +1,4 @@
+use super::agreements::Agreements;
 use super::{Results, Source, Tap, active, analyze, fuzz, input, live, oms, session_faults};
 use crate::{
     Error, Result,
@@ -10,10 +11,7 @@ use crate::{
 };
 use fixreagent::{Profile, Recording, Scenario, Version};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeSet,
-    sync::{Arc, Mutex, MutexGuard},
-};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -173,16 +171,19 @@ impl Lab {
             ))
         })
     }
-    fn replay(&self, generation: u64, tags: Option<&str>) -> Result<()> {
+    pub fn replay(&self, generation: u64, tags: Option<&str>) -> Result<()> {
         let report = self.report_at(generation)?;
         let tags = tags.unwrap_or(&report.custom_tags);
-        let (profile, custom_tags) =
-            agreed_profile(recorded_rules(&report.recording.header), tags)?;
+        let client = recorded_rules(&report.recording.header);
+        let mut profiles = vec![client.clone()];
+        if let Some((_, rec)) = &report.secondary {
+            profiles.push(recorded_rules(&rec.header));
+        }
+        let agreed = Agreements::parse(tags, &profiles)?;
+        let profile = agreed.apply(client)?;
+        let custom_tags = agreed.list();
         let secondary = match &report.secondary {
-            Some((_, venue_rec)) => {
-                let (vp, _) = agreed_profile(recorded_rules(&venue_rec.header), tags)?;
-                Some((vp, venue_rec.clone()))
-            }
+            Some((_, rec)) => Some((agreed.apply(profiles[1].clone())?, rec.clone())),
             None => None,
         };
         self.spawn(
@@ -219,7 +220,7 @@ impl Lab {
                         custom_tags,
                     ),
                 };
-                lab.publish(result?);
+                lab.publish(agreed.review(result?));
                 Ok("Replayed offline".into())
             },
         )
@@ -286,7 +287,6 @@ impl Lab {
         legs: oms::Legs,
         plan: oms::Plan,
         profiles: (Profile, Profile),
-        agreed: String,
     ) -> Result<()> {
         let reset = |s: &mut State| {
             s.suite = None;
@@ -305,11 +305,14 @@ impl Lab {
                     Source::OmsSuite,
                     profiles.0,
                     profiles.1,
-                    agreed,
+                    plan.agreed.list(),
                     output.problems,
                     None,
                 ) {
-                    Ok(results) => lab.publish(results.without_deliberate(output.deliberate)),
+                    Ok(results) => lab.publish(
+                        plan.agreed
+                            .review(results.without_deliberate(output.deliberate)),
+                    ),
                     Err(e) => message = format!("{message} · Messages not analyzed · {e}"),
                 }
             }
@@ -458,70 +461,6 @@ fn log_failure(error: &Error) {
     }
 }
 
-/// The dictionary of the session plus what both sides agreed: `9001` allows a custom
-/// tag, `447=N` allows one more value of a standard field.
-fn agreed_profile(mut profile: Profile, list: &str) -> Result<(Profile, String)> {
-    let version = profile.version();
-    let mut tags = BTreeSet::new();
-    let mut values = BTreeSet::new();
-    for item in list.split(',').map(str::trim) {
-        if list.trim().is_empty() {
-            break;
-        }
-        let (tag, value) = item
-            .split_once('=')
-            .map_or((item, None), |(t, v)| (t.trim(), Some(v.trim())));
-        let number = tag
-            .parse::<u32>()
-            .ok()
-            .filter(|_| tag.bytes().all(|b| b.is_ascii_digit()) && value != Some(""))
-            .ok_or_else(|| {
-                invalid("Enter comma-separated custom tags or agreed values, e.g. 9001, 447=N.")
-            })?;
-        let Some(value) = value else {
-            if let Some(def) = profile.field(number) {
-                return Err(invalid(format!(
-                    "{} ({number}) is a standard field. Enter the agreed value, e.g. 447=N.",
-                    def.name
-                )));
-            }
-            tags.insert(number);
-            continue;
-        };
-        // MsgType (35) selects a message layout, so a value alone cannot define it.
-        if number == 35 || profile.field(number).is_none_or(|d| d.values.is_empty()) {
-            return Err(invalid(format!(
-                "Tag {number} has no value list to extend in {}.",
-                version.begin_string()
-            )));
-        }
-        values.insert((number, value.to_owned()));
-    }
-    if !values.is_empty() {
-        profile = profile
-            .derive(|dictionary| {
-                for (tag, value) in &values {
-                    if let Some(def) = dictionary.fields.get_mut(tag) {
-                        def.values
-                            .entry(value.clone())
-                            .or_insert_with(|| "Agreed value".into());
-                    }
-                }
-            })
-            .map_err(invalid)?;
-    }
-    let profile = profile
-        .with_custom_tags(&tags.iter().copied().collect::<Vec<_>>())
-        .map_err(invalid)?;
-    let shown = tags
-        .iter()
-        .map(u32::to_string)
-        .chain(values.iter().map(|(tag, value)| format!("{tag}={value}")))
-        .collect::<Vec<_>>()
-        .join(", ");
-    Ok((profile, shown))
-}
-
 impl Store {
     pub fn preview_test(
         &self,
@@ -594,16 +533,8 @@ impl Store {
         let plan = config.plan(&client, &venue, |label| {
             Ok(load_book(self)?.group(label).cloned())
         })?;
-        let (client_rules, client_tags) =
-            agreed_profile(client.profile.dialect().rules(), &plan.allowed[0])?;
-        let (venue_rules, venue_tags) =
-            agreed_profile(venue.profile.dialect().rules(), &plan.allowed[1])?;
-        let agreed: BTreeSet<_> = [&client_tags, &venue_tags]
-            .into_iter()
-            .flat_map(|list| list.split(", "))
-            .filter(|item| !item.is_empty())
-            .collect();
-        let agreed = agreed.into_iter().collect::<Vec<_>>().join(", ");
+        let client_rules = plan.agreed.apply(client.profile.dialect().rules())?;
+        let venue_rules = plan.agreed.apply(venue.profile.dialect().rules())?;
         if sessions.is_automated(venue.id) {
             return Err(invalid(
                 "Restart the venue session without execution automation. The suite sends each venue reply.",
@@ -614,7 +545,7 @@ impl Store {
             venue: (venue, sessions.handle(config.venue)?),
         };
         self.lab
-            .start_suite(legs, plan, (client_rules, venue_rules), agreed)
+            .start_suite(legs, plan, (client_rules, venue_rules))
     }
 
     #[allow(clippy::too_many_lines)] // One arm for each command.

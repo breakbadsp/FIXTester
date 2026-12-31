@@ -149,6 +149,10 @@ pub struct Options {
 
 impl Options {
     pub fn check(&self) -> crate::Result<u128> {
+        self.check_terms(false)
+    }
+
+    fn check_terms(&self, preflight: bool) -> crate::Result<u128> {
         let fail = |text: &str| Err(crate::invalid(text));
         if self.symbol.trim().is_empty() {
             return fail("Enter a symbol.");
@@ -156,8 +160,15 @@ impl Options {
         if !matches!(self.side.as_str(), "1" | "2" | "5" | "6") {
             return fail("Choose Buy (1), Sell (2), Sell short (5) or Sell short exempt (6).");
         }
+        // Setup expires the order without splitting it into partial fills.
+        if self.lot == 0 || self.qty == 0 || !self.qty.is_multiple_of(self.lot) {
+            return Err(crate::invalid(format!(
+                "Enter a positive quantity in whole lots (lot size {}).",
+                self.lot
+            )));
+        }
         let step = self.lot.saturating_mul(10);
-        if self.qty < step || !self.qty.is_multiple_of(step) {
+        if !preflight && (self.qty < step || !self.qty.is_multiple_of(step)) {
             return Err(crate::invalid(format!(
                 "Enter a quantity that is a multiple of {step} (10 lots). Each partial fill is then a whole lot and each expected AvgPx an exact decimal.",
             )));

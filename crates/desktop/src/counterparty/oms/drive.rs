@@ -4,6 +4,7 @@ mod outage;
 use super::mix::{self, Mix, ORDERS_MAX, Rng};
 use super::profile::{self, Layer};
 use super::{Break, Difference, Leg, Msg, Options, Outage, Run, Scenario, Verdict};
+use crate::counterparty::agreements::Agreements;
 use crate::counterparty::live::Captured;
 use crate::counterparty::{Area, Direction, Hit, Lab, Problem, Severity, input};
 use crate::load::LoadGlobals;
@@ -112,7 +113,7 @@ pub(crate) struct Plan {
     mixed: Option<Mixed>,
     outage: Option<outage::Outages>,
     /// The agreed tags and values of the client and the venue leg.
-    pub allowed: [String; 2],
+    pub(in crate::counterparty) agreed: Agreements,
 }
 
 impl Plan {
@@ -165,6 +166,13 @@ impl Config {
             };
             let _ = write!(text, "{tag}={value}|");
         }
+        if !plan.agreed.redundant.is_empty() {
+            let _ = write!(
+                text,
+                "\nAlready defined in FIX: {}. Remove these bare numbers from Allowed tags and values or use a message exception such as D:109.",
+                plan.agreed.redundant.join(", ")
+            );
+        }
         Ok(text)
     }
 
@@ -194,9 +202,7 @@ impl Config {
                 .ok_or_else(|| invalid(format!("There is no test profile {label:?}.")))?,
             Some(value) => LoadGlobals::from_value(value.clone())?,
         };
-        if let Some(suite) = &group.suite {
-            suite.validate()?;
-        }
+        // Saving validates the entire profile. A run resolves only its selected scenarios.
         if !self.symbol.trim().is_empty() {
             let suite = group.suite.get_or_insert_default();
             self.symbol.clone_into(&mut suite.system.normal);
@@ -205,14 +211,17 @@ impl Config {
     }
 
     fn mixed(&self, utc_ms: u64) -> Result<Option<Mixed>> {
+        if self.preflight {
+            return Ok(None);
+        }
         let together = self.together.unwrap_or(1);
         if together > ORDERS_MAX || together == 0 {
             return Err(invalid(format!(
                 "Run 1 to {ORDERS_MAX} orders at the same time."
             )));
         }
-        if self.preflight || together == 1 {
-            return if self.seed.is_some() && !self.preflight {
+        if together == 1 {
+            return if self.seed.is_some() {
                 Err(invalid(
                     "A seed needs 2 or more orders at the same time. One order has nothing to mix.",
                 ))
@@ -282,6 +291,24 @@ impl Config {
         }
     }
 
+    fn direct(&self) -> Layer {
+        let number = |value: u64| {
+            if value == 0 {
+                String::new()
+            } else {
+                value.to_string()
+            }
+        };
+        Layer {
+            side: self.side.clone(),
+            qty: number(self.qty),
+            price: self.price.clone(),
+            reply_ms: number(self.reply_ms),
+            client_tags: self.extra.clone(),
+            ..Layer::default()
+        }
+    }
+
     pub(crate) fn plan(
         &self,
         client: &SavedProfile,
@@ -297,24 +324,11 @@ impl Config {
         client.profile.dialect().require_standard_orders()?;
         venue.profile.dialect().require_standard_orders()?;
         let group = self.group(saved)?;
-        let number = |value: u64| {
-            if value == 0 {
-                String::new()
-            } else {
-                value.to_string()
-            }
-        };
-        let direct = Layer {
-            side: self.side.clone(),
-            qty: number(self.qty),
-            price: self.price.clone(),
-            reply_ms: number(self.reply_ms),
-            client_tags: self.extra.clone(),
-            ..Layer::default()
-        };
+        let direct = self.direct();
         let utc_ms = crate::model::now().0;
         let versions = [client.profile.version, venue.profile.version];
         let session = profile::Session {
+            preflight: self.preflight,
             client: versions[0],
             venue: versions[1],
             prefix: format!("FT{utc_ms:x}"),
@@ -347,13 +361,27 @@ impl Config {
                 .filter_map(|(_, options)| options.as_ref().ok());
             mix::check(runnable)?;
         }
+        let profiles = [
+            client.profile.dialect().rules(),
+            venue.profile.dialect().rules(),
+        ];
+        let list = group
+            .suite
+            .as_ref()
+            .map_or("", |s| s.system.allowed.as_str());
+        let mut agreed = Agreements::for_suite(list, &profiles)?;
+        let selected = cases
+            .iter()
+            .filter_map(|(_, options)| options.as_ref().ok())
+            .chain(outage.iter().flat_map(|o| o.options.iter()));
+        agreed.infer(selected.flat_map(profile::extensions), &profiles);
         Ok(Plan {
             cases,
             versions,
             mixed,
             outage,
             preflight: self.preflight,
-            allowed: versions.map(|version| profile::allowed(&group, &direct, version)),
+            agreed,
         })
     }
 }

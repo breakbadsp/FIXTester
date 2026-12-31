@@ -1,5 +1,6 @@
 //! Offline evidence and peer verdicts are independent of the session engine.
 mod active;
+mod agreements;
 mod baseline;
 mod dma;
 pub mod fuzz;

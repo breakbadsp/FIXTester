@@ -397,17 +397,23 @@ impl Workspace {
         let label = ui.label("Allowed tags and values");
         ui.add(
             egui::TextEdit::singleline(&mut self.tests.custom_tags)
-                .hint_text("9001, 447=N")
+                .hint_text("9001, 447=N, D:109")
                 .desired_width(ui.available_width()),
         )
         .labelled_by(label.id);
         ui.small(
-            "Both directions, this recording only. Clear the list and replay for standard checks.",
+            "Both directions of this recording. D:109 treats version and placement findings for tag 109 on 35=D as notes.",
         );
         if ui.button("Replay offline").clicked() {
             self.test_command(Command::Replay {
                 generation,
                 custom_tags: Some(self.tests.custom_tags.clone()),
+            });
+        }
+        if ui.button("Replay without exceptions").clicked() {
+            self.test_command(Command::Replay {
+                generation,
+                custom_tags: Some(String::new()),
             });
         }
         ui.label("Use a new path to save. Raw files can contain credentials and order data.");
@@ -668,7 +674,7 @@ impl Panel {
                         }
                     }
                 }
-                Tab::Findings => self.problem_list(ui, &r, &query, pal),
+                Tab::Findings => self.problem_list(ui, &r, &query, pal, lab),
                 Tab::Coverage | Tab::Untested => self.cases(ui, &r, &query),
             });
     }
@@ -770,7 +776,7 @@ impl Panel {
         }
     }
 
-    fn problem_list(&mut self, ui: &mut Ui, r: &Results, query: &str, pal: Palette) {
+    fn problem_list(&mut self, ui: &mut Ui, r: &Results, query: &str, pal: Palette, lab: &Lab) {
         self.filters(ui, r, pal);
         let matches = |p: &Problem| {
             self.severity.is_none_or(|s| p.severity == s)
@@ -809,12 +815,12 @@ impl Panel {
                     .color(pal.muted),
             );
             for i in group {
-                self.card(ui, r, i, pal);
+                self.card(ui, r, i, pal, lab);
             }
         }
     }
 
-    fn card(&mut self, ui: &mut Ui, r: &Results, i: usize, pal: Palette) {
+    fn card(&mut self, ui: &mut Ui, r: &Results, i: usize, pal: Palette, lab: &Lab) {
         let p = &r.problems[i];
         let open = self.open == Some(i);
         let color = severity_color(pal, p.severity).0;
@@ -855,12 +861,12 @@ impl Panel {
                 }
                 if open {
                     ui.separator();
-                    self.problem_body(ui, r, i, pal);
+                    self.problem_body(ui, r, i, pal, lab);
                 }
             });
     }
 
-    fn problem_body(&mut self, ui: &mut Ui, r: &Results, i: usize, pal: Palette) {
+    fn problem_body(&mut self, ui: &mut Ui, r: &Results, i: usize, pal: Palette, lab: &Lab) {
         let p = &r.problems[i];
         egui::Grid::new(("explain", i))
             .num_columns(2)
@@ -879,6 +885,32 @@ impl Panel {
                 ui.monospace(&p.rule);
                 ui.end_row();
             });
+        if let Some(item) = p.exception() {
+            let remove = r.custom_tags.split(',').any(|v| v.trim() == item);
+            let action = if remove {
+                "Remove exception"
+            } else {
+                "Treat as note"
+            };
+            if ui
+                .button(format!("{action} {item} · Replay offline"))
+                .clicked()
+            {
+                let mut entries: Vec<_> = self
+                    .custom_tags
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty() && *v != item)
+                    .collect();
+                if !remove {
+                    entries.push(&item);
+                }
+                self.notice = lab
+                    .replay(self.generation, Some(&entries.join(", ")))
+                    .err()
+                    .map_or_default(|e| e.to_string());
+            }
+        }
         ui.label(
             RichText::new("Messages with this problem · select one to see its fields").strong(),
         );

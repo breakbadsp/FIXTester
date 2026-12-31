@@ -116,6 +116,11 @@ pub(super) fn summary(problems: &[Problem], rows: &[Row]) -> Summary {
             Some(Severity::CouldNotCheck),
             format!("No failures · {unchecked} could not be checked"),
         )
+    } else if notes > 0 {
+        (
+            Some(Severity::Note),
+            "Review notes and agreed exceptions".into(),
+        )
     } else {
         (None, "No problems found".into())
     };

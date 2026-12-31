@@ -55,6 +55,9 @@ fn choice(input: &Input, code: &str) -> &'static str {
 fn fields(ui: &mut Ui, id: &str, inputs: &[Input], values: Vec<&mut String>, above: &[&String]) {
     Grid::new(id).num_columns(2).show(ui, |ui| {
         for (at, (input, value)) in inputs.iter().zip(values).enumerate() {
+            if input.key == "allowed" {
+                continue;
+            }
             let label = ui.label(input.label);
             let inherited = above.get(at).map_or("", |v| v.as_str());
             if input.choices.is_empty() {
@@ -184,16 +187,7 @@ impl Form {
                 self.load(group);
             }
         });
-        let suite = self.group.suite.get_or_insert_default();
-        ui.label(format!(
-            "Symbols {} · Customers {} · Account {}",
-            shown(&self.group.symbols),
-            shown(&suite.all.customer),
-            shown(&suite.all.account)
-        ));
-        if !self.group.additional_tags.is_empty() {
-            ui.label(format!("Global tags {}", self.group.additional_tags));
-        }
+        self.tags(ui);
         ui.toggle_value(&mut self.advanced, "Advanced settings");
         if self.advanced {
             done = self.edit_profile(ui, store).or(done);
@@ -208,6 +202,46 @@ impl Form {
             self.outage(ui);
         }
         done
+    }
+
+    fn tags(&mut self, ui: &mut Ui) {
+        let suite = self.group.suite.get_or_insert_default();
+        ui.label(format!(
+            "Symbols {} · Customers {} · Account {}",
+            shown(&self.group.symbols),
+            shown(&suite.all.customer),
+            shown(&suite.all.account)
+        ));
+        for (label, hint, value) in [
+            (
+                "Global tags",
+                "109=CLIENT;9001=DESK",
+                &mut self.group.additional_tags,
+            ),
+            (
+                "Allowed tags and values",
+                "9001, 447=N, D:109",
+                &mut suite.system.allowed,
+            ),
+        ] {
+            ui.horizontal(|ui| {
+                let caption = ui.label(label);
+                if ui
+                    .small_button("Clear")
+                    .on_hover_text(format!("Clear {label} in the working copy"))
+                    .clicked()
+                {
+                    value.clear();
+                }
+                ui.add(
+                    TextEdit::singleline(value)
+                        .hint_text(hint)
+                        .desired_width(ui.available_width()),
+                )
+                .labelled_by(caption.id);
+            });
+        }
+        ui.small("Changes stay in this copy until saved. D:109 keeps tag 109 version and placement findings on 35=D as notes for both legs.");
     }
 
     fn edit_profile(&mut self, ui: &mut Ui, store: &Store) -> Option<Result<&'static str>> {
@@ -345,28 +379,42 @@ impl Form {
 
     fn config(&self, preflight: bool) -> Result<Config> {
         let (client, venue) = self.sessions()?;
-        Ok(Config {
+        let mut config = Config {
             client,
             venue,
             only: self.only,
             profile: serde_json::to_value(&self.group).ok(),
             preflight,
-            together: number("Orders at the same time", &self.together)?,
-            seed: number("Seed", &self.seed)?,
-            outage: self.outage,
-            reconnect_ms: number("Reconnect", &self.reconnect)?.unwrap_or_default(),
             ..Config::default()
-        })
+        };
+        if !preflight {
+            config.together = number("Orders at the same time", &self.together)?;
+            config.seed = number("Seed", &self.seed)?;
+            config.outage = self.outage;
+            config.reconnect_ms = number("Reconnect", &self.reconnect)?.unwrap_or_default();
+        }
+        Ok(config)
     }
 
-    fn preview(&self, ui: &mut Ui, profiles: &[fixtester_desktop::store::SavedProfile]) {
+    fn preview(&mut self, ui: &mut Ui, profiles: &[fixtester_desktop::store::SavedProfile]) {
         let session = |id| profiles.iter().find(|p| Some(p.id) == id);
         if let (Some(client), Some(venue)) = (session(self.client), session(self.venue)) {
             let order = self
                 .config(true)
                 .and_then(|cfg| cfg.setup_preview(client, venue));
             ui.label("Check setup order");
-            ui.monospace(order.unwrap_or_else(|e| e.to_string()));
+            match order {
+                Ok(text) => {
+                    ui.monospace(text);
+                }
+                Err(error) => {
+                    ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+                    if ui.button("Edit scenario settings").clicked() {
+                        self.advanced = true;
+                        self.level = self.only.map_or(Level::All, Level::Scenario);
+                    }
+                }
+            }
         }
     }
 
