@@ -77,6 +77,7 @@ async function refreshTests() {
       tests.generation = data.generation;
       tests.result = data.results;
       ct('custom-tags').value = tests.result?.custom_tags || '';
+      ct('replay-error').textContent = '';
       tests.selected = tests.base = tests.open = tests.focusProblem = null;
       tests.all = {};
       tests.kind = 'all';
@@ -116,7 +117,7 @@ async function refreshTests() {
         tests.focus = null;
       }
     }
-    ct('custom-tags').disabled = ct('baseline').disabled = ct('save').disabled = ct('replay').disabled =
+    ct('strict').disabled = ct('custom-tags').disabled = ct('baseline').disabled = ct('save').disabled = ct('replay').disabled =
       status.busy || !tests.result;
   } catch (e) {
     ct('status').textContent = e.message;
@@ -244,12 +245,20 @@ function problemCard(p, i) {
       open
         ? `<div class="problem-body">
       <dl class="explain"><dt>What this means</dt><dd>${esc(p.what)}</dd><dt>Why it matters</dt><dd>${esc(p.why)}</dd><dt>How to fix</dt><dd>${esc(p.fix)}</dd><dt>Rule</dt><dd class="mono muted">${esc(p.rule)}</dd></dl>
+      ${exceptionButton(p, i)}
       <strong>Messages with this problem</strong> <span class="muted">· select one to see its fields</span>
       <table class="hits"><tr><th>Msg</th><th>Time</th><th>Direction</th><th>Type</th><th>Seq (34)</th><th>Observed</th></tr>${rows}</table>
       ${p.hits.length > limit ? `<button class="link" data-all="${i}">Show all ${p.hits.length} messages</button>` : ''}
     </div>`
         : ''
     }</div>`;
+}
+function exceptionButton(p, i) {
+  if (!['field.version', 'field.disallowed', 'field.venue'].includes(p.rule) ||
+      !p.tag || !/^[A-Za-z0-9]+$/.test(p.kind)) return '';
+  const item = `${p.kind}:${p.tag}`;
+  const remove = tests.result.custom_tags.split(',').some((v) => v.trim() === item);
+  return `<div><button data-exception="${i}">${remove ? 'Remove' : 'Treat as note'} ${esc(item)} · Replay offline</button></div>`;
 }
 function selectProblemMessage(i, id) {
   tests.open = i;
@@ -264,10 +273,18 @@ function selectProblemMessage(i, id) {
   inspectTest(id);
 }
 ct('list').addEventListener('click', (e) => {
-  const t = e.target.closest('[data-open],[data-msg],[data-all],[data-filter]');
+  const t = e.target.closest('[data-open],[data-msg],[data-all],[data-filter],[data-exception]');
   if (!t) return;
   const d = t.dataset;
-  if (d.filter) {
+  if (d.exception !== undefined) {
+    if (ct('replay').disabled) return;
+    const p = tests.result.problems[d.exception];
+    const item = `${p.kind}:${p.tag}`;
+    const entries = ct('custom-tags').value.split(',').map((v) => v.trim()).filter(Boolean);
+    const keep = entries.filter((v) => v !== item);
+    if (!tests.result.custom_tags.split(',').some((v) => v.trim() === item)) keep.push(item);
+    replayTests(keep.join(', '));
+  } else if (d.filter) {
     tests[d.filter] = d.value;
     renderTests();
   } else if (d.all) {
@@ -427,9 +444,17 @@ $('tests-dma-history').onclick = testAction(async () => {
   setView('tests');
   await runDmaHistory();
 });
-ct('replay').onclick = testAction(() =>
-  testsCommand('replay', { generation: tests.generation, custom_tags: ct('custom-tags').value }),
-);
+async function replayTests(list) {
+  ct('replay-error').textContent = '';
+  try {
+    await testsCommand('replay', { generation: tests.generation, custom_tags: list });
+  } catch (e) {
+    ct('replay-error').textContent = e.message;
+    ct('custom-tags').focus();
+  }
+}
+ct('replay').onclick = () => replayTests(ct('custom-tags').value);
+ct('strict').onclick = () => replayTests('');
 for (const op of ['stop', 'clear', 'baseline'])
   ct(op).onclick = testAction(() => testsCommand(op, { generation: tests.generation }));
 ct('import').onclick = () => ct('file').click();
@@ -599,7 +624,9 @@ function drawOmsForm() {
   ct('oms-profile').value = labels.includes(oms.group.label) ? oms.group.label : '';
   ct('oms-label').value = oms.group.label;
   omsLevels();
-  omsInputs('system', oms.data.inputs.system, oms.group.suite.system, () => '');
+  ct('oms-tags').value = oms.group.additional_tags || '';
+  ct('oms-system-allowed').value = oms.group.suite.system.allowed || '';
+  omsInputs('system', oms.data.inputs.system.filter((i) => i.key !== 'allowed'), oms.group.suite.system, () => '');
   omsInputs('layer', oms.data.inputs.layer, omsLayer(), omsAbove);
   previewOms();
 }
@@ -615,6 +642,25 @@ ct('oms-default').onclick = testAction(async () => {
   if (oms.data.notice) throw new Error(oms.data.notice);
   loadOms(omsSaved(oms.data.default_label) || oms.data.new_profile);
 });
+ct('oms-tags').oninput = () => {
+  oms.group.additional_tags = ct('oms-tags').value;
+  omsInputs('layer', oms.data.inputs.layer, omsLayer(), omsAbove);
+};
+ct('oms-system-allowed').oninput = () => (oms.group.suite.system.allowed = ct('oms-system-allowed').value);
+for (const [button, id] of [['clear-tags', 'tags'], ['clear-allowed', 'system-allowed']]) {
+  ct('oms-' + button).onclick = () => {
+    const input = ct('oms-' + id);
+    input.value = '';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.focus();
+  };
+}
+ct('oms-repair').onclick = () => {
+  ct('oms-advanced').open = true;
+  if (ct('oms-case').value) oms.level = ct('oms-case').value;
+  drawOmsForm();
+  ct('oms-level').focus();
+};
 ct('oms-label').oninput = () => (oms.group.label = ct('oms-label').value);
 ct('oms-level').onchange = () => {
   oms.level = ct('oms-level').value;
@@ -687,10 +733,10 @@ function omsConfig(preflight) {
     profile: oms.group,
     only: ct('oms-case').value || null,
     preflight,
-    together: omsNumber('oms-together'),
-    seed: omsNumber('oms-seed'),
-    outage: ct('oms-outage').value || null,
-    reconnect_ms: omsNumber('oms-reconnect') ?? 0,
+    together: preflight ? null : omsNumber('oms-together'),
+    seed: preflight ? null : omsNumber('oms-seed'),
+    outage: preflight ? null : ct('oms-outage').value || null,
+    reconnect_ms: preflight ? 0 : omsNumber('oms-reconnect') ?? 0,
   };
 }
 let previewTimer;
@@ -699,11 +745,13 @@ function previewOms() {
   const group = oms.group, all = group.suite.all;
   ct('oms-values').textContent = [
     `Symbols ${group.symbols || '—'}`, `Customers ${all.customer || group.customer || '—'}`,
-    `Account ${all.account || group.account || '—'}`, group.additional_tags && `Global tags ${group.additional_tags}`,
+    `Account ${all.account || group.account || '—'}`,
   ].filter(Boolean).join(' · ');
   omsCommand();
   const config = omsConfig(true);
   const node = ct('oms-preview');
+  ct('oms-error').textContent = '';
+  ct('oms-repair').hidden = true;
   clearTimeout(previewTimer);
   previewTimer = null;
   node.textContent = '';
@@ -714,13 +762,29 @@ function previewOms() {
       const text = await api('/api/tests/oms/preview', { method: 'POST', body: JSON.stringify(config) });
       if (timer === previewTimer) node.textContent = text;
     } catch (e) {
-      if (timer === previewTimer) node.textContent = e.message;
+      if (timer === previewTimer) {
+        node.textContent = '';
+        ct('oms-error').textContent = e.message;
+        ct('oms-repair').hidden = false;
+      }
     }
   }, 120);
 }
 ct('oms').ontoggle = previewOms;
 ct('oms').oninput = previewOms;
-const runOms = (preflight) => testAction(() => testsCommand('suite', omsConfig(preflight)));
+const runOms = (preflight) => async () => {
+  clearTimeout(previewTimer);
+  previewTimer = null;
+  ct('oms-error').textContent = '';
+  ct('oms-repair').hidden = true;
+  try {
+    await testsCommand('suite', omsConfig(preflight));
+  } catch (e) {
+    ct('oms-error').textContent = e.message;
+    ct('oms-repair').hidden = false;
+    toast(e.message, true);
+  }
+};
 ct('oms-run').onclick = runOms(false);
 ct('oms-check').onclick = runOms(true);
 setInterval(() => {

@@ -239,9 +239,11 @@
         >JSONL, .fix or pipe-delimited lines. Files go to this FIXTester host for analysis.</small
       >
       <label for="ct-custom-tags">Allowed tags and values</label>
-      <input id="ct-custom-tags" placeholder="9001, 447=N" disabled />
-      <small class="muted">Both directions, this recording only. Clear the list and replay for standard checks.</small>
-      <button id="ct-replay">Replay offline</button>
+      <input id="ct-custom-tags" placeholder="9001, 447=N, D:109" disabled />
+      <small class="muted">Both directions of this recording. D:109 treats version and placement findings for tag 109 on 35=D as notes.</small>
+      <div class="row"><button id="ct-replay">Replay offline</button>
+        <button id="ct-strict" disabled>Replay without exceptions</button></div>
+      <div id="ct-replay-error" class="danger-text wrap" role="alert"></div>
       <button id="ct-baseline">Set comparison baseline</button>
       <button id="ct-save">Save recording</button>
       <button id="ct-clear">Clear results</button>
@@ -377,6 +379,13 @@
           <button id="ct-oms-default" title="Reload the default group from Load &amp; Benchmark">Use default</button>
         </div>
         <div id="ct-oms-values" class="wrap"></div>
+        <div class="oms-inputs">
+          <label>Global tags <input id="ct-oms-tags" placeholder="109=CLIENT;9001=DESK" /></label>
+          <button id="ct-oms-clear-tags">Clear global tags</button>
+          <label>Allowed tags and values <input id="ct-oms-system-allowed" placeholder="9001, 447=N, D:109" /></label>
+          <button id="ct-oms-clear-allowed">Clear exceptions</button>
+        </div>
+        <small class="muted">Edits apply to this working copy until you save. Use 9001 for a custom tag, 447=N for an agreed code or D:109 to keep version and placement findings as notes for NewOrderSingle on both legs.</small>
         <details id="ct-oms-advanced">
           <summary>Advanced settings</summary>
           <div class="stack">
@@ -415,7 +424,9 @@
         </div>
         <div id="ct-oms-command" class="mono wrap"></div>
         <div>Check setup order</div>
-        <div id="ct-oms-preview" class="mono wrap"></div>
+        <div id="ct-oms-preview" class="mono wrap" aria-live="polite"></div>
+        <div id="ct-oms-error" class="danger-text wrap" role="alert"></div>
+        <button id="ct-oms-repair" hidden>Edit scenario settings</button>
         <div class="row" style="flex-wrap: wrap">
           <button
             id="ct-oms-check"

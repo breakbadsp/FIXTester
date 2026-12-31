@@ -7,7 +7,7 @@ use crate::{Result, invalid};
 use fix_codec::{GroupDef, Member};
 use fix_dict::Version;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// The reply deadline when a profile sets none.
 const REPLY_MS: u64 = 5_000;
@@ -74,7 +74,7 @@ inputs! {
         tifs "TimeInForce (59)" "Blank = all, or 0,3" &[];
         people_ms "Person's deadline (ms)" "Set it if a person answers cancels and replaces" &[];
         restart_command "Restart command" "A command on this computer that restarts the OMS" &[];
-        allowed "Allowed tags and values" "9001, 447=N" &[];
+        allowed "Allowed tags and values" "9001, 447=N, D:109" &[];
     }
 }
 
@@ -168,28 +168,18 @@ impl SuiteProfile {
         legs(&system.legs)?;
         system.sizes()?;
         system.people_ms()?;
-        for layer in std::iter::once(&self.all)
-            .chain(self.groups.values())
-            .chain(self.scenarios.values())
-        {
-            parse_tags(&layer.client_tags)?;
-            parse_tags(&layer.venue_tags)?;
-            parse_rules(&layer.venue_expect)?;
-            parse_rules(&layer.client_expect)?;
-            for (input, value) in Layer::INPUTS.iter().zip(layer.values()) {
-                let value = value.trim();
-                if !value.is_empty()
-                    && !input.choices.is_empty()
-                    && !input.choices.iter().any(|(code, _)| *code == value)
-                {
-                    return Err(invalid(format!("{} cannot be {value:?}.", input.label)));
-                }
-            }
-            for (label, text) in [("Quantity", &layer.qty), ("Deadline", &layer.reply_ms)] {
-                if !text.trim().is_empty() {
-                    whole(label, text)?;
-                }
-            }
+        self.all
+            .validate()
+            .map_err(|e| invalid(format!("Every scenario · {e}")))?;
+        for (group, layer) in &self.groups {
+            layer
+                .validate()
+                .map_err(|e| invalid(format!("{} · {e}", group.title())))?;
+        }
+        for (scenario, layer) in &self.scenarios {
+            layer
+                .validate()
+                .map_err(|e| invalid(format!("{} · {e}", scenario.title())))?;
         }
         Ok(())
     }
@@ -271,6 +261,34 @@ impl System {
 }
 
 impl Layer {
+    fn validate_choices(&self) -> Result<()> {
+        for (input, value) in Layer::INPUTS.iter().zip(self.values()) {
+            let value = value.trim();
+            if !value.is_empty()
+                && !input.choices.is_empty()
+                && !input.choices.iter().any(|(code, _)| *code == value)
+            {
+                return Err(invalid(format!("{} cannot be {value:?}.", input.label)));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<()> {
+        self.validate_choices()?;
+        parse_tags(&self.client_tags).map_err(|e| invalid(format!("Client tags · {e}")))?;
+        parse_tags(&self.venue_tags).map_err(|e| invalid(format!("Venue tags · {e}")))?;
+        parse_rules(&self.venue_expect).map_err(|e| invalid(format!("Expected at venue · {e}")))?;
+        parse_rules(&self.client_expect)
+            .map_err(|e| invalid(format!("Expected at client · {e}")))?;
+        for (label, text) in [("Quantity", &self.qty), ("Deadline", &self.reply_ms)] {
+            if !text.trim().is_empty() {
+                whole(label, text)?;
+            }
+        }
+        Ok(())
+    }
+
     fn is_blank(&self) -> bool {
         self.values().iter().all(|value| value.trim().is_empty())
     }
@@ -358,8 +376,7 @@ pub(super) fn rule<'r>(
 
 /// No FIX version defines the tag. A tag of a later version is not custom in an earlier one.
 fn custom(tag: u32) -> bool {
-    let versions = [Version::Fix42, Version::Fix43, Version::Fix44];
-    versions
+    Version::ALL
         .iter()
         .all(|version| version.dictionary().field(tag).is_none())
 }
@@ -583,7 +600,13 @@ fn entries(text: &str) -> Result<Vec<(Vec<String>, &str, &str)>> {
 
 fn number(name: &str) -> Result<u32> {
     name.parse::<u32>()
-        .map_err(|_| invalid(format!("Enter a numeric additional tag, not {name:?}.")))
+        .ok()
+        .filter(|&n| n > 0 && name.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| {
+            invalid(format!(
+                "Enter a positive numeric tag in place of {name:?}, or remove the entry."
+            ))
+        })
 }
 
 pub(super) fn parse_tags(text: &str) -> Result<Vec<TagValue>> {
@@ -713,6 +736,7 @@ fn deadline(label: &str, text: &str) -> Result<u64> {
 /// What does not change between the scenarios of one run.
 #[derive(Debug, Clone)]
 pub(super) struct Session {
+    pub preflight: bool,
     pub client: Version,
     pub venue: Version,
     pub prefix: String,
@@ -744,6 +768,7 @@ pub(super) fn resolve(
     if !layer.skip.is_empty() && layer.skip != "(run)" {
         return Ok(Err(format!("The test profile skips it: {}", layer.skip)));
     }
+    layer.validate_choices()?;
     let system = &suite.system;
     if let Some(reason) = system.unsupported(scenario) {
         return Ok(Err(reason));
@@ -787,19 +812,26 @@ pub(super) fn resolve(
     if !layer.account.is_empty() {
         extra.push(TagValue::new(1, &layer.account));
     }
-    extra.extend(parse_tags(&layer.client_tags)?);
+    extra.extend(
+        parse_tags(&layer.client_tags)
+            .map_err(|e| invalid(format!("Global tags or Client tags · {e}")))?,
+    );
     let (tick, lot) = system.sizes()?;
     let qty = layer.qty.trim();
     let options = Options {
         symbol,
         instrument,
-        legs: legs(&system.legs)?
-            .into_iter()
-            .map(|mut leg| {
-                leg.retain(|(tag, _)| leg_field(session.client, "AB", *tag));
-                leg
-            })
-            .collect(),
+        legs: legs(if scenario.spec().multileg {
+            &system.legs
+        } else {
+            ""
+        })?
+        .into_iter()
+        .map(|mut leg| {
+            leg.retain(|(tag, _)| leg_field(session.client, "AB", *tag));
+            leg
+        })
+        .collect(),
         side: layer.side,
         qty: if qty.is_empty() {
             0
@@ -813,7 +845,8 @@ pub(super) fn resolve(
         customer: first(&layer.customer).to_owned(),
         trader: layer.trader,
         extra,
-        venue_extra: parse_tags(&layer.venue_tags)?,
+        venue_extra: parse_tags(&layer.venue_tags)
+            .map_err(|e| invalid(format!("Venue tags · {e}")))?,
         faulty_instrument,
         oms_refuses: match layer.refusal.as_str() {
             "oms" => Some(true),
@@ -821,8 +854,10 @@ pub(super) fn resolve(
             _ => None,
         },
         rules: [
-            parse_rules(&layer.client_expect)?,
-            parse_rules(&layer.venue_expect)?,
+            parse_rules(&layer.client_expect)
+                .map_err(|e| invalid(format!("Expected at client · {e}")))?,
+            parse_rules(&layer.venue_expect)
+                .map_err(|e| invalid(format!("Expected at venue · {e}")))?,
         ],
         reply_ms: deadline("Deadline", &layer.reply_ms)?,
         people_ms: system.people_ms()?,
@@ -831,7 +866,7 @@ pub(super) fn resolve(
         prefix: session.prefix.clone(),
         utc_ms: session.utc_ms,
     };
-    options.check()?;
+    options.check_terms(session.preflight)?;
     Ok(Ok(options))
 }
 
@@ -844,7 +879,7 @@ pub(super) fn check_tags(options: &Options) -> Result<()> {
         // A blank value removes the tag, so it cannot replace a term.
         if super::MANAGED.contains(&entry.tag) && !entry.value.is_empty() {
             return Err(invalid(format!(
-                "Remove tag {}. The suite sets it on each request.",
+                "Remove tag {} from Global tags, Client tags or the instrument. The suite sets it on each request.",
                 entry.tag
             )));
         }
@@ -864,7 +899,7 @@ pub(super) fn check_tags(options: &Options) -> Result<()> {
     for entry in &options.venue_extra {
         if VENUE_MANAGED.contains(&entry.tag) {
             return Err(invalid(format!(
-                "Remove venue tag {}. The suite sets it on each report.",
+                "Remove venue tag {} from Venue tags. The suite sets it on each report.",
                 entry.tag
             )));
         }
@@ -887,60 +922,25 @@ fn sendable(version: Version, entry: &TagValue) -> Result<()> {
     crate::model::Application::new(version, "D", vec![(entry.tag, entry.value.clone())]).map(drop)
 }
 
-/// The agreed tags and values for one leg: the profile's list, and each custom tag that the
-/// profile sends or expects.
-pub(super) fn allowed(group: &LoadGlobals, direct: &Layer, version: Version) -> String {
-    let dict = version.dictionary();
-    let mut items = BTreeSet::new();
-    let blank = SuiteProfile::default();
-    let suite = group.suite.as_ref().unwrap_or(&blank);
-    for item in suite.system.allowed.split(',').map(str::trim) {
-        let tag = item.split('=').next().unwrap_or_default().trim();
-        // The two legs can use different versions. An item that only the other one needs is fine.
-        let known = tag.parse().is_ok_and(|tag| dict.field(tag).is_some());
-        if !item.is_empty() && (tag.parse::<u32>().is_err() || known == item.contains('=')) {
-            items.insert(item.to_owned());
-        }
-    }
-    let layers = [&suite.all, direct].into_iter();
-    let layers = layers.chain(suite.groups.values().chain(suite.scenarios.values()));
-    let mut lists = vec![group.additional_tags.as_str()];
-    let mut expected = Vec::new();
-    for layer in layers {
-        lists.extend([layer.client_tags.as_str(), layer.venue_tags.as_str()]);
-        expected.extend([layer.venue_expect.as_str(), layer.client_expect.as_str()]);
-    }
-    lists.extend([
-        suite.system.normal.as_str(),
-        suite.system.option.as_str(),
-        suite.system.restricted.as_str(),
-        suite.system.unknown.as_str(),
-    ]);
-    let sent = lists
+/// Only the selected scenarios contribute inferred extensions.
+pub(super) fn extensions(options: &Options) -> impl Iterator<Item = u32> + '_ {
+    let sent = options
+        .instrument
         .iter()
-        .filter_map(|text| parse_tags(text).ok())
-        .flatten()
-        // New orders also carry explicit client identity tags outside their native FIX version.
-        .map(|entry| {
-            (
-                entry.tag,
-                entry.kinds.is_empty() && entry.tag != 109 && !party_tag(entry.tag),
-            )
-        });
-    let wanted = expected
+        .chain(&options.extra)
+        .chain(&options.venue_extra)
+        .chain(options.faulty_instrument.iter().flat_map(|(_, tags)| tags))
+        .filter(|entry| !entry.value.is_empty())
+        .map(|entry| entry.tag);
+    let wanted = options
+        .rules
         .iter()
-        .filter_map(|text| parse_rules(text).ok())
         .flatten()
         .filter_map(|rule| match rule.key {
-            Key::Tag(tag) => Some((tag, rule.kinds.is_empty())),
-            Key::Customer | Key::Trader => None,
+            Key::Tag(tag) if rule.want.is_some() => Some(tag),
+            _ => None,
         });
-    for (tag, every_type) in sent.chain(wanted) {
-        if dict.field(tag).is_none() && (custom(tag) || !every_type) {
-            items.insert(tag.to_string());
-        }
-    }
-    items.into_iter().collect::<Vec<_>>().join(", ")
+    sent.chain(wanted)
 }
 
 pub(super) fn rules_of(options: &Options, leg: Leg) -> &[Rule] {

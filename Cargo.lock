@@ -1232,7 +1232,7 @@ dependencies = [
 
 [[package]]
 name = "fixtester-desktop"
-version = "0.25.0"
+version = "0.25.1"
 dependencies = [
  "axum",
  "crossterm",

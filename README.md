@@ -488,6 +488,12 @@ current recording, and the fields remain visible. Clear the list and replay to r
 strict checks. Saved recordings retain the original bytes and dictionary.
 Reapply the list after import or a new capture.
 
+For a field agreed on a specific message, use **Treat as note** on a version
+or placement finding. For example, `D:109` keeps ClientID on NewOrderSingle
+visible as a note in both directions and on both legs. Other messages, value
+checks and scenario verdicts are unchanged. Remove the entry and replay, or
+choose **Replay without exceptions** to restore the original checks.
+
 **Run test** opens a new plain TCP connection at sequence 1. Use a dedicated
 test initiator and a peer that expects a fresh session without credentials.
 Review the endpoint and templates in **Preview test**. Isolated scenarios
@@ -737,6 +743,11 @@ group (453) replaces generated parties. Supply the whole group in order,
 for example `453=1;448=DESK;447=N;452=3`. The preview shows the setup order,
 before any deliberate faults or changes for concurrent orders.
 
+Edit or clear **Global tags** in OMS regression to correct the order for this
+run. Clear **Allowed tags and values** to remove explicit exceptions without
+changing the order. **Use default** discards unsaved edits. **Save profile**
+updates the shared group, so use a new label to keep the original.
+
 Open **Advanced settings** for profile editing, import and export, scenario
 overrides, concurrent orders and outage tests. Saving under the same label
 also updates the shared values in Load & Benchmark.
@@ -818,8 +829,9 @@ Constraints:
 - Mass cancel opens one order and uses `530=1` for the chosen symbol, so it can
   cancel other open orders in that symbol. An OMS that cancels each order itself
   instead of forwarding the request is inconclusive.
-- The quantity must be a multiple of 10 lots, and the price a multiple of the
-  tick, so each expected AvgPx is an exact decimal.
+- **Check setup** accepts any positive whole number of lots. Regression runs
+  need multiples of 10 lots for partial fills and exact AvgPx calculations.
+  Both require a price on the tick.
 - Session sequence numbers stay with the Workstation sessions. A failed
   scenario of the other groups can leave its order open in the OMS.
 

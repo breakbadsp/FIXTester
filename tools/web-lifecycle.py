@@ -57,6 +57,12 @@ def check_workstation(page):
     expect(page.locator(".problem-head").filter(
         has_text="ClientID (109) is not part of FIX.4.4, but is valid in a lower version (FIX.4.2)"
     )).to_have_count(1)
+    page.locator(".problem-head").filter(has_text="ClientID (109)").click()
+    page.get_by_role("button", name="Treat as note D:109 · Replay offline").click()
+    expect(problems).to_contain_text("Agreed exception D:109")
+    expect(problems).to_contain_text("OrderQty (38)")
+    page.locator("#ct-strict").click()
+    expect(problems).not_to_contain_text("Agreed exception")
     page.locator(".problem-head").filter(has_text="OrderQty (38)").click()
     expect(problems).to_contain_text("What this means")
     expect(problems.locator("tr.chosen")).to_contain_text("ABC")
@@ -847,26 +853,40 @@ def check_session_controls(page):
     select(acc)
     expect(page.locator("#blotter-title")).to_contain_text("Incoming Orders Queue")
 
+    quick = page.locator("#btn-receiver-quick")
+    if quick.get_attribute("aria-pressed") != "true":
+        quick.click()
+
     def act(symbol, name, expected):
         before = len(messages(page, init, "8", "Received"))
-        with page.expect_response(lambda r: r.url.endswith("/execute") and r.status == 200):
+        endpoint = "/execution" if name == "partial_fill" else "/execute"
+        with page.expect_response(lambda r: r.url.endswith(endpoint) and r.status == 200):
             row = page.locator("#blotter-table tr").filter(has_text=symbol).first
             row.click()
             expect(row).to_have_class(re.compile("selected"))
             page.locator(f'#blotter-actions [data-blotter-act="{name}"]').click()
-            if name == "part":
-                page.locator("#pf-qty").fill("30")
-                page.locator("#pf-submit").click()
+            if name == "partial_fill":
+                page.locator("#ex-f-32").fill("30")
+                page.locator("#ex-f-31").fill("10")
+                page.locator("#ex-submit").click()
         wait_until(lambda: len(messages(page, init, "8", "Received")) > before)
         report = messages(page, init, "8", "Received")[-1]
         for needle in expected:
             assert needle in report, (name, needle, report)
 
-    act("QAPL", "ack", ["|39=0|", "|14=0|", "|151=100|"])
-    act("QAPL", "part", ["|39=1|", "|14=30|", "|151=70|"])
-    act("QAPL", "ack", ["|150=0|", "|14=30|", "|151=70|"])
-    act("QAPL", "fill", ["|39=2|", "|14=100|", "|151=0|"])
-    expect(page.locator('#blotter-actions [data-blotter-act="fill"]')).to_be_disabled()
+    act("QAPL", "acknowledge", ["|39=0|", "|14=0|", "|151=100|"])
+    act("QAPL", "partial_fill", ["|39=1|", "|14=30|", "|151=70|"])
+    act("QAPL", "acknowledge", ["|150=0|", "|14=30|", "|151=70|"])
+    act("QAPL", "full_fill", ["|39=2|", "|14=100|", "|151=0|"])
+    # Quick send refuses a second fill and leaves an editable draft.
+    before = messages(page, init, "8", "Received")
+    with page.expect_response(lambda r: r.url.endswith("/execute")) as refused:
+        page.locator('#blotter-actions [data-blotter-act="full_fill"]').click()
+    assert not refused.value.ok
+    expect(page.locator("#ex-submit")).to_be_visible()
+    expect(page.locator("#ex-skip-val")).not_to_be_checked()
+    page.keyboard.press("Escape")
+    assert messages(page, init, "8", "Received") == before
     act("QMSF", "reject", ["|39=8|", "|55=QMSF|"])
     stop_pair()
 
@@ -1855,6 +1875,21 @@ def check_conformance_tools(page):
     expect(page.locator("#ct-oms-layer-account")).to_be_hidden()
     for part in ["55=ACME|", "453=1|448=DESK|447=D|452=3|"]:
         expect(page.locator("#ct-oms-preview")).to_contain_text(part)
+    page.locator("#ct-oms-tags").fill("109=CLIENT")
+    expect(page.locator("#ct-oms-preview")).to_contain_text("|109=CLIENT|")
+    page.locator("#ct-oms-system-allowed").fill("9001, 0")
+    expect(page.locator("#ct-oms-error")).to_contain_text("entry 2")
+    page.locator("#ct-oms-clear-allowed").click()
+    page.locator("#ct-oms-system-allowed").fill("D:109")
+    expect(page.locator("#ct-oms-preview")).to_contain_text("|109=CLIENT|")
+    page.locator("#ct-oms-check").click()
+    expect(page.locator("#ct-oms-results pre")).to_contain_text("|109=CLIENT|", timeout=15000)
+    expect(page.locator("#ct-overview")).to_contain_text("D:109")
+    page.locator("#ct-oms-clear-tags").click()
+    expect(page.locator("#ct-oms-preview")).to_contain_text("|448=DEFAULT|")
+    page.locator("#ct-oms-default").click()
+    expect(page.locator("#ct-oms-preview")).to_contain_text("|448=DESK|")
+    expect(page.locator("#ct-oms-system-allowed")).to_have_value("")
     page.locator("#ct-oms-check").click()
     expect(page.locator("#ct-oms-summary")).to_contain_text("Setup check · ready.", timeout=15000)
     expect(page.locator("#ct-oms-results pre")).to_contain_text("|448=DESK|")

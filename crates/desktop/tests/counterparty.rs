@@ -702,6 +702,43 @@ fn custom_tag_recording() -> Vec<u8> {
 }
 
 #[test]
+fn exceptions_are_scoped_reversible_and_keep_the_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&dir.path().join("exceptions.db")).unwrap();
+    let lab = engine.counterparty_lab();
+    lab.import(
+        b"35=D|109=CLIENT|54=Z|38=ABC|9001=DESK|\n35=8|109=CLIENT|".to_vec(),
+        Version::Fix44,
+    )
+    .unwrap();
+    wait(|| !lab.status().busy);
+    let original = lab.save(lab.status().generation).unwrap();
+    let replay = |tags| engine.counterparty(replay_command(lab.status().generation, Some(tags)));
+    for bad in ["D:0", "D:109=x", "D:9001", "*:109", "9001,0", "109"] {
+        let error = replay(bad).unwrap_err().to_string();
+        assert!(error.contains("Edit or remove"), "{error}");
+    }
+    for (tags, severity) in [("9001, D:109", Severity::Note), ("", Severity::MustFix)] {
+        replay(tags).unwrap();
+        wait(|| !lab.status().busy);
+        let report = lab.report().unwrap();
+        let problem = |kind: &str, tag| {
+            report
+                .problems
+                .iter()
+                .find(|p| p.kind == kind && p.tag == Some(tag))
+                .unwrap()
+        };
+        assert_eq!(problem("D", 109).severity, severity);
+        assert_eq!(problem("8", 109).severity, Severity::MustFix);
+        assert_eq!(problem("D", 38).severity, Severity::MustFix);
+        assert_eq!(problem("D", 54).severity, Severity::MustFix);
+        assert_eq!(report.custom_tags, tags);
+        assert_eq!(lab.save(lab.status().generation).unwrap(), original);
+    }
+}
+
+#[test]
 fn custom_tags_rescore_both_directions_without_rewriting_the_capture() {
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::open(&dir.path().join("extensions.db")).unwrap();

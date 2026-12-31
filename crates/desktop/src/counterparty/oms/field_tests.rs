@@ -223,6 +223,7 @@ fn resolve(
         suite.validate()?;
     }
     let session = profile::Session {
+        preflight: false,
         client: versions[0],
         venue: versions[1],
         prefix: "T".into(),
@@ -513,13 +514,7 @@ fn saved_global_identity_reaches_setup_and_regression_once() {
             saved.suite = None;
             saved.additional_tags = format!("9001=DESK;{identity}");
             let form = saved.clone().for_suite();
-            if identity == "109=MANUAL" && version != Version::Fix42 {
-                assert!(
-                    profile::allowed(&form, &Layer::default(), version)
-                        .split(", ")
-                        .any(|tag| tag == "109")
-                );
-            }
+
             for scenario in Scenario::ALL {
                 resolve(&form, scenario, [version; 2])
                     .unwrap_or_else(|error| panic!("{scenario:?}: {error}"))
@@ -1469,15 +1464,31 @@ fn a_rule_for_a_leg_field_applies_to_each_leg() {
 }
 
 #[test]
-fn agreed_tags_follow_the_profile_and_the_version_of_each_leg() {
-    let group = group(serde_json::json!({
-        "system": { "allowed": "447=N, 5001" },
-        "all": { "client_tags": "9001=A;100=X;541=20261218", "venue_expect": "9200=(present);D:543=X" },
+fn agreed_tags_follow_the_selected_scenarios_and_the_version_of_each_leg() {
+    use crate::counterparty::agreements::Agreements;
+    let form = group(serde_json::json!({
+        "all": { "client_tags": "109=ID;9001=A;100=X;541=20261218", "venue_expect": "9200=(present);D:543=X" },
         "scenarios": { "cancel": { "venue_tags": "9100=B" } }
-    }));
-    let allowed = |version| profile::allowed(&group, &Layer::default(), version);
-    assert_eq!(allowed(Version::Fix44), "447=N, 5001, 9001, 9100, 9200");
-    assert_eq!(allowed(Version::Fix42), "5001, 543, 9001, 9100, 9200");
+    })).for_suite();
+    let profiles =
+        [fixreagent::Version::Fix42, fixreagent::Version::Fix44].map(fixreagent::Profile::standard);
+    let mut agreed = Agreements::parse("447=N, 5001, D:109", &profiles).unwrap();
+    let options = resolve(&form, Scenario::NewAck, [Version::Fix42, Version::Fix44])
+        .unwrap()
+        .unwrap();
+    agreed.infer(profile::extensions(&options), &profiles);
+    assert_eq!(agreed.list(), "5001, 9001, 9200, 447=N, D:109");
+    let replay = Agreements::parse(&agreed.list(), &profiles).unwrap();
+    for p in profiles {
+        let applied = agreed.apply(p.clone()).unwrap();
+        assert_eq!(applied.digest(), replay.apply(p).unwrap().digest());
+        assert_eq!(
+            applied
+                .field(447)
+                .is_some_and(|d| d.values.contains_key("N")),
+            applied.version() == fixreagent::Version::Fix44
+        );
+    }
 }
 
 #[test]

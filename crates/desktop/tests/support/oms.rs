@@ -291,6 +291,102 @@ fn faulty_scenarios_over_tcp_pass_an_oms_that_refuses_and_are_no_problems_of_it(
 }
 
 #[test]
+fn oms_check_setup_sends_explicit_client_id_on_fix44() {
+    let lab = Lab::start(false);
+    let mut config = lab.config(Some(Scenario::NewAck));
+    config.preflight = true;
+    config.extra = "109=CLIENT;9001=DESK".into();
+    lab.command(Command::Suite(config));
+    let report = lab.store.lab.suite().unwrap();
+    let result = &report.results[0];
+    assert_eq!(result.outcome, Outcome::Pass, "{}", result.reason);
+    let order = &result.transcript[0].raw;
+    assert!(order.contains("|109=CLIENT|"), "{order}");
+    assert!(order.contains("|9001=DESK|"), "{order}");
+    let analysis = lab.store.lab.report().unwrap();
+    assert_eq!(analysis.custom_tags, "9001");
+    assert!(
+        analysis
+            .problems
+            .iter()
+            .any(|p| p.tag == Some(109) && p.rule == "field.version")
+    );
+}
+
+#[test]
+fn setup_uses_one_lot_and_only_validates_the_selected_scenario() {
+    let lab = Lab::start(false);
+    let mut config = lab.config(None);
+    config.qty = 5;
+    config.preflight = true;
+    config.together = Some(0);
+    config.profile = Some(serde_json::json!({
+        "additional_tags":"109=CLIENT",
+        "suite":{
+            "system":{"lot":"5","legs":"unfinished","allowed":"109, D:109"},
+            "scenarios":{"cancel":{"venue_tags":"unfinished"}}
+        }
+    }));
+    let preview = |cfg: &Config| cfg.clone().setup_preview(&lab.client, &lab.venue);
+    let order = preview(&config).unwrap();
+    assert!(
+        order.contains("|38=5|") && order.contains("|109=CLIENT|"),
+        "{order}"
+    );
+    assert!(order.contains("Already defined"));
+    let mut other = config.clone();
+    other.only = Some(Scenario::Cancel);
+    assert!(
+        preview(&other)
+            .unwrap_err()
+            .to_string()
+            .contains("Venue tags")
+    );
+    other = config.clone();
+    other.qty = 4;
+    assert!(
+        preview(&other)
+            .unwrap_err()
+            .to_string()
+            .contains("whole lots")
+    );
+    other = config.clone();
+    other.profile.as_mut().unwrap()["suite"]["system"]["allowed"] = "9001, 0".into();
+    let error = preview(&other).unwrap_err().to_string();
+    assert!(
+        error.contains("Allowed tags and values · entry 2"),
+        "{error}"
+    );
+    lab.command(Command::Suite(config));
+    let report = lab.store.lab.suite().unwrap();
+    assert_eq!(
+        report.results[0].outcome,
+        Outcome::Pass,
+        "{}",
+        report.summary()
+    );
+    let analysis = lab.store.lab.report().unwrap();
+    assert_eq!(analysis.custom_tags, "D:109");
+    assert!(
+        analysis
+            .problems
+            .iter()
+            .any(|p| p.tag == Some(109) && p.kind == "D" && p.severity == Severity::Note)
+    );
+    lab.command(Command::Replay {
+        generation: lab.store.lab.status().generation,
+        custom_tags: Some(String::new()),
+    });
+    let strict = lab.store.lab.report().unwrap();
+    assert!(
+        strict
+            .problems
+            .iter()
+            .any(|p| p.tag == Some(109) && p.kind == "D" && p.severity == Severity::MustFix)
+    );
+}
+
+#[test]
 fn oms_suite_over_tcp_uses_a_saved_profile_and_can_stop_after_one_order() {
     use fixtester_desktop::load::{LoadGlobals, globals};
     let lab = Lab::start(false);
